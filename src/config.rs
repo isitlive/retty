@@ -537,6 +537,17 @@ impl WorkPage {
             init: Vec::new(),
         }
     }
+
+    /// True when the workspace explicitly pins a directory other than the default home (`~`).
+    pub fn has_custom_cwd(&self, machine: &Machine) -> bool {
+        if machine.is_local() {
+            !self.cwd.as_os_str().is_empty() && self.cwd != Path::new("~") && self.cwd != home_dir()
+        } else {
+            let trimmed = self.cwd.to_string_lossy();
+            let trimmed = trimmed.trim().trim_end_matches('/');
+            !trimmed.is_empty() && trimmed != "~"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1543,5 +1554,26 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(!cfg.auto_rebuild_missing_remote);
         assert!(!cfg.auto_resume_sessions);
+    }
+
+    #[test]
+    fn work_page_has_custom_cwd_distinguishes_home_from_project_dir() {
+        let local = Machine::local();
+        let mut local_page = WorkPage::default_for(&local);
+        assert!(!local_page.has_custom_cwd(&local));
+        local_page.cwd = PathBuf::from("~");
+        assert!(!local_page.has_custom_cwd(&local));
+        local_page.cwd = PathBuf::new();
+        assert!(!local_page.has_custom_cwd(&local));
+        local_page.cwd = home_dir().join("projects/retty");
+        assert!(local_page.has_custom_cwd(&local));
+
+        let remote = Machine::ssh("GPU", "gpu.example");
+        let mut remote_page = WorkPage::new("Train", &remote);
+        assert!(!remote_page.has_custom_cwd(&remote));
+        remote_page.cwd = PathBuf::from("~/");
+        assert!(!remote_page.has_custom_cwd(&remote));
+        remote_page.cwd = PathBuf::from("~/work/exp");
+        assert!(remote_page.has_custom_cwd(&remote));
     }
 }

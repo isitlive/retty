@@ -33,8 +33,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// and inserts only its validated path so TUI composers do not choke on giant pastes.
 pub(crate) const LONG_DRAFT_BYTES: usize = 2048;
 
-/// Minimum main workspace width required for side-by-side Docked Canvas.
-pub(crate) const DOCK_MIN_WIDTH: f32 = 560.0;
+/// Minimum workspace width required for side-by-side Docked Canvas (below this it falls back to Full).
+pub(crate) const DOCK_MIN_WIDTH: f32 = 720.0;
 
 const MAX_ARTIFACTS: usize = 16;
 const MAX_LOCAL_FILE_BYTES: u64 = 2 * 1024 * 1024;

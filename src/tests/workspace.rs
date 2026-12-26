@@ -402,7 +402,7 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < center && center < close && close < plus && plus < 620.0,
+        0.0 < close && close < center && center < plus && plus < 620.0,
         "newest tab {center} close {close} plus {plus}"
     );
 }
@@ -443,7 +443,7 @@ fn late_osc_title_growth_on_earlier_tab_keeps_focused_tab_in_view() {
     let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < center && center < close && close < plus && plus < 620.0,
+        0.0 < close && close < center && center < plus && plus < 620.0,
         "focused tab pushed out of strip: center {center} close {close} plus {plus}"
     );
 }
@@ -2704,4 +2704,66 @@ fn zh_cn_lifecycle_strings_have_no_english_parentheticals_and_working_label_matc
         en["help.badgeWorkingTitle"].as_str(),
         Some("Working (pulsing dots)")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let subdir = std::fs::canonicalize(dir.path()).unwrap().join("proj-a");
+    let other_dir = std::fs::canonicalize(dir.path()).unwrap().join("proj-b");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let mut cfg = local_config();
+    cfg.pages[0].cwd = config::home_dir();
+    let mut rt = runtime(AppState::with_config(cfg));
+    rt.state.ensure_terminal();
+    rt.frame(0.0);
+    let t1 = rt.state.focused_id().unwrap();
+
+    // Move t1 into proj-a; because workspace root is still home, + / add_terminal inherits proj-a.
+    let cd_a = format!(
+        "cd {}\r",
+        retty_net::share::shell_quote(&subdir.to_string_lossy())
+    );
+    rt.state.session(t1).unwrap().send(cd_a);
+    assert!(wait(&mut rt, |s| {
+        s.session(t1)
+            .and_then(|sess| sess.current_cwd())
+            .is_some_and(|p| p == subdir)
+    }));
+
+    rt.state.add_terminal();
+    rt.frame(0.1);
+    let t2 = rt.state.focused_id().unwrap();
+    assert_eq!(rt.state.session(t2).unwrap().cwd, subdir);
+
+    // Tab menu exposes one-click "Set current dir as workspace root" and locks page.cwd to proj-a.
+    rt.state.open_terminal_menu(t1);
+    rt.frame(0.2);
+    let set_key = format!("set-workspace-cwd-{t1}");
+    assert!(rt.find(&set_key).is_some());
+    press_button(&mut rt, &set_key);
+    rt.frame(0.2);
+    let page_id = rt.state.active_page_id();
+    assert_eq!(rt.state.config.page(&page_id).unwrap().cwd, subdir);
+    assert!(rt.state.notice.is_some());
+
+    // After locking workspace root to proj-a, moving t1 into proj-b still spawns new tabs in proj-a.
+    let cd_b = format!(
+        "cd {}\r",
+        retty_net::share::shell_quote(&other_dir.to_string_lossy())
+    );
+    rt.state.session(t1).unwrap().send(cd_b);
+    assert!(wait(&mut rt, |s| {
+        s.session(t1)
+            .and_then(|sess| sess.current_cwd())
+            .is_some_and(|p| p == other_dir)
+    }));
+
+    rt.state.add_terminal();
+    rt.frame(0.1);
+    let t3 = rt.state.focused_id().unwrap();
+    assert_eq!(rt.state.session(t3).unwrap().cwd, subdir);
 }

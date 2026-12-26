@@ -307,3 +307,53 @@ fn daemon_note_delivery_auto_opens_focused_and_badges_background_with_lightbox()
     }
     let _ = server.join();
 }
+
+#[test]
+fn docked_canvas_never_oscillates_at_mid_width_or_narrow_viewport() {
+    let mut state = state_with_terminal();
+    state.sidebar_open = false;
+    let mut rt = runtime(state);
+    rt.set_viewport((960.0, 640.0), 1.0);
+    rt.frame(0.0);
+    let tab_id = rt.state.focused_id().unwrap();
+
+    rt.update(|s, _| {
+        s.scratchpad.push_artifact(
+            tab_id,
+            "arch.md".into(),
+            "# Title\n\n---\n\nParagraph.".into(),
+            None,
+            true,
+        );
+    });
+    // Workspace width 960px has post-split terminal width ~518px < 560px; must remain stably Docked.
+    for frame in 0..10 {
+        rt.frame(0.05);
+        assert!(
+            rt.state.scratchpad_dock_visible(),
+            "frame {frame}: expected stable Docked mode at 960px"
+        );
+        assert!(
+            !rt.state.scratchpad_open(),
+            "frame {frame}: must not bounce to Full overlay at 960px"
+        );
+        assert!(rt.find("tab-scratchpad-dock").is_some());
+        assert!(rt.find("tab-scratchpad-layer").is_none());
+    }
+    // Thematic break `---` block (#1) must not render an orphan Quote button.
+    assert!(rt.find("canvas-quote-0").is_some());
+    assert!(rt.find("canvas-quote-1").is_none());
+    assert!(rt.find("canvas-quote-2").is_some());
+
+    // Narrow workspace (< 720px) falls back cleanly and stably to Full overlay.
+    rt.set_viewport((500.0, 640.0), 1.0);
+    for frame in 0..5 {
+        rt.frame(0.05);
+        assert!(
+            rt.state.scratchpad_open(),
+            "frame {frame}: expected stable Full fallback at 500px"
+        );
+        assert!(!rt.state.scratchpad_dock_visible());
+        assert!(rt.find("tab-scratchpad-layer").is_some());
+    }
+}

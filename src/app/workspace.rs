@@ -53,7 +53,8 @@ impl AppState {
             .ok_or_else(|| tr!("machine.missing").to_owned())?
             .clone();
         let target = machine.target();
-        let parent = matches!(directory, StartDirectory::Current)
+        let is_current = matches!(directory, StartDirectory::Current);
+        let parent = is_current
             .then(|| self.focused_session())
             .flatten()
             .filter(|s| s.alive() && s.page_id == page_id);
@@ -63,10 +64,10 @@ impl AppState {
                 .and_then(TerminalSession::current_cwd)
                 .unwrap_or_else(|| page.cwd.clone()),
         };
-        // A stale local OSC 7 path must not make duplication fail. Use the same
-        // page fallback as a new terminal, then let the normal checked_cwd guard
-        // reject a configuration whose fallback is unavailable too.
-        let cwd = if !initialize && machine.is_local() && !cwd.is_dir() {
+        // A stale local OSC 7 path must not make duplication or inherited new
+        // tabs fail. Use the workspace fallback, then let checked_cwd reject a
+        // configuration whose fallback is unavailable too.
+        let cwd = if (!initialize || is_current) && machine.is_local() && !cwd.is_dir() {
             let fallback = page.cwd.clone();
             if fallback.is_dir() {
                 fallback
@@ -193,10 +194,22 @@ impl AppState {
         }
     }
 
-    /// Opens a terminal in the active page and focuses it.
+    /// Opens a terminal in the active workspace and focuses it.
+    /// Workspaces left on the default home (`~`) inherit the active terminal's directory;
+    /// workspaces with an explicit project directory always start in that directory.
     pub fn add_terminal(&mut self) {
         let page_id = self.active_page_id();
-        match self.spawn_terminal(&page_id, self.grid[0], StartDirectory::Page) {
+        let custom_cwd = self.config.page(&page_id).is_some_and(|page| {
+            self.config
+                .machine(&page.machine_id)
+                .is_some_and(|machine| page.has_custom_cwd(machine))
+        });
+        let dir = if custom_cwd {
+            StartDirectory::Page
+        } else {
+            StartDirectory::Current
+        };
+        match self.spawn_terminal(&page_id, self.grid[0], dir) {
             Ok(id) => {
                 let view = self.pages.entry(page_id).or_default();
                 view.tabs.push(id);
@@ -207,6 +220,56 @@ impl AppState {
             }
             Err(error) => self.warn(error),
         }
+    }
+
+    pub(crate) fn session_cwd_differs_from_page(&self, id: usize) -> Option<PathBuf> {
+        let session = self.session(id)?;
+        let page = self.config.page(&session.page_id)?;
+        let machine = self.config.machine(&page.machine_id)?;
+        let cwd = session
+            .current_cwd()
+            .unwrap_or_else(|| session.display_cwd().to_path_buf());
+        if cwd.as_os_str().is_empty() || (machine.is_local() && !cwd.is_dir()) {
+            return None;
+        }
+        (cwd != page.cwd).then_some(cwd)
+    }
+
+    pub fn set_page_cwd_from_session(&mut self, id: usize) {
+        let Some((page_id, cwd, is_local)) = self.session(id).and_then(|session| {
+            let page = self.config.page(&session.page_id)?;
+            let machine = self.config.machine(&page.machine_id)?;
+            let cwd = session
+                .current_cwd()
+                .unwrap_or_else(|| session.display_cwd().to_path_buf());
+            Some((session.page_id.clone(), cwd, machine.is_local()))
+        }) else {
+            return;
+        };
+        if cwd.as_os_str().is_empty() || (is_local && !cwd.is_dir()) {
+            self.warn(tr!("terminal.cwd", path = cwd.display()));
+            return;
+        }
+        let Some(page) = self.config.pages.iter_mut().find(|p| p.id == page_id) else {
+            return;
+        };
+        page.cwd = cwd.clone();
+        self.save();
+        let display = if is_local {
+            let home = crate::config::home_dir();
+            if let Ok(rel) = cwd.strip_prefix(&home) {
+                if rel.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rel.display())
+                }
+            } else {
+                cwd.display().to_string()
+            }
+        } else {
+            cwd.display().to_string()
+        };
+        self.acknowledge(tr!("workspace.cwdUpdated", path = display));
     }
 
     /// Opens an independent shell beside the source's page, never a clone of

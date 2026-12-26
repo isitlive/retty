@@ -864,6 +864,28 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                     |s, id, _| s.move_page(id, 1),
                 ));
         }
+        if id == &state.config.active_page_id
+            && let Some(focused) = state.focused_id()
+            && let Some(cwd) = state.session_cwd_differs_from_page(focused)
+        {
+            menu = menu.child(
+                menu_row(
+                    format!("page-set-cwd-{id}"),
+                    tr!(ui, "workspace.setCwdHere"),
+                )
+                .help(cwd.display().to_string())
+                .on_press(move |s: &mut AppState| {
+                    s.close_panel();
+                    s.set_page_cwd_from_session(focused);
+                })
+                .child(symbol(&FOLDER_OPEN, 16., ui.muted))
+                .child(
+                    text(tr!(ui, "workspace.setCwdHere"))
+                        .font(field_font())
+                        .color(ui.foreground),
+                ),
+            );
+        }
         menu = menu.child(item(
             format!("page-settings-{id}"),
             tr!(ui, "workspace.settings"),

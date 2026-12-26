@@ -234,8 +234,10 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     };
     let leading = row()
         .key(format!("tab-leading-{id}"))
-        .size(15., 15.)
+        .inert()
+        .size(20., 20.)
         .center()
+        .group_opacity(1., 0.)
         .child(leading_child);
     let close_button = button(ui, row())
         .key(format!("close-tab-{id}"))
@@ -254,6 +256,12 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             }
         })
         .child(symbol(&CLOSE, 12.5, ui.muted));
+    let leading_slot = row()
+        .size(20., 20.)
+        .shrink_by(0.)
+        .center()
+        .child(leading)
+        .child(close_button.absolute(0., 0.));
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
@@ -261,9 +269,9 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .h(32.)
         .min_w(88.)
         .max_w(max_w)
-        .pl(10.)
-        .pr(5.)
-        .gap(6.)
+        .pl(6.)
+        .pr(if active { 5. } else { 10. })
+        .gap(5.)
         .center_y()
         .radius(7.)
         .hover_group()
@@ -377,7 +385,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             ]);
         }
     }
-    tab = tab.child(leading).child(title);
+    tab = tab.child(leading_slot).child(title);
     if state.tab_group_pinned(id) {
         let pinned = tr!(ui, "tools.isPinned");
         tab = tab.child(
@@ -430,7 +438,6 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 .child(symbol(&DOWN, 12., ui.muted)),
         );
     }
-    tab = tab.child(close_button);
     Some(tab)
 }
 
@@ -561,19 +568,32 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             tr!(ui, "terminal.duplicate"),
             &COPY,
             |state, id, _| state.duplicate_terminal(id),
-        ))
-        .child(menu_item(
-            ui,
-            id,
-            format!("pin-tab-{id}"),
-            if state.tab_group_pinned(id) {
-                tr!(ui, "terminal.unpin")
-            } else {
-                tr!(ui, "terminal.pin")
-            },
-            &PIN,
-            |state, id, _| state.toggle_terminal_pin(id),
         ));
+    if let Some(cwd) = state.session_cwd_differs_from_page(id) {
+        menu = menu.child(
+            menu_item(
+                ui,
+                id,
+                format!("set-workspace-cwd-{id}"),
+                tr!(ui, "workspace.setCwdHere"),
+                &FOLDER_OPEN,
+                |state, id, _| state.set_page_cwd_from_session(id),
+            )
+            .help(cwd.display().to_string()),
+        );
+    }
+    menu = menu.child(menu_item(
+        ui,
+        id,
+        format!("pin-tab-{id}"),
+        if state.tab_group_pinned(id) {
+            tr!(ui, "terminal.unpin")
+        } else {
+            tr!(ui, "terminal.pin")
+        },
+        &PIN,
+        |state, id, _| state.toggle_terminal_pin(id),
+    ));
     if state.custom_tab_title(id).is_some() {
         menu = menu.child(menu_item(
             ui,

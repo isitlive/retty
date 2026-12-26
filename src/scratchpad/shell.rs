@@ -12,7 +12,13 @@ use crate::app::{AppState, Panel};
 
 impl AppState {
     fn canvas_narrow_viewport(&self) -> bool {
-        self.main_width > 0.0 && self.main_width < DOCK_MIN_WIDTH
+        let sidebar = if self.sidebar_open {
+            crate::ui::sidebar_width(self.window_width)
+        } else {
+            0.0
+        };
+        let workspace_width = (self.window_width - sidebar).max(0.0);
+        workspace_width > 0.0 && workspace_width < DOCK_MIN_WIDTH
     }
 
     /// True when the focused session's Canvas is shown as a full-pane overlay

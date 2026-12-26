@@ -469,6 +469,29 @@ fn header_bar(
         .child(right)
 }
 
+fn is_thematic_break(block: &str) -> bool {
+    let trimmed = block.trim();
+    if trimmed.contains('\n') {
+        return false;
+    }
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            ' ' | '\t' => {}
+            '-' | '*' | '_' => {
+                if marker.is_some_and(|m| m != ch) {
+                    return false;
+                }
+                marker = Some(ch);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
 fn render_markdown(
     ui: &Ui,
     state: &AppState,
@@ -505,14 +528,15 @@ fn render_markdown(
             })
             .diagram_frame(move |card, frame| {
                 let src = frame.source.to_owned();
-                let svg = mermaid_svg_for(frame.source, &kit_for_mermaid);
+                let kit_for_click = kit_for_mermaid.clone();
                 card.min_w(0.)
                     .w_full()
                     .scroll_x()
                     .cursor(rune::Cursor::ZoomIn)
                     .help(zoom_hint_diag.clone())
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.scratchpad.open_mermaid_zoom("Mermaid", &src, svg.clone());
+                        let svg = mermaid_svg_for(&src, &kit_for_click);
+                        s.scratchpad.open_mermaid_zoom("Mermaid", &src, svg);
                         tx.focus("image-preview", false);
                     })
             })
@@ -573,12 +597,13 @@ fn read_body(
     } else {
         let blocks = crate::scratchpad::diff::split_markdown_blocks(raw);
         for (idx, block) in blocks.into_iter().enumerate() {
-            let block_quote = block.clone();
-            let block_card = col()
+            let show_quote = !is_thematic_break(&block);
+            let mut block_card = col()
                 .key(format!("canvas-block-{idx}"))
                 .w_full()
                 .min_w(0.)
                 .gap(4.)
+                .hover_group()
                 .child(render_markdown(
                     ui,
                     state,
@@ -587,8 +612,10 @@ fn read_body(
                     format!("canvas-markdown-{idx}"),
                     &block,
                     k,
-                ))
-                .child(
+                ));
+            if show_quote {
+                let block_quote = block.clone();
+                block_card = block_card.child(
                     row().w_full().justify_end().child(
                         button(ui, row())
                             .key(format!("canvas-quote-{idx}"))
@@ -600,6 +627,7 @@ fn read_body(
                             .radius(5.)
                             .fill(ui.raised)
                             .hover_fill(ui.selected_bg)
+                            .group_opacity(0., 1.)
                             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 s.quote_canvas_block(session_id, block_quote.clone());
                                 tx.focus("scratchpad-composer", false);
@@ -611,6 +639,7 @@ fn read_body(
                             ),
                     ),
                 );
+            }
             stack = stack.child(block_card);
         }
     }
@@ -1182,6 +1211,7 @@ fn canvas_surface(
         })
         .w_full()
         .h_full()
+        .motion(Spring::NONE)
         .fill(ui.panel_bg)
         .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
         .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)

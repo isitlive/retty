@@ -72,9 +72,11 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
 }
 
 #[test]
-fn closing_an_inactive_tab_from_the_right_does_not_take_focus() {
+fn closing_an_inactive_tab_from_the_left_keeps_focus_and_enables_consecutive_close() {
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
     state.add_terminal();
     let current = state.focused_id().unwrap();
     let mut rt = runtime(state);
@@ -84,12 +86,16 @@ fn closing_an_inactive_tab_from_the_right_does_not_take_focus() {
     let (tab, _) = rt.presented(&format!("terminal-tab-{first}")).unwrap();
     let (leading, _) = rt.presented(&format!("tab-leading-{first}")).unwrap();
     let (close, _) = rt.presented(&key).unwrap();
-    assert!(leading[0] >= tab[0] && leading[0] - tab[0] <= 12.0);
     assert!(
-        close[0] > leading[0] && (tab[0] + tab[2]) - (close[0] + close[2]) <= 7.0,
-        "expected close button anchored to right edge: tab={tab:?} close={close:?}"
+        close[0] >= tab[0] && close[0] - tab[0] <= 10.0,
+        "expected close button anchored to left edge: tab={tab:?} close={close:?}"
     );
-    assert!(rt.presented(&format!("tab-divider-{first}")).is_none());
+    assert!(
+        (close[0] - leading[0]).abs() <= 2.0,
+        "expected close button to hover-swap over leading slot: leading={leading:?} close={close:?}"
+    );
+    assert!(rt.presented(&format!("tab-divider-{second}")).is_none());
+    let first_close_x = close[0];
     press_button(&mut rt, &key);
     rt.frame(1.2);
     if rt.state.closing.is_some() {
@@ -100,6 +106,14 @@ fn closing_an_inactive_tab_from_the_right_does_not_take_focus() {
     assert!(rt.state.session(first).is_none());
     assert_eq!(rt.state.focused_id(), Some(current));
     assert!(rt.state.tab_drag.is_none());
+
+    // After closing tab #1, tab #2 slides into the exact same left-edge close coordinate.
+    rt.frame(0.6);
+    let (second_close, _) = rt.presented(&format!("close-tab-{second}")).unwrap();
+    assert!(
+        (second_close[0] - first_close_x).abs() <= 1.0,
+        "expected consecutive close target at same x: first={first_close_x} second={second_close:?}"
+    );
 }
 
 #[test]
