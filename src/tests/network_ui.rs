@@ -1,15 +1,15 @@
-//! Headless Rune UI & layout integration tests covering:
-//! - #39: per-terminal real network status, mode-change notice, 8 proxy env vars,
-//!   background tab anomaly cue, and multi-terminal isolation.
-//! - #35: Connections & Ports Auto helper status card states + read-only host form.
-//! - #40: Pane bottom-right floating network pill, stable ~30px safe-area reservation
-//!   preventing PTY overlap, clean space release on hide, focus/unfocused expansion,
-//!   non-focus-stealing click to open drawer, and host-aggregate traffic counters.
+//! Headless Rune UI & layout integration tests for first-principles network state UX:
+//! - Healthy, unshared, and Auto-Env-fallback remote panes render zero permanent bottom safe-area.
+//! - Same-port reconnect restores Working automatically without forcing a new terminal.
+//! - Truly stale proxy bindings show a dismissible floating banner with concrete actions,
+//!   without polluting `attention_summary()` / `top-attention-jump` or background tab icons.
+//! - Connections & Ports hides the stale-terminals card unless a terminal is genuinely stale,
+//!   and shows the optional eBPF helper card directly when sharing is enabled.
 
 use super::*;
 use crate::config::NetworkShareMode;
 use crate::network_state::{
-    CachedTerminalNet, HelperDeployStatus, TerminalNetCapability, TerminalNetDriver,
+    CachedTerminalNet, HelperDeployStatus, StaleReason, TerminalNetCapability, TerminalNetDriver,
     TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo,
 };
 
@@ -41,8 +41,8 @@ fn remote_state_with_two_terminals() -> (AppState, String, String, usize, usize)
 }
 
 #[test]
-fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
-    let (mut state, _host, _page_id, id1, id2) = remote_state_with_two_terminals();
+fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() {
+    let (mut state, host, _page_id, id1, id2) = remote_state_with_two_terminals();
     let unshared = CachedTerminalNet {
         info: TerminalNetworkInfo {
             requested: TerminalNetRequested::Off,
@@ -56,82 +56,55 @@ fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
         },
         helper_generation: 0,
     };
-    state.net_ui.session_meta.insert(id1, unshared.clone());
-    state.net_ui.session_meta.insert(id2, unshared);
+    let env_fallback = CachedTerminalNet {
+        info: TerminalNetworkInfo {
+            requested: TerminalNetRequested::Auto,
+            actual_driver: TerminalNetDriver::Env,
+            health: TerminalNetHealth::Degraded,
+            capability: TerminalNetCapability::DualStack,
+            reason: Some("helper missing".into()),
+            upstream_port: Some(21000),
+            upstream_generation: 1,
+            cgroup_id: None,
+        },
+        helper_generation: 0,
+    };
+    state.net_ui.session_meta.insert(id1, unshared);
+    #[cfg(unix)]
+    {
+        state.net_ui.session_meta.insert(id2, env_fallback);
+        // Simulate an active reverse share on port 21000 and verify reconnecting on
+        // the exact same port (even with a newer generation) keeps the terminal healthy.
+        state.hosts.set_shared_port_for_test(&host, 21000, true);
+        assert!(state.stale_proxy_banner(id2).is_none());
+    }
+    #[cfg(not(unix))]
+    let _ = (id2, env_fallback);
+    state.net_ui.helper.entry(host).or_default().status = HelperDeployStatus::Missing;
 
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
-    // Badge enabled by default on remote panes: 30px safe area sits strictly below pane-primary.
-    let (pane_rect_on, _) = rt.presented(app::PRIMARY_PANE).expect("pane-primary drawn");
-    let (safe_rect, _) = rt
-        .presented("pane-net-safe-area-0")
-        .expect("safe area drawn");
-    assert!(
-        (safe_rect[3] - 30.0).abs() < 0.5,
-        "safe area height should be ~30px, got {}",
-        safe_rect[3]
-    );
-    assert!(
-        pane_rect_on[1] + pane_rect_on[3] <= safe_rect[1] + 0.5,
-        "terminal grid must not overlap the 30px safe area: pane={pane_rect_on:?} safe={safe_rect:?}"
-    );
-    assert!(rt.find("pane-net-badge-0").is_some());
-    assert!(rt.find("pane-net-badge-label-0").is_some());
-    let rows_with_badge = rt.state.grid[0].0;
+    // Zero permanent bottom-right pill or 30px safe-area reservation.
+    assert!(rt.presented("pane-net-safe-area-0").is_none());
+    assert!(rt.find("pane-net-badge-0").is_none());
+    assert!(rt.find("session-net-stale-0").is_none());
 
-    // Clicking the pill opens the existing Connections & Ports drawer without hiding pane.
-    press_button(&mut rt, "pane-net-badge-0");
+    // Opening Connections drawer renders the optional eBPF helper card directly without
+    // Auto/Env radio clutter or an empty/healthy per-terminal status card.
+    rt.update(|s, _| s.open_network_details_for_pane(id1));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.tools_open);
     assert_eq!(rt.state.drawer_tab, app::DrawerTab::Connections);
-    // Duplicate badge toggle and static 8-env-var reference live in Settings, not Connections.
-    assert!(rt.find("toggle-network-badge").is_none());
-    assert!(rt.find("tools-net-env-vars-toggle").is_none());
-    // Uniform unshared terminals collapse to a single compact summary toggle without noise.
-    assert!(rt.find("tools-net-terminals-toggle").is_some());
-    assert!(rt.find("tools-net-new-only-hint").is_none());
-
-    // Disable the network badge from Settings -> General and verify the 30px safe area releases.
-    rt.state.open_settings();
-    if let app::Panel::Settings(form) = &mut rt.state.panel {
-        form.tab = manage::SettingsTab::General;
-    }
-    rt.frame(1.0 / 60.0);
-    rt.update(|_, tx| tx.scroll_into_view("setting-show-network-badge"));
-    rt.frame(1.0 / 60.0);
-    press_button(&mut rt, "setting-show-network-badge");
-    rt.frame(1.0 / 60.0);
-
-    // Static 8-env-var reference card lives at the bottom of Settings -> General.
-    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars-toggle"));
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-net-env-vars-toggle").is_some());
-    press_button(&mut rt, "settings-net-env-vars-toggle");
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.net_ui.env_vars_expanded);
-
-    assert!(rt.state.save_settings());
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    assert!(!rt.state.config.show_network_badge);
-    assert!(rt.find("pane-net-safe-area-0").is_none());
-    let (pane_rect_off, _) = rt.presented(app::PRIMARY_PANE).expect("pane-primary drawn");
-    assert!(
-        pane_rect_off[3] >= pane_rect_on[3] + 28.0,
-        "hiding badge must release ~30px height: on={} off={}",
-        pane_rect_on[3],
-        pane_rect_off[3]
-    );
-    assert!(
-        rt.state.grid[0].0 >= rows_with_badge,
-        "PTY rows should expand or stay stable when safe area is released"
-    );
+    assert!(rt.find("tools-net-helper-card").is_some());
+    assert!(rt.find("tools-net-mode-auto").is_none());
+    assert!(rt.find("tools-net-mode-env").is_none());
+    assert!(rt.find("tools-net-scope-notice").is_none());
 }
 
 #[test]
-fn link_preview_pill_clears_remote_network_safe_area() {
+fn link_preview_pill_renders_at_bottom_without_network_footer_gap() {
     let (mut state, _host, _page_id, id1, _id2) = remote_state_with_two_terminals();
     state.net_ui.session_meta.insert(
         id1,
@@ -152,10 +125,6 @@ fn link_preview_pill_clears_remote_network_safe_area() {
     let mut rt = runtime(state);
     rt.set_viewport((620.0, 500.0), 1.0);
     rt.frame(0.0);
-    #[cfg(not(unix))]
-    let _ = wait(&mut rt, |s| {
-        !s.session(id1).unwrap().contents().trim().is_empty()
-    });
     for _ in 0..30 {
         rt.state.link_hover = Some(crate::interact::LinkHover {
             id: id1,
@@ -171,24 +140,21 @@ fn link_preview_pill_clears_remote_network_safe_area() {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let (safe_rect, _) = rt
-        .presented("pane-net-safe-area-0")
-        .expect("safe area drawn");
+    assert!(rt.presented("pane-net-safe-area-0").is_none());
     let (pill_rect, _) = rt
         .presented("link-preview-pill")
         .expect("link preview drawn");
     assert!(
-        pill_rect[1] + pill_rect[3] <= safe_rect[1] + 0.5,
-        "link-preview-pill must sit above pane-net-safe-area-0: pill={pill_rect:?} safe={safe_rect:?}"
+        pill_rect[1] + pill_rect[3] <= 500.0,
+        "link-preview-pill must remain inside viewport: {pill_rect:?}"
     );
 }
 
 #[test]
-fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
+fn stale_proxy_shows_dismissible_banner_and_drawer_card_without_polluting_attention() {
     let (mut state, host, page_id, id1, id2) = remote_state_with_two_terminals();
-
     // Terminal 1: unshared (`NotShared`). Terminal 2: bound to port 21000 while no share port
-    // is live -> resolves strictly to `StaleUpstream`!
+    // is live -> resolves to `StaleUpstream` (`TunnelClosed`).
     state.net_ui.session_meta.insert(
         id1,
         CachedTerminalNet {
@@ -223,40 +189,28 @@ fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     );
     state.net_ui.helper.entry(host.clone()).or_default().status = HelperDeployStatus::Missing;
 
-    // Background tab (id2) has StaleUpstream -> tab_has_network_anomaly must be true for id2 only.
-    assert!(!state.tab_has_network_anomaly(id1));
-    assert!(state.tab_has_network_anomaly(id2));
+    // Stale proxy must NOT enter top-bar attention queue.
+    assert!(state.attention_summary().is_none());
+    assert_eq!(
+        state.stale_proxy_banner(id2),
+        Some((host.clone(), StaleReason::TunnelClosed))
+    );
+    assert!(state.stale_proxy_banner(id1).is_none());
 
-    // Create a 2-pane split with id1 focused and id2 unfocused!
+    // Open Connections drawer -> stale-terminals card surfaces directly with New terminal CTA.
     let group = split::Group::new(vec![id1, id2], id1, split::Layout::Columns);
     state.pages.get_mut(&page_id).unwrap().groups.push(group);
-
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("top-attention-jump").is_none());
 
-    // Slot 0 (focused id1) shows full label.
-    assert!(rt.find("pane-net-badge-label-0").is_some());
-    // Slot 1 (unfocused id2, StaleUpstream!) MUST remain expanded to show `Proxy stale` (#40)!
-    assert!(rt.find("pane-net-badge-label-1").is_some());
+    // Dismissing the stale banner clears it for that reason.
+    rt.update(|s, _| s.dismiss_stale_proxy_banner(id2));
+    assert!(rt.state.stale_proxy_banner(id2).is_none());
 
-    // Now switch focus to id2 -> slot 0 (unfocused id1, NotShared) collapses to compact dot!
-    rt.state.activate_terminal(id2);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.find("pane-net-badge-label-0").is_none(),
-        "unfocused healthy/unshared pane must collapse to compact dot"
-    );
-    assert!(rt.find("pane-net-badge-0").is_some());
-    assert!(rt.find("pane-net-badge-label-1").is_some());
-
-    // Open Connections & Ports drawer and verify stale anomaly surfaces concisely:
-    // abnormal terminal shown directly, unshared terminal folded behind toggle,
-    // no duplicate env-vars accordion or badge switch in drawer.
-    rt.update(|s, _| {
-        s.set_machine_network_mode(&host, NetworkShareMode::Env);
-        s.open_network_details_for_pane(id2);
-    });
+    // Opening Connections drawer still surfaces the stale terminal and folds healthy ones.
+    rt.update(|s, _| s.open_network_details_for_pane(id2));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tools-net-scope-notice").is_some());
     assert!(rt.find("tools-net-new-terminal").is_some());
@@ -264,19 +218,8 @@ fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     assert!(rt.find(&format!("tools-net-term-{id2}")).is_some());
     assert!(rt.find(&format!("tools-net-term-{id1}")).is_none());
     assert!(rt.find("tools-net-terminals-toggle").is_some());
-    assert!(rt.find("tools-net-env-vars-toggle").is_none());
-    assert!(rt.find("toggle-network-badge").is_none());
 
-    // Expanding shows the remaining unshared terminal too.
     press_button(&mut rt, "tools-net-terminals-toggle");
     rt.frame(1.0 / 60.0);
     assert!(rt.find(&format!("tools-net-term-{id1}")).is_some());
-
-    // Local panes must NOT reserve the remote network pill safe area.
-    let local_rt = runtime(state_with_terminal());
-    assert!(
-        !local_rt
-            .state
-            .show_network_badge_for_pane(local_rt.state.focused_id().unwrap())
-    );
 }

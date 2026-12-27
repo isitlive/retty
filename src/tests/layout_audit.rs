@@ -282,7 +282,7 @@ fn is_floating_layer_root(el: &ElementInfo) -> bool {
                 | "link-preview"
                 | "terminal-resize-hint"
                 | "notice"
-        ) || k.starts_with("pane-net-badge")
+        ) || k.starts_with("session-net-stale-")
             || k.starts_with("scroll-bottom-")
             || k.starts_with("session-status-")
             || k.starts_with("tab-active-bg-")

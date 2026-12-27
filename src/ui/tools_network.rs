@@ -8,9 +8,31 @@
 use super::*;
 use crate::config::Machine;
 use crate::network_state::{
-    HelperDeployStatus, NetBadgeKind, StaleReason, TerminalNetCapability, TerminalNetEntry,
-    format_bytes, format_rate,
+    HelperDeployStatus, NetBadgeKind, ResolvedTerminalNetwork, StaleReason, TerminalNetCapability,
+    TerminalNetEntry, format_bytes, format_rate,
 };
+
+fn terminal_badge_visuals(
+    ui: &Ui,
+    resolved: &ResolvedTerminalNetwork,
+) -> (&'static str, &'static str, rune::Color, bool) {
+    match resolved.badge_kind() {
+        NetBadgeKind::EbpfWorking => {
+            let label = if resolved.capability == TerminalNetCapability::Ipv4Only {
+                tr!(ui, "netState.ebpfWorkingV4")
+            } else {
+                tr!(ui, "netState.ebpfWorking")
+            };
+            ("●", label, ui.online, false)
+        }
+        NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded => {
+            ("●", tr!(ui, "netState.envWorking"), ui.online, false)
+        }
+        NetBadgeKind::NotShared => ("○", tr!(ui, "netState.notShared"), ui.muted, false),
+        NetBadgeKind::StaleUpstream => ("■", tr!(ui, "netState.staleUpstream"), ui.danger, true),
+        NetBadgeKind::Unknown => ("?", tr!(ui, "netState.unknown"), ui.faint, false),
+    }
+}
 
 /// Status & one-click deploy/update card rendered inside Auto mode in Connections & Ports (#35).
 pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, online: bool) -> El {
@@ -55,7 +77,7 @@ pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, o
                     None,
                 ),
                 HelperDeployStatus::Missing => (
-                    ui.warning,
+                    ui.muted,
                     tr!(ui, "netHelper.missing").to_owned(),
                     false,
                     Some("install"),
@@ -185,7 +207,7 @@ pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, o
 }
 
 fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: bool) -> El {
-    let (glyph, label, color, is_error) = super::net_badge::badge_visuals(ui, &entry.resolved);
+    let (glyph, label, color, is_error) = terminal_badge_visuals(ui, &entry.resolved);
     let mut help_lines = vec![format!("{} · {}", entry.page_name, entry.title)];
     if !entry.detail.is_empty() {
         help_lines.push(entry.detail.clone());
@@ -254,9 +276,8 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
     item
 }
 
-/// Concise per-terminal network state inside Connections & Ports (#39).
-/// Uniform healthy/unshared hosts stay collapsed to a single summary row; abnormal
-/// or mixed states expand only what needs attention with localized copy.
+/// Concise stale-proxy alert card inside Connections & Ports (#39).
+/// Hidden completely unless at least one terminal has a genuinely stale proxy binding.
 pub(super) fn terminals_network_section(
     ui: &Ui,
     state: &AppState,
@@ -264,141 +285,21 @@ pub(super) fn terminals_network_section(
 ) -> Option<El> {
     let host = machine.id.clone();
     let summary = state.host_network_summary(&host);
-    let change_notice = state.net_ui.mode_change_notice.get(&host);
-    if summary.total() == 0 && change_notice.is_none() {
+    if summary.stale_upstream == 0 {
         return None;
     }
 
-    let mut lines = Vec::new();
-    if summary.ebpf_working > 0 {
-        lines.push((
-            ui.online,
-            tr!(ui, "netState.summaryEbpf", count = summary.ebpf_working),
-        ));
-    }
-    if summary.env_working > 0 {
-        lines.push((
-            ui.online,
-            tr!(ui, "netState.summaryEnv", count = summary.env_working),
-        ));
-    }
-    if summary.env_degraded > 0 {
-        lines.push((
-            ui.warning,
-            tr!(ui, "netState.summaryDegraded", count = summary.env_degraded),
-        ));
-    }
-    if summary.not_shared > 0 {
-        lines.push((
-            ui.muted,
-            tr!(ui, "netState.summaryUnshared", count = summary.not_shared),
-        ));
-    }
-    if summary.stale_upstream > 0 {
-        lines.push((
-            ui.danger,
-            tr!(ui, "netState.summaryStale", count = summary.stale_upstream),
-        ));
-    }
-    if summary.unknown > 0 {
-        lines.push((
-            ui.faint,
-            tr!(ui, "netState.summaryUnknown", count = summary.unknown),
-        ));
-    }
-
-    let has_issues = summary.stale_upstream > 0 || summary.env_degraded > 0 || summary.unknown > 0;
-    let has_mixed = lines.len() > 1;
-    let mode_changed = change_notice.is_some();
-    let needs_attention = has_issues || has_mixed || mode_changed;
+    let stale_kind = summary
+        .items
+        .iter()
+        .find_map(|e| e.resolved.stale_reason)
+        .unwrap_or(StaleReason::UpstreamChanged);
+    let hint_text = match stale_kind {
+        StaleReason::TunnelClosed => tr!(ui, "netState.staleClosed"),
+        StaleReason::HelperRestarted => tr!(ui, "netState.staleHelper"),
+        StaleReason::UpstreamChanged => tr!(ui, "netState.staleUpstreamChanged"),
+    };
     let manually_expanded = state.net_ui.terminals_expanded.contains(&host);
-
-    if !needs_attention {
-        let (dot_color, summary_text) = lines
-            .into_iter()
-            .next()
-            .unwrap_or((ui.muted, tr!(ui, "netState.terminalsTitle").to_owned()));
-        let toggle_host = host.clone();
-        let mut card = col()
-            .key("tools-net-scope-notice")
-            .w_full()
-            .px(12.)
-            .py(8.)
-            .gap(6.)
-            .radius(9.)
-            .fill(ui.field_bg)
-            .border(1., ui.border)
-            .child(
-                button(ui, row())
-                    .key("tools-net-terminals-toggle")
-                    .role("button")
-                    .label(summary_text.clone())
-                    .w_full()
-                    .center_y()
-                    .gap(7.)
-                    .on_press(move |s: &mut AppState| {
-                        s.toggle_terminals_network_details(&toggle_host)
-                    })
-                    .child(dot(dot_color))
-                    .child(
-                        text(summary_text)
-                            .key("tools-net-summary-counts")
-                            .font(label_font(11.5, 550.))
-                            .color(ui.body)
-                            .min_w(0.)
-                            .grow(1.)
-                            .truncate_fade(),
-                    )
-                    .child(symbol(
-                        if manually_expanded { &UP } else { &DOWN },
-                        12.,
-                        ui.muted,
-                    )),
-            );
-        if manually_expanded {
-            for entry in &summary.items {
-                card = card.child(compact_terminal_row(ui, entry, false));
-            }
-        }
-        return Some(card);
-    }
-
-    let scope_heading = match change_notice {
-        Some(change) if !change.share_enabled => {
-            format!(
-                "{} · {}",
-                tr!(ui, "netState.terminalsTitle"),
-                tr!(ui, "netState.notShared")
-            )
-        }
-        Some(change) => {
-            let mode_name = match change.mode {
-                crate::config::NetworkShareMode::Env => {
-                    tr!(ui, "machine.netModeEnv")
-                }
-                _ => tr!(ui, "machine.netModeAuto"),
-            };
-            format!("{} · {mode_name}", tr!(ui, "netState.terminalsTitle"))
-        }
-        None => tr!(ui, "netState.terminalsTitle").to_owned(),
-    };
-
-    let primary_hint = if summary.stale_upstream > 0 {
-        let stale_kind = summary
-            .items
-            .iter()
-            .find_map(|e| e.resolved.stale_reason)
-            .unwrap_or(StaleReason::UpstreamChanged);
-        Some(match stale_kind {
-            StaleReason::TunnelClosed => tr!(ui, "netState.staleClosed"),
-            StaleReason::HelperRestarted => tr!(ui, "netState.staleHelper"),
-            StaleReason::UpstreamChanged => tr!(ui, "netState.staleUpstreamChanged"),
-        })
-    } else if mode_changed || has_mixed {
-        Some(tr!(ui, "netState.newTerminalsOnly"))
-    } else {
-        None
-    };
 
     let new_host = host.clone();
     let mut notice = col()
@@ -409,21 +310,14 @@ pub(super) fn terminals_network_section(
         .gap(6.)
         .radius(9.)
         .fill(ui.field_bg)
-        .border(
-            1.,
-            if summary.stale_upstream > 0 {
-                ui.danger.alpha(0.45)
-            } else {
-                ui.border
-            },
-        )
+        .border(1., ui.danger.alpha(0.45))
         .child(
             row()
                 .w_full()
                 .center_y()
                 .gap(6.)
                 .child(
-                    text(scope_heading)
+                    text(tr!(ui, "netState.terminalsTitle"))
                         .font(label_font(11.5, 650.))
                         .color(ui.foreground)
                         .min_w(0.)
@@ -441,63 +335,46 @@ pub(super) fn terminals_network_section(
                     .h(22.)
                     .px(8.),
                 ),
-        );
-
-    if let Some(hint_text) = primary_hint {
-        notice = notice.child(
+        )
+        .child(
             text(hint_text)
                 .key("tools-net-new-only-hint")
                 .font(label_font(11., 450.))
-                .color(if summary.stale_upstream > 0 {
-                    ui.danger
-                } else {
-                    ui.muted
-                })
+                .color(ui.danger)
                 .w_full()
                 .wrap_anywhere(),
-        );
-    }
-
-    if !lines.is_empty() && lines.len() > 1 {
-        notice = notice.child(
-            text(
-                lines
-                    .iter()
-                    .map(|(_, l)| l.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            )
+        )
+        .child(
+            text(tr!(
+                ui,
+                "netState.summaryStale",
+                count = summary.stale_upstream
+            ))
             .key("tools-net-summary-counts")
             .font(label_font(10.5, 500.))
             .color(ui.muted)
             .w_full()
             .wrap_anywhere(),
         );
-    }
 
-    let is_abnormal = |entry: &TerminalNetEntry| {
-        matches!(
-            entry.resolved.badge_kind(),
-            NetBadgeKind::StaleUpstream | NetBadgeKind::EnvDegraded | NetBadgeKind::Unknown
-        )
-    };
-    let abnormal_count = summary.items.iter().filter(|e| is_abnormal(e)).count();
-    let normal_count = summary.items.len().saturating_sub(abnormal_count);
+    let is_stale =
+        |entry: &TerminalNetEntry| entry.resolved.badge_kind() == NetBadgeKind::StaleUpstream;
+    let other_count = summary.items.iter().filter(|e| !is_stale(e)).count();
 
     for entry in summary
         .items
         .iter()
-        .filter(|e| !has_issues || manually_expanded || is_abnormal(e))
+        .filter(|e| manually_expanded || is_stale(e))
     {
         notice = notice.child(compact_terminal_row(ui, entry, true));
     }
 
-    if has_issues && normal_count > 0 {
+    if other_count > 0 {
         let toggle_host = host.clone();
         let toggle_label = if manually_expanded {
             tr!(ui, "netState.hideOtherTerminals").to_owned()
         } else {
-            tr!(ui, "netState.showOtherTerminals", count = normal_count)
+            tr!(ui, "netState.showOtherTerminals", count = other_count)
         };
         notice = notice.child(
             button(ui, row())

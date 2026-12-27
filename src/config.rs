@@ -602,8 +602,6 @@ pub struct AppConfig {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
-    /// Show the non-intrusive bottom-right network status floating pill inside remote terminal panes.
-    pub show_network_badge: bool,
     /// Automatically rebuild remote sessions reported as missing after a remote host reboot.
     pub auto_rebuild_missing_remote: bool,
     /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
@@ -640,7 +638,6 @@ impl Default for AppConfig {
             confirm_paste: true,
             auto_receive: true,
             auto_check_updates: true,
-            show_network_badge: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,
             shortcuts: BTreeMap::new(),

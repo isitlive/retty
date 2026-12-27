@@ -10,19 +10,6 @@ use std::time::{Duration, Instant};
 
 use retty_net::{TrafficRateTracker, TrafficRates, TrafficSnapshot, TrafficSource};
 
-/// The 8 standard proxy environment variables injected in Env mode and stripped
-/// in Linux cgroup v2 eBPF mode (#39).
-pub const STANDARD_PROXY_ENV_VARS: [(&str, &str); 8] = [
-    ("HTTP_PROXY", "http://127.0.0.1:<port>"),
-    ("http_proxy", "http://127.0.0.1:<port>"),
-    ("HTTPS_PROXY", "http://127.0.0.1:<port>"),
-    ("https_proxy", "http://127.0.0.1:<port>"),
-    ("ALL_PROXY", "socks5h://127.0.0.1:<port>"),
-    ("all_proxy", "socks5h://127.0.0.1:<port>"),
-    ("NO_PROXY", "localhost,127.0.0.1,::1"),
-    ("no_proxy", "localhost,127.0.0.1,::1"),
-];
-
 /// Network sharing mode requested at the moment a terminal was spawned.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -182,33 +169,31 @@ impl ResolvedTerminalNetwork {
         match (self.actual_driver, self.health) {
             (_, TerminalNetHealth::StaleUpstream) => NetBadgeKind::StaleUpstream,
             (TerminalNetDriver::Ebpf, TerminalNetHealth::Working) => NetBadgeKind::EbpfWorking,
-            (TerminalNetDriver::Env, TerminalNetHealth::Working) => NetBadgeKind::EnvWorking,
+            (TerminalNetDriver::Env, TerminalNetHealth::Working | TerminalNetHealth::Degraded) => {
+                NetBadgeKind::EnvWorking
+            }
             (TerminalNetDriver::None, TerminalNetHealth::NotShared) => NetBadgeKind::NotShared,
-            (
-                TerminalNetDriver::Env | TerminalNetDriver::None | TerminalNetDriver::Ebpf,
-                TerminalNetHealth::Degraded,
-            ) => NetBadgeKind::EnvDegraded,
+            (TerminalNetDriver::None | TerminalNetDriver::Ebpf, TerminalNetHealth::Degraded) => {
+                NetBadgeKind::EnvDegraded
+            }
             _ => NetBadgeKind::Unknown,
         }
     }
 
-    /// Whether background tabs should show an anomaly indicator for this terminal (#39/#40).
-    pub fn has_background_anomaly(&self) -> bool {
-        !self.is_local
-            && matches!(
-                self.health,
-                TerminalNetHealth::StaleUpstream | TerminalNetHealth::Degraded
-            )
+    /// Whether this remote terminal's spawn-time shared proxy binding is truly stale.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_stale_proxy(&self) -> bool {
+        !self.is_local && self.health == TerminalNetHealth::StaleUpstream
     }
 }
 
 /// Combines one terminal's immutable spawn-time [`TerminalNetworkInfo`] with the host's
-/// live upstream port/generation and helper restart generation (#39).
+/// live upstream port and helper restart generation (#39).
 pub fn resolve_terminal_network(
     raw: Option<&TerminalNetworkInfo>,
     is_local: bool,
     live_shared_port: Option<u16>,
-    live_share_generation: u64,
+    _live_share_generation: u64,
     helper_restart_generation: u64,
     session_helper_generation: u64,
 ) -> ResolvedTerminalNetwork {
@@ -247,11 +232,10 @@ pub fn resolve_terminal_network(
             (Some(bound), Some(live)) => bound != live,
             _ => false,
         };
-        let generation_changed = resolved.upstream_generation > 0
-            && live_share_generation > 0
-            && resolved.upstream_generation != live_share_generation;
 
-        if port_missing || port_changed || generation_changed {
+        // Reconnecting or re-enabling sharing on the exact same deterministic port
+        // restores the existing terminal's proxy binding automatically.
+        if port_missing || port_changed {
             resolved.info.health = TerminalNetHealth::StaleUpstream;
             resolved.stale_reason = Some(if port_missing {
                 StaleReason::TunnelClosed
@@ -315,10 +299,6 @@ impl HostNetworkSummary {
         }
         self.items.push(entry);
     }
-
-    pub fn total(&self) -> usize {
-        self.items.len()
-    }
 }
 
 /// Cached spawn-time network metadata for a local terminal ID so plain-SSH and
@@ -327,13 +307,6 @@ impl HostNetworkSummary {
 pub struct CachedTerminalNet {
     pub info: TerminalNetworkInfo,
     pub helper_generation: u64,
-}
-
-/// Recorded when the user toggles sharing or switches Auto/Env on a machine (#39).
-#[derive(Clone, Debug)]
-pub struct ModeChangeNotice {
-    pub share_enabled: bool,
-    pub mode: crate::config::NetworkShareMode,
 }
 
 /// Version relationship between a remote running helper and this desktop's expected build (#35).
@@ -511,10 +484,9 @@ impl HostTrafficSampler {
 #[derive(Default)]
 pub struct AppNetworkState {
     pub session_meta: HashMap<usize, CachedTerminalNet>,
-    pub mode_change_notice: HashMap<String, ModeChangeNotice>,
     pub helper: HashMap<String, HelperHostState>,
     pub traffic: HashMap<String, HostTrafficSampler>,
-    pub env_vars_expanded: bool,
+    pub dismissed_stale_net: HashMap<usize, StaleReason>,
     pub terminals_expanded: HashSet<String>,
     pub forward_form_open: bool,
     pub forward_remote: rune::TextEdit,
@@ -525,6 +497,7 @@ pub struct AppNetworkState {
 impl AppNetworkState {
     pub fn remove_terminal(&mut self, id: usize) {
         self.session_meta.remove(&id);
+        self.dismissed_stale_net.remove(&id);
     }
 
     pub fn invalidate_host(&mut self, host: &str) {
@@ -583,7 +556,7 @@ mod tests {
         };
         let r_unshared_on = resolve_terminal_network(Some(&unshared), false, Some(21000), 1, 0, 0);
         assert_eq!(r_unshared_on.badge_kind(), NetBadgeKind::NotShared);
-        assert!(!r_unshared_on.has_background_anomaly());
+        assert!(!r_unshared_on.is_stale_proxy());
         let r_unshared_off = resolve_terminal_network(Some(&unshared), false, None, 0, 0, 0);
         assert_eq!(r_unshared_off.badge_kind(), NetBadgeKind::NotShared);
 
@@ -602,20 +575,22 @@ mod tests {
         assert_eq!(r_env_working.badge_kind(), NetBadgeKind::EnvWorking);
         let r_env_closed = resolve_terminal_network(Some(&env_term), false, None, 1, 0, 0);
         assert_eq!(r_env_closed.badge_kind(), NetBadgeKind::StaleUpstream);
-        assert!(r_env_closed.has_background_anomaly());
+        assert!(r_env_closed.is_stale_proxy());
 
-        // 3. Reopening share on a new port OR new generation does NOT falsely restore old Env terminal!
+        // 3. Reopening share on a new port marks StaleUpstream, while reconnecting on
+        //    the exact same deterministic port restores Working cleanly even with a new generation.
         let r_new_port = resolve_terminal_network(Some(&env_term), false, Some(21005), 2, 0, 0);
         assert_eq!(r_new_port.badge_kind(), NetBadgeKind::StaleUpstream);
-        let r_new_gen_same_port =
+        let r_same_port_reconnected =
             resolve_terminal_network(Some(&env_term), false, Some(21000), 2, 0, 0);
         assert_eq!(
-            r_new_gen_same_port.badge_kind(),
-            NetBadgeKind::StaleUpstream
+            r_same_port_reconnected.badge_kind(),
+            NetBadgeKind::EnvWorking
         );
+        assert!(!r_same_port_reconnected.is_stale_proxy());
 
-        // 4. Auto degraded to Env shows EnvDegraded with exact reason.
-        let degraded_env = TerminalNetworkInfo {
+        // 4. Auto using working Env fallback is normal EnvWorking (never an anomaly).
+        let fallback_env = TerminalNetworkInfo {
             requested: TerminalNetRequested::Auto,
             actual_driver: TerminalNetDriver::Env,
             health: TerminalNetHealth::Degraded,
@@ -625,8 +600,9 @@ mod tests {
             upstream_generation: 1,
             cgroup_id: None,
         };
-        let r_deg = resolve_terminal_network(Some(&degraded_env), false, Some(21000), 1, 0, 0);
-        assert_eq!(r_deg.badge_kind(), NetBadgeKind::EnvDegraded);
+        let r_deg = resolve_terminal_network(Some(&fallback_env), false, Some(21000), 1, 0, 0);
+        assert_eq!(r_deg.badge_kind(), NetBadgeKind::EnvWorking);
+        assert!(!r_deg.is_stale_proxy());
         assert_eq!(r_deg.reason.as_deref(), Some("helper missing"));
 
         // 5. eBPF attach failure NEVER displays EbpfWorking.

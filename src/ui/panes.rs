@@ -687,6 +687,79 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .size(24., 24.),
             );
         body = body.child(present(state, bar, 0., 3.));
+    } else if AppState::status_label(session).is_none()
+        && session.alive()
+        && let Some((host, reason)) = state.stale_proxy_banner(id)
+    {
+        let label = match reason {
+            crate::network_state::StaleReason::TunnelClosed => {
+                tr!(ui, "netState.staleClosedBanner")
+            }
+            crate::network_state::StaleReason::UpstreamChanged
+            | crate::network_state::StaleReason::HelperRestarted => {
+                tr!(ui, "netState.staleChangedBanner")
+            }
+        };
+        let mut bar = row()
+            .key(format!("session-net-stale-{slot}"))
+            .absolute(6., (h - 40.).max(0.))
+            .h(34.)
+            .max_w((w - 12.).max(120.))
+            .px(7.)
+            .gap(6.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.raised)
+            .border(1., ui.warning.alpha(0.35))
+            .child(symbol(&UNPLUG, 14., ui.warning))
+            .child(
+                text(label)
+                    .font(label_font(12., 550.))
+                    .color(ui.body)
+                    .max_w(280.)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
+            );
+        #[cfg(unix)]
+        if reason == crate::network_state::StaleReason::TunnelClosed {
+            let reopen_host = host.clone();
+            bar = bar.child(
+                text_button(
+                    ui,
+                    format!("reopen-net-share-{slot}"),
+                    tr!(ui, "netState.reopenShare"),
+                    true,
+                    move |s, _| s.toggle_share(&reopen_host),
+                )
+                .px(8.)
+                .h(24.),
+            );
+        }
+        let new_term_primary = reason != crate::network_state::StaleReason::TunnelClosed;
+        bar = bar
+            .child(
+                text_button(
+                    ui,
+                    format!("new-term-net-stale-{slot}"),
+                    tr!(ui, "netState.newTerminal"),
+                    new_term_primary,
+                    move |s, _| s.new_terminal_for_host(&host),
+                )
+                .px(8.)
+                .h(24.),
+            )
+            .child(
+                glyph_button(
+                    ui,
+                    format!("dismiss-net-stale-{slot}"),
+                    tr!(ui, "netState.dismissBanner"),
+                    &CLOSE,
+                    move |s, _| s.dismiss_stale_proxy_banner(id),
+                )
+                .size(24., 24.),
+            );
+        body = body.child(present(state, bar, 0., 3.));
     }
     body
 }
@@ -930,8 +1003,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 s.focus_terminal_from_dock();
                 s.focus_slot(slot);
             })
-            .child(grid(ui, state, slot, id))
-            .children(super::net_badge::pane_network_footer(ui, state, slot, id)),
+            .child(grid(ui, state, slot, id)),
     )
 }
 

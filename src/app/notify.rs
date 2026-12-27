@@ -149,7 +149,6 @@ impl AppState {
         }
         if activity == SessionActivity::Error
             || alert_kind == Some(crate::core::notify::AlertKind::Error)
-            || self.tab_has_network_anomaly(sid)
         {
             return Some(1);
         }
@@ -193,7 +192,7 @@ impl AppState {
     }
 
     /// Priority-ordered attention sessions across all pages (excluding the currently focused tab):
-    /// `0` = Blocked (approval/input needed), `1` = Error or background network anomaly,
+    /// `0` = Blocked (approval/input needed), `1` = Error,
     /// `2` = Unread Scratchpad reply or Done/active alert, `3` = Unseen terminal bell.
     pub fn attention_candidates(&self) -> Vec<(u8, String, usize)> {
         if self.attention_summary().is_none() {

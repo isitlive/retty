@@ -10,9 +10,9 @@ use super::{AppState, DrawerTab};
 use crate::config::NetworkShareMode;
 use crate::config::{Machine, WorkPage};
 use crate::network_state::{
-    CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ModeChangeNotice,
-    ResolvedTerminalNetwork, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry,
-    TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo, resolve_terminal_network,
+    CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ResolvedTerminalNetwork,
+    StaleReason, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry, TerminalNetHealth,
+    TerminalNetRequested, TerminalNetworkInfo, resolve_terminal_network,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,24 +195,27 @@ impl AppState {
         );
     }
 
-    /// Whether the floating bottom-right network badge & 30px safe area apply to pane `id` (#40).
-    pub fn show_network_badge_for_pane(&self, id: usize) -> bool {
-        if !self.config.show_network_badge {
-            return false;
+    /// Returns `(machine_id, stale_reason)` when terminal `id` has an undismissed stale proxy.
+    pub fn stale_proxy_banner(&self, id: usize) -> Option<(String, StaleReason)> {
+        let reason = self.terminal_network_state(id).stale_reason?;
+        if self.net_ui.dismissed_stale_net.get(&id) == Some(&reason) {
+            return None;
         }
-        let Some(session) = self.session(id) else {
-            return false;
-        };
-        let Some(page) = self.config.page(&session.page_id) else {
-            return false;
-        };
-        self.config
-            .machine(&page.machine_id)
-            .is_some_and(|m| !m.is_local())
+        let session = self.session(id)?;
+        let page = self.config.page(&session.page_id)?;
+        Some((page.machine_id.clone(), reason))
+    }
+
+    /// Dismisses the current stale proxy banner for terminal `id` until its reason changes.
+    pub fn dismiss_stale_proxy_banner(&mut self, id: usize) {
+        if let Some(reason) = self.terminal_network_state(id).stale_reason {
+            self.net_ui.dismissed_stale_net.insert(id, reason);
+        }
     }
 
     /// Opens the existing Connections & Ports drawer for the pane's host without stealing
     /// terminal focus (#40).
+    #[cfg(test)]
     pub fn open_network_details_for_pane(&mut self, id: usize) {
         let Some(machine_id) = self
             .session(id)
@@ -234,11 +237,6 @@ impl AppState {
             self.probe_net_helper(&machine_id);
         }
         self.tick_network_ui();
-    }
-
-    /// Toggles the 8-proxy-env-var explanation card inside Settings → General.
-    pub fn toggle_env_vars_help(&mut self) {
-        self.net_ui.env_vars_expanded = !self.net_ui.env_vars_expanded;
     }
 
     /// Toggles the per-terminal proxy details list inside Connections & Ports.
@@ -280,13 +278,15 @@ impl AppState {
         let Some(machine) = self.config.machine(host).cloned() else {
             return;
         };
-        self.net_ui.mode_change_notice.insert(
-            host.to_owned(),
-            ModeChangeNotice {
-                share_enabled: machine.share_network,
-                mode: machine.network_share_mode,
-            },
-        );
+        let sessions = &self.sessions;
+        let config = &self.config;
+        self.net_ui.dismissed_stale_net.retain(|id, _| {
+            sessions
+                .iter()
+                .find(|s| s.id == *id)
+                .and_then(|s| config.page(&s.page_id))
+                .is_none_or(|p| p.machine_id != host)
+        });
         if !machine.share_network || machine.network_share_mode != NetworkShareMode::Auto {
             self.net_ui.invalidate_host(host);
         } else {
@@ -366,11 +366,6 @@ impl AppState {
         let sampler = self.net_ui.traffic.get(host)?;
         sampler.last_sampled?;
         Some((sampler.snapshot, sampler.rates))
-    }
-
-    /// Whether a background tab containing terminal `id` has an active network anomaly (#39/#40).
-    pub fn tab_has_network_anomaly(&self, id: usize) -> bool {
-        self.focused_id() != Some(id) && self.terminal_network_state(id).has_background_anomaly()
     }
 
     pub fn toggle_manual_forward_form(&mut self) {

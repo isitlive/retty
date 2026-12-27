@@ -1,6 +1,19 @@
 use super::*;
 use crate::config::AppConfig;
 
+impl Hosts {
+    pub(crate) fn set_shared_port_for_test(&mut self, host: &str, port: u16, bump_gen: bool) {
+        let entry = self
+            .entries
+            .entry(host.to_owned())
+            .or_insert_with(|| Host::new(port != 0));
+        entry.shared_port.store(port, Ordering::Release);
+        if bump_gen {
+            entry.share_generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 #[test]
 fn late_share_failures_cannot_cancel_a_retry_or_dismiss_other_notices() {
     let mut cfg = AppConfig::default();

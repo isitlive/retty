@@ -1330,10 +1330,35 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // Unified pure-icon Activity button replaces the duplicate top-bar Bell and shows combined unread count.
+    // Synthetic `notify_core` alerts alone don't mark real PTYs active, so `top-attention-jump`
+    // is hidden and `toggle-tools` falls back to showing `unread-count`.
     assert!(rt.find("toggle-notifications").is_none());
     assert!(rt.find("toggle-tools").is_some());
+    assert!(rt.find("top-attention-jump").is_none());
     assert!(rt.find("unread-count").is_some());
+
+    // Once a real unfocused terminal requests attention (BEL), `top-attention-jump` takes over
+    // on wide viewports so `toggle-tools` does not double-count, while narrow viewports fall back.
+    #[cfg(unix)]
+    {
+        rt.state
+            .session(second)
+            .unwrap()
+            .send(b"printf '\\007'\r".to_vec());
+        assert!(wait(&mut rt, |s| {
+            s.session(second).is_some_and(|sess| sess.bell_count() > 0)
+        }));
+        rt.frame(0.1);
+        assert!(rt.find("top-attention-jump").is_some());
+        assert!(rt.find("unread-count").is_none());
+
+        rt.set_viewport((560.0, 600.0), 1.0);
+        rt.frame(0.1);
+        assert!(rt.find("top-attention-jump").is_none());
+        assert!(rt.find("unread-count").is_some());
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        rt.frame(0.1);
+    }
 
     // Clicking the unified Activity button smart-routes directly to Notifications when alerts are unread.
     press_button(&mut rt, "toggle-tools");

@@ -72,7 +72,6 @@ pub(crate) enum SignalBadge {
     Working,
     #[cfg_attr(not(unix), allow(dead_code))]
     Done,
-    Network,
     Error,
     #[cfg_attr(not(unix), allow(dead_code))]
     Blocked,
@@ -115,9 +114,6 @@ fn signal_target(
         {
             best = best.max(Some(SignalBadge::Error));
         }
-        if state.tab_has_network_anomaly(id) {
-            best = best.max(Some(SignalBadge::Network));
-        }
         best.map(|badge| (badge, id))
     })
     .max_by_key(|(badge, _)| *badge)
@@ -130,7 +126,6 @@ fn signal_visuals(
     match status {
         SignalBadge::Blocked => (&CIRCLE_HELP, ui.warning, tr!(ui, "program.blocked")),
         SignalBadge::Error => (&ALERT, ui.danger, tr!(ui, "program.error")),
-        SignalBadge::Network => (&UNPLUG, ui.warning, tr!(ui, "program.networkAnomaly")),
         SignalBadge::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
         SignalBadge::Working => unreachable!(),
     }
@@ -235,15 +230,12 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let leading = row()
         .key(format!("tab-leading-{id}"))
         .size(24., 24.)
-        .center();
-    // Signals are actionable destinations. Keep close/dissolve in the context
-    // menu while a signal occupies this slot, including on pointer hover.
-    let leading_slot = if let Some((indicator, target)) = indicator {
-        slot.child(
-            leading
-                .on_press(move |s: &mut AppState| s.activate_terminal(target))
-                .child(indicator),
-        )
+        .center()
+        .inert()
+        .group_opacity(1., 0.);
+    let activate_id = indicator.as_ref().map_or(id, |(_, target)| *target);
+    let resting_icon = if let Some((indicator, _)) = indicator {
+        indicator
     } else {
         let color = if grouped {
             ui.accent
@@ -252,30 +244,28 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         } else {
             ui.faint
         };
-        let leading =
-            leading
-                .inert()
-                .group_opacity(1., 0.)
-                .child(symbol(program_icon, 14.5, color));
-        let close_button = button(ui, row())
-            .key(format!("close-tab-{id}"))
-            .role("button")
-            .label(close)
-            .help(close)
-            .size(24., 24.)
-            .center()
-            .radius(5.)
-            .group_opacity(0., 1.)
-            .on_press(move |s: &mut AppState| {
-                if grouped {
-                    s.dissolve(id)
-                } else {
-                    s.request_close(id)
-                }
-            })
-            .child(symbol(&CLOSE, 12.5, ui.muted));
-        slot.child(leading).child(close_button.absolute(0., 0.))
+        symbol(program_icon, 14.5, color)
     };
+    let close_button = button(ui, row())
+        .key(format!("close-tab-{id}"))
+        .role("button")
+        .label(close)
+        .help(close)
+        .size(24., 24.)
+        .center()
+        .radius(5.)
+        .group_opacity(0., 1.)
+        .on_press(move |s: &mut AppState| {
+            if grouped {
+                s.dissolve(id)
+            } else {
+                s.request_close(id)
+            }
+        })
+        .child(symbol(&CLOSE, 12.5, ui.muted));
+    let leading_slot = slot
+        .child(leading.child(resting_icon))
+        .child(close_button.absolute(0., 0.));
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
@@ -303,7 +293,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 1.
             },
         )
-        .on_press(move |s: &mut AppState| s.activate_terminal(id))
+        .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
         .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             const TAB_REORDER_STEP: f32 = 56.;
@@ -804,8 +794,9 @@ pub(super) fn tab_bar(
     }
     let avail_w = width - chrome.leading - chrome.trailing;
     let attention = state.attention_summary();
+    let attention_visible = attention.is_some() && avail_w > 600.;
     if let Some((priority, count)) = attention
-        && avail_w > 600.
+        && attention_visible
     {
         let tint = match priority {
             0 => ui.warning,
@@ -844,7 +835,7 @@ pub(super) fn tab_bar(
     {
         bar = bar.child(canvas_toggle_button(ui, state));
     }
-    bar.child(tools_toggle_button(ui, state))
+    bar.child(tools_toggle_button(ui, state, attention_visible))
 }
 
 fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
@@ -902,7 +893,7 @@ fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
         .children(badge)
 }
 
-fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
+fn tools_toggle_button(ui: &Ui, state: &AppState, attention_visible: bool) -> El {
     let toggle_desc = if cfg!(unix) {
         tr!(ui, "tools.toggleDrawer")
     } else {
@@ -912,7 +903,11 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
     let inbox_count = 0usize;
-    let total_unread = inbox_count + state.notify_center.unread_count();
+    let total_unread = if attention_visible {
+        inbox_count
+    } else {
+        inbox_count + state.notify_center.unread_count()
+    };
     let badge = (total_unread > 0).then(|| {
         row()
             .key("unread-count")
@@ -966,13 +961,8 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
     let preview = state.link_preview()?;
-    let has_net_footer = state
-        .visible_ids()
-        .iter()
-        .any(|&vid| state.show_network_badge_for_pane(vid));
     let max_w = (state.main_width - 24.).clamp(96., 420.);
-    let bottom =
-        (ui.panel.height - TITLEBAR_HEIGHT - if has_net_footer { 64. } else { 34. }).max(8.);
+    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - 34.).max(8.);
     Some(
         row()
             .key("link-preview-pill")
@@ -1010,8 +1000,7 @@ mod tests {
     #[test]
     fn signal_badges_have_clear_precedence_and_distinct_visuals() {
         assert!(SignalBadge::Blocked > SignalBadge::Error);
-        assert!(SignalBadge::Error > SignalBadge::Network);
-        assert!(SignalBadge::Network > SignalBadge::Done);
+        assert!(SignalBadge::Error > SignalBadge::Done);
         assert!(SignalBadge::Done > SignalBadge::Working);
 
         let state = AppState::with_config(crate::config::AppConfig::default());
@@ -1025,29 +1014,25 @@ mod tests {
             let ui = Ui::new(&state, dark, panel);
             let (blk_icon, blk_color, blk_label) = signal_visuals(&ui, SignalBadge::Blocked);
             let (err_icon, err_color, err_label) = signal_visuals(&ui, SignalBadge::Error);
-            let (net_icon, net_color, net_label) = signal_visuals(&ui, SignalBadge::Network);
             let (done_icon, done_color, done_label) = signal_visuals(&ui, SignalBadge::Done);
 
             assert_eq!(blk_icon.name, CIRCLE_HELP.name);
             assert_eq!(err_icon.name, ALERT.name);
-            assert_eq!(net_icon.name, UNPLUG.name);
             assert_eq!(done_icon.name, CHECK.name);
 
             assert_eq!(blk_color, ui.warning);
             assert_eq!(err_color, ui.danger);
-            assert_eq!(net_color, ui.warning);
             assert_eq!(done_color, ui.online);
             assert_ne!(blk_color, err_color);
 
             assert_ne!(blk_label, err_label);
-            assert_ne!(err_label, net_label);
-            assert_ne!(net_label, done_label);
+            assert_ne!(err_label, done_label);
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn signal_badge_for_separates_network_from_error_and_respects_precedence() {
+    fn stale_proxy_does_not_emit_tab_signal_badge() {
         use crate::config::NetworkShareMode;
         use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
         use crate::network_state::{
@@ -1087,7 +1072,7 @@ mod tests {
         view.tabs = vec![1, 2];
         view.active = Some(1);
 
-        // Background tab 2 has stale upstream network anomaly -> Network badge (not Error).
+        // Background tab 2 has stale upstream proxy -> no tab signal badge clutter.
         state.net_ui.session_meta.insert(
             2,
             CachedTerminalNet {
@@ -1105,12 +1090,9 @@ mod tests {
             },
         );
         state.net_ui.helper.entry(host).or_default().status = HelperDeployStatus::Missing;
-        assert_eq!(
-            signal_badge_for(&state, [2].into_iter()),
-            Some(SignalBadge::Network)
-        );
+        assert_eq!(signal_badge_for(&state, [2].into_iter()), None);
 
-        // Seed baseline then transition unfocused tab 2 to Error -> Error outranks Network.
+        // Real program Error alert still surfaces cleanly on the background tab.
         state.notify_core.step(
             NotifyEvent::FocusChanged {
                 window_focused: true,

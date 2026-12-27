@@ -340,8 +340,7 @@ fn issue_52_tab_restart_cmd_resume_pill_and_settings_toggles() {
             .contains("SHOULD_NOT_RUN")
     );
 
-    // 4. Settings -> Behavior exposes both opt-in reboot recovery toggles (default false).
-    assert!(!rt.state.config.auto_rebuild_missing_remote);
+    // 4. Settings -> General exposes the opt-in auto-resume toggle (default false).
     assert!(!rt.state.config.auto_resume_sessions);
     rt.state.open_settings();
     if let app::Panel::Settings(form) = &mut rt.state.panel {
@@ -354,18 +353,9 @@ fn issue_52_tab_restart_cmd_resume_pill_and_settings_toggles() {
     assert!(rt.find("setting-auto-resume-sessions").is_some());
     press_button(&mut rt, "setting-auto-resume-sessions");
     rt.frame(2.0);
-    #[cfg(unix)]
-    {
-        rt.update(|_, tx| tx.scroll_into_view("setting-auto-rebuild-remote"));
-        rt.frame(2.2);
-        assert!(rt.find("setting-auto-rebuild-remote").is_some());
-        press_button(&mut rt, "setting-auto-rebuild-remote");
-        rt.frame(2.4);
-    }
+    assert!(rt.find("setting-auto-rebuild-remote").is_none());
     assert!(rt.state.save_settings());
     assert!(rt.state.config.auto_resume_sessions);
-    #[cfg(unix)]
-    assert!(rt.state.config.auto_rebuild_missing_remote);
 }
 
 #[cfg(unix)]
@@ -542,7 +532,7 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
 }
 
 #[test]
-fn clicking_a_waiting_signal_opens_its_terminal_without_a_close_target() {
+fn hovering_a_waiting_signal_exposes_close_while_clicking_tab_focuses_it() {
     let mut s = state_with_terminal();
     let id = s.focused_id().unwrap();
     s.add_terminal();
@@ -558,12 +548,13 @@ fn clicking_a_waiting_signal_opens_its_terminal_without_a_close_target() {
         .program_signal()
         .is_some()));
     rt.frame(0.6);
-    let key = format!("tab-signal-{id}");
-    let (x, y) = rt.find(&key).unwrap();
-    rt.pointer_move(x, y);
-    rt.frame(0.3);
-    assert!(rt.find(&format!("close-tab-{id}")).is_none());
-    press_button(&mut rt, &key);
+    let signal_key = format!("tab-signal-{id}");
+    assert!(rt.find(&signal_key).is_some());
+    assert!(rt.find(&format!("close-tab-{id}")).is_some());
+    // Clicking the tab body (away from the hover close button) focuses the waiting terminal.
+    let (tx, ty) = rt.find(&format!("terminal-tab-{id}")).unwrap();
+    rt.pointer_down(tx + 36.0, ty);
+    rt.pointer_up(tx + 36.0, ty);
     rt.frame(0.3);
     assert_eq!(rt.state.focused_id(), Some(id));
     assert!(rt.state.closing.is_none());

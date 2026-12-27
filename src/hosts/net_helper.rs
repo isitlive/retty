@@ -202,6 +202,13 @@ impl AppState {
     /// Starts the single-flight on-demand upload + visible `sudo <staged> install`
     /// workflow for a connected Linux hosted remote in Auto mode (#35).
     pub fn install_or_update_net_helper(&mut self, host: &str) {
+        if let Some(m) = self.config.machines.iter_mut().find(|m| m.id == host)
+            && m.share_network
+            && m.network_share_mode != NetworkShareMode::Auto
+        {
+            m.network_share_mode = NetworkShareMode::Auto;
+            self.save();
+        }
         let Some(machine) = self.config.machine(host).cloned() else {
             return;
         };

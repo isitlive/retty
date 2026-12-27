@@ -91,18 +91,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         )))
-        .children(cfg!(unix).then_some(switch(
-            ui,
-            "setting-auto-rebuild-remote",
-            tr!(ui, "settings.autoRebuildRemote"),
-            tr!(ui, "settings.autoRebuildRemoteHelp"),
-            form.auto_rebuild_missing_remote,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.auto_rebuild_missing_remote = !f.auto_rebuild_missing_remote;
-                }
-            },
-        )))
         .child(switch(
             ui,
             "setting-auto-resume-sessions",
@@ -186,19 +174,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             false,
             "15",
         ))
-        .child(switch(
-            ui,
-            "setting-show-network-badge",
-            tr!(ui, "netState.badgeToggle"),
-            tr!(ui, "netState.badgeToggleHelp"),
-            form.show_network_badge,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.show_network_badge = !f.show_network_badge;
-                }
-            },
-        ))
-        .child(proxy_env_vars_card(ui, state))
 }
 
 fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
@@ -314,59 +289,6 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                         .wrap_anywhere(),
                 ),
         )
-}
-
-fn proxy_env_vars_card(ui: &Ui, state: &AppState) -> El {
-    let expanded = state.net_ui.env_vars_expanded;
-    let mut env_card = col()
-        .key("settings-net-env-vars")
-        .w_full()
-        .px(12.)
-        .py(9.)
-        .gap(6.)
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
-        .child(
-            button(ui, row())
-                .key("settings-net-env-vars-toggle")
-                .role("button")
-                .label(tr!(ui, "netState.envVarsToggle"))
-                .w_full()
-                .center_y()
-                .gap(6.)
-                .on_press(|s: &mut AppState| s.toggle_env_vars_help())
-                .child(
-                    text(tr!(ui, "netState.envVarsToggle"))
-                        .font(label_font(12., 600.))
-                        .color(ui.foreground)
-                        .grow(1.),
-                )
-                .child(symbol(if expanded { &UP } else { &DOWN }, 12., ui.muted)),
-        );
-    if expanded {
-        let vars_text = crate::network_state::STANDARD_PROXY_ENV_VARS
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        env_card = env_card
-            .child(
-                text(tr!(ui, "netState.envVarsDesc"))
-                    .font(label_font(11.5, 450.))
-                    .color(ui.muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(
-                text(vars_text)
-                    .font(label_font(11., 450.).mono())
-                    .color(ui.body)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
-    }
-    env_card
 }
 
 fn update_card(ui: &Ui, state: &AppState) -> El {

@@ -4,7 +4,6 @@
 
 use super::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use super::*;
-use crate::config::NetworkShareMode;
 use crate::config::{Machine, ResolvedRoute, RoutePolicy};
 use crate::latency::{Endpoint, Reading};
 use crate::terminal::SessionStatus;
@@ -50,14 +49,6 @@ fn route_kind_color(ui: &Ui, kind: RouteKind) -> rune::Color {
         RouteKind::Direct => ui.muted,
         RouteKind::Jump => ui.warning,
         RouteKind::Relay => ui.accent,
-    }
-}
-
-fn share_mode_label(mode: NetworkShareMode) -> &'static str {
-    match mode {
-        NetworkShareMode::Auto => "Auto",
-        NetworkShareMode::Tun => "TUN",
-        NetworkShareMode::Env => "Env",
     }
 }
 
@@ -345,11 +336,7 @@ fn server_topology_pill(
         tooltip_lines.push(tr!(ui, "servers.relayHostBadge").to_owned());
     }
     if machine.share_network {
-        tooltip_lines.push(tr!(
-            ui,
-            "servers.networkShareOn",
-            mode = share_mode_label(machine.network_share_mode)
-        ));
+        tooltip_lines.push(tr!(ui, "servers.networkShareOn").to_owned());
     }
 
     let edit_id = machine.id.clone();
@@ -702,11 +689,7 @@ fn remote_server_card(
     if machine.share_network {
         badges = badges.child(kind_badge(
             ui,
-            tr!(
-                ui,
-                "servers.networkShareOn",
-                mode = share_mode_label(machine.network_share_mode)
-            ),
+            tr!(ui, "servers.networkShareOn"),
             ui.online,
             0.10,
         ));

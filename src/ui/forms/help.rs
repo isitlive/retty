@@ -64,10 +64,6 @@ fn glyph_dot(color: rune::Color) -> El {
     el().size(6., 6.).radius(3.).fill(color)
 }
 
-fn status_glyph(glyph: &'static str, color: rune::Color) -> El {
-    text(glyph).font(label_font(12., 700.)).color(color)
-}
-
 fn gesture_row(ui: &Ui, title: &'static str, keys: &'static str, desc: &'static str) -> El {
     col()
         .w_full()
@@ -200,12 +196,6 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
         ))
         .child(legend_row(
             ui,
-            symbol(&UNPLUG, 15., ui.warning),
-            tr!(ui, "help.badgeNetworkTitle"),
-            tr!(ui, "help.badgeNetworkDesc"),
-        ))
-        .child(legend_row(
-            ui,
             symbol(&CHECK, 15., ui.online),
             tr!(ui, "help.badgeDoneTitle"),
             tr!(ui, "help.badgeDoneDesc"),
@@ -251,24 +241,6 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
             symbol(&PORT_FORWARD, 15., ui.accent),
             tr!(ui, "help.netForwardTitle"),
             tr!(ui, "help.netForwardDesc"),
-        ))
-        .child(legend_row(
-            ui,
-            status_glyph("●", ui.online),
-            tr!(ui, "help.netPillOkTitle"),
-            tr!(ui, "help.netPillOkDesc"),
-        ))
-        .child(legend_row(
-            ui,
-            status_glyph("▲", ui.warning),
-            tr!(ui, "help.netPillDegradedTitle"),
-            tr!(ui, "help.netPillDegradedDesc"),
-        ))
-        .child(legend_row(
-            ui,
-            status_glyph("■", ui.danger),
-            tr!(ui, "help.netPillStaleTitle"),
-            tr!(ui, "help.netPillStaleDesc"),
         ));
 
     let gestures_card = section_card(ui, "help-gestures-card", tr!(ui, "help.gesturesTitle"))

@@ -39,8 +39,6 @@ pub struct SettingsForm {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
-    pub show_network_badge: bool,
-    pub auto_rebuild_missing_remote: bool,
     pub auto_resume_sessions: bool,
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
@@ -64,8 +62,6 @@ impl SettingsForm {
             || self.confirm_paste != config.confirm_paste
             || self.auto_receive != config.auto_receive
             || self.auto_check_updates != config.auto_check_updates
-            || self.show_network_badge != config.show_network_badge
-            || self.auto_rebuild_missing_remote != config.auto_rebuild_missing_remote
             || self.auto_resume_sessions != config.auto_resume_sessions
             || self.shortcuts != config.shortcuts
             || self.fields[0].text != config.font_size.to_string()
@@ -663,8 +659,6 @@ impl AppState {
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
             auto_check_updates: self.config.auto_check_updates,
-            show_network_badge: self.config.show_network_badge,
-            auto_rebuild_missing_remote: self.config.auto_rebuild_missing_remote,
             auto_resume_sessions: self.config.auto_resume_sessions,
             shortcuts: self.config.shortcuts.clone(),
             recording_shortcut: None,
@@ -849,18 +843,12 @@ impl AppState {
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
         self.config.auto_check_updates = form.auto_check_updates;
-        let badge_changed = self.config.show_network_badge != form.show_network_badge;
-        self.config.show_network_badge = form.show_network_badge;
-        self.config.auto_rebuild_missing_remote = form.auto_rebuild_missing_remote;
         self.config.auto_resume_sessions = form.auto_resume_sessions;
         self.config.shortcuts = form.shortcuts.clone();
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.sync_notify_policy();
         self.dismiss_panel();
-        if badge_changed {
-            self.fit_visible();
-        }
         self.save();
         if restart {
             self.acknowledge(tr!("settings.restart"));
@@ -1269,24 +1257,6 @@ impl AppState {
         if let Panel::Machine(form) = &mut self.panel {
             form.share_network = !form.share_network;
         }
-    }
-
-    pub fn set_form_network_mode(&mut self, mode: NetworkShareMode) {
-        if let Panel::Machine(form) = &mut self.panel {
-            form.network_share_mode = mode;
-        }
-    }
-
-    pub fn set_machine_network_mode(&mut self, id: &str, mode: NetworkShareMode) {
-        let Some(machine) = self.config.machines.iter_mut().find(|m| m.id == id) else {
-            return;
-        };
-        if machine.network_share_mode == mode {
-            return;
-        }
-        machine.network_share_mode = mode;
-        self.on_network_setting_changed(id);
-        self.save();
     }
 
     /// Validates and saves the machine form. Returns whether it was saved.
