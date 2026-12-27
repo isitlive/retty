@@ -93,21 +93,21 @@ sudo pacman -S clang linux-api-headers bpf
 
 ---
 
-## Agent 草稿本与排障
+## 画布与文件收发
 
-### Agent 启动后草稿本没有自动同步回复怎么办？
+### 报告没有自动打开怎么办？
 
-在对应的 Retty 终端内运行诊断命令查看上下文、注册态与钩子探针：
+在目标托管终端运行 `retty context --json`，确认 `in_retty` 与 `daemon_connected` 都为 `true`，再核对 `session_id`。找不到命令时可试用 `"$RETTY_CLI" context --json`。程序需要通过 `retty view` 主动提交文档，详见[画布与文件收发箱](/agents/)。
 
-```bash
-retty context --json
-retty verify --json
-```
+如果当时正在编辑，新文档会在后台打开。点顶部文档数量查看列表。若 16 份文档都已修改，请先处理并关闭其中一份，再查看等待中的报告。
 
-常见排查项：
-- 确认当前终端是在 Retty 内启动且继承了 `RETTY_SOCKET`、`RETTY_CLI` 与 `RETTY_SESSION_ID`；
-- 确认 Agent 已按 `retty skill --setup` 接入 `retty hook stop`（或手动降级调用 `retty note`）；
-- 若是子代理进程触发，Daemon 会按规范子代理字段故意跳过，以防覆盖主对话草稿本。
+### 为什么终端里出现了一条文件路径？
+
+长文本、手动开启「作为文件」，或程序未启用括号粘贴且内容含有换行时，画布会填入路径。可以用「仅填入」先检查。上传期间切换标签会取消待处理的投递。重试前请查看原终端中已有的输入。
+
+### 原文件去了哪里？
+
+使用 `retty send -- 文件名` 发送后，用 `retty outbox --json` 检查待发队列，在桌面收发箱中查看已接收的文件。如果文件从桌面发往另一台机器，请在接收机器上运行 `retty inbox --json`。
 
 ### 如何清理缓存或重置配置？
 

@@ -4,7 +4,7 @@ Retty 为 **macOS（Apple Silicon / Intel）**、**Linux（`x86_64` / `arm64`）
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |
 | --- | --- | --- | --- | --- |
-| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | 完整功能（本机与远端托管、草稿本、收发箱、转发/共享、Mesh） |
+| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | 完整功能（本机与远端托管、画布、收发箱、转发/共享、Mesh） |
 | **Linux** | `x86_64` / `arm64` | `retty_<ver>_<amd64\|arm64>.deb` | `retty-linux-<arch>.tar.gz` | 完整功能 + 可选 `retty-net-helper` Linux cgroup v2 eBPF 透明桥接 |
 | **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、收发箱与反向共享仅限 Unix 桌面端 |
 
@@ -24,7 +24,7 @@ brew install --cask isitlive/tap/retty
 # 后续升级
 brew upgrade --cask retty
 
-# 卸载（不删除配置、草稿本与后台 daemon）
+# 卸载（不删除配置与后台 daemon）
 brew uninstall --cask retty
 ```
 
@@ -53,7 +53,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-
 # 安装指定版本
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.9.0
 
-# 卸载 Retty.app 与 CLI 软链（不删除配置、草稿本、收发箱或后台 daemon）
+# 卸载 Retty.app 与 CLI 软链（不删除配置、收发箱或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
 ```
 
@@ -127,26 +127,32 @@ cd retty
 
 ---
 
-## 首次使用：3 分钟跑通工作流
+## 第一次使用
 
-1. **打开本机终端**：启动后默认进入本机终端，无需任何配置即可开始工作。
-2. **接入第一台服务器**：按 `⌘ ,` / `Ctrl ,` 打开 **设置 → 服务器**，输入地址点击 **保存并连接**，或直接扫描导入 `~/.ssh/config`（支持 `Include`，提供 **导入并连接**）；已保存但离线的主机可在侧栏底部「已保存离线」折叠区或点击 **+** 一键连接，Retty 会自动校验并部署远端 `retty-daemon`。
-3. **组织页面与分屏**：右键机器创建项目页面（指定常用根目录与环境变量），按 `⌘ T` / `Ctrl Shift T` 新建标签，按 `⌘ \` / `Ctrl Shift \` 直接向右分屏（`⇧ ⌘ \` / `Ctrl Alt \` 向下分屏），或按 `⌘ D` / `Ctrl Shift D` 编排多窗格布局。
-4. **接入 CLI Agent**：在草稿本空态或 **设置 → Agent** 中点击 **注入引导词**（或运行 `retty skill --setup`）完成一次自举接入，随后按 `⌥ ⌘ E` / `Ctrl Alt E` 开启终端+草稿本双栏并排，或按 `⇧ ⌘ E` / `Ctrl Shift E` 切入全屏草稿本。
+1. **打开本机终端**。启动后即可输入命令。按 `⌘ T` 或 `Ctrl Shift T` 新建标签。
+2. **连接服务器**。点击「机器」旁的 `+`，添加服务器或导入 SSH 配置。填好地址后选「保存并连接」。已有服务器时，使用同一入口搜索离线主机。也可到「设置 → 服务器」管理连接。
+3. **打开工作区总览**。按 `⌘ K` 或 `Ctrl Shift K`，选中目标终端后按回车。按 `⌘ D` 或 `Ctrl Shift D` 可以将已有标签组合为分屏。
+4. **打开画布**。按 `⇧ ⌘ E` 或 `Ctrl Shift E`。在 macOS 或 Linux 的托管终端中，试着运行下面的命令。也可以选中终端文字，右键发送到画布。
+
+```sh
+printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
+```
+
+选「仅填入」可以在终端检查反馈，选「发送并回车」会提交给当前程序。请先确认程序和目标标签。接下来可按[画布与文件收发箱](/agents/)的示例取回报告。
 
 ---
 
 ## 常用快捷键速查
 
-所有快捷键均可在 **设置 → 快捷键** 中自定义与检测冲突（核心终端控制键如裸 `Ctrl+C`、`Ctrl+D`、`Ctrl+Z` 受保护以防误劫持 Shell 信号）。
+可以在 **设置 → 快捷键** 中自定义与检测冲突（核心终端控制键如裸 `Ctrl+C`、`Ctrl+D`、`Ctrl+Z` 受保护以防误劫持 Shell 信号）。
 
 | 操作 | macOS | Linux / Windows |
 | --- | --- | --- |
 | 打开设置 | `⌘ ,` | `Ctrl ,` |
-| 页面总览 / 命令面板 | `⌘ K` | `Ctrl Shift K` |
+| 工作区总览 | `⌘ K` | `Ctrl Shift K` |
 | 清空终端输出 | `⇧ ⌘ K` | `Ctrl Alt K` |
-| 新建页面 | `⌘ N` | `Ctrl Shift N` |
-| 新建 / 关闭终端 | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `W` |
+| 新建工作区 | `⌘ N` | `Ctrl Shift N` |
+| 新建 / 关闭终端 | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `Ctrl Shift W` |
 | 切换标签 | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
 | 向右 / 向下直接分屏 | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | 组合或调整分屏 | `⌘ D` | `Ctrl Shift D` |
@@ -155,7 +161,7 @@ cd retty
 | 打开通知中心 / 跳往下一个待处理会话 | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
 | 查找历史 / 上下匹配项 | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
-| 全屏草稿本 / 终端+草稿本双栏并排 | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
-| 草稿本发送或仅插入（已绑定 vs 未绑定安全默认） | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
+| 打开或收起画布 / 切换全屏与并排 | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
+| 画布发送并回车 / 仅填入 | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
 | 打开收发箱（Unix） | `⇧ ⌘ I` | `Ctrl Shift I` |
 | 命令块导航 / 复制命令或输出（OSC 133） | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

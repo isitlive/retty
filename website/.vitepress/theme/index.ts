@@ -1,6 +1,7 @@
 import { defineComponent, h } from 'vue'
 import { withBase } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
+import Layout from './Layout.vue'
 import './custom.css'
 
 const RettyShot = defineComponent({
@@ -47,6 +48,7 @@ const RettyShot = defineComponent({
 
 export default {
   extends: DefaultTheme,
+  Layout,
   enhanceApp({ app }: { app: { component: (name: string, comp: unknown) => void } }) {
     app.component('RettyShot', RettyShot)
   },

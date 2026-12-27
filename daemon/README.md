@@ -105,7 +105,7 @@ impl ShutdownHandle {
 
 ## 协议
 
-协议 16 为注册记录增加可选的 `agent_session_id` 和 daemon 分配的 `binding_id`，支持恢复同一对话及分页读取早期回复。接管、写入和退出规则见[会话与草稿本](../docs/design.md#76-agent-会话与草稿本)。
+当前协议版本是 `19`。托管终端中的 `retty view` 向指定会话提交文档副本。程序通过 `retty context --json` 查询会话标识和服务可用性，使用方式见[画布与文件收发箱](../website/agents/index.md)。
 
 协议 9 为创建会话增加可选的 `colors`，通过 `palette` 更新后续查询所用的颜色。数组依次包含前景、背景、光标和 16 个 ANSI 色值，均为 RGB 整数。历史查询可选 `logical`，默认仍按物理行返回。旧 PTY 进程继续存活期间跳过这些扩展。见[终端兼容性](../docs/terminal-compatibility.md)。
 

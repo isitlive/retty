@@ -14,18 +14,15 @@ The desktop client renders natively on the GPU with Rust and [Rune](https://gith
 - **Private attack surface**: the daemon listens only on a private Unix socket under `~/.retty/remote/` and never opens a public TCP port.
 - **True session continuity**: closing windows, sleeping your laptop, or switching Wi-Fi leaves remote shells untouched. Reconnecting reattaches the exact PTY, working directory, and 4,000-line scrollback without replaying init commands or uncommitted input.
 
-### 2. Human-friendly expression and lightweight organization
+### 2. Keep the terminal visible
 
-- **Ad-hoc first, structured when needed**: launch directly into a local terminal; organize long-running projects under **Machine → Page → Terminal** only when persistence and shared environment pay off.
-- **Tab-scoped causal Scratchpad**: read long reports, LaTeX math, vector Mermaid diagrams, and local images alongside any live terminal. Multiple consecutive AI notes in the same turn merge automatically into one timeline step; `Esc` returns straight to the shell.
-- **Non-focus-stealing awareness**: background tabs surface `Blocked`, `Done`, and `Error` transitions via floating HUD cards and subtle chimes without ever rendering untrusted terminal text into desktop alerts.
+Terminal output works well for logs. Formatted tables, formulas, diagrams, and longer reports are easier to review in [Canvas](/en/agents/). Open it next to the terminal, quote a passage, then check where your feedback will go. **Fill only** lets you review the text or file path before submitting it.
 
-### 3. Open, vendor-neutral Agent protocol
+The [workspace overview](/en/guide/workspace) shows which terminal needs input. You can keep working in the current tab until you decide to switch.
 
-Retty never hardcodes third-party agent environment variables, private paths, or transcript heuristics inside `retty-daemon`, and never mutates third-party agent config files. Integration uses a two-layer **Agent Trait**:
+### 3. Use the same interface for scripts and CLI agents
 
-- **Daemon side (`retty hook`)**: owns `<1 ms` fail-open no-op outside Retty, canonical subagent filtering, authoritative `binding_id` leases, live `run_state` broadcasts, `PREFS.md` injection, and deduplicated reply capture.
-- **Agent side**: `retty skill --setup` guides any CLI agent to inspect its own native docs/config and wire the lifecycle hooks it supports, degrading gracefully to manual `retty register` / `retty note` where hooks are unavailable.
+A tool can inspect the current session with `retty context --json`, display a document with `retty view`, transfer a file with `retty send`, or report task status through OSC. Retty leaves third-party configuration and private conversation files alone.
 
 ---
 
@@ -33,13 +30,13 @@ Retty never hardcodes third-party agent environment variables, private paths, or
 
 ```text
 Machine A (local or SSH host)     ← shared SSH ControlMaster, daemon, and network settings
-  ├─ Ungrouped terminals          ← ready immediately, no page required
-  ├─ Page "Backend Dev"           ← shared cwd, env vars, tab order, and split layout
-  └─ Page "Training"              ← switch, restore, or rebuild as a unit
+  ├─ Ungrouped terminals          ← ready immediately, no setup required
+  ├─ Workspace "Backend Dev"           ← shared cwd, env vars, tab order, and split layout
+  └─ Workspace "Training"              ← switch, restore, or rebuild as a unit
 ```
 
 - **Machine**: execution environment, SSH multiplexing, daemon lifecycle, port forwarding, and network sharing.
-- **Page**: a persistent workspace on one machine sharing root directory, declarative env vars, tab ordering, and split geometry.
+- **Workspace**: a persistent workspace on one machine sharing root directory, declarative env vars, tab ordering, and split geometry.
 - **Terminal**: an independent PTY, shell, and process tree. A top-bar **Tab** represents either one terminal or a dynamically combined split group.
 
 ---

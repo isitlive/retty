@@ -13,7 +13,7 @@
 
   --vp-c-text-1: #181a24;
   --vp-c-text-2: #4b5064;
-  --vp-c-text-3: #6e748b;
+  --vp-c-text-3: #626980;
 
   --vp-c-divider: #e3e5ef;
   --vp-c-border: #d9dce8;
@@ -29,7 +29,14 @@
   --vp-font-family-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas,
     "Liberation Mono", monospace;
 
-  --vp-home-hero-name-color: var(--vp-c-text-1);
+  --vp-button-brand-bg: #664ce8;
+  --vp-button-brand-hover-bg: #543ad6;
+  --vp-button-brand-active-bg: #4127b8;
+  --vp-button-brand-text: #fff;
+  --vp-button-brand-hover-text: #fff;
+  --vp-button-brand-active-text: #fff;
+
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
   --vp-home-hero-name-background: none;
   --vp-home-hero-image-background-image: none;
   --vp-home-hero-image-filter: none;
@@ -43,7 +50,7 @@
 
   --vp-c-text-1: #e7e8f2;
   --vp-c-text-2: #a5a9be;
-  --vp-c-text-3: #797f97;
+  --vp-c-text-3: #969cb4;
 
   --vp-c-divider: #26293c;
   --vp-c-border: #2d3147;
@@ -54,7 +61,7 @@
   --vp-c-brand-3: #8c75ff;
   --vp-c-brand-soft: rgba(169, 148, 255, 0.11);
 
-  --vp-home-hero-name-color: var(--vp-c-text-1);
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
   --vp-home-hero-name-background: none;
   --vp-home-hero-image-background-image: none;
   --vp-home-hero-image-filter: none;
@@ -93,20 +100,101 @@
   color: var(--vp-c-text-2) !important;
 }
 
-/* Editorial hero spacing */
-.VPHero .name {
-  font-weight: 650 !important;
-  letter-spacing: -0.03em;
+/* Keep the first action and the product visible together at every width. */
+.VPHero.has-image .container {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 32px;
 }
 
-.VPHero .text {
-  font-weight: 550 !important;
+.VPHero.has-image .main {
+  order: 1;
+  width: 100%;
+  margin: auto;
+}
+
+.VPHero.has-image .heading {
+  gap: 12px;
+}
+
+.VPHero.has-image .name {
+  font-weight: 700;
+  font-size: clamp(36px, 4.2vw, 56px);
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  color: var(--vp-c-brand-1);
+}
+
+.VPHero.has-image .text {
+  font-weight: 600;
+  font-size: clamp(25px, 2.75vw, 38px);
+  line-height: 1.25;
   letter-spacing: -0.02em;
+  text-wrap: balance;
 }
 
-.VPHero .tagline {
-  color: var(--vp-c-text-2) !important;
-  line-height: 1.6 !important;
+.VPHero.has-image .tagline {
+  color: var(--vp-c-text-2);
+  line-height: 1.6;
+  font-size: clamp(16px, 1.45vw, 19px);
+  text-wrap: pretty;
+}
+
+.VPHero.has-image .image {
+  order: 2;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+}
+
+.VPHero.has-image .image-container {
+  width: 100%;
+  max-width: 720px;
+  height: auto;
+  transform: none;
+}
+
+.retty-preview {
+  display: block;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--vp-c-border);
+  cursor: zoom-in;
+}
+
+.retty-preview:focus-visible {
+  outline: 3px solid var(--vp-c-brand-1);
+  outline-offset: 4px;
+}
+
+.retty-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+@media (min-width: 960px) {
+  .VPHero.has-image .container {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: clamp(32px, 4vw, 64px);
+  }
+}
+
+/* The sidebar takes a further 272px at 960px. Use the same complete menu
+   as phones until the longest localized desktop navigation fits. */
+@media (min-width: 768px) and (max-width: 1151px) {
+  .VPNavBar .content-body > :is(.menu, .translations, .appearance, .social-links, .extra) {
+    display: none;
+  }
+
+  .VPNavBar .content-body > .hamburger {
+    display: flex;
+  }
+
+  .VPNav .VPNavScreen {
+    display: block;
+  }
 }
 
 /* Clean flat buttons */
@@ -175,7 +263,7 @@
 /* Clean editorial install strip on landing page */
 .retty-install-strip {
   max-width: 1152px;
-  margin: 0 auto 40px;
+  margin: 32px auto 0;
   padding: 20px 24px;
   border-top: 1px solid var(--vp-c-divider);
   border-bottom: 1px solid var(--vp-c-divider);
@@ -185,7 +273,6 @@
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
   color: var(--vp-c-text-3);
   margin-bottom: 8px;
 }
@@ -201,19 +288,29 @@
   color: var(--vp-c-text-1);
 }
 
-.retty-shot-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px;
-  margin: 24px 0 32px;
+.retty-install-strip p {
+  font-size: 14px;
+  margin-top: 12px;
 }
 
-.retty-shot-grid .retty-shot {
-  margin: 0;
+.retty-install-strip a {
+  color: var(--vp-c-brand-1);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
-@media (max-width: 768px) {
-  .retty-shot-grid {
-    grid-template-columns: 1fr;
-  }
+.retty-home-guide {
+  max-width: 1152px;
+  margin: auto;
+  padding: 0 24px 64px;
+}
+
+/* A clipped language link must not stay in the keyboard tab order. */
+.VPNavScreenTranslations:not(.open) .list {
+  display: none;
+}
+
+.VPNav :is(a, button):focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
 }

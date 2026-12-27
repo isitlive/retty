@@ -1,6 +1,6 @@
 # 五节点架构、状态护栏与隐私
 
-Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面**彻底切开：复杂并发、异步重连、持久化守卫与协议租约收敛在零 I/O 纯核 crate `retty-core`，终端网格与 GPU 像素留在 Shell 数据面零拷贝渲染。
+Retty 用 `retty-core` 判断重连、粘贴和恢复操作何时有效。桌面应用负责 I/O、终端缓冲区和 GPU 渲染。
 
 ---
 
@@ -9,8 +9,8 @@ Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面*
 | Crate / 目录 | 职责 | 关键约束与平台 |
 | --- | --- | --- |
 | `core/`（`retty-core`） | 7 大纯同步控制面状态机 + `harness` / `graphs` 图行走与 `ddmin` 缩减底座 | 全平台；**零 I/O、零线程、零墙钟（`Instant::now`/`SystemTime::now`）、零 UI/daemon 依赖** |
-| `src/`（`retty`） | Rune 桌面客户端、Shell 适配器（执行 `Effect`）、草稿本、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH） |
-| `daemon/`（`retty-daemon`） | 协议 `16` 单机守护进程、`pty-holder`、`AgentRegistry`、`PrefsStore`、Notes/Outbox/Cache、`retty hook` 与 CLI | Unix（支持双架构静态 musl 嵌入桌面端） |
+| `src/`（`retty`） | Rune 桌面客户端、Shell 适配器（执行 `Effect`）、画布、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH） |
+| `daemon/`（`retty-daemon`） | 协议 19、`pty-holder`、画布文档、文件收发、缓存与 CLI | Unix 主机，支持经 SSH 接入的 Linux 主机 |
 | `vt/`（`retty-vt`） | VT100/ANSI/OSC 解析器、软折行重排、DEC 2026/2027 | 全平台；零 UI 依赖 |
 | `net/`（`retty-net`） | URL 识别与重写、按需端口转发、反向混合代理、Fake-IP DNS / 透明桥接、Mesh Relay | 全平台；**`#![forbid(unsafe_code)]`** |
 | `net-helper/`（`retty-net-helper`） | 可选隔离 Linux cgroup v2 eBPF 透明网络辅助进程 | Linux（显式 `sudo retty-net-helper install`，`SO_PEERCRED` 鉴权） |
@@ -23,7 +23,7 @@ Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面*
 
 1. **Rune UI 层（`src/ui/`）**：只做纯投影渲染并发出用户意图，严禁直接写盘、发 RPC、开线程或直写 PTY。
 2. **Desktop Core（`retty-core`）**：纯函数 `step(event, now) -> Vec<Effect>`，包含 7 个正交核心状态机：
-   - `AgentPadCore`：租约绑定、按 `(host, conversation)` 寻址、投递事务与 `TargetGuard` 延迟提交防串台；
+   - `FreezeCore` 管理冻结前检查、会话停止与快照恢复。
    - `HostLifecycleCore`：单调 `HostGeneration` 代际管理，原地升级或切通道自动强制重启订阅；
    - `PasteUploadCore`：`PasteGuard` 版本栅栏守卫远端截图/文件上传与延迟插入；
    - `NotifyCore`：多源状态汇流、边沿去噪、`BEL` 防双响与非信任文本隔离；
@@ -31,8 +31,8 @@ Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面*
    - `OverlayCore`：8 类重叠模态优先级与按键零 PTY 泄漏隔离；
    - `NetworkModeCore`：`Auto → eBPF / Env` 探活决策与驱动降级守护。
 3. **Desktop Shell（`src/app.rs` / `manage.rs` / `hosts.rs` / `terminal.rs`）**：执行 Core 下发的 `Effect`，持有 `retty-vt` 与 GPU 数据面，把结果封装为不可变 `Event` 回送 Core。
-4. **Retty Daemon（`daemon/`）**：单机权威管理 PTY 进程池、颁发校验 `binding_id` 与管理 `DaemonDB`。
-5. **External Agent**：按 Trait 契约接入 `retty hook` 或标准 OSC，零本地绑定缓存。
+4. **Retty Daemon**（`daemon/`）管理主机的 PTY 进程池，保存提交的文档和传输记录。
+5. **外部程序** 通过 `retty view`、`retty send` 与 OSC 状态信号接入，参见[画布与文件收发箱](/agents/)。
 
 ---
 
@@ -43,9 +43,11 @@ Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面*
 | 持久化数据 | 位置 | 唯一写者 | 损坏处理 |
 | --- | --- | --- | --- |
 | `config.json` / `state.json` | Desktop 配置目录 | `src/storage.rs` | 切入临时工作区并告警，原文件原样保留 |
-| `scratchpads/<sha256>.json` | Desktop 配置目录 | `src/scratchpad/archive.rs` | 标记 `ArchiveState::Blocked`，拒绝覆写；健康兄弟对话不受影响 |
+| `freeze.json` | 桌面配置目录 | `src/storage.rs` | 读取失败时保留原快照 |
 | `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | `src/inbox/disk.rs` / `changes.rs` | 收件校验字节数与 SHA-256；`sent.json` 损坏时标 `sent_blocked` |
-| `agents.json`、`PREFS.md`、`notes`、`outbox` | 各机 `~/.retty/remote/` | `daemon/src/{agents,notes,transfer}.rs` | 全程锁内 `0600` 原子替换；损坏或超限时拒写原文件 |
+| 文档、待发文件与缓存 | 主机守护进程目录 | `daemon/src/{notes,transfer,cache}.rs` | 校验元数据与文件大小 |
+
+画布的本地修改保存在桌面内存中。用 `retty view` 提交的报告是独立副本。退出应用前请另存重要修改。
 
 ---
 
@@ -54,7 +56,7 @@ Retty 在工程上将**业务控制面**与**外部 I/O / 高频渲染数据面*
 Retty 采用 `graph-harness` 三级风险分级测试，在每次 CI 与夜间流水线中由机器强制执行：
 
 - **纯核状态机与程序图行走**：7 张声明式小图均通过 Tarjan `SCC=1` 死胡同机检、节点级 Store 权限校验、`docs/architecture.md` Mermaid 零漂移校验，以及覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖 + 虚拟时钟边界 + 严格 1-minimal `ddmin` 缩减）。
-- **算子层模糊测试**：`fuzz/` 持续对 VT 解析、代理/Relay、协议 16 帧解码与内联图片解析执行 `cargo-fuzz`。
+- **算子层模糊测试**：`fuzz/` 持续对 VT 解析、代理/Relay、协议帧解码与内联图片解析执行 `cargo-fuzz`。
 - **架构纯度与棘轮**：`topology_contracts.rs` 静态校验纯核零 I/O、UI 零副作用、单写者白名单与 Daemon 零厂商硬编码；CI 强制执行核心目录覆盖率单调棘轮（`coverage-ratchet.py`）与大文件行数棘轮（`file-lines-ratchet.py`）。
 - **真实平台接缝测试**：Linux 隔离回环 OpenSSH + Xvfb 窗口/图形/TUI 套件、macOS 原生 AppKit 回归与 Windows 原生 Win32 `SendInput` + ConPTY 自动化测试。
 

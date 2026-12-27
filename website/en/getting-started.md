@@ -4,7 +4,7 @@ Retty ships native installers and portable archives for **macOS (`arm64` / `x86_
 
 | Platform | Architecture | Installer | Portable | Support scope |
 | --- | --- | --- | --- | --- |
-| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | Full feature set (local & remote daemons, Scratchpad, Inbox, forwarding/sharing, Mesh) |
+| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | Full feature set (local & remote daemons, Canvas, Transfers, forwarding/sharing, Mesh) |
 | **Linux** | `x86_64` / `arm64` | `retty_<ver>_<amd64\|arm64>.deb` | `retty-linux-<arch>.tar.gz` | Full feature set + optional `retty-net-helper` Linux cgroup v2 eBPF bridge |
 | **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; managed daemon, Inbox, and reverse sharing are Unix desktop only |
 
@@ -24,7 +24,7 @@ brew install --cask isitlive/tap/retty
 # Upgrade later
 brew upgrade --cask retty
 
-# Uninstall (leaves settings, scratchpads, and background daemons untouched)
+# Uninstall (leaves settings and background daemons untouched)
 brew uninstall --cask retty
 ```
 
@@ -53,7 +53,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-
 # Pin a specific stable tag
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.9.0
 
-# Remove Retty.app and CLI symlink (never touches settings, scratchpads, or running daemons)
+# Remove Retty.app and CLI symlink (never touches settings or running daemons)
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
 ```
 
@@ -121,17 +121,32 @@ cd retty
 
 ---
 
+## First session
+
+1. **Open a terminal.** Start in a local shell. Use `⌘ T` or `Ctrl Shift T` to open a new tab.
+2. **Connect to a server.** Click `+` next to Machines to add a host or import SSH configuration. Enter an address and choose **Save & Connect**. Once you have saved hosts, use the same menu to reconnect or manage them under **Settings → Servers**.
+3. **Open Workspace overview.** Press `⌘ K` or `Ctrl Shift K`, select a terminal, and press Enter. Combine existing tabs into a split with `⌘ D` or `Ctrl Shift D`.
+4. **Open Canvas.** Use `⇧ ⌘ E` or `Ctrl Shift E`. Try this command in a managed terminal on macOS or Linux. You can also right-click a selection in the terminal to send it to Canvas.
+
+```sh
+printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
+```
+
+**Fill only** lets you inspect your feedback in the terminal. **Send ↵** submits it to the running program. Check the tab and program first. Continue with [Canvas and file transfers](/en/agents/) to retrieve a report.
+
+---
+
 ## Essential Shortcuts
 
-All shortcuts can be searched, rebound, and conflict-checked in **Settings → Shortcuts** (core shell control chords such as bare `Ctrl+C`, `Ctrl+D`, and `Ctrl+Z` remain protected).
+You can search and rebind app actions and check for conflicts in **Settings → Shortcuts** (core shell control chords such as bare `Ctrl+C`, `Ctrl+D`, and `Ctrl+Z` remain protected).
 
 | Action | macOS | Linux / Windows |
 | --- | --- | --- |
 | Settings | `⌘ ,` | `Ctrl ,` |
-| Page overview & command palette | `⌘ K` | `Ctrl Shift K` |
+| Workspace overview | `⌘ K` | `Ctrl Shift K` |
 | Clear terminal scrollback | `⇧ ⌘ K` | `Ctrl Alt K` |
-| New page | `⌘ N` | `Ctrl Shift N` |
-| New / close terminal | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `W` |
+| New workspace | `⌘ N` | `Ctrl Shift N` |
+| New / close terminal | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `Ctrl Shift W` |
 | Switch tabs | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
 | Direct split right / split down | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | Combine or adjust split panes | `⌘ D` | `Ctrl Shift D` |
@@ -140,7 +155,7 @@ All shortcuts can be searched, rebound, and conflict-checked in **Settings → S
 | Notifications / jump to next attention | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | Paste text, screenshot, or file | `⌘ V` | `Ctrl Shift V` |
 | Find / next & previous match | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
-| Full Scratchpad / side-by-side Dock | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
-| Scratchpad primary / alternate submit (safe unbound default) | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
+| Open or close Canvas / switch full and side by side | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
+| Canvas send with Enter / fill only | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
 | Open Transfers / Inbox (Unix) | `⇧ ⌘ I` | `Ctrl Shift I` |
 | Command blocks: jump / copy command or output | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

@@ -54,13 +54,13 @@ export default defineConfig({
     root: {
       label: '简体中文',
       lang: 'zh-CN',
-      description: '面向本地与云服务器的原生终端工作区：零配置远端托管、持久会话、智能分屏与 Agent 草稿本。',
+      description: '面向本地与云服务器的原生终端工作区：零配置远端托管、持久会话、灵活分屏、画布与文件收发箱。',
       themeConfig: {
         nav: [
           { text: '设计理念', link: '/philosophy' },
           { text: '快速开始', link: '/getting-started' },
           { text: '使用指南', link: '/guide/workspace' },
-          { text: 'Agent 协作', link: '/agents/' },
+          { text: '画布', link: '/agents/' },
           { text: '架构与隐私', link: '/architecture' },
           { text: '下载', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
@@ -75,16 +75,16 @@ export default defineConfig({
           {
             text: '使用指南',
             items: [
-              { text: '机器、页面、分屏与通知', link: '/guide/workspace' },
-              { text: '远端托管、协议 16 与无感升级', link: '/guide/remote-daemon' },
+              { text: '机器、工作区、分屏与通知', link: '/guide/workspace' },
+              { text: '远端托管、重连与升级', link: '/guide/remote-daemon' },
               { text: '端口转发、网络共享与 Mesh', link: '/guide/networking' },
               { text: '终端协议、内联图片与性能', link: '/guide/terminal-protocols' },
             ],
           },
           {
-            text: 'Agent 协作与工程',
+            text: '画布与工程',
             items: [
-              { text: 'Agent 草稿本、Hook 与收发箱', link: '/agents/' },
+              { text: '画布与文件收发箱', link: '/agents/' },
               { text: '五节点架构、状态护栏与隐私', link: '/architecture' },
               { text: '常见问题与排障（FAQ）', link: '/faq' },
             ],
@@ -98,7 +98,7 @@ export default defineConfig({
         darkModeSwitchLabel: '外观',
         langMenuLabel: '切换语言',
         footer: {
-          message: 'Rust + Rune 原生 GPU 桌面端 · 协议 16 单文件静态 musl daemon · 零 Electron、零 WebView',
+          message: 'Rust + Rune 原生 GPU 桌面端 · 单文件静态 musl daemon · 零 Electron、零 WebView',
           copyright: 'Copyright © isitlive/retty',
         },
       },
@@ -109,13 +109,13 @@ export default defineConfig({
       lang: 'en-US',
       link: '/en/',
       description:
-        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, split panes, and Agent Scratchpad.',
+        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, split panes, Canvas, and file transfers.',
       themeConfig: {
         nav: [
           { text: 'Philosophy', link: '/en/philosophy' },
           { text: 'Get Started', link: '/en/getting-started' },
           { text: 'User Guide', link: '/en/guide/workspace' },
-          { text: 'AI Agents', link: '/en/agents/' },
+          { text: 'Canvas', link: '/en/agents/' },
           { text: 'Architecture', link: '/en/architecture' },
           { text: 'Releases', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
@@ -130,16 +130,16 @@ export default defineConfig({
           {
             text: 'User Guide',
             items: [
-              { text: 'Machines, Pages, Splits & Alerts', link: '/en/guide/workspace' },
-              { text: 'Remote Daemon & Protocol 16', link: '/en/guide/remote-daemon' },
+              { text: 'Workspaces, Splits & Alerts', link: '/en/guide/workspace' },
+              { text: 'Remote Sessions & Updates', link: '/en/guide/remote-daemon' },
               { text: 'Port Forwarding, Sharing & Mesh', link: '/en/guide/networking' },
               { text: 'Terminal Protocols, Graphics & Perf', link: '/en/guide/terminal-protocols' },
             ],
           },
           {
-            text: 'Agent Collaboration & Internals',
+            text: 'Canvas & Internals',
             items: [
-              { text: 'Agent Scratchpad, Hooks & Inbox', link: '/en/agents/' },
+              { text: 'Canvas & File Transfers', link: '/en/agents/' },
               { text: '5-Node Architecture & Privacy', link: '/en/architecture' },
               { text: 'FAQ & Troubleshooting', link: '/en/faq' },
             ],
@@ -153,7 +153,7 @@ export default defineConfig({
         docFooter: { prev: 'Previous', next: 'Next' },
         lastUpdated: { text: 'Last updated' },
         footer: {
-          message: 'Native Rust + Rune GPU workspace · Protocol 16 static musl daemon · Zero Electron or WebView',
+          message: 'Native Rust + Rune GPU workspace · Static musl daemon · Zero Electron or WebView',
           copyright: 'Copyright © isitlive/retty',
         },
       },

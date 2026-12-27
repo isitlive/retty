@@ -1,6 +1,6 @@
 # 5-Node Architecture & Privacy
 
-Retty separates its **business control plane** from **external I/O and high-frequency rendering**: complex concurrency, reconnect backoff, persistence guards, and protocol leases live in zero-I/O crate `retty-core`, while terminal grids and GPU textures stay zero-copy in the Desktop Shell data plane.
+Retty keeps decisions about reconnects, paste delivery, and recovery in `retty-core`. The desktop application handles I/O, terminal buffers, and GPU rendering.
 
 ---
 
@@ -9,8 +9,8 @@ Retty separates its **business control plane** from **external I/O and high-freq
 | Crate | Responsibility | Constraints & platforms |
 | --- | --- | --- |
 | `core/` (`retty-core`) | 7 synchronous control-plane state machines + declarative graph walker & `ddmin` reducer | All platforms; **zero I/O, zero threads, zero wall clock (`Instant::now`/`SystemTime::now`), zero UI/daemon deps** |
-| `src/` (`retty`) | Rune desktop UI, Shell adapters executing `Effect`s, Scratchpad, Inbox, updater | macOS / Linux / Windows (Windows: local ConPTY + standard SSH) |
-| `daemon/` (`retty-daemon`) | Protocol 16 host daemon, `pty-holder`, `AgentRegistry`, `PrefsStore`, Notes/Outbox/Cache, `retty hook` & CLI | Unix (embedded static musl builds inside desktop installers) |
+| `src/` (`retty`) | Rune desktop UI, Shell adapters executing `Effect`s, Canvas, Inbox, updater | macOS / Linux / Windows (Windows: local ConPTY + standard SSH) |
+| `daemon/` (`retty-daemon`) | Protocol 19, `pty-holder`, Canvas documents, file transfers, cache and CLI | Unix hosts, including supported Linux hosts reached over SSH |
 | `vt/` (`retty-vt`) | UI-free VT100/ANSI/OSC parser, soft-wrap reflow, DEC 2026/2027 | All platforms |
 | `net/` (`retty-net`) | URL classification, on-demand SSH forwarding, reverse mixed proxy, Fake-IP DNS / transparent bridge, Mesh Relay | All platforms; **`#![forbid(unsafe_code)]`** |
 | `net-helper/` (`retty-net-helper`) | Optional isolated Linux cgroup v2 eBPF transparent network helper | Linux (opt-in `sudo retty-net-helper install`, `SO_PEERCRED` auth) |
@@ -23,7 +23,7 @@ The runtime is partitioned into 5 single-responsibility logical nodes exchanging
 
 1. **Rune UI (`src/ui/`)**: pure projection rendering and intent emission; never touches disk, sockets, threads, or PTYs directly.
 2. **Desktop Core (`retty-core`)**: deterministic `step(event, now) -> Vec<Effect>` across 7 orthogonal state machines:
-   - `AgentPadCore` — agent leases, `(host, conversation)` addressing, `TargetGuard` delivery transactions;
+   - `FreezeCore` coordinates preparation, stopping sessions, and restoring from snapshots.
    - `HostLifecycleCore` — monotonic `HostGeneration` tracking and forced subscription restarts on daemon upgrade or route switch;
    - `PasteUploadCore` — `PasteGuard` version-fenced remote screenshot/file upload and deferred insertion;
    - `NotifyCore` — multi-source state fusion, edge deduplication, `BEL` suppression, and untrusted text quarantine;
@@ -31,8 +31,8 @@ The runtime is partitioned into 5 single-responsibility logical nodes exchanging
    - `OverlayCore` — 8-layer modal precedence with zero-keystroke PTY leakage guarantees;
    - `NetworkModeCore` — `Auto → eBPF / Env` driver probing and safe degradation.
 3. **Desktop Shell (`src/app.rs`, `manage.rs`, `hosts.rs`, `terminal.rs`)**: executes Core `Effect`s, owns `retty-vt` and GPU data plane, feeds immutable `Event`s back to Core.
-4. **Retty Daemon (`daemon/`)**: host-authoritative PTY pool, `binding_id` lease issuer, and `DaemonDB` writer.
-5. **External Agent**: thin Trait integration over `retty hook` or OSC with zero local binding cache files.
+4. **Daemon** (`daemon/`) owns the host PTY pool and stores submitted documents and transfers.
+5. **External programs** use `retty view`, `retty send`, and OSC status signals. See [Canvas and file transfers](/en/agents/).
 
 ---
 
@@ -43,9 +43,11 @@ Every persisted file has **exactly one writer** using `unique temp file → fsyn
 | Artifact | Location | Single writer | Corruption handling |
 | --- | --- | --- | --- |
 | `config.json` / `state.json` | Desktop config dir | `src/storage.rs` | Isolates to fallback workspace with warning; original file untouched |
-| `scratchpads/<sha256>.json` | Desktop config dir | `src/scratchpad/archive.rs` | Marks `ArchiveState::Blocked`, refuses overwrites; healthy siblings persist normally |
+| `freeze.json` | Desktop config directory | `src/storage.rs` | Preserves an unreadable snapshot for inspection |
 | `inbox/<id>/receipt.json`, `sent.json` | Desktop inbox dir | `src/inbox/disk.rs` / `changes.rs` | Verifies byte count & SHA-256; marks `sent_blocked` on corruption |
-| `agents.json`, `PREFS.md`, `notes`, `outbox` | Host `~/.retty/remote/` | `daemon/src/{agents,notes,transfer}.rs` | Locked `0600` atomic swap; refuses overwrite on corrupt or oversized files |
+| Documents, outbox, cache | Daemon storage | `daemon/src/{notes,transfer,cache}.rs` | Validates metadata and file bounds |
+
+Canvas edits remain in memory in the desktop application. A report submitted with `retty view` is a separate copy. Save edits you need before leaving the application.
 
 ---
 
@@ -54,7 +56,7 @@ Every persisted file has **exactly one writer** using `unique temp file → fsyn
 Retty applies a three-tier `graph-harness` verification regime enforced in CI:
 
 - **Core graph walks & contracts**: 7 declarative state graphs verified for Tarjan `SCC=1`, node-level store permissions, zero-drift Mermaid sync with `docs/architecture.md`, coverage-guided random walks (90% legal/fault + 10% illegal edges, virtual-clock boundaries), and 1-minimal `ddmin` shrinking.
-- **Operator fuzzing**: continuous `cargo-fuzz` targets under `fuzz/` for VT parsing, proxy/relay, Protocol 16 frame decoding, and inline graphics.
+- **Operator fuzzing**: continuous `cargo-fuzz` targets under `fuzz/` for VT parsing, proxy/relay, protocol frame decoding, and inline graphics.
 - **Purity & monotonic ratchets**: `topology_contracts.rs` mechanically enforces core purity, UI purity, single-writer whitelists, and zero vendor hardcoding; CI enforces monotonic core coverage (`coverage-ratchet.py`) and large-file line-count ratchets (`file-lines-ratchet.py`).
 - **Real platform seams**: isolated Linux loopback OpenSSH + Xvfb UI/graphics/TUI suites, native macOS AppKit regression, and native Windows Win32 `SendInput` + ConPTY tests.
 

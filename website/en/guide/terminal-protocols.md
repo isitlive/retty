@@ -10,7 +10,7 @@ Retty's UI-free `retty-vt` parser reacts strictly to the standard control sequen
 | --- | --- |
 | **Kitty keyboard protocol** | Disambiguate (`1`), report all keys (`8`), and report associated text (`16`), with separate 32-level stacks for primary and alternate screens. Distinguishes `Shift+Enter` (`CSI 13;2u`), `Alt+Enter`, `Ctrl+Enter`, and `Enter` (`CR`) |
 | **`modifyOtherKeys`** | Preserves xterm `modifyOtherKeys` levels 1 and 2 whenever Kitty disambiguation has not claimed the key |
-| **OSC 8 hyperlinks** | HTTP(S) URLs up to `8192 B`, structured with cell spans in Protocol 16 frames; clicking loopback links triggers port forwarding |
+| **OSC 8 hyperlinks** | HTTP(S) URLs up to `8192 B`, structured with cell spans in managed session frames; clicking loopback links triggers port forwarding |
 | **OSC 133 command blocks** | Tracks prompt/command/output boundaries (`A/B/C/D`) and exit codes (up to 128 blocks) for keyboard navigation and clean copy of commands or outputs |
 | **OSC 10 / 11 / 2031 theme** | Answers batched foreground/background/cursor color queries and pushes live dark/light updates when `2031` is enabled |
 | **OSC 52 clipboard** | Supports clipboard writes up to `1 MiB` with monotonic sequence numbers to avoid duplicate writes on reconnect; read queries (`?`) are ignored for safety |

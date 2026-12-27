@@ -1,100 +1,74 @@
-# Agent Scratchpad, Hooks & Inbox
+# Canvas and the file inbox
 
-Retty gives CLI agents an **open, low-token, vendor-neutral** workspace protocol: structured Markdown replies and diagrams land in the tab Scratchpad, downloadable artifacts flow through the bidirectional Inbox, runtime states feed non-focus-stealing alerts, and live `PREFS.md` governs response style.
+Read a report alongside the program that produced it, then draft a reply. If you used **Scratchpad** in an earlier version, look for **Canvas** (画布). Shell scripts and CLI agents can use the same commands without registration or changes to their configuration.
 
----
+## Open Canvas
 
-## Terminal, Side-by-Side Dock & Full Scratchpad
+Click the document icon in a running tab. You can also select terminal text and send it to Canvas from the context menu. When the window gets too narrow, Canvas temporarily fills the workspace. Hide the sidebar or widen the window to restore the split.
 
-Every running terminal tab switches seamlessly across three views:
-
-- **Terminal**: full-width live PTY and TUI focus.
-- **Side-by-side Dock (`⌥ ⌘ E` / `Ctrl Alt E` or **Split** in the tab bar)**: keeps the live terminal on the left beside Scratchpad on the right with a draggable divider (double-click to reset).
-- **Full Scratchpad (`⇧ ⌘ E` / `Ctrl Shift E` or **Scratchpad** in the tab bar)**: full-canvas reading and drafting for long reports, math, and diagrams. When an agent first registers on an idle, focused terminal, Scratchpad opens automatically (toggleable under **Settings → Agent**).
-
-- **Rich causal timeline**: renders GFM tables, LaTeX math (`$...$` / `$$...$$`), vector Mermaid diagrams, and local images (with zoomable lightbox) natively on the GPU. Consecutive AI notes within the same turn automatically merge into one timeline step.
-- **Safe unbound defaults & empty-state onboarding (`TargetGuard`)**:
-  - When no Agent is bound to the tab, the empty Scratchpad exposes direct **Inject setup prompt** / **Copy prompt** actions, and `⌘ Enter` / `Ctrl Enter` safely defaults to **Insert only** (leaving `⇧ ⌘ Enter` / `Ctrl Shift Enter` for **Insert & run**) so prose drafts never execute unexpectedly in a raw shell.
-  - Once an Agent is bound, `⌘ Enter` / `Ctrl Enter` sends and submits (**Send to Agent**) while `⇧ ⌘ Enter` / `Ctrl Shift Enter` stays **Insert only**.
-  - Drafts exceeding `2,048` UTF-8 bytes—or multiline drafts when bracketed paste is disabled—automatically save to a temporary Markdown file and paste its path instead.
-  - Remote staging and delayed Enter are guarded by immutable `TargetGuard` tokens: switching tabs, typing, or resetting the shell cancels delayed Enter silently so input never leaks to the wrong target.
-- **Cross-terminal conversation recovery (Protocol 16)**: when an agent provides a stable `agent_session_id`, resuming that conversation on the same host brings back its draft, history, pinned items, and attachment refs (archived per `sha256(host \0 conversation)`; anonymous PTYs never touch disk).
-
----
-
-## Vendor-Neutral Wiring: `retty hook`
-
-Retty **never edits third-party agent configs and contains zero vendor-specific heuristics in `retty-daemon`**. Any CLI agent can bootstrap itself once inside a Retty terminal:
-
-```bash
-# Slim runtime Skill for daily use
-retty skill
-
-# One-time Self-Bootstrap & Agent Trait guide
-retty skill --setup
-
-# End-to-end binding, prefs, and delivery check
-retty verify --json
-```
-
-### Shared 4-Phase Hook Runtime
-
-Agents with lifecycle hooks wire directly to `retty hook <start|turn|stop|end>`—with **zero client-side binding cache files**:
-
-| Phase | Command | Daemon-enforced invariants |
+| Action | macOS | Linux / Windows |
 | --- | --- | --- |
-| **Session start** | `retty hook start --id <slug> --name <Name>` | `if_unbound` protection, sets `run_state=idle`, `<1 ms` fail-open no-op outside Retty |
-| **Turn start** | `retty hook turn --id <slug> --name <Name> --prefs-format <fmt>` | Self-heals `binding_id` after daemon restart/resume, debounces intra-turn `invocationNum > 0`, sets `working`, injects live `$RETTY_PREFS` |
-| **Approval wait (optional)** | `retty hook turn --prefs-format none --state blocked` | Returns `{}` in `<50 ms`, immediately pushes a `Blocked` HUD alert |
-| **Turn end** | `retty hook stop --id <slug> --name <Name>` | Skips subagents (`is_subagent` / `parent_conversation_id` / `root_conversation_id`), validates authoritative `binding_id`, captures final Markdown + bundled images with zero extra tokens |
-| **Session end** | `retty hook end --id <slug> --name <Name>` | Releases the exact `(session_id, id, conversation_id)` lease without disturbing newer threads |
+| Show or hide Canvas | `⇧ ⌘ E` | `Ctrl Shift E` |
+| Switch between full and split view | `⌥ ⌘ E` | `Ctrl Alt E` |
+| Fill only, for review | `⇧ ⌘ Enter` | `Ctrl Shift Enter` |
+| Send and press Enter | `⌘ Enter` | `Ctrl Enter` |
 
-Supported `--prefs-format` schemas: `auto`, `inject-steps`, `additional-context`, `plain`, and `none`. Agents without lifecycle hooks fall back cleanly to `retty register --ensure` and `retty note`.
+In a draft, `Enter` inserts a line break and `Tab` indents. Press `F6` to switch between the editor and toolbar. Use `Tab` or `Shift Tab` to choose an action and `Enter` to activate it.
 
-- **Reboot resume & graceful freeze (optional)**: Protocol 17 accepts `resume_cmd` / `resumeCommand` (single-line ≤512 bytes, control chars rejected) plus optional `"env": {...}` extras in `retty hook` payloads (or `retty register --resume-cmd "<cmd>"`), and automatically captures sanitized `cwd` and `PATH`/toolchain env deltas directly from the Agent process (credential keys are always redacted). Run `retty freeze` (or **Freeze workspace** in Desktop) before reboot, then one-click **Thaw workspace** afterward to restore env, relaunch the Agent, and reconnect its Scratchpad timeline.
+In split view, press `Esc` once or click the terminal to return keyboard input to it. In full view, `Esc` hides Canvas. View and customize the layout shortcuts under **Settings → Shortcuts**.
 
----
+## Review a test report
 
-## Live Reply Preferences (`PREFS.md`) & Dedicated Agent Settings
+Run this example in a **managed Retty terminal on macOS or Linux**. Local Windows terminals and direct SSH sessions also support editing in Canvas and sending selections to it. Remote CLI commands require the corresponding service on the target host.
 
-Manage auto-open Scratchpad, Agent Skill setup, global reply preferences, and registered Agents together under **Settings → Agent**. Editing your preferred response style and review checklist atomically syncs `$RETTY_PREFS` to every managed host via `PrefsStore`:
+### 1. Check the session
 
-- Agents wired to `retty hook turn` receive updated preferences immediately on the next turn without restarting.
-- Scripts or manual workflows can read it anytime via `retty prefs`.
-
----
-
-## Bidirectional File Inbox (`retty send` / `retty inbox`)
-
-<RettyShot
-  src="/images/transfers.png"
-  alt="Retty bidirectional file inbox"
-  caption="Open Inbox (⌘⇧I / Ctrl Shift I) to inspect files sent from remote agents or push local files to a server."
-/>
-
-```bash
-# Send files from a remote host or agent to Desktop Inbox (offline queue + SHA-256 resume)
-retty send ./report.pdf
-retty send --json -- "results 01.csv" ./chart.png
-
-# Inspect or withdraw queued outgoing items
-retty outbox --json
-retty cancel <TRANSFER_ID>
-
-# List files sent from Desktop to this host (stored in ~/.retty/inbox/)
-retty inbox --json
+```sh
+retty context --json
 ```
 
-- **Desktop to remote & GUI path fetch**: choose a machine and files under **Activity → Transfers** (`rsync` preferred, falling back to `scp` and direct SSH stream; `4 GiB` per-file cap; received files are never auto-opened or executed). Click **Fetch path** at the top of Transfers to pull any remote or local file path directly into Inbox without typing `retty send`.
-- **Flow control**: file downloads run on a paced data channel separate from interactive terminal I/O.
+Check that `in_retty` and `daemon_connected` are `true` and that `session_id` identifies the intended terminal. If `retty` is missing from your path, use `"$RETTY_CLI"` to invoke the executable supplied by your session. Run `retty skill` to see the commands supported by your build.
 
----
+### 2. Display a report with retty view
 
-## Program Status Signals (OSC 7501)
+```sh
+demo=$(mktemp -d)
+printf '# Build report\n\n| Check | Result |\n| --- | --- |\n| Unit tests | Passed |\n| Packaging | Pending |\n' > "$demo/report.md"
+retty view "$demo/report.md"
+```
 
-Any script or CLI tool can report status directly to Retty's tab badges and HUD using standard [OSC 7501](https://control-codes.page/osc/program-status/):
+Canvas renders the table. Quote a paragraph in **Read** mode or edit a copy in **Source** mode. If you are already editing another document, click the document count and select `report.md`. A dot marks edited documents. You can undo a reset, and Retty asks before discarding changes.
 
-```bash
+You can also pipe output directly with `printf '# Summary\n\nAll checks passed.\n' | retty view --title Summary`. The target defaults to the current terminal. To choose another, check its identifier with `retty sessions` and use `retty view --session UUID FILE`. Review local images linked from Markdown before sending the file, as Retty bundles them with the report.
+
+### 3. Check where your feedback goes
+
+**Choose Fill only when trying this in a shell.** Draft `echo reviewed` and fill it into the terminal. Inspect it before pressing Enter yourself. When a program is waiting for your reply, **Send** also presses Enter. The Source actions **Send diff** and **Send full** press Enter too. These actions send input to the current program and leave the original file on disk unchanged.
+
+- Canvas inserts a file path when you choose **As file**, when the draft exceeds 2048 UTF-8 bytes, or when it contains a line break and bracketed paste is off. This includes trailing line breaks and separators added for attachments.
+- You can edit the next draft during an upload. Switching terminals or cancelling the upload stops pending Canvas delivery. If text has already reached the terminal, switching tabs or typing into that terminal cancels the delayed Enter. The inserted text stays in the original terminal.
+- Your edits live in the current desktop session. Hiding Canvas keeps them available. Save important work separately before ending the session or quitting the app. Each tab holds up to 16 open documents and up to 16 waiting reports when all slots are protected. Close a document to make room.
+
+### 4. Retrieve the original file
+
+```sh
+retty send -- "$demo/report.md"
+retty outbox --json
+```
+
+Open the desktop inbox with `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` and save a copy. The file is the original you named in the command. It may already have left the outbox by the time you check.
+
+## Send a file from the desktop to a host
+
+Choose **Send & receive** in Transfers. Click the send icon next to the target machine, then choose a file. Run `retty inbox --json` in a managed terminal on that host to list files received from the desktop. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
+
+## Signal a task that needs attention
+
+Programs can use OSC 7501 to request input and clear the signal. Clicking the question mark on a tab takes you to that terminal.
+
+```sh
 printf '\033]7501;state=blocked:kind=question\007'
 printf '\033]7501;state=clear\007'
 ```
+
+See [networking and mesh](/en/guide/networking) for transfers between hosts and [troubleshooting](/en/faq) for connection problems.

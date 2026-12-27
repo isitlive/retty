@@ -93,21 +93,21 @@ If `bpftool` is installed outside `/usr/{sbin,bin}` and `/usr/local/{sbin,bin}`,
 
 ---
 
-## Agent Scratchpad & Diagnostics
+## Canvas and file transfers
 
-### My agent replies are not appearing in Scratchpad
+### A report did not open
 
-Run diagnostics inside the affected Retty terminal:
+Run `retty context --json` in the target managed terminal. Check that `in_retty` and `daemon_connected` are true and confirm the `session_id`. If `retty` is missing from your path, try `"$RETTY_CLI" context --json`. A program needs to explicitly send a document with `retty view`. See [Canvas and file transfers](/en/agents/).
 
-```bash
-retty context --json
-retty verify --json
-```
+If you were editing, check the document menu. A new report can arrive in the background. If all 16 open documents have edits, finish one and close it to see a waiting report.
 
-Verify that:
-- The shell inherits `RETTY_SOCKET`, `RETTY_CLI`, and `RETTY_SESSION_ID`;
-- Your agent wired `retty hook stop` per `retty skill --setup` (or falls back to `retty note`);
-- Subagent invocations are intentionally skipped by the daemon so they cannot overwrite the parent conversation Scratchpad.
+### Why did my terminal receive a path?
+
+Canvas uses a file for long text, explicit file mode, or line breaks when the running program has bracketed paste off. **Fill only** lets you inspect the path before pressing Enter. After an upload starts, changing tabs cancels the pending delivery. Check the original terminal before retrying.
+
+### Where is the original file?
+
+Send the file with `retty send -- FILE`. Check `retty outbox --json` on the sender and **Transfers** on the desktop. To find files sent in the other direction, use `retty inbox --json` on the receiving machine.
 
 ### Where are caches and configs stored?
 
