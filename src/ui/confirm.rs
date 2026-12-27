@@ -216,11 +216,6 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
                 message: tr!(ui, "inbox.clearReceivedHelp").into(),
                 action: tr!(ui, "inbox.clear"),
             },
-            crate::inbox::ClearRequest::Sent(_) => Prompt {
-                title: plural!(ui, "inbox.confirmClearSent", count),
-                message: tr!(ui, "inbox.clearSentHelp").into(),
-                action: tr!(ui, "inbox.clearSent"),
-            },
             crate::inbox::ClearRequest::Pending(_) => Prompt {
                 title: plural!(ui, "inbox.confirmClearPending", count),
                 message: tr!(ui, "inbox.clearPendingHelp").into(),

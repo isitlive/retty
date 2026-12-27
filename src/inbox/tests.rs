@@ -705,8 +705,7 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
     assert_eq!(inbox.clearable_sent(), 2);
 
     inbox.request_clear_sent();
-    assert_eq!(inbox.confirm_clear.as_ref().map(ClearRequest::len), Some(2));
-    inbox.finish_remove();
+    assert!(inbox.confirm_clear.is_none());
     assert_eq!(inbox.sent.len(), 1);
     assert_eq!(inbox.sent[0].id, sending_id);
 }

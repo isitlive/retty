@@ -298,6 +298,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             },
         )
         .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_terminal_rename(id, tx))
         .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             const TAB_REORDER_STEP: f32 = 56.;
@@ -849,6 +850,32 @@ pub(super) fn tab_bar(
                     text(label)
                         .font(label_font(11.5, 650.))
                         .color(tint)
+                        .nowrap(),
+                ),
+        );
+    } else if avail_w > 600. && state.can_return_from_attention() {
+        let label = tr!(ui, "notify.returnPrevious");
+        bar = bar.child(
+            button(ui, row())
+                .key("top-attention-return")
+                .role("button")
+                .label(label)
+                .help(tr!(ui, "notify.returnPreviousHelp"))
+                .h(26.)
+                .px(8.)
+                .gap(4.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.raised)
+                .border(1., ui.border)
+                .on_press(|s: &mut AppState| {
+                    s.jump_next_attention();
+                })
+                .child(symbol(&BACK, 12.5, ui.body))
+                .child(
+                    text(label)
+                        .font(label_font(11.5, 600.))
+                        .color(ui.body)
                         .nowrap(),
                 ),
         );

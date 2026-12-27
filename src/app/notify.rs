@@ -48,6 +48,14 @@ impl AppState {
     }
 
     pub(crate) fn notify_session_removed(&mut self, id: usize) {
+        if self
+            .attention_return
+            .as_ref()
+            .is_some_and(|(_, sid)| *sid == id)
+        {
+            self.attention_return = None;
+        }
+        self.notify_center.remove_session(id);
         self.notify_push.remove_session(id);
         let effects = self
             .notify_core
@@ -94,6 +102,19 @@ impl AppState {
             .notify_center
             .find(alert_id)
             .map(|r| (r.session_id, r.page_id.clone()));
+        let target_sid = archived.as_ref().map(|(sid, _)| *sid).or_else(|| {
+            self.notify_core
+                .active_alerts()
+                .iter()
+                .find(|a| a.id == alert_id)
+                .map(|a| a.session_id)
+        });
+        if self.attention_return.is_none()
+            && let Some(cur) = self.focused_id()
+            && target_sid != Some(cur)
+        {
+            self.attention_return = Some((self.active_page_id(), cur));
+        }
         let effects = self
             .notify_core
             .step(NotifyEvent::Activate(alert_id), self.last_clock);
@@ -109,6 +130,37 @@ impl AppState {
         }
     }
 
+    pub(crate) fn can_return_from_attention(&self) -> bool {
+        let Some((page, sid)) = &self.attention_return else {
+            return false;
+        };
+        self.config.page(page).is_some()
+            && self.session(*sid).is_some_and(|s| s.alive())
+            && (self.active_page_id() != *page || self.focused_id() != Some(*sid))
+    }
+
+    fn prune_zombie_notifications(&mut self) {
+        if self.attention_return.as_ref().is_some_and(|(page, sid)| {
+            self.config.page(page).is_none()
+                || !self.session(*sid).is_some_and(|s| s.alive())
+                || (self.active_page_id() == *page && self.focused_id() == Some(*sid))
+        }) {
+            self.attention_return = None;
+        }
+        if self
+            .notify_center
+            .records()
+            .iter()
+            .any(|r| !self.sessions.iter().any(|s| s.id == r.session_id))
+        {
+            let live: std::collections::HashSet<usize> =
+                self.sessions.iter().map(|s| s.id).collect();
+            self.notify_center
+                .retain_sessions(|sid| live.contains(&sid));
+            self.refresh_notify_hud();
+        }
+    }
+
     fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
         self.notify_center.mark_session_read(session_id);
         if self.config.page(page_id).is_some() {
@@ -120,6 +172,7 @@ impl AppState {
     }
 
     pub fn open_notifications(&mut self) {
+        self.prune_zombie_notifications();
         self.select_drawer_tab(DrawerTab::Notifications);
     }
 
@@ -336,6 +389,7 @@ impl AppState {
     }
 
     pub(crate) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
+        self.prune_zombie_notifications();
         if self.window_focused
             && let Some(sid) = self.focused_id()
         {

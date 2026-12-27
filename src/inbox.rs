@@ -74,14 +74,13 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClearRequest {
     Received(Vec<TransferId>),
-    Sent(Vec<TransferId>),
     Pending(Vec<TransferId>),
 }
 
 impl ClearRequest {
     pub fn len(&self) -> usize {
         match self {
-            Self::Received(ids) | Self::Sent(ids) | Self::Pending(ids) => ids.len(),
+            Self::Received(ids) | Self::Pending(ids) => ids.len(),
         }
     }
 }
@@ -1097,7 +1096,11 @@ impl Inbox {
         if !ids.is_empty() {
             self.actions = None;
             self.confirm_remove = None;
-            self.confirm_clear = Some(ClearRequest::Sent(ids));
+            self.confirm_clear = None;
+            let count = self.remove_sent_ids(&ids);
+            if count > 0 {
+                self.confirmation = Some(plural!("inbox.clearedSent", count));
+            }
         }
     }
 
@@ -1203,12 +1206,6 @@ impl Inbox {
                 }
                 if !records.is_empty() {
                     self.enqueue(Change::RemoveMany(records));
-                }
-            }
-            ClearRequest::Sent(ids) => {
-                let count = self.remove_sent_ids(&ids);
-                if count > 0 {
-                    self.confirmation = Some(plural!("inbox.clearedSent", count));
                 }
             }
             ClearRequest::Pending(ids) => {

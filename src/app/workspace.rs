@@ -431,7 +431,7 @@ impl AppState {
         }
         #[cfg(unix)]
         {
-            self.close_probe = None;
+            self.close_probes.remove(&id);
         }
         self.focus_form = false;
         self.focus_requested = false;
@@ -730,16 +730,8 @@ impl AppState {
             return;
         }
         #[cfg(unix)]
-        if self
-            .close_probe
-            .as_ref()
-            .is_some_and(|(request, _)| request.id == id)
-        {
+        if self.close_probes.contains_key(&id) {
             return;
-        }
-        #[cfg(unix)]
-        {
-            self.close_probe = None;
         }
         let Some(session) = self.session(id) else {
             return;
@@ -750,6 +742,10 @@ impl AppState {
         }
         if !session.alive() {
             self.close_terminal(id);
+            return;
+        }
+        if session.screen().alternate_screen() {
+            self.closing = crate::manage::CloseRequest::new(self, id);
             return;
         }
         #[cfg(unix)]
@@ -763,7 +759,7 @@ impl AppState {
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let waker = self.wake.clone();
-            self.close_probe = Some((request, rx));
+            self.close_probes.insert(id, (request, rx));
             std::thread::spawn(move || {
                 let busy = retty_daemon::Client::connect(&socket)
                     .and_then(|mut c| c.busy(uuid))
@@ -781,27 +777,44 @@ impl AppState {
     }
 
     #[cfg(unix)]
-    pub(super) fn poll_close(&mut self) -> bool {
-        let Some((request, rx)) = self.close_probe.take() else {
+    pub(crate) fn poll_close(&mut self) -> bool {
+        if self.close_probes.is_empty() {
             return false;
-        };
-        let busy = match rx.try_recv() {
-            Ok(busy) => busy,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.close_probe = Some((request, rx));
-                return false;
+        }
+        let keys: Vec<usize> = self.close_probes.keys().copied().collect();
+        let mut completed = Vec::new();
+        for id in keys {
+            let status = self.close_probes.get(&id).map(|(_, rx)| rx.try_recv());
+            match status {
+                Some(Ok(busy)) => {
+                    if let Some((request, _)) = self.close_probes.remove(&id) {
+                        completed.push((request, busy));
+                    }
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    if let Some((request, _)) = self.close_probes.remove(&id) {
+                        completed.push((request, true));
+                    }
+                }
+                _ => {}
             }
-            Err(_) => true,
-        };
-        if self.has_modal_overlay() || !request.valid(self) {
-            return false;
         }
-        if busy || self.scratchpad.canvas(request.id).has_unsent_edits() {
-            self.closing = Some(request);
-        } else {
-            self.close_terminal(request.id);
+        let mut changed = false;
+        for (request, busy) in completed {
+            if self.has_modal_overlay() || !request.valid_for_probe(self) {
+                continue;
+            }
+            if busy || self.scratchpad.canvas(request.id).has_unsent_edits() {
+                if self.closing.is_none() {
+                    self.closing = crate::manage::CloseRequest::new(self, request.id);
+                    changed = true;
+                }
+            } else {
+                self.close_terminal(request.id);
+                changed = true;
+            }
         }
-        true
+        changed
     }
 
     pub fn open_connection_picker(&mut self) {

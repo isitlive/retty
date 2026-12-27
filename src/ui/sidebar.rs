@@ -510,13 +510,20 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
                 .color(ui.muted),
         )
         .child(el().grow(1.))
-        .child(glyph_button(
-            ui,
-            "connect-machine",
-            tr!(ui, "sidebar.connectMachine"),
-            &PLUS,
-            |s, _| s.open_connection_picker(),
-        ));
+        .child(
+            glyph_button(
+                ui,
+                "connect-machine",
+                tr!(ui, "sidebar.connectMachine"),
+                &PLUS,
+                |s, _| s.open_connection_picker(),
+            )
+            .help(format!(
+                "{}  {}",
+                tr!(ui, "sidebar.connectMachine"),
+                state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
+            )),
+        );
     list = list.child(heading);
     let mut offline = Vec::new();
     for m in &state.config.machines {

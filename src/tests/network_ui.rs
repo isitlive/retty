@@ -223,3 +223,84 @@ fn stale_proxy_shows_dismissible_banner_and_drawer_card_without_polluting_attent
     rt.frame(1.0 / 60.0);
     assert!(rt.find(&format!("tools-net-term-{id1}")).is_some());
 }
+
+#[test]
+fn healthy_latency_history_collapses_until_toggled_and_degraded_auto_expands() {
+    use crate::latency::{Endpoint, Observation, Reading, Service};
+    use std::time::{Duration, Instant};
+
+    let (mut state, host, _page_id, id1, _id2) = remote_state_with_two_terminals();
+    state
+        .session_mut(id1)
+        .unwrap()
+        .disconnect(terminal::SessionStatus::Connecting("connecting".into()));
+    let machine = state.config.machine(&host).unwrap().clone();
+    let endpoint = Endpoint::machine(&machine).unwrap();
+    let now = Instant::now();
+    state.probes.insert_for_test(
+        endpoint.clone(),
+        Service::Ssh,
+        vec![Observation {
+            at: now,
+            reading: Reading::Timed(Duration::from_millis(24)),
+        }],
+    );
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|s, _| s.open_network_details_for_pane(id1));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tools-card-latency").is_some());
+    assert!(rt.find("latency-history").is_none());
+
+    press_button(&mut rt, "tools-card-latency");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("latency-history").is_some());
+
+    // Collapse back, then simulate a high-latency degraded reading -> auto-expands.
+    press_button(&mut rt, "tools-card-latency");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("latency-history").is_none());
+    rt.update(|s, _| {
+        s.probes.insert_for_test(
+            endpoint,
+            Service::Ssh,
+            vec![Observation {
+                at: now,
+                reading: Reading::Timed(Duration::from_millis(260)),
+            }],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("latency-history").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn disconnected_multi_route_pane_exposes_one_click_switch_route_button() {
+    let mut cfg = local_config();
+    let mut machine = config::Machine::ssh("multi", "multi-a.invalid");
+    machine.routes = vec![
+        config::Route::new("Direct", "multi-a.invalid"),
+        config::Route::new("Backup", "multi-b.invalid"),
+    ];
+    let page = config::WorkPage::new("work", &machine);
+    let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    let mut state = AppState::with_config(cfg);
+    let mut session =
+        terminal::TerminalSession::pending(1, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    session.hosted_remote = true;
+    session.disconnect(terminal::SessionStatus::Lost("network lost".into()));
+    state.sessions.push(session);
+    let view = state.pages.entry(page_id).or_default();
+    view.tabs = vec![1];
+    view.active = Some(1);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert!(rt.find("switch-route-0").is_some());
+}

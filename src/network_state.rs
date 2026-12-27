@@ -488,6 +488,7 @@ pub struct AppNetworkState {
     pub traffic: HashMap<String, HostTrafficSampler>,
     pub dismissed_stale_net: HashMap<usize, StaleReason>,
     pub terminals_expanded: HashSet<String>,
+    pub latency_expanded: HashSet<String>,
     pub forward_form_open: bool,
     pub forward_remote: rune::TextEdit,
     pub forward_local: rune::TextEdit,

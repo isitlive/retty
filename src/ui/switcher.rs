@@ -233,6 +233,14 @@ fn connect_view(
         .color(ui.foreground)
         .on_edit(|s: &mut AppState| s.form_field(0))
         .on_input_key(move |s: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            if crate::shortcuts::matches_action(
+                &s.config.shortcuts,
+                crate::shortcuts::ShortcutAction::ConnectMachine,
+                e,
+            ) {
+                s.close_panel();
+                return true;
+            }
             if count == 0 {
                 return false;
             }
@@ -330,6 +338,35 @@ fn stat_pill(
         .child(text(label).font(label_font(11., 580.)).color(fg).nowrap())
 }
 
+fn cycle_in_list(list: &[usize], current: usize) -> Option<usize> {
+    if list.is_empty() {
+        return None;
+    }
+    if let Some(pos) = list.iter().position(|&idx| idx == current) {
+        Some(list[(pos + 1) % list.len()])
+    } else {
+        Some(list[0])
+    }
+}
+
+fn select_overview_node(
+    s: &mut AppState,
+    next: usize,
+    narrow: bool,
+    boxes: &[crate::ui::graph_canvas::NodeBox],
+    viewport: [f32; 2],
+    tx: &mut Tx,
+) {
+    if let Panel::Overview { selected, .. } = &mut s.panel {
+        *selected = Some(next);
+        if narrow {
+            tx.scroll_into_view(format!("switch-item-{next}"));
+        } else if let Some(&node_box) = boxes.get(next) {
+            tree::ensure_box_visible(&mut s.overview_zoom, node_box, viewport, tx);
+        }
+    }
+}
+
 fn overview_view(
     ui: &Ui,
     state: &AppState,
@@ -345,6 +382,8 @@ fn overview_view(
     let choice = model.nav.get(active).map(|n| n.target.clone());
     let moves: Vec<tree::NavMoves> = model.nav.iter().map(tree::NavNode::moves).collect();
     let parents: Vec<Option<usize>> = model.nav.iter().map(|n| n.parent).collect();
+    let attention_nodes = model.attention_nodes.clone();
+    let working_nodes = model.working_nodes.clone();
     let remembered = last_child.clone();
 
     let header_h = 52.;
@@ -359,16 +398,24 @@ fn overview_view(
     let (canvas_area, node_boxes) = if count == 0 {
         (
             col().key("quick-list").w_full().min_h(0.).grow(1.).child(
-                row()
+                col()
                     .key("switch-empty")
                     .w_full()
                     .min_h(viewport_h)
+                    .gap(12.)
                     .center()
                     .child(
                         text(tr!(ui, "switch.noActiveConnections"))
                             .font(field_font())
                             .color(ui.muted),
-                    ),
+                    )
+                    .child(text_button(
+                        ui,
+                        "overview-empty-connect",
+                        tr!(ui, "sidebar.connectMachine"),
+                        true,
+                        |s, _| s.open_connection_picker(),
+                    )),
             ),
             Vec::new(),
         )
@@ -531,16 +578,38 @@ fn overview_view(
                 ui.border,
             ));
         if stats.attention > 0 {
-            strip = strip.child(stat_pill(
+            let attn_list = attention_nodes.clone();
+            let attn_boxes = nav_boxes.clone();
+            let pill = stat_pill(
                 symbol(&ALERT, 12., ui.warning),
                 tr!(ui, "switch.treeStatAttention", count = stats.attention),
                 ui.warning,
                 ui.warning.alpha(0.12),
                 ui.warning.alpha(0.36),
-            ));
+            );
+            strip = strip.child(
+                button(ui, pill)
+                    .key("overview-jump-attention")
+                    .role("button")
+                    .label(tr!(ui, "switch.overviewJumpAttention"))
+                    .help(tr!(ui, "switch.overviewJumpAttention"))
+                    .radius(12.)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if let Some(next) = cycle_in_list(&attn_list, active) {
+                            select_overview_node(
+                                s,
+                                next,
+                                narrow,
+                                &attn_boxes,
+                                [viewport_w, viewport_h],
+                                tx,
+                            );
+                        }
+                    }),
+            );
         }
         if !sub_strip || stats.working > 0 {
-            strip = strip.child(stat_pill(
+            let pill = stat_pill(
                 if stats.working > 0 {
                     spinner(ui, 11.5, ui.accent)
                 } else {
@@ -562,7 +631,33 @@ fn overview_view(
                 } else {
                     ui.hairline
                 },
-            ));
+            );
+            if stats.working > 0 {
+                let work_list = working_nodes.clone();
+                let work_boxes = nav_boxes.clone();
+                strip = strip.child(
+                    button(ui, pill)
+                        .key("overview-jump-working")
+                        .role("button")
+                        .label(tr!(ui, "switch.overviewJumpWorking"))
+                        .help(tr!(ui, "switch.overviewJumpWorking"))
+                        .radius(12.)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            if let Some(next) = cycle_in_list(&work_list, active) {
+                                select_overview_node(
+                                    s,
+                                    next,
+                                    narrow,
+                                    &work_boxes,
+                                    [viewport_w, viewport_h],
+                                    tx,
+                                );
+                            }
+                        }),
+                );
+            } else {
+                strip = strip.child(pill);
+            }
         }
         if viewport_w >= 860.0 {
             strip = strip.child(stat_pill(
@@ -607,13 +702,28 @@ fn overview_view(
                 .child(strip)
         })
     };
-    header = header.child(glyph_button(
-        ui,
-        "close-panel",
-        tr!(ui, "form.close"),
-        &CLOSE,
-        |s, _| s.close_panel(),
-    ));
+    header = header
+        .child(
+            glyph_button(
+                ui,
+                "overview-connect-machine",
+                tr!(ui, "sidebar.connectMachine"),
+                &PLUS,
+                |s, _| s.open_connection_picker(),
+            )
+            .help(format!(
+                "{}  {}",
+                tr!(ui, "sidebar.connectMachine"),
+                state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
+            )),
+        )
+        .child(glyph_button(
+            ui,
+            "close-panel",
+            tr!(ui, "form.close"),
+            &CLOSE,
+            |s, _| s.close_panel(),
+        ));
 
     let body = col()
         .key("quick-switcher")
@@ -629,6 +739,25 @@ fn overview_view(
             ) || e.key == Key::Escape
             {
                 s.close_panel();
+                return true;
+            }
+            if crate::shortcuts::matches_action(
+                &s.config.shortcuts,
+                crate::shortcuts::ShortcutAction::ConnectMachine,
+                e,
+            ) {
+                s.open_connection_picker();
+                return true;
+            }
+            if e.key == Key::Tab {
+                let target_list = if !attention_nodes.is_empty() {
+                    &attention_nodes
+                } else {
+                    &working_nodes
+                };
+                if let Some(next) = cycle_in_list(target_list, active) {
+                    select_overview_node(s, next, narrow, &nav_boxes, [viewport_w, viewport_h], tx);
+                }
                 return true;
             }
             if !narrow && s.overview_zoom.handle_key(e, tx) {

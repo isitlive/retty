@@ -547,6 +547,38 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .h(25.),
             );
             if remote {
+                #[cfg(unix)]
+                if let Some(machine) = state.config.machine(&host) {
+                    let routes = machine.all_routes();
+                    if routes.len() > 1 {
+                        let active_id = state.hosts.route_id(&host);
+                        let cur = active_id
+                            .as_deref()
+                            .and_then(|aid| routes.iter().position(|r| r.id == aid))
+                            .unwrap_or(0);
+                        let next_route = &routes[(cur + 1) % routes.len()];
+                        let switch_host = host.clone();
+                        let next_id = next_route.id.clone();
+                        let next_label = next_route.display_label(ui.messages);
+                        let tip = format!(
+                            "{}\n{}",
+                            tr!(ui, "route.switchTo", route = next_label),
+                            next_route.target_summary()
+                        );
+                        status = status.child(
+                            text_button(
+                                ui,
+                                format!("switch-route-{slot}"),
+                                tr!(ui, "route.switch"),
+                                false,
+                                move |s, _| s.switch_route(&switch_host, &next_id),
+                            )
+                            .help(tip)
+                            .px(6.)
+                            .h(25.),
+                        );
+                    }
+                }
                 let plain_btn = if needs_login {
                     text_button(
                         ui,

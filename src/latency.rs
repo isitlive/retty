@@ -597,6 +597,30 @@ impl Probes {
             .map(Sample::snapshot)
     }
 
+    #[cfg(test)]
+    pub fn insert_for_test(
+        &mut self,
+        target: Endpoint,
+        service: Service,
+        observations: Vec<Observation>,
+    ) {
+        self.0.retain(|s| s.target != target);
+        let mut history = History::default();
+        let mut reading = Reading::Pending;
+        for obs in observations {
+            reading = obs.reading;
+            history.push(obs.reading, obs.at);
+        }
+        self.0.push(Sample {
+            target,
+            reading,
+            service,
+            due: f64::INFINITY,
+            pending: None,
+            history,
+        });
+    }
+
     /// Request an immediate refresh without clearing the last completed
     /// history. An in-flight worker is left alone, preserving the worker cap.
     pub fn retry(&mut self, target: &Endpoint) -> bool {

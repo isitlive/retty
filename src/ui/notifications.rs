@@ -13,10 +13,9 @@ fn kind_visuals(ui: &Ui, kind: AlertKind) -> (&'static str, rune::Color) {
     }
 }
 
-fn record_card(ui: &Ui, state: &AppState, record: &NotificationRecord) -> El {
+fn record_card(ui: &Ui, record: &NotificationRecord) -> El {
     let (status_label, tone) = kind_visuals(ui, record.kind);
     let id = record.id;
-    let alive = state.session(record.session_id).is_some();
     let title = record.machine_name.clone();
     let age = relative_age(ui, record.received_at);
     let badge = row()
@@ -34,7 +33,7 @@ fn record_card(ui: &Ui, state: &AppState, record: &NotificationRecord) -> El {
                 .nowrap(),
         );
 
-    let mut header = row()
+    let header = row()
         .w_full()
         .center_y()
         .gap(6.)
@@ -61,14 +60,6 @@ fn record_card(ui: &Ui, state: &AppState, record: &NotificationRecord) -> El {
             )
             .size(22., 22.),
         );
-    if !alive {
-        header = header.child(
-            text(tr!(ui, "notify.closed"))
-                .font(label_font(10., 550.))
-                .color(ui.faint)
-                .nowrap(),
-        );
-    }
 
     button(ui, col())
         .key(format!("notify-item-{id}"))
@@ -97,7 +88,7 @@ fn record_card(ui: &Ui, state: &AppState, record: &NotificationRecord) -> El {
         .child(
             text(title)
                 .font(label_font(12.5, if record.unread { 650. } else { 550. }))
-                .color(if alive { ui.foreground } else { ui.muted })
+                .color(ui.foreground)
                 .nowrap()
                 .w_full()
                 .truncate_fade(),
@@ -166,7 +157,13 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
         .pb(18.)
         .gap(8.);
 
-    if records.is_empty() {
+    let live_records: Vec<_> = state
+        .notify_center
+        .records()
+        .iter()
+        .filter(|r| state.session(r.session_id).is_some())
+        .collect();
+    if live_records.is_empty() {
         list = list.child(
             col()
                 .key("notify-center-empty")
@@ -192,8 +189,8 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 ),
         );
     } else {
-        for record in records {
-            list = list.child(record_card(ui, state, record));
+        for record in live_records {
+            list = list.child(record_card(ui, record));
         }
     }
 

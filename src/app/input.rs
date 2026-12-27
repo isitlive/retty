@@ -567,6 +567,7 @@ impl AppState {
             ShortcutAction::ZoomOut => self.zoom(-1.0),
             ShortcutAction::ZoomReset => self.zoom(0.0),
             ShortcutAction::QuickSwitch => self.open_switcher(),
+            ShortcutAction::ConnectMachine => self.open_connection_picker(),
             ShortcutAction::ClearHistory => self.clear_history(),
             ShortcutAction::OpenSettings => self.open_settings(),
             ShortcutAction::OpenNotifications => self.open_notifications(),
@@ -631,6 +632,7 @@ impl AppState {
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
+                    ShortcutAction::ConnectMachine,
                     ShortcutAction::OpenSettings,
                 ],
             ) {
@@ -681,7 +683,15 @@ impl AppState {
             return true;
         }
         if !matches!(self.panel, Panel::None) {
-            if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
+            if matches!(self.panel, Panel::ConnectPicker { .. })
+                && crate::shortcuts::matches_action(
+                    &self.config.shortcuts,
+                    crate::shortcuts::ShortcutAction::ConnectMachine,
+                    event,
+                )
+            {
+                self.close_panel();
+            } else if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
                 self.dismiss_panel();
             } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
                 self.submit_form();
@@ -761,6 +771,7 @@ impl AppState {
                     ShortcutAction::ToggleTools,
                     ShortcutAction::OpenSettings,
                     ShortcutAction::QuickSwitch,
+                    ShortcutAction::ConnectMachine,
                     ShortcutAction::OpenNotifications,
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
@@ -825,6 +836,7 @@ impl AppState {
                     ShortcutAction::ZoomOut,
                     ShortcutAction::ZoomReset,
                     ShortcutAction::QuickSwitch,
+                    ShortcutAction::ConnectMachine,
                     ShortcutAction::ClearHistory,
                     ShortcutAction::OpenSettings,
                     ShortcutAction::OpenNotifications,

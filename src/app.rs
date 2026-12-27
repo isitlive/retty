@@ -195,7 +195,8 @@ pub struct AppState {
     pub pending_paste: Option<PendingPaste>,
     pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
-    pub(crate) close_probe: Option<(crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
+    pub(crate) close_probes:
+        HashMap<usize, (crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
     pub sidebar_open: bool,
     pub saved_machines_open: bool,
     pub collapsed: HashSet<String>,
@@ -582,7 +583,7 @@ impl AppState {
             pending_paste: None,
             closing: None,
             #[cfg(unix)]
-            close_probe: None,
+            close_probes: HashMap::new(),
             sidebar_open: true,
             saved_machines_open: false,
             collapsed: HashSet::new(),
@@ -1209,7 +1210,7 @@ impl AppState {
         {
             self.inbox.actions = None;
             self.inbox.clear_confirmations();
-            self.close_probe = None;
+            self.close_probes.clear();
         }
         self.tools_open = false;
         self.tools_machine = None;
@@ -1224,8 +1225,8 @@ impl AppState {
             self.closing = None;
         }
         #[cfg(unix)]
-        if self.close_probe.as_ref().is_some_and(|(r, _)| r.id == id) {
-            self.close_probe = None;
+        {
+            self.close_probes.remove(&id);
         }
         if self.pending_paste.as_ref().is_some_and(|p| p.id == id) {
             self.pending_paste = None;

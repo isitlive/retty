@@ -481,14 +481,12 @@ fn inbox_bulk_clear_works_for_received_and_sent_views() {
         && !f1.exists()
         && !f2.exists()));
 
-    // Switch to Sent view and clear completed history while keeping in-flight sends.
+    // Switch to Sent view and clear completed history immediately while keeping in-flight sends.
     rt.update(|s, _| s.inbox.select(Filter::Sent));
     rt.frame(0.05);
     press_button(&mut rt, "inbox-clear");
     rt.frame(0.05);
-    assert!(rt.state.inbox.confirm_clear.is_some());
-    press_button(&mut rt, "confirm-remove");
-    rt.frame(0.05);
+    assert!(rt.state.inbox.confirm_clear.is_none());
     assert_eq!(rt.state.inbox.sent.len(), 1);
     assert_eq!(rt.state.inbox.sent[0].id, sending_id);
 }

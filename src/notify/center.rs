@@ -137,6 +137,12 @@ impl NotificationCenter {
         self.records.len() != before
     }
 
+    pub fn retain_sessions(&mut self, alive: impl Fn(usize) -> bool) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| alive(r.session_id));
+        self.records.len() != before
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|r| r.id != id);

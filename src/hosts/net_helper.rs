@@ -138,6 +138,9 @@ pub(super) enum HelperEvent {
         sudo_exit_code: Option<u32>,
         result: Result<RemoteHelperProbe, String>,
     },
+    Reconfigured {
+        connection_revision: u64,
+    },
 }
 
 fn classify_probe(probe: &RemoteHelperProbe) -> HelperDeployStatus {
@@ -376,21 +379,83 @@ impl AppState {
         if machine.is_local() || !machine.remote_daemon {
             return;
         }
+        let Some(source) = self.hosts.entries.get(host).cloned() else {
+            return;
+        };
         let Some(socket) = self.hosts.socket(host) else {
             return;
         };
         let port = self.hosts.shared_port(host);
         let generation = self.hosts.share_generation(host);
-        spawn_reconfigure_network(
-            socket,
-            machine.share_network,
-            machine.network_share_mode,
-            port,
-            generation,
-        );
+        let (req_mode, upstream) = if !machine.share_network {
+            (retty_daemon::RequestedNetMode::Off, None)
+        } else {
+            let req_mode = match machine.network_share_mode {
+                NetworkShareMode::Auto => retty_daemon::RequestedNetMode::Auto,
+                NetworkShareMode::Env => retty_daemon::RequestedNetMode::EnvOnly,
+                NetworkShareMode::Tun => retty_daemon::RequestedNetMode::Tun,
+            };
+            (req_mode, port.map(|p| format!("127.0.0.1:{p}")))
+        };
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let host = host.to_owned();
+        let conn_rev = source.connection_revision.load(Ordering::Acquire);
+        let _ = std::thread::Builder::new()
+            .name("retty-net-reconfig".into())
+            .spawn(move || {
+                if let Ok(mut client) = retty_daemon::Client::connect(&socket)
+                    && client
+                        .reconfigure_network(req_mode, upstream, generation)
+                        .is_ok()
+                {
+                    let _ = tx.send(Update {
+                        host,
+                        source,
+                        id: 0,
+                        request: Weak::new(),
+                        event: Event::Helper(HelperEvent::Reconfigured {
+                            connection_revision: conn_rev,
+                        }),
+                    });
+                    wake(&waker);
+                }
+            });
     }
 
     pub(super) fn handle_helper_event(&mut self, host: &str, source: &Shared, event: HelperEvent) {
+        let live_rev = source.connection_revision.load(Ordering::Acquire);
+        if let HelperEvent::Reconfigured {
+            connection_revision,
+        } = event
+        {
+            if live_rev != connection_revision
+                || !self
+                    .config
+                    .machine(host)
+                    .is_some_and(|m| !m.is_local() && m.remote_daemon)
+            {
+                return;
+            }
+            let cur_gen = self.net_ui.helper_restart_generation(host);
+            let session_ids: Vec<usize> = self
+                .sessions
+                .iter()
+                .filter(|s| {
+                    self.config
+                        .page(&s.page_id)
+                        .is_some_and(|p| p.machine_id == host)
+                })
+                .map(|s| s.id)
+                .collect();
+            for id in session_ids {
+                if let Some(meta) = self.net_ui.session_meta.get_mut(&id) {
+                    meta.helper_generation = cur_gen;
+                }
+                self.net_ui.dismissed_stale_net.remove(&id);
+            }
+            return;
+        }
         let valid_mode = self.config.machine(host).is_some_and(|m| {
             !m.is_local()
                 && m.remote_daemon
@@ -400,7 +465,6 @@ impl AppState {
         if !valid_mode {
             return;
         }
-        let live_rev = source.connection_revision.load(Ordering::Acquire);
         match event {
             HelperEvent::Probed {
                 operation_id,
@@ -496,6 +560,7 @@ impl AppState {
                     }
                 }
             }
+            HelperEvent::Reconfigured { .. } => {}
         }
     }
 
@@ -781,5 +846,70 @@ mod tests {
             state.net_ui.helper[&host].status,
             HelperDeployStatus::Probing
         );
+    }
+
+    #[test]
+    fn reconfigured_event_syncs_helper_generation_and_clears_stale_dismissal() {
+        let mut cfg = AppConfig::default();
+        let mut m = Machine::ssh("box", "box.invalid");
+        m.share_network = true;
+        m.network_share_mode = NetworkShareMode::Env;
+        let host = m.id.clone();
+        let page = WorkPage::new("work", &m);
+        let page_id = page.id.clone();
+        cfg.active_page_id = page_id.clone();
+        cfg.upsert_machine(m);
+        cfg.pages.push(page);
+        let mut state = AppState::with_config(cfg);
+        let session = crate::terminal::TerminalSession::pending(
+            1,
+            page_id,
+            "/tmp".into(),
+            "ssh".into(),
+            None,
+        );
+        state.sessions.push(session);
+        let source = Host::new(true);
+        source.connection_revision.store(5, Ordering::Release);
+        state.hosts.entries.insert(host.clone(), source.clone());
+        state
+            .net_ui
+            .helper
+            .entry(host.clone())
+            .or_default()
+            .helper_restart_generation = 2;
+        state.net_ui.session_meta.insert(
+            1,
+            crate::network_state::CachedTerminalNet {
+                info: crate::network_state::TerminalNetworkInfo::default(),
+                helper_generation: 0,
+            },
+        );
+        state
+            .net_ui
+            .dismissed_stale_net
+            .insert(1, crate::network_state::StaleReason::HelperRestarted);
+
+        // Stale connection_revision is ignored.
+        state.handle_helper_event(
+            &host,
+            &source,
+            HelperEvent::Reconfigured {
+                connection_revision: 4,
+            },
+        );
+        assert_eq!(state.net_ui.session_meta[&1].helper_generation, 0);
+        assert!(state.net_ui.dismissed_stale_net.contains_key(&1));
+
+        // Matching revision updates even when mode is Env.
+        state.handle_helper_event(
+            &host,
+            &source,
+            HelperEvent::Reconfigured {
+                connection_revision: 5,
+            },
+        );
+        assert_eq!(state.net_ui.session_meta[&1].helper_generation, 2);
+        assert!(!state.net_ui.dismissed_stale_net.contains_key(&1));
     }
 }

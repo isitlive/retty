@@ -209,6 +209,8 @@ struct MachineBranch {
 pub(super) struct TreeModel {
     branches: Vec<MachineBranch>,
     pub nav: Vec<NavNode>,
+    pub attention_nodes: Vec<usize>,
+    pub working_nodes: Vec<usize>,
     pub default_selected: usize,
     pub stats: OverviewStats,
 }
@@ -321,6 +323,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     let mut machine_nav_indices = Vec::new();
     let mut page_nav_indices = Vec::new();
     let mut leaf_nav_indices = Vec::new();
+    let mut attention_nodes = Vec::new();
+    let mut working_nodes = Vec::new();
     let mut default_selected = None;
     let mut active_page_nav = None;
     let mut stats = OverviewStats::default();
@@ -485,6 +489,16 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 });
                 first_leaf_nav.get_or_insert(t_nav_idx);
                 leaf_nav_indices.push(t_nav_idx);
+                match state_kind {
+                    TerminalState::Blocked
+                    | TerminalState::Bell
+                    | TerminalState::Error
+                    | TerminalState::Stopped => attention_nodes.push(t_nav_idx),
+                    TerminalState::Working | TerminalState::Connecting => {
+                        working_nodes.push(t_nav_idx)
+                    }
+                    TerminalState::Done | TerminalState::Idle => {}
+                }
                 if focused {
                     default_selected = Some(t_nav_idx);
                 }
@@ -541,6 +555,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     TreeModel {
         branches,
         nav,
+        attention_nodes,
+        working_nodes,
         default_selected,
         stats,
     }

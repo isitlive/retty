@@ -130,6 +130,21 @@ impl CloseRequest {
                     && session.input_version() == self.input_version
             })
     }
+
+    /// Validates an in-flight async close probe without rejecting it just because
+    /// closing a sibling tab shifted `focused_id()` in the meantime.
+    #[cfg(unix)]
+    pub(crate) fn valid_for_probe(&self, state: &AppState) -> bool {
+        self.page_id == state.config.active_page_id
+            && state
+                .current_view()
+                .is_some_and(|view| view.tabs.contains(&self.id))
+            && state.session(self.id).is_some_and(|session| {
+                session.instance() == self.instance
+                    && session.status() == &self.status
+                    && session.input_version() == self.input_version
+            })
+    }
 }
 
 fn edit(text: impl Into<String>) -> TextEdit {

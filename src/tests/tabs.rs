@@ -578,3 +578,50 @@ fn tab_menu_at_minimum_size_keeps_the_last_action_reachable_by_keyboard() {
     assert!(rt.state.custom_tab_title(id).is_none());
     assert!(rt.state.session(id).unwrap().alive());
 }
+
+#[cfg(unix)]
+#[test]
+fn double_clicking_tab_starts_inline_rename_and_concurrent_close_probes_do_not_cancel() {
+    let mut rt = runtime(state_with_terminal());
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.1);
+    let ids = rt.state.active_view().tabs;
+    let (id1, id2) = (ids[0], ids[1]);
+    let ([x, y, w, h], _) = rt.presented(&format!("terminal-tab-{id1}")).unwrap();
+    let [cx, cy] = [x + w * 0.65, y + h * 0.5];
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.05);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.tab_renaming.as_ref().map(|(tid, _)| *tid),
+        Some(id1)
+    );
+    rt.update(|s, _| s.cancel_tab_rename());
+
+    // Simulate two concurrent close probes finishing out of order: neither cancels the other.
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    rt.update(|s, _| {
+        let req1 = crate::manage::CloseRequest::new(s, id1).unwrap();
+        let req2 = crate::manage::CloseRequest::new(s, id2).unwrap();
+        s.close_probes.insert(id1, (req1, rx1));
+        s.close_probes.insert(id2, (req2, rx2));
+        // Duplicate close request on id1 must not overwrite or wipe sibling probe id2.
+        s.request_close(id1);
+        assert_eq!(s.close_probes.len(), 2);
+    });
+    tx1.send(false).unwrap();
+    rt.update(|s, _| {
+        assert!(s.poll_close());
+    });
+    assert!(rt.state.session(id1).is_none());
+    assert!(rt.state.close_probes.contains_key(&id2));
+    tx2.send(true).unwrap();
+    rt.update(|s, _| {
+        assert!(s.poll_close());
+    });
+    assert_eq!(rt.state.closing.as_ref().map(|r| r.id), Some(id2));
+}

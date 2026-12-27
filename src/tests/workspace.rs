@@ -1263,6 +1263,15 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     let second = state.focused_id().unwrap();
     state.activate_terminal(first);
     let page_id = state.active_page_id();
+    for sid in [901, 902, 903, 904] {
+        state.sessions.push(terminal::TerminalSession::pending(
+            sid,
+            page_id.clone(),
+            "/tmp".into(),
+            "sh".into(),
+            None,
+        ));
+    }
 
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -1672,6 +1681,11 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
         press_button(&mut rt, "top-attention-jump");
         rt.frame(0.2);
         assert_eq!(rt.state.focused_id(), Some(err_tab));
+        assert!(rt.find("top-attention-return").is_some());
+        press_button(&mut rt, "top-attention-return");
+        rt.frame(0.2);
+        assert_eq!(rt.state.focused_id(), Some(origin));
+        assert!(rt.find("top-attention-return").is_none());
     }
 }
 
@@ -2342,4 +2356,64 @@ fn idle_drawers_do_not_report_changed_on_repeated_polls() {
         assert!(!s.poll_tools_and_network(8.0, tx));
         assert!(!s.poll_tools_and_network(9.5, tx));
     });
+}
+
+#[test]
+fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_and_plus() {
+    use crate::app::Panel;
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.1);
+    let connect_binding = crate::shortcuts::ShortcutAction::ConnectMachine.default_binding();
+    let connect_key = KeyEvent {
+        key: match connect_binding.key {
+            crate::shortcuts::ShortcutKey::Char(ch) => Key::Text(ch.to_string()),
+            _ => unreachable!(),
+        },
+        mods: rune::Mods {
+            cmd: connect_binding.primary && cfg!(target_os = "macos"),
+            ctrl: connect_binding.ctrl || (connect_binding.primary && !cfg!(target_os = "macos")),
+            alt: connect_binding.alt,
+            shift: connect_binding.shift,
+            logo: false,
+        },
+    };
+    rt.key(connect_key.clone());
+    rt.frame(0.1);
+    assert!(matches!(rt.state.panel, Panel::ConnectPicker { .. }));
+    rt.key(connect_key);
+    rt.frame(0.1);
+    assert!(matches!(rt.state.panel, Panel::None));
+
+    // Add a second terminal with an attention state so Overview surfaces an attention pill.
+    rt.update(|s, _| {
+        let first = s.focused_id().unwrap();
+        s.add_terminal();
+        let second = s.focused_id().unwrap();
+        s.activate_terminal(first);
+        s.session_mut(second)
+            .unwrap()
+            .disconnect(terminal::SessionStatus::Exited(Some(1)));
+    });
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.1);
+    assert!(rt.find("overview-connect-machine").is_some());
+    assert!(rt.find("overview-jump-attention").is_some());
+    press_button(&mut rt, "overview-jump-attention");
+    rt.frame(0.1);
+    let after_click = match &rt.state.panel {
+        Panel::Overview { selected, .. } => *selected,
+        _ => None,
+    };
+    assert!(after_click.is_some());
+    rt.key(Key::Tab.into());
+    rt.frame(0.1);
+    let after_tab = match &rt.state.panel {
+        Panel::Overview { selected, .. } => *selected,
+        _ => None,
+    };
+    assert_eq!(after_tab, after_click);
+
+    press_button(&mut rt, "overview-connect-machine");
+    rt.frame(0.1);
+    assert!(matches!(rt.state.panel, Panel::ConnectPicker { .. }));
 }

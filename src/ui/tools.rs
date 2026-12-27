@@ -647,14 +647,50 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .shrink()
                     .truncate_fade(),
             );
-        if let Some((rtt, color, tip, _)) = &badge {
-            head = head.child(
-                text(rtt.clone())
-                    .key("tools-card-latency")
-                    .font(label_font(12., 550.).mono())
-                    .color(*color)
-                    .help(tip.clone()),
+        let has_history = snapshot.as_ref().is_some_and(|s| !s.history.is_empty());
+        let link_degraded = badge.as_ref().is_some_and(|(_, _, _, w)| w.is_some())
+            || matches!(
+                snapshot.as_ref().map(|s| s.reading),
+                Some(crate::latency::Reading::TimedOut | crate::latency::Reading::Unreachable)
+            )
+            || matches!(
+                snapshot.as_ref().map(|s| s.reading),
+                Some(crate::latency::Reading::Timed(d)) if d.as_millis() >= 200
             );
+        if let Some((rtt, color, tip, _)) = &badge {
+            if has_history {
+                let lat_host = machine.id.clone();
+                let lat_tip = format!("{tip}\n{}", tr!(ui, "latency.toggleHistory"));
+                head = head.child(
+                    button(ui, row())
+                        .key("tools-card-latency")
+                        .role("button")
+                        .label(lat_tip.clone())
+                        .help(lat_tip)
+                        .h(22.)
+                        .px(5.)
+                        .center_y()
+                        .radius(5.)
+                        .on_press(move |s: &mut AppState| {
+                            if !s.net_ui.latency_expanded.remove(&lat_host) {
+                                s.net_ui.latency_expanded.insert(lat_host.clone());
+                            }
+                        })
+                        .child(
+                            text(rtt.clone())
+                                .font(label_font(12., 550.).mono())
+                                .color(*color),
+                        ),
+                );
+            } else {
+                head = head.child(
+                    text(rtt.clone())
+                        .key("tools-card-latency")
+                        .font(label_font(12., 550.).mono())
+                        .color(*color)
+                        .help(tip.clone()),
+                );
+            }
         }
         head = head.child(el().grow(1.)).child(
             glyph_button(
@@ -740,7 +776,8 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             }
             connection = connection.child(daemon_row);
         }
-        if let Some(snap) = snapshot.as_ref()
+        if (link_degraded || state.net_ui.latency_expanded.contains(&machine.id))
+            && let Some(snap) = snapshot.as_ref()
             && let Some(history) = latency_history(ui, snap)
         {
             connection = connection.child(history);
