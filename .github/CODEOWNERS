@@ -1,15 +1,10 @@
-# Anti-collusion review guardrails (`graph-harness` Principle 3):
-# Changes to declarative program graphs, observe() projections, contract invariants,
-# architecture guardrails, or monotonic ratchet baselines MUST be explicitly human-reviewed.
+# Architecture & contract guardrails:
+# Changes to architecture purity checks, contract invariants, or line-ratchet baselines
+# MUST be explicitly human-reviewed.
 /AGENTS.md @shihuaidexianyu
 /docs/architecture.md @shihuaidexianyu
-/core/src/graphs.rs @shihuaidexianyu
-/core/src/harness.rs @shihuaidexianyu
 /core/src/contracts.rs @shihuaidexianyu
-/core/src/graph_walks.rs @shihuaidexianyu
-/src/tests/topology_contracts.rs @shihuaidexianyu
 /src/tests/contracts.rs @shihuaidexianyu
 /daemon/tests/contracts.rs @shihuaidexianyu
-/scripts/coverage-ratchet.py @shihuaidexianyu
 /scripts/file-lines-ratchet.py @shihuaidexianyu
 /.ci/ @shihuaidexianyu

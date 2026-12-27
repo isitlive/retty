@@ -31,17 +31,6 @@ impl AppState {
         directory: StartDirectory,
         initialize: bool,
     ) -> Result<usize, String> {
-        self.spawn_terminal_with_env(page_id, size, directory, initialize, &[])
-    }
-
-    pub(crate) fn spawn_terminal_with_env(
-        &mut self,
-        page_id: &str,
-        size: (u16, u16),
-        directory: StartDirectory,
-        initialize: bool,
-        extra_env: &[(String, String)],
-    ) -> Result<usize, String> {
         let page = self
             .config
             .page(page_id)
@@ -86,18 +75,11 @@ impl AppState {
         let inherit = parent
             .filter(|s| s.hosted_remote)
             .and_then(TerminalSession::daemon_id);
-        let mut env: Vec<(String, String)> = page
+        let env: Vec<(String, String)> = page
             .env
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        for (key, value) in extra_env {
-            if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
-                slot.1 = value.clone();
-            } else {
-                env.push((key.clone(), value.clone()));
-            }
-        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -107,9 +89,6 @@ impl AppState {
                 TerminalSession::pending(id, page.id, cwd, target.display_name(), None);
             session.resize(size.0, size.1);
             self.sessions.push(session);
-            if !extra_env.is_empty() {
-                self.pending_thaw_env.insert(id, extra_env.to_vec());
-            }
             self.connect_remote_from(id, inherit, initialize);
             return Ok(id);
         }
@@ -383,14 +362,7 @@ impl AppState {
         if let Some(resume) = self.pending_resumes.remove(&id) {
             self.pending_resumes.insert(new_id, resume);
         }
-        self.selections.remove(&id);
-        self.bells_seen.remove(&id);
-        #[cfg(unix)]
-        {
-            self.signals_seen.remove(&id);
-            self.auto_rebuilt_remote.remove(&id);
-        }
-        self.notify_session_removed(id);
+        self.purge_session_state(id, false);
         if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
             let mut old = self.sessions.remove(position);
             old.terminate();
@@ -604,67 +576,10 @@ impl AppState {
 
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
-        self.scratchpad.remove_session(id);
-        self.net_ui.remove_terminal(id);
-        if self
-            .closing
-            .as_ref()
-            .is_some_and(|request| request.id == id)
-        {
-            self.closing = None;
-        }
-        #[cfg(unix)]
-        if self
-            .close_probe
-            .as_ref()
-            .is_some_and(|(request, _)| request.id == id)
-        {
-            self.close_probe = None;
-        }
-        if self
-            .pending_paste
-            .as_ref()
-            .is_some_and(|paste| paste.id == id)
-        {
-            self.pending_paste = None;
-        }
-        if self
-            .pending_file_send
-            .as_ref()
-            .is_some_and(|send| send.id == id)
-        {
-            self.pending_file_send = None;
-        }
+        self.purge_session_state(id, false);
         let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
             return;
         };
-        if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
-            self.cancel_ime();
-        }
-        #[cfg(unix)]
-        self.hosts.cancel(id);
-        #[cfg(unix)]
-        self.cancel_recovery(id);
-        self.parked.retain(|&tab| tab != id);
-        #[cfg(unix)]
-        self.reset_terminal_paste(id);
-        self.selections.remove(&id);
-        if self.selection_scroll.is_some_and(|s| s.id == id) {
-            self.selection_scroll = None;
-        }
-        self.command_selection.remove(&id);
-        self.command_flash = self.command_flash.filter(|flash| flash.id != id);
-        self.bells_seen.remove(&id);
-        self.bell_flash.remove(&id);
-        #[cfg(unix)]
-        self.signals_seen.remove(&id);
-        self.pending_resumes.remove(&id);
-        self.auto_thaw_resumes.remove(&id);
-        self.pending_thaw_env.remove(&id);
-        self.restored_notice.remove(&id);
-        #[cfg(unix)]
-        self.auto_rebuilt_remote.remove(&id);
-        self.notify_session_removed(id);
         let mut session = self.sessions.remove(position);
         session.terminate();
         let page_id = session.page_id.clone();
@@ -900,15 +815,7 @@ impl AppState {
             }
             Err(_) => true,
         };
-        if !matches!(self.panel, Panel::None)
-            || self.tools_open
-            || self.search.is_some()
-            || self.renaming.is_some()
-            || self.pending_paste.is_some()
-            || self.pending_file_send.is_some()
-            || self.scratchpad.closing_document().is_some()
-            || !request.valid(self)
-        {
+        if self.has_modal_overlay() || !request.valid(self) {
             return false;
         }
         if busy || self.scratchpad.canvas(request.id).has_unsent_edits() {

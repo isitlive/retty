@@ -1,28 +1,122 @@
-//! Horizontal forest renderer for Page Overview (connected nodes only):
-//! `Online machines -> Config -> Terminal`.
+//! Horizontal forest renderer for Workspace Overview (connected nodes only):
+//! `Online machines -> Workspace -> Terminal`, with bottom-up multi-state rollup,
+//! orthogonal high-contrast `↑↓←→` selection framing, subtree spotlight, and
+//! borderless infinite pan/zoom auto-fit support.
 
 use super::Target;
 use super::*;
 use crate::core::notify::SessionActivity;
 use crate::terminal::SessionStatus;
-use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
+use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, NodeBox, TreeSpec};
 use std::path::Path;
 
-pub(super) const OVERVIEW_INIT_MARKER: &str = "__overview_init__";
+const MACHINE_H: f32 = 60.;
+const PAGE_H: f32 = 54.;
+const TERMINAL_TWO_LINE_H: f32 = 50.;
+const TERMINAL_ONE_LINE_H: f32 = 36.;
+const ROW_GAP: f32 = 9.;
+const TREE_GAP: f32 = 20.;
+const PAD_Y: f32 = 14.;
+const MAX_INLINE_PIPS: usize = 6;
 
-const MACHINE_H: f32 = 54.;
-const PAGE_H: f32 = 52.;
-const TERMINAL_TWO_LINE_H: f32 = 48.;
-const TERMINAL_ONE_LINE_H: f32 = 34.;
-const ROW_GAP: f32 = 8.;
-const TREE_GAP: f32 = 16.;
-const PAD_Y: f32 = 12.;
-/// Two 16-point margins, three minimum card widths, two column gaps.
-pub(super) const TREE_MIN_WIDTH: f32 = 32. + 212. + 172. + 260. + 64.;
+/// Ultra-narrow fallback switches to vertical list; wider viewports render the
+/// auto-fit infinite pan/zoom forest with zero scrollbars.
+pub(super) const LIST_FALLBACK_WIDTH: f32 = 580.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StatusBucket {
+    Idle,
+    Done,
+    Working,
+    Error,
+    Blocked,
+}
+
+#[derive(Default, Clone, Copy)]
+struct StatusCounts {
+    blocked: usize,
+    error: usize,
+    working: usize,
+    done: usize,
+    idle: usize,
+}
+
+impl StatusCounts {
+    fn record(&mut self, state: TerminalState) {
+        match state {
+            TerminalState::Blocked | TerminalState::Bell => self.blocked += 1,
+            TerminalState::Error | TerminalState::Stopped => self.error += 1,
+            TerminalState::Working | TerminalState::Connecting => self.working += 1,
+            TerminalState::Done => self.done += 1,
+            TerminalState::Idle => self.idle += 1,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.blocked += other.blocked;
+        self.error += other.error;
+        self.working += other.working;
+        self.done += other.done;
+        self.idle += other.idle;
+    }
+
+    fn total(&self) -> usize {
+        self.blocked + self.error + self.working + self.done + self.idle
+    }
+
+    fn attention(&self) -> usize {
+        self.blocked + self.error
+    }
+
+    fn dominant(&self) -> StatusBucket {
+        if self.blocked > 0 {
+            StatusBucket::Blocked
+        } else if self.error > 0 {
+            StatusBucket::Error
+        } else if self.working > 0 {
+            StatusBucket::Working
+        } else if self.done > 0 {
+            StatusBucket::Done
+        } else {
+            StatusBucket::Idle
+        }
+    }
+
+    fn summary_tooltip(&self) -> String {
+        let mut parts = Vec::new();
+        if self.blocked > 0 {
+            parts.push(format!("{} blocked", self.blocked));
+        }
+        if self.error > 0 {
+            parts.push(format!("{} error", self.error));
+        }
+        if self.working > 0 {
+            parts.push(format!("{} working", self.working));
+        }
+        if self.done > 0 {
+            parts.push(format!("{} done", self.done));
+        }
+        if self.idle > 0 {
+            parts.push(format!("{} idle", self.idle));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn bucket_color(ui: &Ui, bucket: StatusBucket) -> rune::Color {
+    match bucket {
+        StatusBucket::Blocked => ui.warning,
+        StatusBucket::Error => ui.danger,
+        StatusBucket::Working => ui.accent,
+        StatusBucket::Done => ui.online,
+        StatusBucket::Idle => ui.muted,
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct OverviewStats {
     pub machines: usize,
+    pub total: usize,
     pub working: usize,
     pub attention: usize,
     pub idle: usize,
@@ -67,6 +161,18 @@ enum TerminalState {
     Idle,
 }
 
+impl TerminalState {
+    fn bucket(self) -> StatusBucket {
+        match self {
+            Self::Blocked | Self::Bell => StatusBucket::Blocked,
+            Self::Error | Self::Stopped => StatusBucket::Error,
+            Self::Working | Self::Connecting => StatusBucket::Working,
+            Self::Done => StatusBucket::Done,
+            Self::Idle => StatusBucket::Idle,
+        }
+    }
+}
+
 struct TerminalLeaf {
     nav_idx: usize,
     session_id: usize,
@@ -74,7 +180,6 @@ struct TerminalLeaf {
     subtitle: Option<String>,
     state_kind: TerminalState,
     state_label: &'static str,
-    border_tint: Option<rune::Color>,
     grouped: bool,
     tooltip: String,
     focused: bool,
@@ -86,7 +191,7 @@ struct PageBranch {
     title: String,
     cwd: String,
     is_current: bool,
-    terminal_count: usize,
+    counts: StatusCounts,
     terminals: Vec<TerminalLeaf>,
 }
 
@@ -97,7 +202,7 @@ struct MachineBranch {
     is_local: bool,
     connecting: bool,
     tooltip: String,
-    total_terminals: usize,
+    counts: StatusCounts,
     pages: Vec<PageBranch>,
 }
 
@@ -108,20 +213,65 @@ pub(super) struct TreeModel {
     pub stats: OverviewStats,
 }
 
-fn shorten_cwd(path: &Path, home: &Path) -> String {
-    if path == home || path == Path::new("~") {
+pub(super) struct BuiltCanvas {
+    pub el: El,
+    pub content_w: f32,
+    pub content_h: f32,
+    /// Bounding box of each `nav` node in content space (for keyboard auto-pan).
+    pub boxes: Vec<NodeBox>,
+}
+
+/// Shortens local paths against `local_home` and remote Unix home prefixes
+/// (`/home/<user>` or `/Users/<user>`) so long remote paths stay readable.
+fn shorten_display_cwd(path: &Path, local_home: &Path, is_local: bool) -> String {
+    if path == Path::new("~") || (is_local && path == local_home) {
         return "~".to_owned();
     }
-    if let Ok(rel) = path.strip_prefix(home) {
+    if is_local && let Ok(rel) = path.strip_prefix(local_home) {
         let s = rel.to_string_lossy();
-        if s.is_empty() {
+        return if s.is_empty() {
             "~".to_owned()
         } else {
             format!("~/{s}")
-        }
-    } else {
-        path.to_string_lossy().into_owned()
+        };
     }
+    let raw = path.to_string_lossy();
+    if !is_local {
+        for prefix in ["/home/", "/Users/"] {
+            if let Some(rest) = raw.strip_prefix(prefix) {
+                return match rest.split_once('/') {
+                    Some((user, tail)) if !user.is_empty() && !tail.is_empty() => {
+                        format!("~/{tail}")
+                    }
+                    Some((user, _)) if !user.is_empty() => "~".to_owned(),
+                    None if !rest.is_empty() => "~".to_owned(),
+                    _ => raw.into_owned(),
+                };
+            }
+        }
+    }
+    raw.into_owned()
+}
+
+fn terminal_subtitle(
+    term_cwd: &Path,
+    page_cwd: &Path,
+    local_home: &Path,
+    is_local: bool,
+) -> Option<String> {
+    if term_cwd == page_cwd {
+        return None;
+    }
+    if let Ok(rel) = term_cwd.strip_prefix(page_cwd) {
+        let s = rel.to_string_lossy();
+        if !s.is_empty() {
+            return Some(format!("./{s}"));
+        }
+        return None;
+    }
+    let short = shorten_display_cwd(term_cwd, local_home, is_local);
+    let page_short = shorten_display_cwd(page_cwd, local_home, is_local);
+    (short != page_short).then_some(short)
 }
 
 fn link_siblings(nav: &mut [NavNode], indices: &[usize]) {
@@ -133,6 +283,32 @@ fn link_siblings(nav: &mut [NavNode], indices: &[usize]) {
             nav[idx].next_same_level = Some(indices[pos + 1]);
         }
     }
+}
+
+fn compute_spotlight(nav: &[NavNode], active: usize) -> Vec<bool> {
+    let mut lit = vec![false; nav.len()];
+    if active >= nav.len() {
+        return lit;
+    }
+    lit[active] = true;
+    // Walk up ancestors.
+    let mut cur = nav[active].parent;
+    while let Some(p) = cur {
+        lit[p] = true;
+        cur = nav[p].parent;
+    }
+    // Walk down descendants (any node whose ancestor chain hits `active`).
+    for idx in 0..nav.len() {
+        let mut p = nav[idx].parent;
+        while let Some(anc) = p {
+            if anc == active {
+                lit[idx] = true;
+                break;
+            }
+            p = nav[anc].parent;
+        }
+    }
+    lit
 }
 
 pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
@@ -211,6 +387,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
         };
 
         let mut page_branches = Vec::new();
+        let mut machine_counts = StatusCounts::default();
         let mut first_child_nav = None;
 
         for (page, view, sids) in active_pages {
@@ -249,6 +426,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             let short_titles = crate::tab_title::titles(&entries);
 
             let mut terminals = Vec::new();
+            let mut page_counts = StatusCounts::default();
             let mut first_leaf_nav = None;
             for sid in sids {
                 let Some(session) = state.session(sid) else {
@@ -258,86 +436,41 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     .get(&sid)
                     .cloned()
                     .unwrap_or_else(|| session.shell_name.clone());
-                let agent_name: Option<String> = None;
                 let status = session.status();
                 let grouped = view.group_of(sid).is_some();
                 let has_bell = state.tab_has_bell(sid);
-                let (state_kind, state_label, border_tint) =
-                    match (state.session_activity(sid), status) {
-                        (SessionActivity::Working, _) => {
-                            stats.working += 1;
-                            (
-                                TerminalState::Working,
-                                tr!(ui, "program.working"),
-                                Some(ui.accent.alpha(0.36)),
-                            )
-                        }
-                        (SessionActivity::Blocked, _) => {
-                            stats.attention += 1;
-                            (
-                                TerminalState::Blocked,
-                                tr!(ui, "program.blocked"),
-                                Some(ui.warning.alpha(0.48)),
-                            )
-                        }
-                        (SessionActivity::Error, _) => {
-                            stats.attention += 1;
-                            (
-                                TerminalState::Error,
-                                tr!(ui, "program.error"),
-                                Some(ui.danger.alpha(0.48)),
-                            )
-                        }
-                        (SessionActivity::Done, _) => {
-                            stats.idle += 1;
-                            (TerminalState::Done, tr!(ui, "program.done"), None)
-                        }
-                        (SessionActivity::Idle, SessionStatus::Connecting(_)) => {
-                            stats.working += 1;
-                            (
-                                TerminalState::Connecting,
-                                tr!(ui, "switch.treeConnecting"),
-                                Some(ui.warning.alpha(0.42)),
-                            )
-                        }
-                        (
-                            SessionActivity::Idle,
-                            SessionStatus::Lost(_)
-                            | SessionStatus::Exited(_)
-                            | SessionStatus::Missing,
-                        ) => {
-                            stats.attention += 1;
-                            (
-                                TerminalState::Stopped,
-                                tr!(ui, "switch.treeExited"),
-                                Some(ui.danger.alpha(0.48)),
-                            )
-                        }
-                        (
-                            SessionActivity::Idle,
-                            SessionStatus::Running | SessionStatus::Dormant,
-                        ) if has_bell => {
-                            stats.attention += 1;
-                            (TerminalState::Bell, tr!(ui, "notify.bell"), None)
-                        }
-                        (
-                            SessionActivity::Idle,
-                            SessionStatus::Running | SessionStatus::Dormant,
-                        ) => {
-                            stats.idle += 1;
-                            (TerminalState::Idle, tr!(ui, "switch.treeIdle"), None)
-                        }
-                    };
-                let subtitle = if let Some(agent) = agent_name {
-                    Some(agent)
-                } else {
-                    let cwd_label = shorten_cwd(session.display_cwd(), &home);
-                    (cwd_label != title && cwd_label != "~").then_some(cwd_label)
+                let (state_kind, state_label) = match (state.session_activity(sid), status) {
+                    (SessionActivity::Working, _) => {
+                        (TerminalState::Working, tr!(ui, "program.working"))
+                    }
+                    (SessionActivity::Blocked, _) => {
+                        (TerminalState::Blocked, tr!(ui, "program.blocked"))
+                    }
+                    (SessionActivity::Error, _) => (TerminalState::Error, tr!(ui, "program.error")),
+                    (SessionActivity::Done, _) => (TerminalState::Done, tr!(ui, "program.done")),
+                    (SessionActivity::Idle, SessionStatus::Connecting(_)) => {
+                        (TerminalState::Connecting, tr!(ui, "switch.treeConnecting"))
+                    }
+                    (
+                        SessionActivity::Idle,
+                        SessionStatus::Lost(_) | SessionStatus::Exited(_) | SessionStatus::Missing,
+                    ) => (TerminalState::Stopped, tr!(ui, "switch.treeExited")),
+                    (SessionActivity::Idle, SessionStatus::Running | SessionStatus::Dormant)
+                        if has_bell =>
+                    {
+                        (TerminalState::Bell, tr!(ui, "notify.bell"))
+                    }
+                    (SessionActivity::Idle, SessionStatus::Running | SessionStatus::Dormant) => {
+                        (TerminalState::Idle, tr!(ui, "switch.treeIdle"))
+                    }
                 };
-                let tip = match &subtitle {
-                    Some(sub) => format!("{title}\n{sub}\n{state_label}"),
-                    None => format!("{title}\n{state_label}"),
-                };
+                page_counts.record(state_kind);
+                let subtitle =
+                    terminal_subtitle(session.display_cwd(), &page.cwd, &home, machine.is_local())
+                        .filter(|sub| sub != &title);
+                let full_cwd =
+                    shorten_display_cwd(session.display_cwd(), &home, machine.is_local());
+                let tip = format!("{title}\n{full_cwd}\n{state_label}");
                 let focused = is_current && focused_sid == Some(sid);
                 let t_nav_idx = nav.len();
                 nav.push(NavNode {
@@ -362,27 +495,30 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     subtitle,
                     state_kind,
                     state_label,
-                    border_tint,
                     grouped,
                     tooltip: tip,
                     focused,
                 });
             }
 
-            let term_count = terminals.len();
+            machine_counts.merge(page_counts);
             nav[p_nav_idx].first_child = first_leaf_nav;
             page_branches.push(PageBranch {
                 nav_idx: p_nav_idx,
                 id: page.id.clone(),
                 title: page.display_name(ui.messages).to_owned(),
-                cwd: shorten_cwd(&page.cwd, &home),
+                cwd: shorten_display_cwd(&page.cwd, &home, machine.is_local()),
                 is_current,
-                terminal_count: term_count,
+                counts: page_counts,
                 terminals,
             });
         }
 
         nav[m_nav_idx].first_child = first_child_nav;
+        stats.total += machine_counts.total();
+        stats.working += machine_counts.working;
+        stats.attention += machine_counts.attention();
+        stats.idle += machine_counts.done + machine_counts.idle;
 
         branches.push(MachineBranch {
             nav_idx: m_nav_idx,
@@ -391,7 +527,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             is_local: machine.is_local(),
             connecting,
             tooltip,
-            total_terminals,
+            counts: machine_counts,
             pages: page_branches,
         });
     }
@@ -410,12 +546,111 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     }
 }
 
-fn machine_card(ui: &Ui, branch: &MachineBranch, selected: bool, target: Target) -> El {
+fn enter_badge(ui: &Ui) -> El {
+    row()
+        .key("overview-selected-enter")
+        .shrink_by(0.)
+        .h(16.)
+        .px(5.)
+        .center()
+        .radius(4.)
+        .fill(ui.foreground.alpha(0.16))
+        .child(
+            text("↵")
+                .font(label_font(9.5, 700.))
+                .color(ui.foreground)
+                .nowrap(),
+        )
+}
+
+fn status_accent_bar(color: rune::Color) -> El {
+    el().w(3.).h_full().shrink_by(0.).fill(color)
+}
+
+fn card_border(ui: &Ui, selected: bool, focused: bool, base: rune::Color) -> (f32, rune::Color) {
+    if selected {
+        (2.0, ui.foreground.alpha(0.92))
+    } else if focused {
+        (1.2, ui.foreground.alpha(0.36))
+    } else {
+        (1.0, base)
+    }
+}
+
+fn page_status_pips(ui: &Ui, page: &PageBranch) -> El {
+    let key = format!("overview-signal-{}", page.id);
+    let mut wrap = row()
+        .key(key)
+        .shrink_by(0.)
+        .gap(3.5)
+        .center_y()
+        .help(page.counts.summary_tooltip());
+
+    if page.counts.total() <= MAX_INLINE_PIPS {
+        let mut buckets: Vec<StatusBucket> = page
+            .terminals
+            .iter()
+            .map(|t| t.state_kind.bucket())
+            .collect();
+        buckets.sort_by(|a, b| b.cmp(a));
+        for bucket in buckets {
+            let pip = if bucket == StatusBucket::Idle {
+                el().size(6., 6.)
+                    .radius(3.)
+                    .border(1., ui.muted.alpha(0.45))
+            } else {
+                el().size(6., 6.).radius(3.).fill(bucket_color(ui, bucket))
+            };
+            wrap = wrap.child(pip);
+        }
+    } else {
+        let badge = |n: usize, color: rune::Color, suffix: &str| {
+            row()
+                .h(16.)
+                .px(4.5)
+                .center()
+                .radius(8.)
+                .fill(color.alpha(0.16))
+                .child(
+                    text(format!("{n}{suffix}"))
+                        .font(label_font(9.5, 650.).mono())
+                        .color(color)
+                        .nowrap(),
+                )
+        };
+        if page.counts.blocked > 0 {
+            wrap = wrap.child(badge(page.counts.blocked, ui.warning, "!"));
+        }
+        if page.counts.error > 0 {
+            wrap = wrap.child(badge(page.counts.error, ui.danger, "×"));
+        }
+        if page.counts.working > 0 {
+            wrap = wrap.child(badge(page.counts.working, ui.accent, "•"));
+        }
+        if page.counts.done > 0 {
+            wrap = wrap.child(badge(page.counts.done, ui.online, "✓"));
+        }
+        if page.counts.idle > 0 {
+            wrap = wrap.child(badge(page.counts.idle, ui.muted, ""));
+        }
+    }
+    wrap
+}
+
+fn machine_card(
+    ui: &Ui,
+    branch: &MachineBranch,
+    selected: bool,
+    dimmed: bool,
+    target: Target,
+) -> El {
+    let counts = branch.counts;
+    let dominant = counts.dominant();
     let summary = tr!(
         ui,
         "switch.treeSummary",
         pages = branch.pages.len(),
-        terminals = branch.total_terminals
+        terminals = counts.total()
     );
     let mut header = row().w_full().center_y().gap(6.);
     if branch.is_local {
@@ -440,57 +675,111 @@ fn machine_card(ui: &Ui, branch: &MachineBranch, selected: bool, target: Target)
             .font(label_font(12.5, 650.))
             .color(ui.foreground),
     );
+    if selected {
+        header = header.child(enter_badge(ui));
+    }
+
+    let mut meta = row().w_full().center_y().gap(6.).child(
+        text(summary.clone())
+            .min_w(0.)
+            .shrink()
+            .truncate_fade()
+            .font(label_font(10.5, 500.))
+            .color(ui.muted),
+    );
+    if counts.attention() > 0 {
+        meta = meta.child(
+            text(tr!(
+                ui,
+                "switch.treeStatAttention",
+                count = counts.attention()
+            ))
+            .font(label_font(10., 620.))
+            .color(if counts.error > 0 {
+                ui.danger
+            } else {
+                ui.warning
+            })
+            .nowrap(),
+        );
+    } else if counts.working > 0 {
+        meta = meta.child(
+            text(tr!(ui, "switch.treeStatWorking", count = counts.working))
+                .font(label_font(10., 600.))
+                .color(ui.accent)
+                .nowrap(),
+        );
+    }
+
+    let mut bar = row()
+        .key(format!("overview-machine-bar-{}", branch.id))
+        .w_full()
+        .h(3.)
+        .shrink_by(0.);
+    for (n, color) in [
+        (counts.blocked, ui.warning),
+        (counts.error, ui.danger),
+        (counts.working, ui.accent),
+        (counts.done, ui.online),
+        (counts.idle, ui.faint.alpha(0.32)),
+    ] {
+        if n > 0 {
+            bar = bar.child(el().grow(n as f32).h_full().fill(color));
+        }
+    }
+
+    let base_border = match dominant {
+        StatusBucket::Idle => ui.border,
+        other => bucket_color(ui, other).alpha(0.34),
+    };
+    let (bw, bc) = card_border(ui, selected, false, base_border);
+    let fill = if selected {
+        ui.raised
+    } else {
+        ui.raised.alpha(0.94)
+    };
 
     button(ui, col())
         .key(format!("switch-item-{}", branch.nav_idx))
         .role("button")
         .label(format!("{} {}", branch.name, summary))
-        .help(branch.tooltip.clone())
+        .help(format!("{}\n{}", branch.tooltip, counts.summary_tooltip()))
         .w_full()
         .h_full()
-        .center_y()
-        .px(10.)
-        .py(6.)
-        .gap(3.)
         .radius(10.)
-        .fill(if selected {
-            ui.accent.alpha(0.14)
-        } else {
-            ui.raised
-        })
-        .border(
-            1.,
-            if selected {
-                ui.accent.alpha(0.8)
-            } else {
-                ui.border
-            },
-        )
-        .hover_border(ui.accent.alpha(0.65))
+        .clip_rounded(10.)
+        .fill(fill)
+        .border(bw, bc)
+        .opacity(if dimmed { 0.58 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(0.55))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(header)
         .child(
-            text(summary)
+            col()
                 .w_full()
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(10.5, 500.))
-                .color(ui.muted),
+                .grow(1.)
+                .min_h(0.)
+                .center_y()
+                .px(11.)
+                .py(6.)
+                .gap(3.)
+                .child(header)
+                .child(meta),
         )
+        .child(bar)
 }
 
-fn page_card(ui: &Ui, state: &AppState, page: &PageBranch, selected: bool, target: Target) -> El {
+fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: Target) -> El {
+    let dominant = page.counts.dominant();
     let mut header = row().w_full().center_y().gap(6.);
-    if page.is_current {
-        header = header.child(
-            symbol(&FOLDER_OPEN, 14., ui.accent)
-                .key(format!("overview-current-{}", page.id))
-                .help(tr!(ui, "switch.current"))
-                .shrink_by(0.),
-        );
-    } else {
-        header = header.child(symbol(&PAGE, 14., ui.muted).shrink_by(0.));
-    }
+    header = header.child(
+        symbol(
+            if page.is_current { &FOLDER_OPEN } else { &PAGE },
+            14.,
+            if page.is_current { ui.accent } else { ui.muted },
+        )
+        .key(format!("overview-current-{}", page.id))
+        .shrink_by(0.),
+    );
     header = header.child(
         text(page.title.clone())
             .key(format!("overview-title-{}", page.id))
@@ -501,61 +790,68 @@ fn page_card(ui: &Ui, state: &AppState, page: &PageBranch, selected: bool, targe
             .color(ui.foreground)
             .help(page.title.clone()),
     );
-    if let Some(view) = state.pages.get(&page.id) {
-        header = header.children(tabs::signal(
-            ui,
-            state,
-            view.tabs.iter().copied(),
-            format!("overview-signal-{}", page.id),
-        ));
+    header = header.child(page_status_pips(ui, page));
+    if selected {
+        header = header.child(enter_badge(ui));
     }
-    let meta = format!("{} · {}", page.cwd, page.terminal_count);
-    button(ui, col())
+
+    let base_border = match dominant {
+        StatusBucket::Idle => ui.border,
+        other => bucket_color(ui, other).alpha(0.32),
+    };
+    let (bw, bc) = card_border(ui, selected, page.is_current, base_border);
+    let fill = if selected {
+        ui.raised
+    } else if dominant != StatusBucket::Idle {
+        bucket_color(ui, dominant).alpha(0.06)
+    } else {
+        ui.panel_bg
+    };
+
+    let mut card = button(ui, row())
         .key(format!("switch-item-{}", page.nav_idx))
         .role("button")
         .checked(page.is_current)
-        .label(format!("{} {}", page.title, meta))
+        .label(format!("{} {}", page.title, page.cwd))
         .w_full()
         .h_full()
-        .center_y()
-        .px(10.)
-        .py(5.)
-        .gap(2.)
         .radius(9.)
-        .fill(if selected {
-            ui.accent.alpha(0.14)
-        } else if page.is_current {
-            ui.accent.alpha(0.06)
-        } else {
-            ui.field_bg
-        })
-        .border(
-            1.,
-            if selected {
-                ui.accent.alpha(0.8)
-            } else if page.is_current {
-                ui.accent.alpha(0.38)
-            } else {
-                ui.border
-            },
-        )
-        .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(header)
-        .child(
-            text(meta.clone())
-                .w_full()
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(10.5, 450.).mono())
-                .color(ui.faint)
-                .help(meta),
-        )
+        .clip_rounded(9.)
+        .fill(fill)
+        .border(bw, bc)
+        .opacity(if dimmed { 0.58 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(0.55))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s));
+
+    if dominant != StatusBucket::Idle {
+        card = card.child(status_accent_bar(bucket_color(ui, dominant)));
+    }
+    card.child(
+        col()
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .center_y()
+            .px(10.)
+            .py(5.)
+            .gap(2.)
+            .child(header)
+            .child(
+                text(page.cwd.clone())
+                    .w_full()
+                    .min_w(0.)
+                    .truncate_fade()
+                    .font(label_font(10.5, 450.).mono())
+                    .color(ui.faint)
+                    .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip())),
+            ),
+    )
 }
 
-fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -> El {
+fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, target: Target) -> El {
     let state_key = format!("overview-term-signal-{}", leaf.session_id);
     let label = leaf.state_label;
+    let bucket = leaf.state_kind.bucket();
     let leading_child = match leaf.state_kind {
         TerminalState::Working => spinner(ui, 13., ui.accent)
             .key(state_key)
@@ -582,7 +878,7 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
             .label(label)
             .help(label),
         TerminalState::Bell => {
-            let mut b = dot(ui.accent).key(state_key).label(label).help(label);
+            let mut b = dot(ui.warning).key(state_key).label(label).help(label);
             if !ui.reduce_motion {
                 b = b.cycle(BREATHE_CYCLE);
             }
@@ -590,14 +886,19 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
         }
         TerminalState::Idle => symbol(
             tabs::program_icon(&leaf.title, leaf.grouped),
-            14.5,
-            if leaf.focused { ui.accent } else { ui.muted },
+            14.,
+            if leaf.focused {
+                ui.foreground
+            } else {
+                ui.muted
+            },
         )
         .key(state_key)
         .label(label)
         .help(label),
     };
-    let header = row()
+
+    let mut header = row()
         .w_full()
         .center_y()
         .gap(6.)
@@ -614,10 +915,55 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
                 .min_w(0.)
                 .grow(1.)
                 .truncate_fade()
-                .font(label_font(12., if leaf.focused { 650. } else { 550. }))
-                .color(ui.foreground),
+                .font(label_font(
+                    12.,
+                    if leaf.focused || bucket != StatusBucket::Idle {
+                        620.
+                    } else {
+                        520.
+                    },
+                ))
+                .color(
+                    if bucket == StatusBucket::Idle && !leaf.focused && !selected {
+                        ui.body
+                    } else {
+                        ui.foreground
+                    },
+                ),
         );
-    let mut card = button(ui, col())
+
+    if bucket != StatusBucket::Idle {
+        let tone = bucket_color(ui, bucket);
+        header = header.child(
+            row()
+                .shrink_by(0.)
+                .h(17.)
+                .px(5.5)
+                .center()
+                .radius(5.)
+                .fill(tone.alpha(0.14))
+                .child(text(label).font(label_font(9.5, 620.)).color(tone).nowrap()),
+        );
+    }
+    if selected {
+        header = header.child(enter_badge(ui));
+    }
+
+    let base_border = if bucket == StatusBucket::Idle {
+        ui.hairline
+    } else {
+        bucket_color(ui, bucket).alpha(0.28)
+    };
+    let (bw, bc) = card_border(ui, selected, leaf.focused, base_border);
+    let fill = if selected {
+        ui.raised
+    } else if bucket == StatusBucket::Idle {
+        ui.raised.alpha(0.62)
+    } else {
+        bucket_color(ui, bucket).alpha(0.07)
+    };
+
+    let mut card = button(ui, row())
         .key(format!("switch-item-{}", leaf.nav_idx))
         .role("button")
         .checked(leaf.focused)
@@ -628,44 +974,37 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
         .help(leaf.tooltip.clone())
         .w_full()
         .h_full()
+        .radius(8.)
+        .clip_rounded(8.)
+        .fill(fill)
+        .border(bw, bc)
+        .opacity(if dimmed { 0.56 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(0.55))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s));
+
+    if bucket != StatusBucket::Idle {
+        card = card.child(status_accent_bar(bucket_color(ui, bucket)));
+    }
+    let mut inner = col()
+        .min_w(0.)
+        .grow(1.)
+        .h_full()
         .center_y()
         .px(10.)
-        .py(5.)
+        .py(4.)
         .gap(2.)
-        .radius(8.)
-        .fill(if selected {
-            ui.accent.alpha(0.14)
-        } else if leaf.focused {
-            ui.accent.alpha(0.06)
-        } else {
-            ui.raised
-        })
-        .border(
-            1.,
-            if selected {
-                ui.accent.alpha(0.8)
-            } else if let Some(tint) = leaf.border_tint {
-                tint
-            } else if leaf.focused {
-                ui.accent.alpha(0.4)
-            } else {
-                ui.hairline
-            },
-        )
-        .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header);
     if let Some(sub) = &leaf.subtitle {
-        card = card.child(
+        inner = inner.child(
             text(sub.clone())
                 .w_full()
                 .min_w(0.)
                 .truncate_fade()
-                .font(label_font(10.5, 450.))
-                .color(ui.muted),
+                .font(label_font(10.5, 450.).mono())
+                .color(ui.faint),
         );
     }
-    card
+    card.child(inner)
 }
 
 enum PlacedNode<'a> {
@@ -674,9 +1013,8 @@ enum PlacedNode<'a> {
     Terminal(&'a TerminalLeaf),
 }
 
-/// A narrow overview keeps the same targets and key identities as the forest.
-/// Use one scroll axis so the terminal and its status are always in view.
-fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
+/// Narrow fallback list preserving the exact target keys and status aggregation.
+pub(super) fn list(ui: &Ui, _state: &AppState, model: &TreeModel, active: usize) -> El {
     let target = |index: usize| model.nav[index].target.clone();
     let mut stack = col()
         .key("overview-list")
@@ -691,7 +1029,7 @@ fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
     for branch in &model.branches {
         let i = branch.nav_idx;
         stack = stack.child(
-            machine_card(ui, branch, active == i, target(i))
+            machine_card(ui, branch, active == i, false, target(i))
                 .h(MACHINE_H)
                 .shrink_by(0.),
         );
@@ -704,7 +1042,7 @@ fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
                 .gap(5.)
                 .key(format!("overview-page-{}", page.id))
                 .child(
-                    page_card(ui, state, page, active == i, target(i))
+                    page_card(ui, page, active == i, false, target(i))
                         .h(PAGE_H)
                         .shrink_by(0.),
                 );
@@ -722,7 +1060,7 @@ fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
                         .pl(12.)
                         .h(h)
                         .shrink_by(0.)
-                        .child(terminal_card(ui, leaf, active == i, target(i))),
+                        .child(terminal_card(ui, leaf, active == i, false, target(i))),
                 );
             }
             stack = stack.child(group);
@@ -731,29 +1069,83 @@ fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
     stack
 }
 
-pub(super) fn view(
+/// Subtle repeating dot-grid backdrop rendered in a single GPU vector path.
+pub(super) fn dot_grid_backdrop(ui: &Ui, width: f32, height: f32) -> El {
+    let step = 28.0_f32;
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let cols = ((w / step).ceil() as usize).min(72);
+    let rows = ((h / step).ceil() as usize).min(48);
+    let mut path = String::with_capacity(cols * rows * 16);
+    let ox = (w - (cols.saturating_sub(1) as f32) * step) * 0.5;
+    let oy = (h - (rows.saturating_sub(1) as f32) * step) * 0.5;
+    for r in 0..rows {
+        let y = oy + r as f32 * step;
+        for c in 0..cols {
+            let x = ox + c as f32 * step;
+            use std::fmt::Write as _;
+            let _ = write!(path, "M {x:.1} {y:.1} h 0.1 ");
+        }
+    }
+    let scene = rune::VectorScene::new(w, h).shape(
+        rune::VectorShape::svg(&path)
+            .stroke(rune::VectorStroke::new(ui.foreground.alpha(0.065), 1.6).round()),
+    );
+    graph_canvas::edge_layer(&scene, w, h)
+}
+
+/// Pans `zoom` only when the selected card box moves outside the padded viewport.
+pub(super) fn ensure_box_visible(
+    zoom: &mut rune_kit_core::ZoomPan,
+    node: NodeBox,
+    viewport: [f32; 2],
+    tx: &mut Tx,
+) {
+    if zoom.scale() <= 0.01 {
+        return;
+    }
+    let [sx, sy] = zoom.to_viewport([node.x, node.y]);
+    let [ex, ey] = zoom.to_viewport([node.x + node.w, node.y + node.h]);
+    let pad = 36.0;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if sx < pad {
+        dx = pad - sx;
+    } else if ex > viewport[0] - pad {
+        dx = (viewport[0] - pad) - ex;
+    }
+    if sy < pad {
+        dy = pad - sy;
+    } else if ey > viewport[1] - pad {
+        dy = (viewport[1] - pad) - ey;
+    }
+    if dx.abs() > 0.5 || dy.abs() > 0.5 {
+        zoom.pan_by([dx, dy], tx);
+    }
+}
+
+pub(super) fn canvas(
     ui: &Ui,
-    state: &AppState,
+    _state: &AppState,
     model: &TreeModel,
     active: usize,
-    viewport_w: f32,
-    viewport_h: f32,
-) -> El {
-    if viewport_w < TREE_MIN_WIDTH {
-        return list(ui, state, model, active);
-    }
+    _viewport_w: f32,
+    _viewport_h: f32,
+) -> BuiltCanvas {
     let wide = ui.panel.width >= 960.;
-    let pad_x = if wide { 24. } else { 16. };
-    let col_gap = if wide { 44. } else { 32. };
-    let machine_w = if wide { 244. } else { 212. };
-    let page_w = if wide { 196. } else { 172. };
+    let pad_x = if wide { 28. } else { 20. };
+    let col_gap = if wide { 48. } else { 36. };
+    let machine_w = if wide { 244. } else { 216. };
+    let page_w = if wide { 214. } else { 188. };
     let terminal_w =
-        (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(260., 380.);
+        (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(260., 360.);
+
+    let spotlight = compute_spotlight(&model.nav, active);
 
     let mut specs = Vec::new();
     let mut placed = Vec::new();
     let mut roots = Vec::new();
-    let mut edges_meta: Vec<(usize, usize, bool)> = Vec::new(); // (parent, child, highlighted)
+    let mut edges_meta: Vec<(usize, usize, StatusBucket, bool)> = Vec::new();
 
     for branch in &model.branches {
         let m_idx = specs.len();
@@ -775,7 +1167,10 @@ pub(super) fn view(
             placed.push(PlacedNode::Page(page));
             specs[m_idx].children.push(p_idx);
 
-            let mut page_has_active = active == page.nav_idx || active == branch.nav_idx;
+            let mp_lit = spotlight.get(branch.nav_idx).copied().unwrap_or(false)
+                && spotlight.get(page.nav_idx).copied().unwrap_or(false);
+            edges_meta.push((m_idx, p_idx, page.counts.dominant(), mp_lit));
+
             for leaf in &page.terminals {
                 let t_idx = specs.len();
                 let h = if leaf.subtitle.is_some() {
@@ -790,13 +1185,11 @@ pub(super) fn view(
                 });
                 placed.push(PlacedNode::Terminal(leaf));
                 specs[p_idx].children.push(t_idx);
-                let edge_active = active == leaf.nav_idx || leaf.focused || active == page.nav_idx;
-                page_has_active |= active == leaf.nav_idx;
-                edges_meta.push((p_idx, t_idx, edge_active));
-            }
 
-            let mp_active = page_has_active || page.is_current;
-            edges_meta.push((m_idx, p_idx, mp_active));
+                let pt_lit = spotlight.get(page.nav_idx).copied().unwrap_or(false)
+                    && spotlight.get(leaf.nav_idx).copied().unwrap_or(false);
+                edges_meta.push((p_idx, t_idx, leaf.state_kind.bucket(), pt_lit));
+            }
         }
     }
 
@@ -811,30 +1204,44 @@ pub(super) fn view(
             pad_y: PAD_Y,
         },
     );
+
     let edges: Vec<CurveEdge> = edges_meta
         .into_iter()
-        .map(|(p_idx, c_idx, highlighted)| {
-            let (color, width) = if highlighted {
-                (ui.accent.alpha(0.75), 1.8)
+        .map(|(p_idx, c_idx, bucket, lit)| {
+            let base = if bucket == StatusBucket::Idle {
+                ui.foreground
             } else {
-                (ui.foreground.alpha(0.24), 1.5)
+                bucket_color(ui, bucket)
+            };
+            let (alpha, width) = if lit {
+                (
+                    if bucket == StatusBucket::Idle {
+                        0.65
+                    } else {
+                        0.88
+                    },
+                    2.2,
+                )
+            } else if bucket == StatusBucket::Idle {
+                (0.16, 1.3)
+            } else {
+                (0.32, 1.5)
             };
             CurveEdge {
                 from: layout.boxes[p_idx].right_port(),
                 to: layout.boxes[c_idx].left_port(),
-                color,
+                color: base.alpha(alpha),
                 width,
-                draw_ports: true,
+                draw_ports: lit,
             }
         })
         .collect();
     let scene = graph_canvas::build_edge_scene(layout.width, layout.height, &edges);
 
+    let header_h = 24.;
     let content_w = layout.width;
-    let header_h = 28.;
-    let content_h = header_h + 6. + layout.height + 8.;
-    let extra_x = ((viewport_w - content_w) * 0.5).max(0.);
-    let extra_y = ((viewport_h - content_h) * 0.5).max(0.);
+    let content_h = header_h + 4. + layout.height + 8.;
+    let mut nav_boxes = vec![NodeBox::default(); model.nav.len()];
     let mut graph =
         el().size(layout.width, layout.height)
             .shrink_by(0.)
@@ -846,40 +1253,63 @@ pub(super) fn view(
 
     for (idx, node) in placed.into_iter().enumerate() {
         let b = layout.boxes[idx];
+        let offset_box = NodeBox {
+            y: b.y + header_h + 4.,
+            ..b
+        };
         let node_el = match node {
             PlacedNode::Machine(branch) => {
+                nav_boxes[branch.nav_idx] = offset_box;
+                let dimmed = !spotlight.get(branch.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[branch.nav_idx].target.clone();
                 row()
                     .key(format!("overview-machine-{}", branch.id))
                     .absolute(b.x, b.y)
                     .size(b.w, b.h)
-                    .child(machine_card(ui, branch, active == branch.nav_idx, target))
+                    .child(machine_card(
+                        ui,
+                        branch,
+                        active == branch.nav_idx,
+                        dimmed,
+                        target,
+                    ))
             }
             PlacedNode::Page(page) => {
+                nav_boxes[page.nav_idx] = offset_box;
+                let dimmed = !spotlight.get(page.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[page.nav_idx].target.clone();
                 row()
                     .key(format!("overview-page-{}", page.id))
                     .absolute(b.x, b.y)
                     .size(b.w, b.h)
-                    .child(page_card(ui, state, page, active == page.nav_idx, target))
+                    .child(page_card(ui, page, active == page.nav_idx, dimmed, target))
             }
             PlacedNode::Terminal(leaf) => {
+                nav_boxes[leaf.nav_idx] = offset_box;
+                let dimmed = !spotlight.get(leaf.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[leaf.nav_idx].target.clone();
                 row()
                     .key(format!("overview-terminal-{}", leaf.session_id))
                     .absolute(b.x, b.y)
                     .size(b.w, b.h)
-                    .child(terminal_card(ui, leaf, active == leaf.nav_idx, target))
+                    .child(terminal_card(
+                        ui,
+                        leaf,
+                        active == leaf.nav_idx,
+                        dimmed,
+                        target,
+                    ))
             }
         };
         graph = graph.child(node_el);
     }
 
-    let canvas = col()
+    let canvas_el = col()
         .key("overview-tree-canvas")
         .w(content_w)
+        .h(content_h)
         .shrink_by(0.)
-        .gap(6.)
+        .gap(4.)
         .pb(8.)
         .child(
             row()
@@ -887,7 +1317,7 @@ pub(super) fn view(
                 .w(content_w)
                 .h(header_h)
                 .px(pad_x)
-                .pt(10.)
+                .pt(6.)
                 .center_y()
                 .child(
                     text(tr!(ui, "switch.treeMachine"))
@@ -920,5 +1350,11 @@ pub(super) fn view(
                 ),
         )
         .child(graph);
-    col().shrink_by(0.).pl(extra_x).pt(extra_y).child(canvas)
+
+    BuiltCanvas {
+        el: canvas_el,
+        content_w,
+        content_h,
+        boxes: nav_boxes,
+    }
 }

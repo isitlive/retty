@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::bpf_maps::{BpfBackend, CgroupCfg, RETTY_CG_FLAG_BLOCK_IPV6};
+use crate::bpf_maps::{BpfBackend, CgroupCfg, RETTY_CG_FLAG_BLOCK_IPV6, TakeOrigDst};
 use crate::protocol::{
     HelperRequest, HelperResponse, MAX_RPC_LINE_BYTES, build_id, valid_session_id,
 };
@@ -207,33 +207,35 @@ impl HelperServer {
             HelperRequest::LookupOrigDst {
                 client_port,
                 family,
-            } => match self.backend.take_orig_dst(family, client_port) {
-                Ok(Some((addr, cgroup_id))) => {
-                    let foreign_owner = cred.uid != 0
-                        && self.sessions.lock().is_ok_and(|sessions| {
-                            sessions.iter().any(|((owner_uid, _), entry)| {
-                                entry.cgroup_id == cgroup_id && *owner_uid != cred.uid
+            } => {
+                let sessions = &self.sessions;
+                let res = self
+                    .backend
+                    .take_orig_dst_if(family, client_port, &mut |cgroup_id| {
+                        cred.uid == 0
+                            || sessions.lock().is_ok_and(|map| {
+                                !map.iter().any(|((owner_uid, _), entry)| {
+                                    entry.cgroup_id == cgroup_id && *owner_uid != cred.uid
+                                })
                             })
-                        });
-                    if foreign_owner {
-                        HelperResponse::Error {
-                            message: "orig_dst belongs to another uid".into(),
-                        }
-                    } else {
-                        HelperResponse::OrigDst {
-                            ip: addr.ip().to_string(),
-                            port: addr.port(),
-                            cgroup_id,
-                        }
-                    }
+                    });
+                match res {
+                    Ok(TakeOrigDst::Allowed(addr, cgroup_id)) => HelperResponse::OrigDst {
+                        ip: addr.ip().to_string(),
+                        port: addr.port(),
+                        cgroup_id,
+                    },
+                    Ok(TakeOrigDst::Forbidden) => HelperResponse::Error {
+                        message: "orig_dst belongs to another uid".into(),
+                    },
+                    Ok(TakeOrigDst::NotFound) => HelperResponse::Error {
+                        message: format!("no original destination for port {client_port}"),
+                    },
+                    Err(err) => HelperResponse::Error {
+                        message: err.to_string(),
+                    },
                 }
-                Ok(None) => HelperResponse::Error {
-                    message: format!("no original destination for port {client_port}"),
-                },
-                Err(err) => HelperResponse::Error {
-                    message: err.to_string(),
-                },
-            },
+            }
         }
     }
 
@@ -564,5 +566,68 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn lookup_orig_dst_checks_owner_before_deleting_and_accepts_legacy_families() {
+        let backend = Arc::new(MockBpfBackend::default());
+        let dir = tempfile::tempdir().unwrap();
+        let cg_root = dir.path().join("cg");
+        std::fs::create_dir_all(&cg_root).unwrap();
+        let server = HelperServer::new(dir.path().join("h.sock"), cg_root, false, backend.clone());
+
+        backend.insert_orig_dst(55000, "198.18.0.9:443".parse().unwrap(), 777);
+        backend.insert_orig_dst(55000, "[2001:2:0:7e77::9]:443".parse().unwrap(), 888);
+        server.sessions.lock().unwrap().insert(
+            (1000, "other".into()),
+            SessionEntry {
+                cgroup_id: 777,
+                cgroup_dir: dir.path().join("other"),
+            },
+        );
+
+        // Unauthorized foreign UID must be rejected WITHOUT deleting the entry.
+        let denied = server.dispatch(
+            PeerCred { uid: 2000 },
+            HelperRequest::LookupOrigDst {
+                client_port: 55000,
+                family: Some(2),
+            },
+        );
+        assert!(matches!(denied, HelperResponse::Error { .. }));
+
+        // Real owner (using legacy Linux AF_INET=2) still retrieves the untouched entry.
+        let ok4 = server.dispatch(
+            PeerCred { uid: 1000 },
+            HelperRequest::LookupOrigDst {
+                client_port: 55000,
+                family: Some(2),
+            },
+        );
+        assert_eq!(
+            ok4,
+            HelperResponse::OrigDst {
+                ip: "198.18.0.9".into(),
+                port: 443,
+                cgroup_id: 777,
+            }
+        );
+
+        // Legacy Linux AF_INET6=10 resolves IPv6 cleanly without colliding with IPv4.
+        let ok6 = server.dispatch(
+            PeerCred { uid: 1000 },
+            HelperRequest::LookupOrigDst {
+                client_port: 55000,
+                family: Some(10),
+            },
+        );
+        assert_eq!(
+            ok6,
+            HelperResponse::OrigDst {
+                ip: "2001:2:0:7e77::9".into(),
+                port: 443,
+                cgroup_id: 888,
+            }
+        );
     }
 }

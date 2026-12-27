@@ -83,6 +83,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Ok(mut client) = Client::connect(&self.socket) {
+            let _ = client.shutdown(true);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

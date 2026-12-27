@@ -79,11 +79,6 @@ impl DaemonInfo {
     pub fn supports_notes(&self) -> bool {
         (13..=PROTOCOL_VERSION).contains(&self.protocol)
     }
-
-    /// Protocol 17 adds graceful session signals (`SIGTERM`/`SIGHUP`/`SIGINT`).
-    pub fn supports_freeze(&self) -> bool {
-        (17..=PROTOCOL_VERSION).contains(&self.protocol)
-    }
 }
 
 /// Bounds for an attachment's minimum time between frames.

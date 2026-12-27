@@ -311,11 +311,8 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
     body
 }
 
-pub(super) fn network_share_mode_row(
-    ui: &Ui,
-    mode: crate::core::network_mode::NetworkShareMode,
-) -> El {
-    use crate::core::network_mode::NetworkShareMode;
+pub(super) fn network_share_mode_row(ui: &Ui, mode: crate::config::NetworkShareMode) -> El {
+    use crate::config::NetworkShareMode;
     let is_auto = mode != NetworkShareMode::Env;
     let pill = |key: &'static str, label: &str, active: bool, target: NetworkShareMode| {
         button(ui, row())
@@ -1102,7 +1099,9 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
     let (title, content, save, error, delete) = match &state.panel {
         Panel::None => return None,
         Panel::Split(draft) => return Some(super::split::view(ui, state, draft)),
-        Panel::Switcher { .. } => return Some(super::switcher::view(ui, state)),
+        Panel::Overview { .. } | Panel::ConnectPicker { .. } => {
+            return Some(super::switcher::view(ui, state));
+        }
         Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
         Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
         Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),

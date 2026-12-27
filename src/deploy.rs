@@ -209,18 +209,6 @@ impl Platform {
     }
 }
 
-/// Whether this desktop build can supply a Linux `retty-net-helper` payload for `(os, arch)`.
-#[allow(dead_code)]
-pub(crate) fn has_helper_payload_for(os: &str, arch: &str) -> bool {
-    let os = match os {
-        "linux" | "Linux" => "Linux",
-        _ => return false,
-    };
-    Platform::parse(os, arch)
-        .and_then(|platform| platform.helper_binary())
-        .is_ok_and(|payload| payload.is_some())
-}
-
 /// Whether this desktop build can supply a daemon binary for `(os, arch)`.
 pub(crate) fn has_payload_for(os: &str, arch: &str) -> bool {
     let os = match os {
@@ -661,6 +649,25 @@ exec cat >/dev/null"#;
         )
     }
 
+    fn open_forwarded_socket(&self, base: &Path) -> Result<PathBuf> {
+        let socket = base.join("daemon.sock");
+        // Reserve two bytes for the private PTY socket suffix (.h).
+        let remote = socket
+            .to_str()
+            .filter(|p| {
+                p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() + 2 < 104
+            })
+            .ok_or(tr!("deploy.socket"))?;
+        let local = self.dir.path().join("daemon.sock");
+        self.forward(&[
+            "-O".into(),
+            "forward".into(),
+            "-L".into(),
+            format!("{}:{remote}", local.display()),
+        ])?;
+        Ok(local)
+    }
+
     fn forward(&self, args: &[String]) -> Result<()> {
         let mut cmd = self.command();
         cmd.args(args).args(["--", &self.destination]);
@@ -858,6 +865,41 @@ impl Connection {
         Err(last_error.unwrap_or_else(|| tr!("deploy.destination").into()))
     }
 
+    fn from_parts(
+        master: Master,
+        link: DaemonLink,
+        home: PathBuf,
+        base: PathBuf,
+        local_socket: PathBuf,
+        platform: &Platform,
+        route: &ResolvedRoute,
+    ) -> Result<Self> {
+        let info = link
+            .info
+            .as_ref()
+            .filter(|i| i.compatible())
+            .ok_or(tr!("deploy.handshake"))?;
+        let description = format!(
+            "{} · {} · daemon {}",
+            platform.os, platform.arch, info.build
+        );
+        Ok(Self {
+            master,
+            network: None,
+            link,
+            home,
+            base,
+            local_socket,
+            platform_os: platform.os,
+            platform_arch: platform.arch,
+            description,
+            route_id: route.id.clone(),
+            route_label: route.display_label(&crate::i18n::APP),
+            shared: None,
+            share_proxy: None,
+        })
+    }
+
     fn connect_single(
         machine: &Machine,
         route: &ResolvedRoute,
@@ -883,24 +925,10 @@ impl Connection {
         };
         #[cfg(test)]
         let base = test_install_dir(&routed).unwrap_or(base);
-        let socket = base.join("daemon.sock");
-        // Reserve two bytes for the private PTY socket suffix (.h).
-        let remote = socket
-            .to_str()
-            .filter(|p| {
-                p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() + 2 < 104
-            })
-            .ok_or(tr!("deploy.socket"))?;
         progress(tr!("deploy.version"));
-        let local = master.dir.path().join("daemon.sock");
         // Open the channel first so deployment decisions use the real remote
         // process state rather than assuming that a file means a healthy daemon.
-        master.forward(&[
-            "-O".into(),
-            "forward".into(),
-            "-L".into(),
-            format!("{}:{remote}", local.display()),
-        ])?;
+        let local = master.open_forwarded_socket(&base)?;
         let running = DaemonLink::connect(local.clone()).ok();
         let state = daemon_state(running.as_ref().and_then(|link| link.info.as_ref()));
         let link = if state == DaemonState::Current
@@ -915,30 +943,7 @@ impl Connection {
             progress(tr!("deploy.tunnel"));
             DaemonLink::connect(local.clone())?
         };
-        let info = link
-            .info
-            .as_ref()
-            .filter(|i| i.compatible())
-            .ok_or(tr!("deploy.handshake"))?;
-        let description = format!(
-            "{} · {} · daemon {}",
-            platform.os, platform.arch, info.build
-        );
-        let mut connection = Self {
-            master,
-            network: None,
-            link,
-            home,
-            base,
-            local_socket: local,
-            platform_os: platform.os,
-            platform_arch: platform.arch,
-            description,
-            route_id: route.id.clone(),
-            route_label: route.display_label(&crate::i18n::APP),
-            shared: None,
-            share_proxy: None,
-        };
+        let mut connection = Self::from_parts(master, link, home, base, local, &platform, route)?;
         connection.share(routed.network_share())?;
         Ok(connection)
     }
@@ -981,20 +986,7 @@ impl Connection {
             .to_owned();
         #[cfg(test)]
         let base = test_install_dir(&routed).unwrap_or(base);
-        let socket = base.join("daemon.sock");
-        let remote = socket
-            .to_str()
-            .filter(|p| {
-                p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() + 2 < 104
-            })
-            .ok_or(tr!("deploy.socket"))?;
-        let local = master.dir.path().join("daemon.sock");
-        master.forward(&[
-            "-O".into(),
-            "forward".into(),
-            "-L".into(),
-            format!("{}:{remote}", local.display()),
-        ])?;
+        let local = master.open_forwarded_socket(&base)?;
         let Ok(mut link) = DaemonLink::connect(local.clone()) else {
             return Ok(None);
         };
@@ -1013,28 +1005,7 @@ impl Connection {
         {
             link = upgraded;
         }
-        let Some(info) = link.info.as_ref().filter(|i| i.compatible()) else {
-            return Ok(None);
-        };
-        let description = format!(
-            "{} · {} · daemon {}",
-            platform.os, platform.arch, info.build
-        );
-        Ok(Some(Self {
-            master,
-            network: None,
-            link,
-            home,
-            base,
-            local_socket: local,
-            platform_os: platform.os,
-            platform_arch: platform.arch,
-            description,
-            route_id: route.id.clone(),
-            route_label: route.display_label(&crate::i18n::APP),
-            shared: None,
-            share_proxy: None,
-        }))
+        Ok(Self::from_parts(master, link, home, base, local, &platform, route).ok())
     }
 
     /// Non-destructively upgrades the remote daemon over the active SSH master.

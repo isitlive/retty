@@ -12,8 +12,27 @@ use retty_net::share::NetworkShare;
 use rune_i18n::I18n;
 use serde::{Deserialize, Serialize};
 
-use crate::core::network_mode::NetworkShareMode;
 use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
+
+/// User-configured network sharing driver preference for a remote machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkShareMode {
+    /// Prefer transparent Linux cgroup v2 eBPF when `retty-net-helper` is
+    /// installed and healthy, otherwise degrade cleanly to unprivileged `Env` proxy vars.
+    #[default]
+    Auto,
+    /// Explicit rootless `userns+netns` virtual NIC mode (reserved).
+    Tun,
+    /// Unprivileged environment-variable proxy injection only.
+    Env,
+}
+
+impl NetworkShareMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+}
 
 pub const PRIMARY_ROUTE_ID: &str = "primary";
 
@@ -866,144 +885,6 @@ pub struct SessionResume {
     pub label: Option<String>,
 }
 
-fn is_zero(v: &usize) -> bool {
-    *v == 0
-}
-
-/// Sanitized non-sensitive runtime environment delta captured from an Agent process.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct CapturedRuntimeEnv {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub path_prepend: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub vars: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub redacted_count: usize,
-}
-
-impl CapturedRuntimeEnv {
-    /// Produces a safe `(KEY, VALUE)` list for injecting into a recreated PTY's environment.
-    pub fn to_spawn_env(&self, base_path: Option<&str>) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
-            .vars
-            .iter()
-            .filter(|(k, v)| {
-                !k.starts_with("RETTY_")
-                    && k.as_str() != "PATH"
-                    && !v.is_empty()
-                    && !v.chars().any(char::is_control)
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if !self.path_prepend.is_empty() {
-            let mut merged: Vec<&str> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for entry in &self.path_prepend {
-                let t = entry.trim();
-                if !t.is_empty() && !t.contains(':') && seen.insert(t) {
-                    merged.push(t);
-                }
-            }
-            if let Some(base) = base_path {
-                for entry in base.split(':').filter(|s| !s.is_empty()) {
-                    if seen.insert(entry) {
-                        merged.push(entry);
-                    }
-                }
-            }
-            if !merged.is_empty() {
-                out.push(("PATH".into(), merged.join(":")));
-            }
-        }
-        out
-    }
-}
-
-/// One tab saved inside a Desktop freeze snapshot (`freeze.json`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct FrozenTab {
-    pub page_id: String,
-    pub host: String,
-    pub cwd: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub pinned: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restart_cmd: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub is_agent: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resume_cmd: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_env: Option<CapturedRuntimeEnv>,
-}
-
-/// Atomic workspace snapshot written by `Storage` during an explicit Freeze or shutdown fallback.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct FreezeSnapshot {
-    pub version: u32,
-    pub freeze_id: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope_host: Option<String>,
-    pub created_at: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_page_id: Option<String>,
-    pub tabs: Vec<FrozenTab>,
-}
-
-const MAX_FREEZE_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
-
-impl FreezeSnapshot {
-    pub fn summary(&self) -> crate::core::freeze::FrozenSummary {
-        let agent_count = self.tabs.iter().filter(|t| t.is_agent).count();
-        let plain_count = self.tabs.len().saturating_sub(agent_count);
-        crate::core::freeze::FrozenSummary {
-            freeze_id: self.freeze_id,
-            scope: match &self.scope_host {
-                Some(host) => crate::core::freeze::FreezeScope::Host(host.clone()),
-                None => crate::core::freeze::FreezeScope::Workspace,
-            },
-            created_at_secs: self.created_at,
-            agent_count,
-            plain_count,
-        }
-    }
-
-    pub fn load_from(path: &Path) -> io::Result<Option<Self>> {
-        match fs::read(path) {
-            Ok(bytes) => {
-                if bytes.len() > MAX_FREEZE_SNAPSHOT_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "freeze.json exceeds 2 MiB; refusing to overwrite",
-                    ));
-                }
-                let parsed: Self = serde_json::from_slice(&bytes).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "freeze.json is corrupted; refusing to overwrite",
-                    )
-                })?;
-                Ok(Some(parsed))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        write_json(path, self)
-    }
-}
-
 /// User-owned presentation state for one terminal. Automatic OSC titles remain
 /// runtime data and are deliberately not persisted.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1049,8 +930,6 @@ pub struct PageRuntime {
     pub secondary: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub focus_secondary: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hidden_secondary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_percent: Option<u8>,
 }

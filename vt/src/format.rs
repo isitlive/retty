@@ -6,9 +6,8 @@ use alacritty_terminal::term::cell::{Cell as AlacCell, Flags};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthChar as _;
 
-use crate::capture::{BasicFormattedCaptureRange, BasicFormattedCaptureState, row_wrapped};
 use crate::cell::{Attrs, CONTENT_BYTES, Cell, Color};
-use crate::screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
+use crate::screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen, row_wrapped};
 
 fn push_u8(buf: &mut String, n: u8) {
     let mut tmp = itoa::Buffer::new();
@@ -210,6 +209,14 @@ struct ModeSnapshot {
 }
 
 impl ModeSnapshot {
+    fn initial() -> Self {
+        Self {
+            autowrap: true,
+            alternate_scroll: true,
+            ..Self::default()
+        }
+    }
+
     fn capture(screen: &Screen) -> Self {
         Self {
             hide_cursor: screen.hide_cursor(),
@@ -250,53 +257,6 @@ impl IncrementalState {
         self.row_hashes.clear();
         self.row_wrapped.clear();
     }
-}
-
-pub(crate) fn write_row_formatted_basic(
-    row: &Row<AlacCell>,
-    writer: &mut impl std::fmt::Write,
-    attrs: &mut Attrs,
-) -> std::fmt::Result {
-    let wrapped = row_wrapped(row);
-    let cols = row.len();
-    let end = if wrapped {
-        cols
-    } else {
-        let mut last = 0;
-        for c in (0..cols).rev() {
-            let cell = Cell::from_alac(&row[Column(c)]);
-            if cell.has_contents() || cell.attrs().has_visible_style() {
-                last = c + 1;
-                break;
-            }
-        }
-        last
-    };
-
-    let mut sgr = String::new();
-    for c in 0..end {
-        let alac = &row[Column(c)];
-        if alac
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            continue;
-        }
-        let cell = Cell::from_alac(alac);
-        let cell_attrs = cell.attrs();
-        if cell_attrs != *attrs {
-            sgr.clear();
-            cell_attrs.write_escape_code_diff(&mut sgr, attrs);
-            writer.write_str(&sgr)?;
-            *attrs = cell_attrs;
-        }
-        if cell.has_contents() {
-            writer.write_str(cell.contents())?;
-        } else {
-            writer.write_char(' ')?;
-        }
-    }
-    Ok(())
 }
 
 impl Screen {
@@ -809,6 +769,16 @@ impl Screen {
         }
 
         let mut contents = String::with_capacity(dirty.len() * usize::from(cols) + 64);
+        // Emit autowrap before dirty row writes / cursor restore so rightmost-column
+        // pending-wrap semantics match the source screen on `false -> true` transitions.
+        if mode.autowrap != state.mode.autowrap {
+            contents.push_str(if mode.autowrap {
+                "\x1b[?7h"
+            } else {
+                "\x1b[?7l"
+            });
+            state.mode.autowrap = mode.autowrap;
+        }
         let mut cur_attrs = state.mode.template_attrs;
         let mut cur_grapheme = state.mode.grapheme_cluster;
         let mut cur_row = u16::MAX;
@@ -887,7 +857,7 @@ impl Screen {
             });
         }
 
-        write_mode_diff_from_snapshot(&mut contents, &mode, &state.mode);
+        write_mode_diff(&mut contents, &mode, &state.mode);
 
         state.cursor = cursor;
         state.row_hashes = cur_hashes;
@@ -896,149 +866,19 @@ impl Screen {
         (contents, true)
     }
 
-    pub(crate) fn write_contents_diff(&self, contents: &mut String, _prev: &Self) {
-        self.write_contents_formatted(contents);
-    }
-
     pub(crate) fn write_attributes_formatted(&self, contents: &mut String) {
         contents.push_str("\x1b[m");
         let active = self.template_attrs();
         active.write_escape_code_diff(contents, &Attrs::default());
     }
-
-    pub(crate) fn write_input_mode_formatted(&self, contents: &mut String) {
-        if !self.alternate_scroll() {
-            contents.push_str("\x1b[?1007l");
-        }
-        if self.report_focus() {
-            contents.push_str("\x1b[?1004h");
-        }
-        if self.report_color_scheme() {
-            contents.push_str("\x1b[?2031h");
-        }
-        if self.keyboard_flags() != 0 {
-            let _ = write!(contents, "\x1b[={}u", self.keyboard_flags());
-        }
-        if self.modify_other_keys() != 0 {
-            let _ = write!(contents, "\x1b[>4;{}m", self.modify_other_keys());
-        }
-        if !self.autowrap() {
-            contents.push_str("\x1b[?7l");
-        }
-        if self.application_keypad() {
-            contents.push_str("\x1b=");
-        }
-        if self.application_cursor() {
-            contents.push_str("\x1b[?1h");
-        }
-        if self.bracketed_paste() {
-            contents.push_str("\x1b[?2004h");
-        }
-        write_mouse_mode(
-            contents,
-            self.mouse_protocol_mode(),
-            MouseProtocolMode::None,
-        );
-        write_mouse_encoding(
-            contents,
-            self.mouse_protocol_encoding(),
-            MouseProtocolEncoding::Default,
-        );
-        write_cursor_style(contents, self.cursor_style(), CursorStyle::Default);
-    }
-
-    pub(crate) fn write_input_mode_diff(&self, contents: &mut String, prev: &Self) {
-        if self.alternate_scroll() != prev.alternate_scroll() {
-            contents.push_str(if self.alternate_scroll() {
-                "\x1b[?1007h"
-            } else {
-                "\x1b[?1007l"
-            });
-        }
-        if self.report_focus() != prev.report_focus() {
-            contents.push_str(if self.report_focus() {
-                "\x1b[?1004h"
-            } else {
-                "\x1b[?1004l"
-            });
-        }
-        if self.report_color_scheme() != prev.report_color_scheme() {
-            contents.push_str(if self.report_color_scheme() {
-                "\x1b[?2031h"
-            } else {
-                "\x1b[?2031l"
-            });
-        }
-        if self.keyboard_flags() != prev.keyboard_flags() {
-            let _ = write!(contents, "\x1b[={}u", self.keyboard_flags());
-        }
-        if self.modify_other_keys() != prev.modify_other_keys() {
-            let _ = write!(contents, "\x1b[>4;{}m", self.modify_other_keys());
-        }
-        if self.autowrap() != prev.autowrap() {
-            contents.push_str(if self.autowrap() {
-                "\x1b[?7h"
-            } else {
-                "\x1b[?7l"
-            });
-        }
-        if self.application_keypad() != prev.application_keypad() {
-            contents.push_str(if self.application_keypad() {
-                "\x1b="
-            } else {
-                "\x1b>"
-            });
-        }
-        if self.application_cursor() != prev.application_cursor() {
-            contents.push_str(if self.application_cursor() {
-                "\x1b[?1h"
-            } else {
-                "\x1b[?1l"
-            });
-        }
-        if self.bracketed_paste() != prev.bracketed_paste() {
-            contents.push_str(if self.bracketed_paste() {
-                "\x1b[?2004h"
-            } else {
-                "\x1b[?2004l"
-            });
-        }
-        write_mouse_mode(
-            contents,
-            self.mouse_protocol_mode(),
-            prev.mouse_protocol_mode(),
-        );
-        write_mouse_encoding(
-            contents,
-            self.mouse_protocol_encoding(),
-            prev.mouse_protocol_encoding(),
-        );
-        write_cursor_style(contents, self.cursor_style(), prev.cursor_style());
-    }
-
-    pub(crate) fn write_contents_formatted_basic_impl(
-        &self,
-        writer: &mut impl std::fmt::Write,
-        range: BasicFormattedCaptureRange<'_>,
-    ) -> std::fmt::Result {
-        match range {
-            BasicFormattedCaptureRange::Visible => {
-                let mut state = BasicFormattedCaptureState::default();
-                for row in self.visible_alac_rows() {
-                    crate::capture::RowContents(row).write_formatted_basic(writer, &mut state)?;
-                }
-            }
-            BasicFormattedCaptureRange::Full(state) => {
-                for row in self.all_alac_rows() {
-                    crate::capture::RowContents(row).write_formatted_basic(writer, state)?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
-fn write_mode_diff_from_snapshot(buf: &mut String, cur: &ModeSnapshot, prev: &ModeSnapshot) {
+pub(crate) fn write_screen_modes_formatted(screen: &Screen, buf: &mut String) {
+    let cur = ModeSnapshot::capture(screen);
+    write_mode_diff(buf, &cur, &ModeSnapshot::initial());
+}
+
+fn write_mode_diff(buf: &mut String, cur: &ModeSnapshot, prev: &ModeSnapshot) {
     if cur.alternate_scroll != prev.alternate_scroll {
         buf.push_str(if cur.alternate_scroll {
             "\x1b[?1007h"

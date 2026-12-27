@@ -107,7 +107,7 @@ pub enum RecoveryEffect {
     WakeAfter(Duration),
 }
 
-#[cfg(any(test, feature = "harness"))]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostRecoverySnapshot {
     pub retry_due_ms: Option<u64>,
@@ -166,12 +166,12 @@ impl RecoveryCore {
         self.next_health_ms = due_ms;
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn insert_synthetic_probe(&mut self, host: impl Into<String>, probe_id: u64) {
         self.active_probes.insert(host.into(), probe_id);
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn host_snapshot(&self, host: &str) -> HostRecoverySnapshot {
         HostRecoverySnapshot {
             retry_due_ms: self.remote_retries.get(host).map(|a| a.due_ms),
@@ -182,7 +182,7 @@ impl RecoveryCore {
         }
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn local_retry_count(&self, id: usize) -> Option<usize> {
         self.local_retries.get(&id).map(|a| a.count)
     }

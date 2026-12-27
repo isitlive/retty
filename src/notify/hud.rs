@@ -73,10 +73,7 @@ impl NotificationHud {
                     AlertKind::Error => tr!(@get messages, "notify.error").to_owned(),
                     AlertKind::Bell => tr!(@get messages, "notify.bell").to_owned(),
                 };
-                let title = match item.agent_name.as_deref() {
-                    Some(agent) if !agent.is_empty() => format!("{agent} · {}", item.machine_name),
-                    _ => item.machine_name.clone(),
-                };
+                let title = item.machine_name.clone();
                 let subtitle = item
                     .tab_title
                     .lines()

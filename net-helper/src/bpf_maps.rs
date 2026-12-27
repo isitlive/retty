@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use crate::protocol::normalize_family;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
@@ -175,11 +176,19 @@ pub trait BpfBackend: Send + Sync {
     fn is_ipv6_ready(&self) -> bool;
     fn upsert_cgroup(&self, cgroup_id: u64, cfg: CgroupCfg) -> io::Result<()>;
     fn delete_cgroup(&self, cgroup_id: u64) -> io::Result<()>;
-    fn take_orig_dst(
+    fn take_orig_dst_if(
         &self,
         family: Option<u8>,
         client_port: u16,
-    ) -> io::Result<Option<(SocketAddr, u64)>>;
+        allow: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<TakeOrigDst>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TakeOrigDst {
+    Allowed(SocketAddr, u64),
+    Forbidden,
+    NotFound,
 }
 
 /// Pure in-memory mock backend for unprivileged RPC / daemon integration testing.
@@ -234,19 +243,37 @@ impl BpfBackend for MockBpfBackend {
         Ok(())
     }
 
-    fn take_orig_dst(
+    fn take_orig_dst_if(
         &self,
         family: Option<u8>,
         client_port: u16,
-    ) -> io::Result<Option<(SocketAddr, u64)>> {
+        allow: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<TakeOrigDst> {
         let mut guard = self.orig_dsts.lock().unwrap();
-        match family {
-            Some(4) => Ok(guard.remove(&(AF_INET_VAL, client_port))),
-            Some(6) => Ok(guard.remove(&(AF_INET6_VAL, client_port))),
-            _ => Ok(guard
-                .remove(&(AF_INET_VAL, client_port))
-                .or_else(|| guard.remove(&(AF_INET6_VAL, client_port)))),
+        let key = match normalize_family(family) {
+            Some(4) => Some((AF_INET_VAL, client_port)),
+            Some(6) => Some((AF_INET6_VAL, client_port)),
+            _ => {
+                if guard.contains_key(&(AF_INET_VAL, client_port)) {
+                    Some((AF_INET_VAL, client_port))
+                } else if guard.contains_key(&(AF_INET6_VAL, client_port)) {
+                    Some((AF_INET6_VAL, client_port))
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(key) = key else {
+            return Ok(TakeOrigDst::NotFound);
+        };
+        let Some(&(addr, cg_id)) = guard.get(&key) else {
+            return Ok(TakeOrigDst::NotFound);
+        };
+        if !allow(cg_id) {
+            return Ok(TakeOrigDst::Forbidden);
         }
+        guard.remove(&key);
+        Ok(TakeOrigDst::Allowed(addr, cg_id))
     }
 }
 
@@ -353,17 +380,24 @@ impl KernelBpfBackend {
         })
     }
 
-    fn take_by_family(
+    fn take_by_family_if(
         &self,
         family: u16,
         client_port: u16,
-    ) -> io::Result<Option<(SocketAddr, u64)>> {
+        allow: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<TakeOrigDst> {
         let key = sport_map_key(family, client_port);
         let Some(rec) = bpf_map_lookup::<u64, OrigDstRecord>(self.sport_orig_dst_fd, &key)? else {
-            return Ok(None);
+            return Ok(TakeOrigDst::NotFound);
         };
+        if !allow(rec.cgroup_id) {
+            return Ok(TakeOrigDst::Forbidden);
+        }
         let _ = bpf_map_delete(self.sport_orig_dst_fd, &key);
-        Ok(rec.to_socket_addr().map(|addr| (addr, rec.cgroup_id)))
+        Ok(match rec.to_socket_addr() {
+            Some(addr) => TakeOrigDst::Allowed(addr, rec.cgroup_id),
+            None => TakeOrigDst::NotFound,
+        })
     }
 }
 
@@ -388,19 +422,30 @@ impl BpfBackend for KernelBpfBackend {
         }
     }
 
-    fn take_orig_dst(
+    fn take_orig_dst_if(
         &self,
         family: Option<u8>,
         client_port: u16,
-    ) -> io::Result<Option<(SocketAddr, u64)>> {
-        match family {
-            Some(4) => self.take_by_family(AF_INET_VAL, client_port),
-            Some(6) => self.take_by_family(AF_INET6_VAL, client_port),
+        allow: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<TakeOrigDst> {
+        match normalize_family(family) {
+            Some(4) => self.take_by_family_if(AF_INET_VAL, client_port, allow),
+            Some(6) => self.take_by_family_if(AF_INET6_VAL, client_port, allow),
             _ => {
-                if let Some(found) = self.take_by_family(AF_INET_VAL, client_port)? {
-                    return Ok(Some(found));
+                let v4_key = sport_map_key(AF_INET_VAL, client_port);
+                if let Some(rec) =
+                    bpf_map_lookup::<u64, OrigDstRecord>(self.sport_orig_dst_fd, &v4_key)?
+                {
+                    if !allow(rec.cgroup_id) {
+                        return Ok(TakeOrigDst::Forbidden);
+                    }
+                    let _ = bpf_map_delete(self.sport_orig_dst_fd, &v4_key);
+                    return Ok(match rec.to_socket_addr() {
+                        Some(addr) => TakeOrigDst::Allowed(addr, rec.cgroup_id),
+                        None => TakeOrigDst::NotFound,
+                    });
                 }
-                self.take_by_family(AF_INET6_VAL, client_port)
+                self.take_by_family_if(AF_INET6_VAL, client_port, allow)
             }
         }
     }

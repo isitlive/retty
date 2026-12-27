@@ -14,19 +14,13 @@
 //! SOCKS5, or SOCKS4/4a system/environment proxy while respecting `NO_PROXY` rules.
 
 use std::io::{self, Read, Write};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use socket2::{SockRef, TcpKeepalive};
-
-use crate::traffic::{
-    TrafficCounters, TrafficErrorKind, TrafficSnapshot, TrafficSource, copy_counted,
-};
+use crate::traffic::{TrafficCounters, TrafficErrorKind, TrafficSnapshot, TrafficSource};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -83,7 +77,6 @@ impl UpstreamProxy {
         };
         let default_port = match scheme.as_str() {
             "http" => 8080,
-            "https" => 443,
             "socks5" | "socks5h" | "socks" | "socks4" | "socks4a" => 1080,
             _ => return None,
         };
@@ -302,7 +295,7 @@ impl MixedProxy {
                     }
                     match incoming {
                         Ok(stream) => {
-                            configure_tcp(&stream);
+                            crate::configure_tcp(&stream);
                             let upstream = Arc::clone(&upstream);
                             let stats = Arc::clone(&accept_counters);
                             let _ = thread::Builder::new()
@@ -357,14 +350,6 @@ impl Drop for MixedProxy {
 }
 
 // ---- Connection Dispatch -------------------------------------------------------------------
-
-fn configure_tcp(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
-    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
-}
 
 fn handle_client(
     mut client: TcpStream,
@@ -884,7 +869,7 @@ fn connect_tcp_direct(host: &str, port: u16) -> io::Result<TcpStream> {
     for sock in candidates {
         match TcpStream::connect_timeout(&sock, per_attempt) {
             Ok(stream) => {
-                configure_tcp(&stream);
+                crate::configure_tcp(&stream);
                 return Ok(stream);
             }
             Err(err) => last_err = Some(err),
@@ -1185,24 +1170,7 @@ fn dial_via_socks4(
 }
 
 fn splice_tcp(a: TcpStream, b: TcpStream, counters: &Arc<TrafficCounters>) {
-    let _ = a.set_read_timeout(None);
-    let _ = a.set_write_timeout(None);
-    let _ = b.set_read_timeout(None);
-    let _ = b.set_write_timeout(None);
-
-    let (Ok(mut a_read), Ok(mut b_write)) = (a.try_clone(), b.try_clone()) else {
-        return;
-    };
-    let tx_counters = Arc::clone(counters);
-    let forward = thread::spawn(move || {
-        let _ = copy_counted(&mut a_read, &mut b_write, Some(&tx_counters), true);
-        let _ = b_write.shutdown(Shutdown::Write);
-    });
-    let mut b_read = b;
-    let mut a_write = a;
-    let _ = copy_counted(&mut b_read, &mut a_write, Some(counters), false);
-    let _ = a_write.shutdown(Shutdown::Write);
-    let _ = forward.join();
+    crate::splice_tcp(a, b, Some(counters));
 }
 
 // ---- Parsing & Helpers ---------------------------------------------------------------------
@@ -1488,6 +1456,7 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Shutdown;
 
     fn spawn_echo_server() -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

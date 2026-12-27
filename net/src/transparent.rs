@@ -17,7 +17,7 @@
 //!    back to a direct host socket when the shared upstream fails.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,7 +26,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::fake_dns::{FakeDnsPool, is_fake_ip, is_fake_ip_addr, is_fake_ipv6};
-use crate::traffic::{TrafficCounters, TrafficSnapshot, TrafficSource, copy_counted};
+use crate::traffic::{TrafficCounters, TrafficSnapshot, TrafficSource};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -393,10 +393,9 @@ impl TransparentBridge {
 impl Drop for TransparentBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Unblock `listener.incoming()` immediately via loopback self-connect.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        crate::wake_tcp_listener(self.addr);
         if let Some(addr6) = self.addr6 {
-            let _ = TcpStream::connect_timeout(&addr6, Duration::from_millis(100));
+            crate::wake_tcp_listener(addr6);
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -426,26 +425,7 @@ fn handle_client(
     let orig_dst = resolver.resolve_peer(peer)?;
     let target = resolve_socks_target(orig_dst, upstream_socks, dns_pool)?;
     let upstream = dial_socks5(upstream_socks, &target, HANDSHAKE_TIMEOUT)?;
-    relay_bidirectional(client, upstream, counters)
-}
-
-fn relay_bidirectional(
-    mut a: TcpStream,
-    mut b: TcpStream,
-    counters: &Arc<TrafficCounters>,
-) -> io::Result<()> {
-    let mut a_read = a.try_clone()?;
-    let mut b_write = b.try_clone()?;
-    let tx_counters = Arc::clone(counters);
-    let forward = thread::Builder::new()
-        .name("retty-bridge-fwd".into())
-        .spawn(move || {
-            let _ = copy_counted(&mut a_read, &mut b_write, Some(&tx_counters), true);
-            let _ = b_write.shutdown(Shutdown::Write);
-        })?;
-    let _ = copy_counted(&mut b, &mut a, Some(counters), false);
-    let _ = a.shutdown(Shutdown::Write);
-    let _ = forward.join();
+    crate::splice_tcp(client, upstream, Some(counters));
     Ok(())
 }
 

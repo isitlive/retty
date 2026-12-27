@@ -16,7 +16,7 @@ use crate::diagnostics::{ConnectionDiagnostic, ConnectionStage};
 use crate::terminal::{LaunchCommand, SessionStatus};
 use pacing::{AdaptivePacer, FrameMailbox, FrameSample, PacingSnapshot};
 
-type MailboxItem = (Frame, usize, Duration, Instant);
+type MailboxItem = (Frame, Instant);
 type DaemonMailbox = FrameMailbox<MailboxItem, SessionStatus>;
 
 /// Frame rate for terminals nobody is looking at.
@@ -412,13 +412,9 @@ impl DaemonLink {
                     match attachment.recv() {
                         Ok(frame) => {
                             last_status = frame.session.status.clone();
-                            let handling = Instant::now();
                             let incremental = frame.incremental;
-                            let payload_bytes = frame_payload_bytes(&frame);
-                            let (ok, _) = reader_mailbox.offer(
-                                (frame, payload_bytes, handling.elapsed(), handling),
-                                incremental,
-                            );
+                            let (ok, _) =
+                                reader_mailbox.offer((frame, Instant::now()), incremental);
                             if !ok {
                                 return;
                             }
@@ -451,24 +447,6 @@ impl DaemonLink {
             waker,
         })
     }
-}
-
-/// Approximate decoded payload for trend comparisons. Exact encrypted wire
-/// bytes are measured by scripts/test-ssh-link.py, outside the protocol codec.
-fn frame_payload_bytes(frame: &Frame) -> usize {
-    let base = frame
-        .vt
-        .len()
-        .saturating_add(frame.title.len())
-        .saturating_add(frame.clipboard.as_ref().map_or(0, |(_, text)| text.len()));
-    frame.pictures.iter().fold(base, |total, picture| {
-        total.saturating_add(
-            picture
-                .bitmap
-                .as_ref()
-                .map_or(0, |bitmap| bitmap.rgba.len()),
-        )
-    })
 }
 
 fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
@@ -528,12 +506,10 @@ impl DaemonSession {
         let mut raw = Vec::new();
         let (coalesced, ended) = self.mailbox.try_drain(&mut raw);
         let count = raw.len();
-        for (idx, (frame, payload_bytes, handling, offered_at)) in raw.into_iter().enumerate() {
+        for (idx, (frame, offered_at)) in raw.into_iter().enumerate() {
             if let Some(pacing) = &self.pacing {
                 pacing.frame_delivered(FrameSample {
                     at: Duration::ZERO,
-                    payload_bytes,
-                    handling,
                     downstream_wait: offered_at.elapsed(),
                     coalesced: if idx + 1 == count { coalesced } else { 0 },
                 });

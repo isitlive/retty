@@ -711,12 +711,46 @@ fn idle_runtime_does_not_spin_dirty_across_quiet_frames() {
     );
 }
 
-/// Verifies `ddmin` (`retty_core::harness::shrink_minimal`) works directly over recorded
-/// high-level workspace UI operations (shrinking long random workspace sequences on failure).
+/// Strict 1-minimal `ddmin` delta debugger over arbitrary step slices.
+fn shrink_minimal<T: Clone>(
+    items: &[T],
+    max_checks: usize,
+    mut fails: impl FnMut(&[T]) -> bool,
+) -> Vec<T> {
+    let mut cur = items.to_vec();
+    let mut checks = 0usize;
+    let mut n = 2usize;
+    while cur.len() >= 2 && checks < max_checks {
+        let chunk = cur.len().div_ceil(n);
+        let mut shrunk = false;
+        let mut start = 0usize;
+        while start < cur.len() && checks < max_checks {
+            let end = (start + chunk).min(cur.len());
+            let mut candidate = Vec::with_capacity(cur.len() - (end - start));
+            candidate.extend_from_slice(&cur[..start]);
+            candidate.extend_from_slice(&cur[end..]);
+            checks += 1;
+            if !candidate.is_empty() && fails(&candidate) {
+                cur = candidate;
+                n = (n - 1).max(2);
+                shrunk = true;
+                break;
+            }
+            start = end;
+        }
+        if !shrunk {
+            if n >= cur.len() {
+                break;
+            }
+            n = (n * 2).min(cur.len());
+        }
+    }
+    cur
+}
+
+/// Verifies `ddmin` shrinks a long random workspace sequence down to strictly 2 steps.
 #[test]
 fn headless_ui_workspace_ops_shrink_with_ddmin_to_strict_1_minimal() {
-    use retty_core::harness::{Rng, shrink_minimal};
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum UiOp {
         AddTab,
@@ -731,7 +765,7 @@ fn headless_ui_workspace_ops_shrink_with_ddmin_to_strict_1_minimal() {
     let mut rng = Rng::new(0x0101_0042);
     let mut ops = Vec::with_capacity(80);
     for _ in 0..80 {
-        ops.push(match rng.gen_range(7) {
+        ops.push(match rng.range(7) {
             0 => UiOp::AddTab,
             1 => UiOp::OpenSearch,
             2 => UiOp::CloseSearch,

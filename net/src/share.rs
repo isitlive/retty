@@ -37,13 +37,6 @@ impl NetworkShare {
         }
     }
 
-    pub fn with_local_proxy(remote_port: u16, local_proxy_port: u16) -> Self {
-        Self {
-            remote_port,
-            local_proxy_port: Some(local_proxy_port),
-        }
-    }
-
     /// A share on the machine's [`default_share_port`].
     pub fn for_machine(machine_id: &str) -> Self {
         Self::new(default_share_port(machine_id))
@@ -77,11 +70,6 @@ impl NetworkShare {
     /// SOCKS5 URL with local-side DNS resolution (`socks5h://127.0.0.1:PORT`).
     pub fn socks_proxy_url(&self) -> String {
         format!("socks5h://127.0.0.1:{}", self.remote_port)
-    }
-
-    /// Primary proxy URL (`http://127.0.0.1:PORT`, accepted alongside `socks5h://` on the same port).
-    pub fn proxy_url(&self) -> String {
-        self.http_proxy_url()
     }
 
     /// Arguments for the `ssh` command that owns the connection (normally
@@ -129,15 +117,6 @@ impl NetworkShare {
         vars.push(("no_proxy".to_string(), no_proxy));
         vars
     }
-
-    /// `export K='V'; export K2='V2'; ` — POSIX shell (sh, bash, zsh, fish ≥
-    /// 3.0) commands with a trailing `"; "`, ready to prefix a remote command.
-    pub fn shell_exports(&self) -> String {
-        self.env()
-            .into_iter()
-            .map(|(k, v)| format!("export {k}={}; ", shell_quote(&v)))
-            .collect()
-    }
 }
 
 /// Single-quotes `s` for a POSIX shell: `it's` → `'it'\''s'`.
@@ -183,7 +162,7 @@ mod tests {
             ["-O", "forward", "-R", "127.0.0.1:21080"]
         );
 
-        let mixed = NetworkShare::with_local_proxy(21080, 39123);
+        let mixed = NetworkShare::new(21080).bound_to(39123);
         assert_eq!(
             mixed.ssh_args(),
             [
@@ -203,7 +182,6 @@ mod tests {
         );
         assert_eq!(mixed.http_proxy_url(), "http://127.0.0.1:21080");
         assert_eq!(mixed.socks_proxy_url(), "socks5h://127.0.0.1:21080");
-        assert_eq!(mixed.proxy_url(), "http://127.0.0.1:21080");
     }
 
     #[test]
@@ -227,17 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn shell_exports_are_quoted() {
-        let exports = NetworkShare::new(20001).shell_exports();
-        assert!(exports.contains("export HTTP_PROXY='http://127.0.0.1:20001'; "));
-        assert!(exports.contains("export HTTPS_PROXY='http://127.0.0.1:20001'; "));
-        assert!(exports.contains("export ALL_PROXY='socks5h://127.0.0.1:20001'; "));
-        assert!(exports.contains("export no_proxy='localhost,127.0.0.1,::1'; "));
-        assert!(exports.ends_with("; "));
-        assert_eq!(exports.matches("export ").count(), 8);
-    }
-
-    #[test]
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("plain"), "'plain'");
@@ -247,19 +214,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn shell_exports_evaluate_in_sh() {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "{}printf '%s|%s|%s' \"$HTTP_PROXY\" \"$ALL_PROXY\" \"$no_proxy\"",
-                NetworkShare::new(23456).shell_exports()
-            ))
-            .output()
-            .expect("run sh");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "http://127.0.0.1:23456|socks5h://127.0.0.1:23456|localhost,127.0.0.1,::1"
-        );
+    fn shell_quote_evaluates_in_sh() {
         let quoted = shell_quote("a'b c\\d");
         let output = std::process::Command::new("sh")
             .arg("-c")

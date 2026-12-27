@@ -7,7 +7,7 @@
 //!   non-focus-stealing click to open drawer, and host-aggregate traffic counters.
 
 use super::*;
-use crate::core::network_mode::NetworkShareMode;
+use crate::config::NetworkShareMode;
 use crate::network_state::{
     CachedTerminalNet, HelperDeployStatus, TerminalNetCapability, TerminalNetDriver,
     TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo,
@@ -26,53 +26,13 @@ fn remote_state_with_two_terminals() -> (AppState, String, String, usize, usize)
     cfg.pages.push(page);
     let mut state = AppState::with_config(cfg);
 
-    #[cfg(unix)]
-    let (id1, id2) = {
-        let s1 = terminal::TerminalSession::pending(
-            1,
-            page_id.clone(),
-            "/tmp".into(),
-            "ssh".into(),
-            None,
-        );
-        let s2 = terminal::TerminalSession::pending(
-            2,
-            page_id.clone(),
-            "/tmp".into(),
-            "ssh".into(),
-            None,
-        );
-        state.sessions.push(s1);
-        state.sessions.push(s2);
-        (1usize, 2usize)
-    };
-    #[cfg(not(unix))]
-    let (id1, id2) = {
-        let local_target = config::Machine::local().target();
-        let s1 = terminal::TerminalSession::spawn(
-            1,
-            page_id.clone(),
-            std::env::temp_dir(),
-            local_target.clone(),
-            &[],
-            &[],
-            state.wake.clone(),
-        )
-        .unwrap();
-        let s2 = terminal::TerminalSession::spawn(
-            2,
-            page_id.clone(),
-            std::env::temp_dir(),
-            local_target,
-            &[],
-            &[],
-            state.wake.clone(),
-        )
-        .unwrap();
-        state.sessions.push(s1);
-        state.sessions.push(s2);
-        (1usize, 2usize)
-    };
+    let s1 =
+        terminal::TerminalSession::pending(1, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    let s2 =
+        terminal::TerminalSession::pending(2, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    state.sessions.push(s1);
+    state.sessions.push(s2);
+    let (id1, id2) = (1usize, 2usize);
     state.next_id = 3;
     let view = state.pages.entry(page_id.clone()).or_default();
     view.tabs = vec![id1, id2];

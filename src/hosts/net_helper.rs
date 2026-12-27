@@ -14,7 +14,7 @@
 //!   to verify `helper_running && ebpf_ready && running_build == expected_build`.
 
 use super::*;
-use crate::core::network_mode::NetworkShareMode;
+use crate::config::NetworkShareMode;
 use crate::deploy::{RemoteHelperProbe, expected_helper_build_id};
 use crate::network_state::{HelperDeployStatus, HelperVersionRelation, compare_helper_builds};
 

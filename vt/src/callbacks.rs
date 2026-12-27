@@ -66,13 +66,8 @@ pub trait Callbacks {
     /// Display was cleared or reset.
     fn clear_display(&mut self, _alternate: bool) {}
 
-    /// Whether `on_scroll` inspects the evicted row's `RowContents`. When `false`
-    /// (the default), evicted rows are not cloned onto the heap before scrolling.
-    const CAPTURE_SCROLL_ROWS: bool = false;
-
     /// A row was evicted from the top of retained scrollback (or screen if scrollback is 0).
-    #[allow(unused_variables)]
-    fn on_scroll(&mut self, contents: crate::capture::RowContents<'_>, alternate_screen: bool) {}
+    fn on_scroll(&mut self, _alternate_screen: bool) {}
 }
 
 impl Callbacks for () {}

@@ -667,6 +667,7 @@ fn render_markdown(
             .key(&key)
             .selectable(true)
             .scroll_wide(true)
+            .wrap_anywhere(true)
             .images(move |s| images.get(s).cloned())
             .image_frame(move |img_el, frame| {
                 let src = frame.src.to_owned();
@@ -831,8 +832,6 @@ fn source_body(
         .plain()
         .width(None)
         .rows(2)
-        .max_height((ui.panel.height - 168.).max(48.))
-        .scroll_bar(true)
         .return_inserts_newline(true)
         .label(tr!(ui, "canvas.modeSource"))
         .on_focus_change(move |s: &mut AppState, focused, _| {
@@ -982,6 +981,7 @@ fn source_body(
                         .py(6.)
                         .radius(9.)
                         .clip_rounded(9.)
+                        .scroll(rune::ScrollSpec::default())
                         .fill(ui.field_bg)
                         .border(
                             1.,

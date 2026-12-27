@@ -79,18 +79,6 @@ fn idle_label(ui: &Ui, seconds: u64) -> String {
     }
 }
 
-fn sample_age(ui: &Ui, at: std::time::Instant) -> String {
-    let seconds = at.elapsed().as_secs();
-    match seconds {
-        0..=59 => tr!(ui, "time.now").to_owned(),
-        60..=3599 => tr!(ui, "time.minutes", count = seconds / 60),
-        3600..=86399 if seconds / 3600 == 1 => tr!(ui, "time.hours.one", count = 1),
-        3600..=86399 => tr!(ui, "time.hours.other", count = seconds / 3600),
-        _ if seconds / 86400 == 1 => tr!(ui, "time.days.one", count = 1),
-        _ => tr!(ui, "time.days.other", count = seconds / 86400),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct HistoryMark {
     rect: [f32; 4],
@@ -304,7 +292,7 @@ fn latency_badge_info(
         tooltip.push(format!(
             "{}: {}",
             tr!(ui, "latency.lastSample"),
-            sample_age(ui, sample.at)
+            relative_age(ui, sample.at)
         ));
     }
     // Only surface an inline warning when the link is actually degraded.
@@ -1020,7 +1008,6 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         .iter()
         .filter(|m| m.machine_id == machine_id)
         .collect();
-    let show_forwards = true;
     if mappings.is_empty() {
         forwards = forwards.child(
             text(if cfg!(target_os = "macos") {
@@ -1161,7 +1148,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     }
 
     let sharing = if let Some(machine) = machine.filter(|m| !m.is_local()) {
-        use crate::core::network_mode::NetworkShareMode;
+        use crate::config::NetworkShareMode;
         let id = machine.id.clone();
         let mode = machine.network_share_mode;
         let description = if let Some(port) = state.shared_port(machine_id) {
@@ -1296,7 +1283,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .gap(17.)
                 .child(connection)
                 .children(cfg!(unix).then_some(sharing))
-                .children(show_forwards.then_some(forwards))
+                .child(forwards)
                 .children(traffic)
                 .children(terminal_network),
         )

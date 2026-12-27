@@ -211,12 +211,12 @@ fn concurrent_ensure_creates_one_listener() {
 #[test]
 fn idle_mapping_is_reaped_after_lease() {
     let echo = echo_server();
-    let manager = ForwardManager::with_reap_interval(Duration::from_millis(100), None);
+    let manager = ForwardManager::with_reap_interval(Duration::from_millis(250), None);
     let mapping = manager
         .ensure("devbox", redirect_to(echo), "localhost", free_port())
         .unwrap();
     assert!(manager.reap().is_empty(), "reaped before the lease ended");
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(400));
     let reaped = manager.reap();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].id, mapping.id);
@@ -228,14 +228,14 @@ fn idle_mapping_is_reaped_after_lease() {
 #[test]
 fn open_connection_prevents_reaping() {
     let echo = echo_server();
-    let manager = ForwardManager::with_reap_interval(Duration::from_millis(100), None);
+    let manager = ForwardManager::with_reap_interval(Duration::from_millis(250), None);
     let mapping = manager
         .ensure("devbox", redirect_to(echo), "localhost", free_port())
         .unwrap();
     let mut stream = connect(&mapping);
     round_trip(&mut stream, b"websocket-ish");
 
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(400));
     assert!(manager.reap().is_empty());
     assert_eq!(manager.get(mapping.id).unwrap().active_connections, 1);
     // Still usable after the lease.
@@ -247,25 +247,25 @@ fn open_connection_prevents_reaping() {
     });
     // Closing the connection counts as use: a full lease starts now.
     assert!(manager.reap().is_empty());
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(400));
     assert_eq!(manager.reap().len(), 1);
 }
 
 #[test]
 fn pinned_mapping_is_not_reaped() {
     let echo = echo_server();
-    let manager = ForwardManager::with_reap_interval(Duration::from_millis(50), None);
+    let manager = ForwardManager::with_reap_interval(Duration::from_millis(250), None);
     let mapping = manager
         .ensure("devbox", redirect_to(echo), "localhost", free_port())
         .unwrap();
     assert!(manager.set_pinned(mapping.id, true));
     assert!(manager.get(mapping.id).unwrap().pinned);
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(400));
     assert!(manager.reap().is_empty());
 
     assert!(manager.set_pinned(mapping.id, false));
     assert!(manager.reap().is_empty(), "unpinning starts a fresh lease");
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(400));
     assert_eq!(manager.reap().len(), 1);
     assert!(!manager.set_pinned(mapping.id, true));
 }

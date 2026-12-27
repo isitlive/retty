@@ -28,7 +28,6 @@
 - `run.sh` 沿用 Pica 的发布版优先流程。调用 `scripts/bundle.sh` 更新自包含发行包后，Linux 启动 `target/release/retty`，macOS 启动 `target/release/Retty.app` 内的主程序。
 - `scripts/bundle.sh` 先构建静态 Linux x86_64 和 ARM64 服务端，再将它们内嵌进桌面程序并保留独立副本。设置 `RETTY_DAEMON_DIR="$PWD/target/release/daemons"` 后再运行 SSH 脚本可验证显式载荷路径；把主程序单独复制到空目录，并用 `RETTY_TEST_LOCAL_DAEMON` 指定独立的本机测试 daemon，可验证没有外部载荷时仍从内嵌字节自动部署。可通过 `RETTY_LINUX_SYSROOT` 为 Linux 桌面端指定兼容旧版 glibc 的链接目录。模拟器测试说明见 [daemon 文档](../daemon/README.md)。
 - `scripts/test-desktop.py` 在隔离的 Xvfb 上使用 XTest 操作真实 Rune 窗口。包括输入、浮动粘贴确认、页面总览、分屏、设置、标签、收件与焦点。PATH 中存在 `xclip` 时会写入测试 PNG，校验缓存内容与终端路径。`RETTY_TEST_NATIVE_SSH=1 scripts/test-ssh.sh` 还会导入 SSH 别名、通过侧栏连接、部署服务端、从另一 SSH 客户端发件并验证桌面收据。`RETTY_TEST_SCREENSHOTS` 可指定截图目录。
-- `scripts/test-system.py` 在隔离的 Xvfb 和 D-Bus 会话中验证托盘注册、终端计数、菜单操作、默认应用打开、定位、取消文件选择与发件。使用临时文件和测试门户，避免启动用户的默认应用。
 - Rune 无窗口测试覆盖折叠机器、直接返回未分组标签、总览方向键与取消、提示替换及到时消失、多行粘贴期间保持 PTY 尺寸、分屏编辑与键盘焦点。收件测试还覆盖移走或替换成符号链接的本机文件。
 - 可选 Vim 用例在独立临时目录中测试备用屏幕、调整窗口、中英文插入、保存和退出后的 Shell 画面。桌面收件测试会主动中断接收、篡改临时文件、移走成品、撤回排队文件，检查重连行为和保留范围。
 - 发布版文本渲染测试可用 `cargo test --release --locked -p retty perf_render -- --ignored --nocapture` 复现。120×40 屏幕填充彩色中英文混合内容，连续采样 500 次。该测试只测生成文本与样式的 CPU 耗时，不涵盖布局、GPU 和传输。

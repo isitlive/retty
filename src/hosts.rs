@@ -325,51 +325,36 @@ impl Hosts {
             .is_some_and(|h| h.logout_risk.load(Ordering::Acquire))
     }
 
+    fn published<T>(&self, host: &str, f: impl FnOnce(&PublishedHost) -> Option<T>) -> Option<T> {
+        let guard = self.entries.get(host)?.published.lock().ok()?;
+        f(guard.as_ref()?)
+    }
+
     pub fn connected(&self, host: &str) -> bool {
-        self.entries
-            .get(host)
-            .is_some_and(|entry| entry.published.lock().is_ok_and(|info| info.is_some()))
+        self.published(host, |_| Some(())).is_some()
     }
 
     pub fn control(&self, host: &str) -> Option<PathBuf> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .control
-                .clone(),
-        )
+        self.published(host, |p| Some(p.control.clone()))
     }
 
     pub fn label(&self, host: &str) -> Option<String> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .description
-                .clone(),
-        )
+        self.published(host, |p| Some(p.description.clone()))
     }
 
     pub fn daemon_info(
         &self,
         host: &str,
     ) -> Option<(String, u32, u32, &'static str, &'static str)> {
-        let guard = self.entries.get(host)?.published.lock().ok()?;
-        let pub_host = guard.as_ref()?;
-        Some((
-            pub_host.daemon_build.clone()?,
-            pub_host.daemon_protocol?,
-            pub_host.daemon_pid?,
-            pub_host.platform_os,
-            pub_host.platform_arch,
-        ))
+        self.published(host, |p| {
+            Some((
+                p.daemon_build.clone()?,
+                p.daemon_protocol?,
+                p.daemon_pid?,
+                p.platform_os,
+                p.platform_arch,
+            ))
+        })
     }
 
     pub fn is_upgrading(&self, host: &str) -> bool {
@@ -377,42 +362,15 @@ impl Hosts {
     }
 
     pub fn home(&self, host: &str) -> Option<PathBuf> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .home
-                .clone(),
-        )
+        self.published(host, |p| Some(p.home.clone()))
     }
 
     pub fn route_id(&self, host: &str) -> Option<String> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .route_id
-                .clone(),
-        )
+        self.published(host, |p| Some(p.route_id.clone()))
     }
 
     pub fn route_label(&self, host: &str) -> Option<String> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .route_label
-                .clone(),
-        )
+        self.published(host, |p| Some(p.route_label.clone()))
     }
 
     pub fn switching_route(&self, host: &str) -> Option<&str> {
@@ -452,15 +410,7 @@ impl Hosts {
     }
 
     pub fn platform_os(&self, host: &str) -> Option<&'static str> {
-        Some(
-            self.entries
-                .get(host)?
-                .published
-                .lock()
-                .ok()?
-                .as_ref()?
-                .platform_os,
-        )
+        self.published(host, |p| Some(p.platform_os))
     }
 
     pub fn has_connections(&self) -> bool {
@@ -725,14 +675,9 @@ impl AppState {
                 session.daemon_id(),
             )
         };
-        let Some(mut page) = self.config.page(&page_id).cloned() else {
+        let Some(page) = self.config.page(&page_id).cloned() else {
             return;
         };
-        if let Some(extra) = self.pending_thaw_env.remove(&id) {
-            for (k, v) in extra {
-                page.env.insert(k, v);
-            }
-        }
         let Some(machine) = self.config.machine(&page.machine_id).cloned() else {
             return;
         };
@@ -1200,7 +1145,11 @@ impl AppState {
     }
 
     pub fn resume_page(&mut self) {
-        for id in self.active_view().tabs {
+        let tabs = self
+            .current_view()
+            .map(|view| view.tabs.clone())
+            .unwrap_or_default();
+        for id in tabs {
             if self
                 .session(id)
                 .is_some_and(|s| matches!(s.status(), SessionStatus::Dormant))
@@ -1492,6 +1441,12 @@ impl AppState {
         }
     }
 
+    fn token_matches(request: &Weak<()>, token: &Arc<()>) -> bool {
+        request
+            .upgrade()
+            .is_some_and(|req| Arc::ptr_eq(&req, token))
+    }
+
     pub fn poll_hosts(&mut self) -> bool {
         let mut changed = false;
         while let Ok(Update {
@@ -1511,314 +1466,296 @@ impl AppState {
                 continue;
             }
             changed = true;
-            if let Event::Inbox(result) = event {
-                source.syncing.store(false, Ordering::Release);
-                if let Some(machine) = self.config.machine(&host) {
-                    let machine_name = machine.name.clone();
-                    match result {
-                        Ok(socket) => {
-                            let identity = self.remote_host_identity(&host, socket);
-                            self.apply_host_lifecycle(
-                                crate::core::host_lifecycle::HostEvent::Attach {
-                                    host: host.clone(),
-                                    machine_name,
-                                    identity,
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            self.warn(tr!("host.inbox", name = machine_name, error = error))
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Event::Helper(helper_event) = event {
-                self.handle_helper_event(&host, &source, helper_event);
-                continue;
-            }
-            if let Event::Share { requested, error } = event {
-                let current = *source.share.lock().unwrap();
-                match error {
-                    Some(error)
-                        if current == requested
-                            && self
-                                .config
-                                .machine(&host)
-                                .is_some_and(|m| m.share_network == requested.enabled) =>
-                    {
-                        source.share.lock().unwrap().next(!requested.enabled);
-                        self.share_failed(&host, requested.enabled, error);
-                    }
-                    None if current == requested && requested.enabled => {
-                        self.probe_net_helper(&host);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if let Event::DaemonUpgraded(result) = event {
-                self.hosts.upgrading.remove(&host);
-                match result {
-                    Ok((version, identity)) => {
-                        if let Some(machine) = self.config.machine(&host) {
-                            let machine_name = machine.name.clone();
-                            self.apply_host_lifecycle(
-                                crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
-                                    host: host.clone(),
-                                    machine_name,
-                                    identity,
-                                },
-                            );
-                        }
-                        self.acknowledge(tr!("daemon.upgraded", version = version));
-                    }
-                    Err(error) => self.warn(error),
-                }
-                continue;
-            }
-            if let Event::RouteSwitched(switched) = event {
-                let valid = self
-                    .hosts
-                    .route_switches
-                    .get(&host)
-                    .is_some_and(|(_, token)| {
-                        request
-                            .upgrade()
-                            .is_some_and(|req| Arc::ptr_eq(&req, token))
-                    });
-                if valid {
-                    self.hosts.route_switches.remove(&host);
-                    self.net_ui.invalidate_host(&host);
-                    self.cancel_host_recovery(&host);
-                    let mut handled = HashSet::new();
-                    for (local_id, fresh) in switched.sessions {
-                        handled.insert(local_id);
-                        if let Some(slot) = self.session_mut(local_id) {
-                            let saved_scroll = slot.scroll_offset();
-                            slot.reattach(*fresh);
-                            if saved_scroll > 0 {
-                                slot.scroll_to(saved_scroll);
-                            }
-                            if self.focused_id() == Some(local_id) {
-                                self.focus_requested = true;
-                            }
-                        }
-                        self.notify_session_removed(local_id);
-                        self.reattaching_notify_seed.insert(local_id);
-                    }
-                    // Also resume any dormant/lost tabs on this host over the newly established tunnel.
-                    let pending_tabs: Vec<usize> = self
-                        .sessions
-                        .iter()
-                        .filter(|s| {
-                            !handled.contains(&s.id)
-                                && s.hosted_remote
-                                && matches!(
-                                    s.status(),
-                                    SessionStatus::Dormant | SessionStatus::Lost(_)
-                                )
-                                && self
-                                    .config
-                                    .page(&s.page_id)
-                                    .is_some_and(|p| p.machine_id == host)
-                        })
-                        .map(|s| s.id)
-                        .collect();
-                    for tab_id in pending_tabs {
-                        self.connect_remote(tab_id);
-                    }
+            match event {
+                Event::Inbox(result) => {
+                    source.syncing.store(false, Ordering::Release);
                     if let Some(machine) = self.config.machine(&host) {
                         let machine_name = machine.name.clone();
-                        let identity = self.remote_host_identity(&host, switched.socket);
-                        self.apply_host_lifecycle(
-                            crate::core::host_lifecycle::HostEvent::RouteSwitched {
-                                host: host.clone(),
-                                machine_name: machine_name.clone(),
-                                identity,
-                            },
-                        );
-                        self.acknowledge(tr!(
-                            "route.switched",
-                            name = machine_name,
-                            route = switched.route_label
+                        match result {
+                            Ok(socket) => {
+                                let identity = self.remote_host_identity(&host, socket);
+                                self.apply_host_lifecycle(
+                                    crate::core::host_lifecycle::HostEvent::Attach {
+                                        host: host.clone(),
+                                        machine_name,
+                                        identity,
+                                    },
+                                );
+                            }
+                            Err(error) => {
+                                self.warn(tr!("host.inbox", name = machine_name, error = error))
+                            }
+                        }
+                    }
+                }
+                Event::Helper(helper_event) => {
+                    self.handle_helper_event(&host, &source, helper_event);
+                }
+                Event::Share { requested, error } => {
+                    let current = *source.share.lock().unwrap();
+                    match error {
+                        Some(error)
+                            if current == requested
+                                && self
+                                    .config
+                                    .machine(&host)
+                                    .is_some_and(|m| m.share_network == requested.enabled) =>
+                        {
+                            source.share.lock().unwrap().next(!requested.enabled);
+                            self.share_failed(&host, requested.enabled, error);
+                        }
+                        None if current == requested && requested.enabled => {
+                            self.probe_net_helper(&host);
+                        }
+                        _ => {}
+                    }
+                }
+                Event::DaemonUpgraded(result) => {
+                    self.hosts.upgrading.remove(&host);
+                    match result {
+                        Ok((version, identity)) => {
+                            if let Some(machine) = self.config.machine(&host) {
+                                let machine_name = machine.name.clone();
+                                self.apply_host_lifecycle(
+                                    crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
+                                        host: host.clone(),
+                                        machine_name,
+                                        identity,
+                                    },
+                                );
+                            }
+                            self.acknowledge(tr!("daemon.upgraded", version = version));
+                        }
+                        Err(error) => self.warn(error),
+                    }
+                }
+                Event::RouteSwitched(switched) => {
+                    let valid = self
+                        .hosts
+                        .route_switches
+                        .get(&host)
+                        .is_some_and(|(_, token)| Self::token_matches(&request, token));
+                    if valid {
+                        self.hosts.route_switches.remove(&host);
+                        self.net_ui.invalidate_host(&host);
+                        self.cancel_host_recovery(&host);
+                        let mut handled = HashSet::new();
+                        for (local_id, fresh) in switched.sessions {
+                            handled.insert(local_id);
+                            if let Some(slot) = self.session_mut(local_id) {
+                                let saved_scroll = slot.scroll_offset();
+                                slot.reattach(*fresh);
+                                if saved_scroll > 0 {
+                                    slot.scroll_to(saved_scroll);
+                                }
+                                if self.focused_id() == Some(local_id) {
+                                    self.focus_requested = true;
+                                }
+                            }
+                            self.notify_session_removed(local_id);
+                            self.reattaching_notify_seed.insert(local_id);
+                        }
+                        // Also resume any dormant/lost tabs on this host over the newly established tunnel.
+                        let pending_tabs: Vec<usize> = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                !handled.contains(&s.id)
+                                    && s.hosted_remote
+                                    && matches!(
+                                        s.status(),
+                                        SessionStatus::Dormant | SessionStatus::Lost(_)
+                                    )
+                                    && self
+                                        .config
+                                        .page(&s.page_id)
+                                        .is_some_and(|p| p.machine_id == host)
+                            })
+                            .map(|s| s.id)
+                            .collect();
+                        for tab_id in pending_tabs {
+                            self.connect_remote(tab_id);
+                        }
+                        if let Some(machine) = self.config.machine(&host) {
+                            let machine_name = machine.name.clone();
+                            let identity = self.remote_host_identity(&host, switched.socket);
+                            self.apply_host_lifecycle(
+                                crate::core::host_lifecycle::HostEvent::RouteSwitched {
+                                    host: host.clone(),
+                                    machine_name: machine_name.clone(),
+                                    identity,
+                                },
+                            );
+                            self.acknowledge(tr!(
+                                "route.switched",
+                                name = machine_name,
+                                route = switched.route_label
+                            ));
+                        }
+                    }
+                    if let Some(previous) = switched.previous {
+                        // Tear down the replaced SSH master off the UI thread after
+                        // every live terminal has already reattached to the new socket.
+                        let _ = std::thread::Builder::new()
+                            .name("retty-route-close".into())
+                            .spawn(move || drop(previous));
+                    }
+                }
+                Event::RouteSwitchFailed { route_label, error } => {
+                    let valid = self
+                        .hosts
+                        .route_switches
+                        .get(&host)
+                        .is_some_and(|(_, token)| Self::token_matches(&request, token));
+                    if valid {
+                        self.hosts.route_switches.remove(&host);
+                        self.warn(tr!(
+                            "route.switchFailed",
+                            route = route_label,
+                            error = error
                         ));
                     }
                 }
-                if let Some(previous) = switched.previous {
-                    // Tear down the replaced SSH master off the UI thread after
-                    // every live terminal has already reattached to the new socket.
-                    let _ = std::thread::Builder::new()
-                        .name("retty-route-close".into())
-                        .spawn(move || drop(previous));
-                }
-                continue;
-            }
-            if let Event::RouteSwitchFailed { route_label, error } = event {
-                let valid = self
-                    .hosts
-                    .route_switches
-                    .get(&host)
-                    .is_some_and(|(_, token)| {
-                        request
-                            .upgrade()
-                            .is_some_and(|req| Arc::ptr_eq(&req, token))
-                    });
-                if valid {
-                    self.hosts.route_switches.remove(&host);
-                    self.warn(tr!(
-                        "route.switchFailed",
-                        route = route_label,
-                        error = error
-                    ));
-                }
-                continue;
-            }
-            if let Event::RelayProvisioned { ok, message } = event {
-                if ok {
-                    self.acknowledge(message);
-                } else {
-                    self.warn(message);
-                }
-                continue;
-            }
-            if let Event::Discovered(discovered) = event {
-                let valid = self.hosts.discovery.get(&host).is_some_and(|token| {
-                    request
-                        .upgrade()
-                        .is_some_and(|req| Arc::ptr_eq(&req, token))
-                });
-                if valid {
-                    self.hosts.discovery.remove(&host);
-                    self.apply_discovered(&host, discovered);
-                }
-                continue;
-            }
-            if let Event::Health {
-                probe,
-                connection,
-                result,
-            } = event
-            {
-                let current = source.connection_revision.load(Ordering::Acquire) == connection;
-                self.finish_probe(&host, probe, current, result);
-                continue;
-            }
-            let valid_request = self.hosts.pending.get(&id).is_some_and(|pending| {
-                request
-                    .upgrade()
-                    .is_some_and(|request| Arc::ptr_eq(&request, pending))
-            });
-            if !valid_request {
-                continue;
-            }
-            if !matches!(event, Event::Progress(_)) {
-                self.hosts.cancel(id);
-            }
-            let Some(slot) = self.session_mut(id) else {
-                continue;
-            };
-            match event {
-                Event::Progress(message) => slot.disconnect(SessionStatus::Connecting(message)),
-                Event::Missing => {
-                    slot.disconnect(SessionStatus::Missing);
-                    if self.config.auto_rebuild_missing_remote
-                        && !self.auto_rebuilt_remote.contains(&id)
-                        && let Some(new_id) = self.rebuild_missing_remote_terminal(id, false)
-                    {
-                        self.auto_rebuilt_remote.insert(new_id);
+                Event::RelayProvisioned { ok, message } => {
+                    if ok {
+                        self.acknowledge(message);
+                    } else {
+                        self.warn(message);
                     }
                 }
-                Event::Failed(e) => slot.disconnect(SessionStatus::Lost(e)),
-                Event::Ready(mut opened) => {
-                    let rebuilt = opened.created && slot.daemon_id().is_some();
-                    let created = opened.created;
-                    slot.reattach(*opened.session.take().unwrap());
-                    let socket = slot.daemon().map(|s| s.socket.clone());
-                    let net_info = slot
-                        .daemon()
-                        .and_then(|d| d.network())
-                        .map(crate::network_state::TerminalNetworkInfo::from);
-                    if let Some(net_info) = net_info {
-                        let helper_gen = self.net_ui.helper_restart_generation(&host);
-                        self.net_ui.session_meta.insert(
-                            id,
-                            crate::network_state::CachedTerminalNet {
-                                info: net_info,
-                                helper_generation: helper_gen,
-                            },
-                        );
-                    }
-                    if rebuilt {
-                        self.reset_terminal_paste(id);
-                        self.selections.remove(&id);
-                        self.bells_seen.remove(&id);
-                        #[cfg(unix)]
-                        self.signals_seen.remove(&id);
-                        self.notify_session_removed(id);
-                    }
-                    if let Some(socket) = socket
-                        && let Some(machine) = self.config.machine(&host)
-                    {
-                        let machine_name = machine.name.clone();
-                        let identity = self.remote_host_identity(&host, socket);
-                        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
-                            host: host.clone(),
-                            machine_name,
-                            identity,
-                        });
-                    }
-                    if opened.run_init
-                        && let Some(session) = self.session(id)
-                        && let Some(page) = self.config.page(&session.page_id)
-                    {
-                        for command in page.init.iter().filter(|cmd| !cmd.trim().is_empty()) {
-                            session.send(format!("{}\r", command.trim_end()));
-                        }
-                    }
-                    if !created {
-                        // Attached to a surviving remote PTY: never offer a stale reboot resume prompt
-                        // or replay offline status transitions as fresh alerts.
-                        self.pending_resumes.remove(&id);
-                        self.auto_thaw_resumes.remove(&id);
-                        self.auto_rebuilt_remote.remove(&id);
-                        self.notify_session_removed(id);
-                        self.reattaching_notify_seed.insert(id);
-                    } else if self.config.auto_resume_sessions || self.auto_thaw_resumes.remove(&id)
-                    {
-                        self.run_pending_resume(id);
-                    }
-                    if rebuilt {
-                        self.acknowledge(tr!("host.recreated"));
-                    }
-                    if source.warn_logout.swap(false, Ordering::AcqRel) {
-                        self.warn(tr!("host.logout"));
-                    }
-                    if self.focused_id() == Some(id) {
-                        self.focus_requested = true;
-                    }
-                    if self.hosts.startup_reconcile.remove(&host) {
-                        self.reconcile_connected_host(&host, source.clone());
-                    }
-                    if self
-                        .net_ui
-                        .helper
+                Event::Discovered(discovered) => {
+                    let valid = self
+                        .hosts
+                        .discovery
                         .get(&host)
-                        .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
-                    {
-                        self.probe_net_helper(&host);
+                        .is_some_and(|token| Self::token_matches(&request, token));
+                    if valid {
+                        self.hosts.discovery.remove(&host);
+                        self.apply_discovered(&host, discovered);
                     }
-                    self.save();
                 }
-                Event::Share { .. }
-                | Event::Helper(_)
-                | Event::Inbox(_)
-                | Event::Discovered(_)
-                | Event::RouteSwitched(_)
-                | Event::RouteSwitchFailed { .. }
-                | Event::RelayProvisioned { .. }
-                | Event::DaemonUpgraded(_)
-                | Event::Health { .. } => unreachable!(),
+                Event::Health {
+                    probe,
+                    connection,
+                    result,
+                } => {
+                    let current = source.connection_revision.load(Ordering::Acquire) == connection;
+                    self.finish_probe(&host, probe, current, result);
+                }
+                session_event @ (Event::Progress(_)
+                | Event::Missing
+                | Event::Failed(_)
+                | Event::Ready(_)) => {
+                    let valid_request = self
+                        .hosts
+                        .pending
+                        .get(&id)
+                        .is_some_and(|pending| Self::token_matches(&request, pending));
+                    if !valid_request {
+                        continue;
+                    }
+                    if !matches!(session_event, Event::Progress(_)) {
+                        self.hosts.cancel(id);
+                    }
+                    let Some(slot) = self.session_mut(id) else {
+                        continue;
+                    };
+                    match session_event {
+                        Event::Progress(message) => {
+                            slot.disconnect(SessionStatus::Connecting(message))
+                        }
+                        Event::Missing => {
+                            slot.disconnect(SessionStatus::Missing);
+                            if self.config.auto_rebuild_missing_remote
+                                && !self.auto_rebuilt_remote.contains(&id)
+                                && let Some(new_id) =
+                                    self.rebuild_missing_remote_terminal(id, false)
+                            {
+                                self.auto_rebuilt_remote.insert(new_id);
+                            }
+                        }
+                        Event::Failed(e) => slot.disconnect(SessionStatus::Lost(e)),
+                        Event::Ready(mut opened) => {
+                            let rebuilt = opened.created && slot.daemon_id().is_some();
+                            let created = opened.created;
+                            slot.reattach(*opened.session.take().unwrap());
+                            let socket = slot.daemon().map(|s| s.socket.clone());
+                            let net_info = slot
+                                .daemon()
+                                .and_then(|d| d.network())
+                                .map(crate::network_state::TerminalNetworkInfo::from);
+                            if let Some(net_info) = net_info {
+                                let helper_gen = self.net_ui.helper_restart_generation(&host);
+                                self.net_ui.session_meta.insert(
+                                    id,
+                                    crate::network_state::CachedTerminalNet {
+                                        info: net_info,
+                                        helper_generation: helper_gen,
+                                    },
+                                );
+                            }
+                            if rebuilt {
+                                self.reset_terminal_paste(id);
+                                self.selections.remove(&id);
+                                self.bells_seen.remove(&id);
+                                #[cfg(unix)]
+                                self.signals_seen.remove(&id);
+                                self.notify_session_removed(id);
+                            }
+                            if let Some(socket) = socket
+                                && let Some(machine) = self.config.machine(&host)
+                            {
+                                let machine_name = machine.name.clone();
+                                let identity = self.remote_host_identity(&host, socket);
+                                self.apply_host_lifecycle(
+                                    crate::core::host_lifecycle::HostEvent::Attach {
+                                        host: host.clone(),
+                                        machine_name,
+                                        identity,
+                                    },
+                                );
+                            }
+                            if opened.run_init
+                                && let Some(session) = self.session(id)
+                                && let Some(page) = self.config.page(&session.page_id)
+                            {
+                                for command in page.init.iter().filter(|cmd| !cmd.trim().is_empty())
+                                {
+                                    session.send(format!("{}\r", command.trim_end()));
+                                }
+                            }
+                            if !created {
+                                // Attached to a surviving remote PTY: never offer a stale reboot resume prompt
+                                // or replay offline status transitions as fresh alerts.
+                                self.pending_resumes.remove(&id);
+                                self.auto_rebuilt_remote.remove(&id);
+                                self.notify_session_removed(id);
+                                self.reattaching_notify_seed.insert(id);
+                            } else if self.config.auto_resume_sessions {
+                                self.run_pending_resume(id);
+                            }
+                            if rebuilt {
+                                self.acknowledge(tr!("host.recreated"));
+                            }
+                            if source.warn_logout.swap(false, Ordering::AcqRel) {
+                                self.warn(tr!("host.logout"));
+                            }
+                            if self.focused_id() == Some(id) {
+                                self.focus_requested = true;
+                            }
+                            if self.hosts.startup_reconcile.remove(&host) {
+                                self.reconcile_connected_host(&host, source.clone());
+                            }
+                            if self.net_ui.helper.get(&host).is_none_or(|h| {
+                                h.status == crate::network_state::HelperDeployStatus::Idle
+                            }) {
+                                self.probe_net_helper(&host);
+                            }
+                            self.save();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
             }
         }
         changed

@@ -543,12 +543,7 @@ impl MapState {
         for conn in conns.values() {
             conn.abort();
         }
-        self.wake_acceptor();
-    }
-
-    fn wake_acceptor(&self) {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+        crate::wake_tcp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port)));
     }
 }
 
@@ -1226,27 +1221,8 @@ fn bind_exact_local(port: u16) -> io::Result<TcpListener> {
 }
 
 fn bind_local(preferred: u16, try_preferred: bool) -> io::Result<TcpListener> {
-    if try_preferred {
-        use socket2::{Domain, Socket, Type};
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, preferred));
-        #[cfg(windows)]
-        let wildcard_free = {
-            let probe = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-            let wild = SocketAddr::from((Ipv4Addr::UNSPECIFIED, preferred));
-            probe.set_exclusive_address(true).is_ok() && probe.bind(&wild.into()).is_ok()
-        };
-        #[cfg(not(windows))]
-        let wildcard_free = true;
-        if wildcard_free {
-            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-            #[cfg(windows)]
-            let exclusive_ok = socket.set_exclusive_address(true).is_ok();
-            #[cfg(not(windows))]
-            let exclusive_ok = true;
-            if exclusive_ok && socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
-                return Ok(socket.into());
-            }
-        }
+    if try_preferred && let Ok(listener) = bind_exact_local(preferred) {
+        return Ok(listener);
     }
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 }

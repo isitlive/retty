@@ -4,18 +4,6 @@ use super::*;
 use crate::core::notify::AlertKind;
 use crate::notify::center::NotificationRecord;
 
-fn relative_age(ui: &Ui, at: std::time::Instant) -> String {
-    let seconds = at.elapsed().as_secs();
-    match seconds {
-        0..=59 => tr!(ui, "time.now").to_owned(),
-        60..=3599 => tr!(ui, "time.minutes", count = seconds / 60),
-        3600..=86399 if seconds / 3600 == 1 => tr!(ui, "time.hours.one", count = 1),
-        3600..=86399 => tr!(ui, "time.hours.other", count = seconds / 3600),
-        _ if seconds / 86400 == 1 => tr!(ui, "time.days.one", count = 1),
-        _ => tr!(ui, "time.days.other", count = seconds / 86400),
-    }
-}
-
 fn kind_visuals(ui: &Ui, kind: AlertKind) -> (&'static str, rune::Color) {
     match kind {
         AlertKind::Blocked => (tr!(ui, "notify.blocked"), ui.warning),
@@ -29,10 +17,7 @@ fn record_card(ui: &Ui, state: &AppState, record: &NotificationRecord) -> El {
     let (status_label, tone) = kind_visuals(ui, record.kind);
     let id = record.id;
     let alive = state.session(record.session_id).is_some();
-    let title = match record.agent_name.as_deref() {
-        Some(agent) if !agent.is_empty() => format!("{agent} · {}", record.machine_name),
-        _ => record.machine_name.clone(),
-    };
+    let title = record.machine_name.clone();
     let age = relative_age(ui, record.received_at);
     let badge = row()
         .px(7.)

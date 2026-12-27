@@ -373,7 +373,7 @@ pub(super) fn terminals_network_section(
         }
         Some(change) => {
             let mode_name = match change.mode {
-                crate::core::network_mode::NetworkShareMode::Env => {
+                crate::config::NetworkShareMode::Env => {
                     tr!(ui, "machine.netModeEnv")
                 }
                 _ => tr!(ui, "machine.netModeAuto"),

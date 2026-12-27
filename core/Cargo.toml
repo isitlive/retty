@@ -5,12 +5,5 @@ edition = "2024"
 publish = false
 description = "Pure, zero-I/O, zero-wall-clock control-plane state machines for Retty"
 
-[features]
-default = []
-# Exposes test-only state snapshots, synthetic event hooks, and the graph-harness
-# verification toolkit (GraphSpec, Tarjan SCC, CoverageWalker, ddmin shrinker) to
-# downstream crate dev-dependencies without compiling them into release binaries.
-harness = []
-
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }

@@ -67,14 +67,7 @@ Display Markdown, tables, LaTeX math, Mermaid diagrams, code files, or images di
 
 /// Deterministic SHA-256 hex digest of [`SKILL_MD`].
 pub fn skill_sha256() -> String {
-    let digest = Sha256::digest(SKILL_MD.as_bytes());
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    format!("{:x}", Sha256::digest(SKILL_MD.as_bytes()))
 }
 
 /// Writes `SKILL.md` atomically next to `socket` (`<dir>/SKILL.md`) so `$RETTY_SKILL` stays current.
@@ -98,6 +91,9 @@ pub fn sync_skill_file(socket: &Path) -> io::Result<PathBuf> {
     f.sync_all()?;
     drop(f);
     fs::rename(&tmp, &target)?;
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(target)
 }
 

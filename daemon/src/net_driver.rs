@@ -22,18 +22,24 @@ use std::time::Duration;
 
 use retty_net::fake_dns::DEFAULT_FAKE_DNS_CAPACITY;
 use retty_net::{FakeDnsPool, FakeDnsServer, OrigDstResolver, TransparentBridge};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::protocol::{
     ActualNetDriver, RequestedNetMode, SessionId, SessionNetCapability, SessionNetHealth,
     SessionNetworkInfo,
 };
 
-pub const DEFAULT_HELPER_SOCKET: &str = "/run/retty-net-helper/helper.sock";
-const RPC_TIMEOUT: Duration = Duration::from_millis(400);
+#[path = "../../net-helper/src/protocol.rs"]
+#[allow(dead_code)]
+mod helper_protocol;
 
-const AF_INET_LINUX: u8 = 2;
-const AF_INET6_LINUX: u8 = 10;
+use helper_protocol::{
+    DEFAULT_HELPER_SOCKET as HELPER_SOCKET_DEFAULT, FAMILY_IPV4, FAMILY_IPV6, HelperRequest,
+    HelperResponse,
+};
+
+pub const DEFAULT_HELPER_SOCKET: &str = HELPER_SOCKET_DEFAULT;
+const RPC_TIMEOUT: Duration = Duration::from_millis(400);
 
 pub const PROXY_ENV_KEYS: [&str; 8] = [
     "HTTP_PROXY",
@@ -48,67 +54,7 @@ pub const PROXY_ENV_KEYS: [&str; 8] = [
 
 /// Exact helper build identity expected by this daemon build (`<semver>+helper.2+<sha256>`).
 pub fn expected_helper_build_id() -> &'static str {
-    concat!(
-        env!("CARGO_PKG_VERSION"),
-        "+helper.2+",
-        env!("RETTY_HELPER_BUILD_FINGERPRINT")
-    )
-}
-
-#[derive(Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum HelperRequest {
-    Ping,
-    AttachSession {
-        session_id: String,
-        pid: u32,
-        bridge_port: u16,
-        dns_port: u16,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        bridge6_port: Option<u16>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        dns6_port: Option<u16>,
-        block_ipv6: bool,
-    },
-    DetachSession {
-        session_id: String,
-    },
-    LookupOrigDst {
-        client_port: u16,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        family: Option<u8>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum HelperResponse {
-    Pong {
-        version: String,
-        #[serde(default)]
-        build: Option<String>,
-        ebpf_ready: bool,
-        #[serde(default)]
-        ipv6_ready: bool,
-        #[allow(dead_code)]
-        cgroup_root: String,
-    },
-    Attached {
-        cgroup_id: u64,
-        #[serde(default)]
-        ipv6_active: bool,
-    },
-    Detached,
-    OrigDst {
-        ip: String,
-        port: u16,
-        #[serde(default)]
-        #[allow(dead_code)]
-        cgroup_id: Option<u64>,
-    },
-    Error {
-        message: String,
-    },
+    helper_protocol::build_id()
 }
 
 /// Machine-readable summary exposed via `retty context --json`.
@@ -173,6 +119,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             ipv6_ready,
             ..
         }) => {
+            let build = (!build.is_empty()).then_some(build);
             let build_matches = build.as_deref() == Some(expected_build);
             let helper_ready = ebpf_ready && build_matches;
             let reason = if !ebpf_ready {
@@ -265,14 +212,14 @@ impl HelperOrigDstResolver {
 
 impl OrigDstResolver for HelperOrigDstResolver {
     fn resolve(&self, client_port: u16) -> io::Result<SocketAddr> {
-        self.lookup(client_port, Some(AF_INET_LINUX))
+        self.lookup(client_port, Some(FAMILY_IPV4))
     }
 
     fn resolve_peer(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
         let family = if peer.is_ipv6() {
-            AF_INET6_LINUX
+            FAMILY_IPV6
         } else {
-            AF_INET_LINUX
+            FAMILY_IPV4
         };
         self.lookup(peer.port(), Some(family))
     }
@@ -600,8 +547,8 @@ impl PreparedSessionNetwork {
                 pid,
                 bridge_port: pending.bridge.port(),
                 dns_port: pending.dns.port(),
-                bridge6_port,
-                dns6_port,
+                bridge6_port: bridge6_port.unwrap_or(0),
+                dns6_port: dns6_port.unwrap_or(0),
                 // Always fail closed on external IPv6 when IPv6 hooks/bridge aren't active
                 // so traffic never silently bypasses via the remote host's IPv6 route (#33).
                 block_ipv6: true,
@@ -933,8 +880,8 @@ mod tests {
                                 })
                             }
                             "lookup_orig_dst" => {
-                                let fam = v.get("family").and_then(|x| x.as_u64()).unwrap_or(2);
-                                let ip = if fam == 10 {
+                                let fam = v.get("family").and_then(|x| x.as_u64()).unwrap_or(4);
+                                let ip = if fam == 6 || fam == 10 {
                                     srv_v6.lock().unwrap().clone().unwrap()
                                 } else {
                                     srv_v4.lock().unwrap().clone().unwrap()

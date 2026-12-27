@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -354,20 +354,6 @@ fn is_local_image_src(src: &str) -> bool {
     is_supported_image_extension(Path::new(path_str))
 }
 
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.is_dir() {
-            return Err(invalid("notes storage path is not a directory"));
-        }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-        return Ok(());
-    }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-}
-
 fn private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -419,6 +405,14 @@ pub(crate) struct Notes {
 }
 
 impl Notes {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            store: Mutex::new(Store::default()),
+            changed: watch::channel(()).0,
+        }
+    }
+
     pub fn open(socket: &Path) -> Self {
         let dir = socket.with_added_extension("notes");
         let mut loaded = Vec::new();
@@ -434,20 +428,18 @@ impl Notes {
                     && name == std::ffi::OsStr::new(&id.to_string())
                     && let Ok(note) = Self::read_note(&dir, id)
                 {
-                    loaded.push((note.created_at, id));
+                    loaded.push((note.created_at, note));
                 }
             }
         }
         // Newest first.
-        loaded.sort_unstable_by(|a, b| b.cmp(a));
+        loaded.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
         let mut store = Store::default();
-        for (_, id) in loaded {
+        for (_, note) in loaded {
             if store.items.len() < MAX_STORED_NOTES {
-                if let Ok(note) = Self::read_note(&dir, id) {
-                    store.items.push_back(note);
-                }
+                store.items.push_back(note);
             } else {
-                remove_note_dir(&dir.join(id.to_string()));
+                remove_note_dir(&dir.join(note.id.to_string()));
             }
         }
         let (changed, _) = watch::channel(());
@@ -545,10 +537,10 @@ impl Notes {
             return Err(invalid_input("total note images exceed 32 MiB limit"));
         }
 
-        ensure_private_dir(&self.dir)?;
+        crate::ensure_private_dir(&self.dir)?;
         let id = NoteId::new_v4();
         let entry_dir = self.dir.join(id.to_string());
-        ensure_private_dir(&entry_dir)?;
+        crate::ensure_private_dir(&entry_dir)?;
 
         // Acknowledge header before reading raw body and image streams.
         write_message(stream, &Response::Ack, RESPONSE_LIMIT)?;
@@ -581,7 +573,7 @@ impl Notes {
                 }
                 file.sync_all()?;
                 drop(file);
-                let sha256 = hex_lower(&hasher.finalize());
+                let sha256 = format!("{:x}", hasher.finalize());
                 let final_path = entry_dir.join(format!("{sha256}.blob"));
                 if !final_path.exists() {
                     fs::rename(&tmp_path, &final_path)?;
@@ -617,6 +609,9 @@ impl Notes {
             meta_file.sync_all()?;
             drop(meta_file);
             fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
+            if let Ok(d) = fs::File::open(&entry_dir) {
+                let _ = d.sync_all();
+            }
             Ok(note)
         })();
 
@@ -703,16 +698,6 @@ impl Notes {
         io::copy(&mut file.take(expected_bytes), &mut stream)?;
         stream.flush()
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -818,11 +803,17 @@ mod tests {
 
     #[test]
     fn operator_fuzz_protocol_and_markdown_image_extractor_never_panics() {
-        use retty_core::harness::Rng;
-        let mut rng = Rng::new(0xF022_0016);
+        let mut state = 0xF022_0016u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
         for _ in 0..300 {
-            let len = rng.gen_range(256);
-            let bytes: Vec<u8> = (0..len).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+            let len = (next_u64() as usize) % 256;
+            let bytes: Vec<u8> = (0..len).map(|_| (next_u64() & 0xff) as u8).collect();
             crate::fuzz_wire_frame(&bytes);
             let text = String::from_utf8_lossy(&bytes);
             for src in extract_local_images(&text) {

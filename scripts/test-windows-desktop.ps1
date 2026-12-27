@@ -72,13 +72,19 @@ public static class Win32Driver {
     [DllImport("user32.dll")]
     public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
 
-    public static void SendVk(ushort vk, bool ctrl) {
+    public static void SendVk(ushort vk, bool ctrl, bool shift = false) {
         if (ctrl) {
             SendKeyEvent(0x11, 0, 0);
+        }
+        if (shift) {
+            SendKeyEvent(0x10, 0, 0);
         }
         SendKeyEvent(vk, 0, 0);
         Thread.Sleep(25);
         SendKeyEvent(vk, 0, KEYEVENTF_KEYUP);
+        if (shift) {
+            SendKeyEvent(0x10, 0, KEYEVENTF_KEYUP);
+        }
         if (ctrl) {
             SendKeyEvent(0x11, 0, KEYEVENTF_KEYUP);
         }
@@ -174,12 +180,12 @@ try {
         Start-Sleep -Milliseconds 250
     }
 
-    # 3. Exercise real shortcut open/dismiss (Ctrl+F -> Escape), then send real Win32 keyboard input.
+    # 3. Exercise real shortcut open/dismiss (Ctrl+Shift+F -> Escape), then send real Win32 keyboard input.
     [void][Win32Driver]::SetForegroundWindow($hwnd)
     Start-Sleep -Milliseconds 200
-    [Win32Driver]::SendVk(0x46, $true)   # Ctrl+F (open search)
+    [Win32Driver]::SendVk(0x46, $true, $true)   # Ctrl+Shift+F (open search)
     Start-Sleep -Milliseconds 150
-    [Win32Driver]::SendVk(0x1B, $false)  # Escape (close search, return focus to terminal)
+    [Win32Driver]::SendVk(0x1B, $false)         # Escape (close search, return focus to terminal)
     Start-Sleep -Milliseconds 200
 
     [Win32Driver]::SendText('echo WIN_SENDINPUT_OK>typed.txt')

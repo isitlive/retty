@@ -740,7 +740,6 @@ dependencies = [
  "image",
  "nix",
  "portable-pty",
- "retty-core",
  "retty-net",
  "retty-vt",
  "serde",

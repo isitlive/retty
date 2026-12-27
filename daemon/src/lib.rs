@@ -11,7 +11,6 @@ mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
 mod events;
 mod flow_control;
-pub mod freeze;
 pub mod graphics;
 mod holder;
 pub mod hyperlinks;
@@ -27,8 +26,6 @@ mod session;
 pub mod shell;
 pub mod skill;
 mod transfer;
-
-pub use freeze::{CapturedEnv, DaemonFreezeSnapshot, FrozenDaemonSession};
 
 pub use notes::{
     MAX_NOTE_BODY_BYTES, MAX_NOTE_IMAGE_BYTES, MAX_NOTE_IMAGES, MAX_NOTE_TOTAL_IMAGE_BYTES, Note,
@@ -50,6 +47,36 @@ pub use server::serve;
 pub use session::{CreateSpec, process_cwd};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Creates `path` (and parents) with mode `0o700`, rejects symlinks or foreign
+/// owners, and repairs overly permissive modes back to `0o700`.
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::Uid::effective().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory owned by this user",
+                path.display()
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
 
 /// Each OS user gets a private directory. An explicit path is useful for isolated tests.
 pub fn socket_path() -> io::Result<PathBuf> {

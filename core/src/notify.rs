@@ -1,13 +1,12 @@
 //! Pure, zero-I/O edge-triggered notification state machine (`NotifyCore`).
 //!
-//! Converges multiple authoritative and terminal-level activity sources
-//! (`retty hook` `AgentRunState`, `OSC 7501`, `OSC 9;4`, `OSC 9/777/99`, `BEL`) into
-//! deduplicated, focus-aware floating HUD cards and calm audio chimes.
+//! Converges terminal-level activity sources (`OSC 7501`, `OSC 9;4`, `OSC 9/777/99`, `BEL`)
+//! into deduplicated, focus-aware floating HUD cards and calm audio chimes.
 //!
 //! Hard architectural constraints (`docs/architecture.md`):
 //! - Zero I/O, zero threads, zero wall-clock calls (`now` is always injected).
 //! - Never accepts untrusted terminal body text into UI chrome; carries only trusted
-//!   Retty metadata (`machine_name`, `tab_title`, `agent_name`) and typed `AlertKind`.
+//!   Retty metadata (`machine_name`, `tab_title`) and typed `AlertKind`.
 //! - Maximum blast radius is `L1LocalUi` (never touches disk persistence or PTY bytes).
 
 use std::collections::HashMap;
@@ -116,7 +115,6 @@ pub struct AlertItem {
     pub page_id: String,
     pub machine_name: String,
     pub tab_title: String,
-    pub agent_name: Option<String>,
     pub kind: AlertKind,
     pub created_at: f64,
     pub expires_at: f64,
@@ -128,7 +126,6 @@ pub struct SessionSignalSnapshot {
     pub page_id: String,
     pub machine_name: String,
     pub tab_title: String,
-    pub agent_name: Option<String>,
     pub activity: SessionActivity,
     pub bell_count: u64,
 }
@@ -169,7 +166,6 @@ struct PendingAlert {
     page_id: String,
     machine_name: String,
     tab_title: String,
-    agent_name: Option<String>,
     kind: AlertKind,
     fire_at: f64,
 }
@@ -224,17 +220,17 @@ impl NotifyCore {
             .is_none_or(|t| t.activity != activity || t.bell_count != bell_count)
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn policy(&self) -> NotifyPolicy {
         self.policy
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn pending_alert(&self, id: usize) -> Option<AlertKind> {
         self.pending.get(&id).map(|p| p.kind)
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn tracked_session(&self, id: usize) -> Option<(SessionActivity, u64)> {
         self.sessions.get(&id).map(|t| (t.activity, t.bell_count))
     }
@@ -335,7 +331,6 @@ impl NotifyCore {
                         pending.page_id,
                         pending.machine_name,
                         pending.tab_title,
-                        pending.agent_name,
                         pending.kind,
                         now,
                         &mut emitted,
@@ -369,7 +364,6 @@ impl NotifyCore {
         page_id: String,
         machine_name: String,
         tab_title: String,
-        agent_name: Option<String>,
         kind: AlertKind,
         now: f64,
         hud_changed: &mut bool,
@@ -392,7 +386,6 @@ impl NotifyCore {
                 page_id,
                 machine_name,
                 tab_title,
-                agent_name,
                 kind,
                 created_at: now,
                 expires_at: now + kind.ttl_secs(),
@@ -528,7 +521,6 @@ impl NotifyCore {
                     snap.page_id,
                     snap.machine_name,
                     snap.tab_title,
-                    snap.agent_name,
                     kind,
                     now,
                     &mut hud_changed,
@@ -548,7 +540,6 @@ impl NotifyCore {
                             page_id: snap.page_id,
                             machine_name: snap.machine_name,
                             tab_title: snap.tab_title,
-                            agent_name: snap.agent_name,
                             kind,
                             fire_at: now + delay,
                         },
@@ -575,28 +566,5 @@ impl NotifyCore {
         if let Some(min_rem) = active_min.chain(pending_min).reduce(f64::min) {
             effects.push(NotifyEffect::WakeAfter(Duration::from_secs_f64(min_rem)));
         }
-    }
-}
-
-/// Combines terminal program status (`OSC 7501` / `OSC 9;4`) and authoritative Agent Hook
-/// `run_state` (`retty hook`) into one unified `SessionActivity`.
-pub fn merge_activity(
-    terminal: Option<SessionActivity>,
-    agent: Option<SessionActivity>,
-) -> SessionActivity {
-    match (terminal, agent) {
-        (Some(SessionActivity::Blocked), _) | (_, Some(SessionActivity::Blocked)) => {
-            SessionActivity::Blocked
-        }
-        (Some(SessionActivity::Error), _) | (_, Some(SessionActivity::Error)) => {
-            SessionActivity::Error
-        }
-        (Some(SessionActivity::Working), _) | (_, Some(SessionActivity::Working)) => {
-            SessionActivity::Working
-        }
-        (Some(SessionActivity::Done), _) | (_, Some(SessionActivity::Done)) => {
-            SessionActivity::Done
-        }
-        _ => SessionActivity::Idle,
     }
 }

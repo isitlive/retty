@@ -206,40 +206,13 @@ fn decode_image(bytes: &[u8]) -> Option<super::Bitmap> {
         return None;
     }
 
-    // Reading dimensions only parses the image header. Do this before giving
-    // the compressed data to a decoder so oversized images are rejected early.
+    // Header check rejects obviously oversized images before decoding; `super::decode_image`
+    // also enforces `Limits` (4096x4096, 16 MiB alloc) for both PNG and JPEG.
     let (width, height) = reader.into_dimensions().ok()?;
     check_image_dimensions(width, height)?;
 
-    let bitmap = match format {
-        ImageFormat::Png => super::decode_png(bytes)?,
-        ImageFormat::Jpeg => {
-            let image = ImageReader::new(Cursor::new(bytes))
-                .with_guessed_format()
-                .ok()?
-                .decode()
-                .ok()?
-                .into_rgba8();
-            let (width, height) = image.dimensions();
-            super::Bitmap {
-                width,
-                height,
-                rgba: image.into_raw(),
-            }
-        }
-        _ => return None,
-    };
-
-    // Treat the decoded dimensions and buffer length as authoritative too; a
-    // malformed image must not be able to disagree with its parsed header.
+    let bitmap = super::decode_image(bytes, true)?;
     if bitmap.width != width || bitmap.height != height {
-        return None;
-    }
-    check_image_dimensions(bitmap.width, bitmap.height)?;
-    let rgba_len = (bitmap.width as usize)
-        .checked_mul(bitmap.height as usize)?
-        .checked_mul(4)?;
-    if bitmap.rgba.len() != rgba_len {
         return None;
     }
     Some(bitmap)

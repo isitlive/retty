@@ -4,7 +4,6 @@
 mod commands;
 mod confirm;
 mod forms;
-mod freeze;
 mod graph_canvas;
 mod icons;
 #[cfg(unix)]
@@ -545,9 +544,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         chrome.leading = 0.
     }
     let mut overlays = Vec::new();
-    let overlay = if let Some(prompt) = freeze::modal(ui, state) {
-        Some(prompt)
-    } else if let Some(prompt) = confirm::view(ui, state) {
+    let overlay = if let Some(prompt) = confirm::view(ui, state) {
         Some(prompt)
     } else if state.tools_open && matches!(state.panel, Panel::None) {
         Some(drawer(ui, state, drawer_view(ui, state, &mut overlays)))
@@ -564,7 +561,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         panes
     };
     let main = if dock_visible && let Some(focused_id) = state.focused_id() {
-        let ratio = state.scratchpad.dock.ratio(focused_id);
+        let ratio = state.scratchpad.dock_ratio(focused_id);
         // The divider takes one layout pixel. Use the same clamped widths
         // for the two panes and their absolute-positioned overlays.
         let available = (bar_width - 1.).max(0.);
@@ -596,7 +593,10 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .preserve_focus_on_press(true)
             .help(tr!(ui, "scratchpad.dockResize"))
             .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
-                s.scratchpad.dock.resize_divider(focused_id, drag);
+                let current = s.scratchpad.dock_ratio(focused_id);
+                if let Some(next) = s.scratchpad.dock.resize_divider(focused_id, current, drag) {
+                    s.scratchpad.set_dock_ratio(focused_id, next);
+                }
             })
             .child(el().w(1.).h_full().fill(ui.border));
         let right_dock = col()
@@ -638,7 +638,6 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .motion(Spring::NONE)
         .child(tab_bar(ui, state, sidebar_visible, chrome, bar_width))
-        .children(freeze::banner(ui, state))
         .child(main);
     let mut layout = row()
         .key("layout")
@@ -686,6 +685,18 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         )
     }
 }
+fn relative_age(ui: &Ui, at: std::time::Instant) -> String {
+    let seconds = at.elapsed().as_secs();
+    match seconds {
+        0..=59 => tr!(ui, "time.now").to_owned(),
+        60..=3599 => tr!(ui, "time.minutes", count = seconds / 60),
+        3600..=86399 if seconds / 3600 == 1 => tr!(ui, "time.hours.one", count = 1),
+        3600..=86399 => tr!(ui, "time.hours.other", count = seconds / 3600),
+        _ if seconds / 86400 == 1 => tr!(ui, "time.days.one", count = 1),
+        _ => tr!(ui, "time.days.other", count = seconds / 86400),
+    }
+}
+
 fn panel_heading(ui: &Ui, title: &str, icon: &'static rune::Icon) -> El {
     row()
         .key("panel-heading")

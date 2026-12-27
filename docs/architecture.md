@@ -44,9 +44,6 @@ flowchart TB
     PasteCore["PasteUploadCore (paste_guard.rs · 远端粘贴上传 / 延迟插入守卫)"]
     NotifyCore["NotifyCore (notify.rs · 多源状态汇流 / 边沿去噪通知)"]
     RecoveryCore["RecoveryCore (recovery.rs · 退避重连 / 休眠偏斜 / 代际探活)"]
-    OverlayCore["OverlayCore (overlay.rs · 多层模态叠加 / PTY 零泄漏隔离)"]
-    NetworkCore["NetworkModeCore (network_mode.rs · eBPF -> Env 优雅降级 / 显式 TUN 预留)"]
-    FreezeCore["FreezeCore (freeze.rs · 冻结 / 退出 / 解冻)"]
   end
 
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
@@ -96,9 +93,9 @@ flowchart TB
 
 | 持久化文件 / 目录 | 位置 | 唯一写者 | 约束 |
 | :--- | :--- | :--- | :--- |
-| `config.json` / `state.json` / `freeze.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区，`freeze.json` 损坏时进入 `Blocked` 不覆盖用户原文件 |
+| `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区并拒绝覆写原字节 |
 | `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/disk.rs`](../src/inbox/disk.rs) / [`src/inbox/changes.rs`](../src/inbox/changes.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256；`sent.json` 损坏时标 `sent_blocked` 拒绝静默覆写 |
-| `daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`notes.rs`](../daemon/src/notes.rs) / [`transfer.rs`](../daemon/src/transfer.rs) / [`cache.rs`](../daemon/src/cache.rs) | 校验路径、大小和元数据。画布本地副本的编辑不会写回这些文件 |
+| `daemon.sock.notes/`、`outbox/`、`cache/`、`relay.json` | 各机 Daemon 目录 | [`notes.rs`](../daemon/src/notes.rs) / [`transfer.rs`](../daemon/src/transfer.rs) / [`cache.rs`](../daemon/src/cache.rs) / [`relay_host.rs`](../daemon/src/relay_host.rs) | 校验路径、大小和元数据；`relay.json` 损坏时拒绝覆写原字节。画布本地副本的编辑不会写回这些文件 |
 
 ### 2.3 状态四分类红线
 
@@ -113,9 +110,9 @@ flowchart TB
 
 ---
 
-## 3. 画布与七个零 I/O 核心状态机（`core/src/` · `retty-core`）
+## 3. 无状态画布与四个零 I/O 核心状态机（`core/src/` · `retty-core`）
 
-主机生命周期、粘贴上传、通知、恢复、浮层、网络模式与冻结由 [`retty-core`](../core/src/lib.rs) 管理。七个状态机各自配备声明式 `GraphSpec`、覆盖引导随机行走与严格 1-minimal `ddmin` 自动缩减。
+主机生命周期、粘贴上传、通知与恢复由 [`retty-core`](../core/src/lib.rs) 管理，各状态机由 [`core/src/contracts.rs`](../core/src/contracts.rs) 守卫核心边界、版本栅栏与兄弟隔离。
 
 ### 3.1 无状态伴生画布（Canvas · `retty view`）
 
@@ -132,7 +129,6 @@ flowchart TB
 - **`Detach`**：仅在 `Attached` 下转移至 `Detached`，停止本地订阅并静默通知，远端 daemon 任务继续在后台运行。
 - **`Kill`**：可从 `Attached` 或 `Detached` 转移至 `Idle`，关闭远端/挂起任务、移除本地标签并清空通知（保留服务器配置本身）。
 
-<!-- BEGIN GENERATED MERMAID: host_lifecycle -->
 ```mermaid
 stateDiagram-v2
   [*] --> Idle
@@ -146,7 +142,6 @@ stateDiagram-v2
   Attached --> Idle: [fault] Kill -> close remote tasks + remove tabs + purge alerts
   Detached --> Idle: [fault] Kill -> clear dormant tasks/tabs + purge alerts
 ```
-<!-- END GENERATED MERMAID: host_lifecycle -->
 
 ### 3.3 `PasteUploadCore`（[`core/src/paste_guard.rs`](../core/src/paste_guard.rs)）
 
@@ -158,7 +153,7 @@ stateDiagram-v2
 
 汇流多源状态信号（终端标准 `OSC 7501` / `OSC 9;4` 状态序列 + 终端标准 `OSC 9` / `OSC 777` / `OSC 99` / `BEL` 关注信号），以纯零 I/O 状态机执行边沿去噪通知：
 
-- **不信任终端任意文本**：终端序列仅产出类型化状态或计数，绝不将不可信终端文本直接渲染进桌面悬浮窗（HUD 仅展示受信任的机器名、标签名、已注册 Agent 名与状态徽章）。
+- **不信任终端任意文本**：终端序列仅产出类型化状态或计数，绝不将不可信终端文本直接渲染进桌面悬浮窗（HUD 仅展示受信任的机器名、标签名与状态徽章）。
 - **边沿触发、Herdr 静止延迟与多源去重**：非聚焦/后台会话发生 `Working → Blocked/Done/Error` 或新增关注信号时先进入待定态（`Pending`）：`Done`/`Bell` 默认等待 **5 秒**（可调为 `0 / 3 / 5 / 10s`），`Blocked`/`Error` 使用 **1 秒**防抖；期间若会话恢复 `Working` 或用户切回该标签，则静默取消不弹窗不响铃。同一次空闲周期内最多提醒一次（`notified_idle_cycle`）；可选仅保留阻塞与报错（`NotifyScope::ImportantOnly`）；同会话 `2 s` 内已有结构化状态时吞掉伴随 `BEL`；全局提示音 `0.8 s` 限频；最多叠放 3 张悬浮卡（优先保留 `Blocked` 卡）；点击悬浮卡唤醒主窗口并直达目标 `(page_id, session_id)`，聚焦或恢复 `Working` 时自动消卡。
 - **影响半径硬上限 `L1`**：只返回 `SyncHud`、`PlayChime`、`FocusSession`、`WakeAfter`，永不触及磁盘或 PTY/网络，由 [`src/notify/`](../src/notify/mod.rs) 薄适配器驱动 Rune 原生悬浮 Overlay（`OverlayInput::Regions` + `KeyPolicy::None`）与纯 Rust 合成轻柔提示音（`rune::AudioOutput`）。
 
@@ -166,7 +161,6 @@ stateDiagram-v2
 
 将 [`src/app/recovery.rs`](../src/app/recovery.rs) 中的退避计时（`1/2/5/10/30/60s`）、休眠唤醒单调/墙钟偏斜检测、每主机共享远端退避、单本机串行重挂、认证失败（`needs_login`）熔断与 `probe_id` 代际校验全部收口为零墙钟纯状态机（Shell 只负责把 `Instant::elapsed` 转毫秒并执行 `RecoveryEffect`）：
 
-<!-- BEGIN GENERATED MERMAID: recovery_core -->
 ```mermaid
 stateDiagram-v2
   [*] --> Healthy
@@ -182,80 +176,13 @@ stateDiagram-v2
   Reattaching --> AuthBlocked: [fault] Lost(needs_login) -> stop retrying
   AuthBlocked --> Healthy: Manual reconnect / CancelHost
 ```
-<!-- END GENERATED MERMAID: recovery_core -->
 
-### 3.6 `OverlayCore`（[`core/src/overlay.rs`](../core/src/overlay.rs)）
+### 3.6 浮层隔离与可选隔离 eBPF 透明网络层
 
-将 `AppState` 的 重叠瞬态浮层（`ConfirmDelete`、`ConfirmClose`、`PendingPaste`、`PendingFileSend`、`Panel`、`ToolsDrawer`、`Rename`、`Search`、`Scratchpad` 及 `IME preedit`）统一投影为不可变 `OverlaySnapshot` 与纯优先级状态机，由唯一真源推导 `can_paste_to_terminal()`、`allows_terminal_keystrokes()` 与 `blocks_drop_hover()`：
+- **浮层隔离**：桌面 Shell 通过 `AppState::has_modal_overlay()`（仅模态框）与 `has_blocking_overlay()`（模态框 + Canvas）直接从实时状态派生，避免维护第二份独立状态机。
+- **可选隔离 eBPF 透明网络层**：网络共享底座仍是 SSH `-R` 混合反向代理（[`net/src/proxy.rs`](../net/src/proxy.rs)）。Fake-IP DNS（`198.18.0.0/15`、[`net/src/fake_dns.rs`](../net/src/fake_dns.rs)）、IP 旁路分类与 TCP 透明桥接（[`net/src/transparent.rs`](../net/src/transparent.rs)）及 Daemon 侧客户端（[`daemon/src/net_driver.rs`](../daemon/src/net_driver.rs)）全程 `#![forbid(unsafe_code)]` 且静态 musl 兼容。可选特权辅助进程 [`net-helper/`](../net-helper/src/main.rs) 仅在用户显式 `sudo retty-net-helper install` 时安装，绝不改写全局 `iptables` 或 `/etc/resolv.conf`，通过内核 `SO_PEERCRED` 鉴权并仅挂载在 `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`。
 
-<!-- BEGIN GENERATED MERMAID: overlay_core -->
-```mermaid
-stateDiagram-v2
-  [*] --> Terminal
-  Terminal --> Terminal: PrintableKey / Paste -> RouteToPty
-  Terminal --> PreeditOnly: SetPreedit(true)
-  Terminal --> SingleOverlay: Open Search / Panel / Drawer / Confirm
-  PreeditOnly --> Terminal: SetPreedit(false) / Escape
-  PreeditOnly --> SingleOverlay: [fault] Open modal during IME
-  SingleOverlay --> StackedOverlays: Stack higher-priority overlay
-  SingleOverlay --> Terminal: Escape -> unwind to Terminal
-  StackedOverlays --> SingleOverlay: Escape -> unwind topmost layer only
-```
-<!-- END GENERATED MERMAID: overlay_core -->
-
-### 3.7 `NetworkModeCore`（[`core/src/network_mode.rs`](../core/src/network_mode.rs)）与可选隔离 eBPF 透明网络层
-
-网络共享的传输底座仍是现有桌面端 SSH `-R` 混合反向代理（[`net/src/proxy.rs`](../net/src/proxy.rs)），但驱动选择与权限边界严格分层隔离：
-
-- **纯核决策（`NetworkModeCore`）**：默认 `Auto` 仅在远端显式安装并探活 `retty-net-helper` 时升级为 Linux cgroup v2 `eBPF`，否则直接优雅降级为无特权 `Env`（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`），**永不静默进入 `Tun`**（避免破坏 `sudo` 与宿主机 `127.0.0.1` 语义）；所有异步探活回调必须携带不可变 `probe_id` 版本栅栏。
-- **无特权公共算子层（`retty-net` + `retty-daemon`）**：Fake-IP DNS（`198.18.0.0/15`、[`net/src/fake_dns.rs`](../net/src/fake_dns.rs)）、IP 旁路分类与 TCP 透明桥接（[`net/src/transparent.rs`](../net/src/transparent.rs)）及 Daemon 侧客户端（[`daemon/src/net_driver.rs`](../daemon/src/net_driver.rs)）全程保持 `#![forbid(unsafe_code)]` 与静态 musl 兼容，默认直连回环（`127.0.0.0/8`、`::1`）、RFC1918 私网、链路本地与多播地址。
-- **隔离可选特权辅助进程（[`net-helper/`](../net-helper/src/main.rs) · `retty-net-helper`）**：与 `retty-daemon` 完全隔离的独立 Linux 二进制，仅在用户显式执行 `sudo retty-net-helper install` 时安装，绝不改写全局 `iptables` 或 `/etc/resolv.conf`，所有 BPF 挂点严格限定在 `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`，每次 RPC 通过内核 `SO_PEERCRED` + `/proc/<pid>` UID 校验防止跨用户越权。
-
-<!-- BEGIN GENERATED MERMAID: network_mode -->
-```mermaid
-stateDiagram-v2
-  [*] --> Disabled
-  Disabled --> EnvActive: ConfigureHost(enabled, Env) -> ApplyDriver(Env)
-  Disabled --> EbpfActive: ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf
-  Disabled --> EnvActive: [fault] ConfigureHost(Auto) + ProbeResult(!ebpf_ready) -> Env
-  Disabled --> TunActive: ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun
-  EnvActive --> EbpfActive: ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf
-  EnvActive --> TunActive: ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun
-  EnvActive --> EnvActive: [fault] ConfigureHost(Tun) + ProbeResult(!tun_ready) -> Env
-  EnvActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
-  EbpfActive --> EnvActive: [fault] DriverDropped -> Env + NotifyDegraded
-  EbpfActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
-  TunActive --> EnvActive: [fault] DriverDropped -> Env + NotifyDegraded
-  TunActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
-```
-<!-- END GENERATED MERMAID: network_mode -->
-
-### 3.8 `FreezeCore`（[`core/src/freeze.rs`](../core/src/freeze.rs)）· 关机冻结与解冻
-
-关机或重启远端主机前，由用户主动触发冻结（或由系统关机延迟钩子兜底）进入受单调 `freeze_id` 栅栏保护的优雅冻结事务：
-
-- **优雅退出，绝不静默强杀**：对 Agent 标签发送 `SIGTERM`、对空闲 Shell 发送 `SIGHUP`；超时仅触发 `DrainTimedOut` 交由用户决策（继续等待 / 立即提交 / 取消），绝不隐式 `SIGKILL`。
-- **恢复边界**。桌面可以使用用户在标签里保存的恢复命令。主机上的 `retty freeze` 快照记录运行会话的目录和尺寸，不能恢复进程内存或画布里未发送的编辑。
-- **损坏免疫与一次性消费**：`freeze.json` 由 `src/storage.rs` 单一写者以 `0600` 权限原子落盘，损坏时进入 `Blocked` 拒绝覆写原字节；解冻或忽略后归档消费，避免后续普通重启重复误拉起。
-
-<!-- BEGIN GENERATED MERMAID: freeze_core -->
-```mermaid
-stateDiagram-v2
-  [*] --> Idle
-  Idle --> Confirming: BeginFreeze -> Confirming checklist
-  Idle --> Frozen: LoadSnapshot(Ok) / EmergencyCommitted
-  Idle --> Blocked: [fault] LoadSnapshot(Err) -> refuse overwrite
-  Confirming --> Idle: CancelFreeze -> Idle
-  Confirming --> Draining: ConfirmFreeze -> graceful SIGTERM/SIGHUP drain
-  Draining --> Idle: CancelFreeze -> abort before commit
-  Draining --> Frozen: AllDrained/CommitNow + CommitResult(Ok)
-  Draining --> Blocked: [fault] CommitResult(Err) -> Blocked
-  Frozen --> Idle: Thaw (restore env + resume) / Dismiss -> Archive
-  Blocked --> Idle: RepairCleared / LoadSnapshot(Ok(None))
-```
-<!-- END GENERATED MERMAID: freeze_core -->
-
-### 3.9 无状态 `retty view` 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
+### 3.7 无状态 `retty view` 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
 
 Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`retty send` / `inbox`、`retty view`、`retty peers` / `exec`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
 
@@ -266,7 +193,7 @@ Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`re
 | Crate / 目录 | 职责 | 平台支持 |
 | :--- | :--- | :--- |
 | 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、Shell 协调器、终端渲染、画布、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
-| [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的七个控制面状态机，以及 `harness`/`graphs` 声明式图行走与 `ddmin` 缩减底座 | 全平台 |
+| [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的四个控制面状态机 | 全平台 |
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS/HTTP 混合代理、Fake-IP DNS 与透明桥接、Mesh Relay | 全平台 |
 | [`net-helper/`](../net-helper/src/main.rs) (`retty-net-helper`) | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（显式 `sudo retty-net-helper install` 启用、`SO_PEERCRED` 鉴权、零全局路由/DNS 污染） | Linux（其余平台编译为轻量存根） |
@@ -274,31 +201,15 @@ Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`re
 
 ---
 
-## 5. 状态 × 命令 × 影响范围契约测试体系
-
-仅靠零散示例测试很难拦截「非预期状态下收到合法命令」或「副作用泄漏到无关标签/主机」的隐性 Bug。Retty 利用无副作用核心与清晰节点边界，将核心测试升级为**三层可机检契约**：
-
-1. **状态 × 命令穷尽矩阵（State × Command Matrix）**：针对每个规范控制面状态与每一类命令/事件变体，显式断言处置方式（允许转移 / 幂等空转 / 守卫拒绝）、目标状态与精确 `Vec<Effect>`；并配合 12,000 步覆盖率门禁探索，强制覆盖所有可达 `(StateBucket, CommandKind)` 组合。
-2. **纵向影响半径分级（Blast Radius `L0`–`L3`）**：所有 `Effect` 在 [`src/core/contracts.rs`](../src/core/contracts.rs) 中通过**无通配符的穷尽 `match`** 归类——未来新增任何 `Effect` 时编译器会强制登记其影响级别与目标提取函数：
-
-| 级别 | 影响范围 | 对应 Effect / 动作 | 强制红线 |
-| :---: | :--- | :--- | :--- |
-| **L0** | 仅状态机内部内存 | 空 `Vec<Effect>`（纯内存更新或幂等忽略） | 重复同身份 `Connected`、重复 `Disconnected`、过期 `PasteCommitted`、`Unbound` 下 `OpenPad` |
-| **L1** | 仅本机 UI 反馈 / 调度 | `Acknowledge`、`Warn`、`ArchiveError`、`FocusTerminal`、`ClearPadUiState`、`WakeAfter` | 任何失效/失配的异步回调（`DraftStaged`、`UploadCompleted`、`Tick`）、弹窗/确认框期间按键、重复 `CancelUpload` 最高不得超过 L1 |
-| **L2** | 触及本机唯一写者持久化 | `LoadPad`、`SavePad`、`CancelPadUploads` | `ArchiveState::Blocked`（加载损坏）时严禁产出 `SavePad` |
-| **L3** | 触及 PTY 字节或远端主机/网络 | `PasteAndCommit`、`StageLocalAndPaste`、`StageRemoteDraft`、`SendEnter`、`FetchHistory`、`Watch`、`Disconnect`、`SpawnUpload`、`CancelToken`、`PasteText` | 必须通过不可变 `TargetGuard` / `PasteGuard` / `HostGeneration` 校验，且仅命中白名单目标 |
-
-3. **横向实体隔离（Frame Condition & Target Whitelist）**：每条命令都在多实体世界（同主机兄弟终端 `T2`、跨主机终端 `T3`、兄弟对话 `C2`/`C3`、兄弟主机 `H2`）中执行，操作前后对所有无关兄弟做全量快照比对（必须完全相等），同时校验所有 `Effect` 的目标 ID 严格落在白名单内。
-
-### 测试分层与运行命令
+## 5. 契约测试分层
 
 | 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
 | :--- | :--- | :--- | :--- |
-| **1. Core 程序图行走与契约矩阵（毫秒级）** | [`core/src/contracts.rs`](../core/src/contracts.rs)、[`core/src/graph_walks.rs`](../core/src/graph_walks.rs) | 七个纯核状态矩阵 + 7 张声明式图 Tarjan `SCC=1` + 节点级 Store 权限 + 覆盖引导行走（合法/非法边全覆盖 + 未到点/到点虚拟时钟边界）+ 严格 1-minimal `ddmin` 缩减 | `cargo test --locked -p retty-core` |
+| **1. Core 边界契约（毫秒级）** | [`core/src/contracts.rs`](../core/src/contracts.rs) | 四个纯核的状态迁移、版本栅栏、虚拟时钟边界与兄弟零串扰 | `cargo test --locked -p retty-core` |
 | **2. Daemon 命令与存储契约** | [`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | 画布文档、待发文件的完整性与数据隔离 | `cargo test --locked -p retty-daemon --test contracts` |
-| **3. Shell、叠加模态与 UI 几何/空转底线（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs) | 单模态与叠加模态按键/粘贴零 PTY 泄漏、分屏拆组与关非焦点标签隔离、无头 UI 几何零重叠、静默帧零空转底线、`ddmin` UI 操作缩减 | `cargo test --locked -p retty --bin retty tests::contracts::`、`tests::monkey::` |
-| **4. 五节点拓扑、Mermaid 零漂移与棘轮门禁（秒级）** | [`src/tests/topology_contracts.rs`](../src/tests/topology_contracts.rs)、[`scripts/coverage-ratchet.py`](../scripts/coverage-ratchet.py)、[`scripts/file-lines-ratchet.py`](../scripts/file-lines-ratchet.py) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 全量单写者与零厂商硬编码（三段式报错）；`docs/architecture.md` Mermaid 零漂移校验；核心目录单调覆盖率棘轮（拦截新增 0 覆盖文件）与大文件行数棘轮；夜间 `cargo-mutants` 变异抽检 | `cargo test --locked -p retty --bin retty topology_contracts::`、`python3 scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .` |
-| **5. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 16/图形解析 `cargo-fuzz` + 真实尺度 10k 行滚回底线、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32/macOS 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
+| **3. Shell、架构纯度与叠加模态（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 单写者与零厂商硬编码、损坏 `config.json` 保护、叠加模态零 PTY 泄漏、真实 daemon OSC/Canvas/升级代际、`ddmin` UI 操作缩减 | `cargo test --locked -p retty --bin retty tests::contracts::`、`tests::monkey::` |
+| **4. 棘轮门禁（秒级）** | [`scripts/file-lines-ratchet.py`](../scripts/file-lines-ratchet.py) | 大文件行数棘轮 | `python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .` |
+| **5. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 19/图形解析 `cargo-fuzz` + 真实尺度测试、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

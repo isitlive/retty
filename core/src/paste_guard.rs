@@ -60,7 +60,7 @@ pub enum PasteEvent {
         can_paste: bool,
     },
     /// Used by tests injecting synthetic completions with an explicit job id.
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     RegisterSyntheticJob {
         guard: PasteGuard,
     },
@@ -116,7 +116,7 @@ pub enum PasteEffect {
     WarnCacheFailed(String),
 }
 
-#[cfg(any(test, feature = "harness"))]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasteTerminalSnapshot {
     pub active_job_id: Option<u64>,
@@ -143,12 +143,11 @@ impl PasteUploadCore {
         self.active.contains_key(&terminal)
     }
 
-    #[cfg(any(test, feature = "harness"))]
     pub fn is_uploading_any(&self) -> bool {
         !self.active.is_empty()
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn terminal_frame_snapshot(&self, terminal: usize) -> PasteTerminalSnapshot {
         PasteTerminalSnapshot {
             active_job_id: self.active.get(&terminal).map(|job| job.guard.job_id),
@@ -158,7 +157,7 @@ impl PasteUploadCore {
         }
     }
 
-    #[cfg(any(test, feature = "harness"))]
+    #[cfg(test)]
     pub fn active_guard(&self, terminal: usize) -> Option<PasteGuard> {
         self.active.get(&terminal).map(|job| job.guard)
     }
@@ -214,7 +213,7 @@ impl PasteUploadCore {
                 );
                 vec![PasteEffect::SpawnUpload { guard }]
             }
-            #[cfg(any(test, feature = "harness"))]
+            #[cfg(test)]
             PasteEvent::RegisterSyntheticJob { guard } => {
                 self.active.insert(
                     guard.terminal,

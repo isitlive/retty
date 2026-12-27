@@ -7,16 +7,13 @@ use crate::manage::DeleteTarget;
 use crate::terminal::{SessionStatus, TerminalSession};
 
 impl AppState {
-    /// Backwards-compatible alias for `detach_host`.
-    pub fn disconnect_host(&mut self, host: &str) {
-        self.detach_host(host);
-    }
-
     /// Opens the confirmation modal for killing all tasks on `host` and disconnecting.
     pub fn request_kill_host(&mut self, host: &str) {
         if matches!(
             &self.panel,
-            crate::app::Panel::MachineMenu(_) | crate::app::Panel::Switcher { .. }
+            crate::app::Panel::MachineMenu(_)
+                | crate::app::Panel::Overview { .. }
+                | crate::app::Panel::ConnectPicker { .. }
         ) {
             self.close_panel();
         }
@@ -24,13 +21,7 @@ impl AppState {
             Some(DeleteTarget::KillHost(host.to_owned())).filter(|t| t.valid(self));
     }
 
-    /// Detaches from `host` (`Attached -> Detached`): remote daemon tasks keep running in the
-    /// background, tabs become `Dormant`, and all active/pending/archived notifications for `host`
-    /// are cleared and silenced until reattach completes.
-    pub fn detach_host(&mut self, host: &str) {
-        self.apply_host_lifecycle(HostEvent::Detach {
-            host: host.to_owned(),
-        });
+    fn teardown_host_entry(&mut self, host: &str) -> Option<super::Shared> {
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
         self.hosts.route_switches.remove(host);
@@ -47,6 +38,17 @@ impl AppState {
         }) {
             self.confirm_delete = None;
         }
+        removed_entry
+    }
+
+    /// Detaches from `host` (`Attached -> Detached`): remote daemon tasks keep running in the
+    /// background, tabs become `Dormant`, and all active/pending/archived notifications for `host`
+    /// are cleared and silenced until reattach completes.
+    pub fn detach_host(&mut self, host: &str) {
+        self.apply_host_lifecycle(HostEvent::Detach {
+            host: host.to_owned(),
+        });
+        let removed_entry = self.teardown_host_entry(host);
         let ids: Vec<usize> = self
             .sessions
             .iter()
@@ -105,22 +107,7 @@ impl AppState {
         self.apply_host_lifecycle(HostEvent::Kill {
             host: host.to_owned(),
         });
-        self.cancel_host_recovery(host);
-        self.hosts.discovery.remove(host);
-        self.hosts.route_switches.remove(host);
-        self.hosts.upgrading.remove(host);
-        self.hosts.startup_reconcile.remove(host);
-        let removed_entry = self.hosts.entries.remove(host);
-        self.net_ui.invalidate_host(host);
-        self.forwards.close_machine(host);
-        if self.confirm_delete.as_ref().is_some_and(|target| {
-            matches!(
-                target,
-                DeleteTarget::KillHost(id) | DeleteTarget::Machine(id) if id == host
-            )
-        }) {
-            self.confirm_delete = None;
-        }
+        let removed_entry = self.teardown_host_entry(host);
 
         if removed_entry.is_some() || !tracked_daemon_ids.is_empty() {
             let _ = std::thread::Builder::new()
@@ -150,28 +137,7 @@ impl AppState {
         }
 
         for (id, _, hosted_remote) in host_sessions {
-            self.scratchpad.remove_session(id);
-            self.net_ui.remove_terminal(id);
-            if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
-                self.cancel_ime();
-            }
-            self.hosts.cancel(id);
-            self.cancel_recovery(id);
-            self.parked.retain(|&tab| tab != id);
-            self.reset_terminal_paste(id);
-            self.selections.remove(&id);
-            if self.selection_scroll.is_some_and(|s| s.id == id) {
-                self.selection_scroll = None;
-            }
-            self.command_selection.remove(&id);
-            self.command_flash = self.command_flash.filter(|flash| flash.id != id);
-            self.bell_flash.remove(&id);
-            self.pending_resumes.remove(&id);
-            self.auto_thaw_resumes.remove(&id);
-            self.pending_thaw_env.remove(&id);
-            self.restored_notice.remove(&id);
-            self.auto_rebuilt_remote.remove(&id);
-            self.clear_session_notifications(id);
+            self.purge_session_state(id, true);
             if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
                 let mut session: TerminalSession = self.sessions.remove(pos);
                 let page_id = session.page_id.clone();

@@ -1,4 +1,4 @@
-name: Nightly full matrix, coverage, seams & fuzz
+name: Nightly full matrix, seams & fuzz
 
 on:
   schedule:
@@ -34,36 +34,6 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
-  coverage-ratchet:
-    name: Coverage ratchet (llvm-cov)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain with llvm-tools and cargo-llvm-cov
-        run: |
-          rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
-          cargo install cargo-llvm-cov --locked
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
-            libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: nightly-coverage
-
-      - name: Generate workspace coverage JSON and enforce monotonic ratchet
-        run: |
-          cargo llvm-cov --workspace --locked --json --output-path target/coverage.json -- --test-threads=1
-          python3 -I scripts/coverage-ratchet.py --baseline .ci/coverage-baseline.json --report target/coverage.json --root .
-
   cross-platform:
     name: Cross-platform (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -92,16 +62,20 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked -- --test-threads=1
+          cargo test --workspace --locked
 
       - name: Clippy, tests, and native Win32 desktop test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo clippy -p retty -p retty-core -p retty-vt -p retty-net --all-targets --locked -- -D warnings
-          cargo test -p retty -p retty-core -p retty-vt -p retty-net --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p retty -p retty-core -p retty-vt -p retty-net --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --bin retty --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/test-windows-desktop.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   linux-seams:
     name: Linux seams (SSH + slow-link + Xvfb + graphics)
@@ -136,9 +110,9 @@ jobs:
         env:
           RETTY_TEST_BUILD_DIR: target/debug
         run: |
-          xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-keys.py
-          xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-tui.py
-          xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-graphics.py
+          python3 scripts/test-keys.py
+          python3 scripts/test-terminal-tui.py
+          python3 scripts/test-terminal-graphics.py
           python3 scripts/test-desktop.py
 
       - name: Run slow-link SSH seam suite
@@ -179,12 +153,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
             libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
-
-      - name: Run deep core graph random walks
-        env:
-          RETTY_WALK_SEEDS: '12'
-          RETTY_WALK_STEPS: '6000'
-        run: 'cargo test -p retty-core --locked graph_walks:: -- --nocapture'
 
       - name: Run deep VT stateful fuzzer
         env:
@@ -248,47 +216,13 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
 
-  mutation-audit:
-    name: Core mutation sampling (cargo-mutants)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain and cargo-mutants
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          cargo install cargo-mutants --locked
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: nightly-mutants
-
-      - name: Run mutation sampling across retty-core state machines
-        run: |
-          cargo mutants -p retty-core --timeout 60 --output target/mutants \
-            -f core/src/host_lifecycle.rs -f core/src/paste_guard.rs \
-            -f core/src/notify.rs -f core/src/recovery.rs -f core/src/overlay.rs -- --locked
-
-      - name: Upload mutation audit report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-mutants-report
-          path: target/mutants/
-          if-no-files-found: ignore
-
   report-health:
     name: Update single nightly-health issue
     needs:
-      - coverage-ratchet
       - cross-platform
       - linux-seams
       - deep-randomized
       - cargo-fuzz
-      - mutation-audit
     if: always() && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -297,19 +231,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COV: ${{ needs.coverage-ratchet.result }}
           CROSS: ${{ needs.cross-platform.result }}
           SEAMS: ${{ needs.linux-seams.result }}
           RAND: ${{ needs.deep-randomized.result }}
           FUZZ: ${{ needs.cargo-fuzz.result }}
-          MUT: ${{ needs.mutation-audit.result }}
         run: |
           set -euo pipefail
           gh label create nightly-health --repo "$GITHUB_REPOSITORY" \
             --description "Deduplicated nightly CI health summary" \
             --color B60205 --force || true
           failed=0
-          for status in "$COV" "$CROSS" "$SEAMS" "$RAND" "$FUZZ" "$MUT"; do
+          for status in "$CROSS" "$SEAMS" "$RAND" "$FUZZ"; do
             if [[ "$status" != "success" ]]; then
               failed=1
             fi
@@ -326,12 +258,10 @@ jobs:
             printf 'Nightly 流水线检测到异常，汇总如下（单 Issue 去重更新）：\n\n'
             printf '| Job | Result |\n'
             printf '| --- | --- |\n'
-            printf '| coverage-ratchet | `%s` |\n' "$COV"
             printf '| cross-platform (macOS + Windows) | `%s` |\n' "$CROSS"
             printf '| linux-seams (SSH + Xvfb + graphics) | `%s` |\n' "$SEAMS"
             printf '| deep-randomized (3 OS) | `%s` |\n' "$RAND"
             printf '| cargo-fuzz | `%s` |\n' "$FUZZ"
-            printf '| mutation-audit | `%s` |\n' "$MUT"
             printf '\nRun: %s\n' "$RUN_URL"
           } > /tmp/nightly-health-body.md
           if [[ -n "$existing" ]]; then

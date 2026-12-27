@@ -287,14 +287,9 @@ impl FakeDnsPool {
     }
 
     fn alloc_fresh_slot(&mut self) -> Option<u32> {
-        for _ in 0..FAKE_IP_SPAN {
-            let candidate = self.next_offset;
-            self.next_offset = (self.next_offset + 1) % FAKE_IP_SPAN;
-            if !self.slot_to_domain.contains_key(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
+        let candidate = self.next_offset;
+        self.next_offset = (self.next_offset + 1) % FAKE_IP_SPAN;
+        Some(candidate)
     }
 
     fn pop_front(&mut self) -> Option<u32> {
@@ -665,6 +660,14 @@ impl FakeDnsServer {
 impl Drop for FakeDnsServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(wake) = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            let _ = wake.send_to(&[], self.addr);
+        }
+        if let Some(addr6) = self.addr6
+            && let Ok(wake6) = bind_v6_udp_loopback()
+        {
+            let _ = wake6.send_to(&[], addr6);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

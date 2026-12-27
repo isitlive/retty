@@ -317,7 +317,7 @@ impl AppState {
 mod state_tests {
     use super::*;
     use crate::config::{AppConfig, Machine, WorkPage};
-    use crate::core::recovery::HEALTH_INTERVAL_MS;
+    use crate::core::recovery::{HEALTH_INTERVAL_MS, MIN_PROBE_INTERVAL_MS};
 
     fn remote_state(tabs: usize) -> (AppState, String, Vec<usize>) {
         let machine = Machine::ssh("recovery-test", "example.invalid");
@@ -358,13 +358,29 @@ mod state_tests {
     #[test]
     fn late_health_failure_cannot_disconnect_a_new_connection() {
         let (mut state, host, ids) = remote_state(2);
-        state.recovery.core.insert_synthetic_probe(host.clone(), 9);
-        state.finish_probe(&host, 9, false, Err("old route".into()));
+        let start_probe = |state: &mut AppState, now_ms: u64| -> u64 {
+            let sessions = state.recovery_session_snapshots();
+            state.recovery.core.step(RecoveryEvent::NetworkChanged);
+            let fx = state.recovery.core.step(RecoveryEvent::Tick {
+                now_mono_ms: now_ms,
+                now_wall_ms: now_ms,
+                window_focused: true,
+                sessions,
+            });
+            fx.into_iter()
+                .find_map(|e| match e {
+                    RecoveryEffect::StartProbe { host: h, probe_id } if h == host => Some(probe_id),
+                    _ => None,
+                })
+                .expect("expected StartProbe")
+        };
+        let p1 = start_probe(&mut state, 1_000);
+        state.finish_probe(&host, p1, false, Err("old route".into()));
         assert!(ids.iter().all(|id| state.session(*id).unwrap().alive()));
         assert!(state.recovery.core.is_probe_pending(&host));
 
-        state.recovery.core.insert_synthetic_probe(host.clone(), 10);
-        state.finish_probe(&host, 10, true, Err("broken route".into()));
+        let p2 = start_probe(&mut state, 1_000 + MIN_PROBE_INTERVAL_MS + 10);
+        state.finish_probe(&host, p2, true, Err("broken route".into()));
         assert!(ids.iter().all(|id| matches!(
             state.session(*id).unwrap().status(),
             SessionStatus::Lost(_) if state.session(*id).unwrap().connection_diagnostic().is_some_and(
@@ -387,7 +403,7 @@ mod state_tests {
         assert!(state.recovery.core.has_remote_retry(&host));
         assert_eq!(state.recovery.core.remote_retry_count(&host), Some(0));
 
-        state.disconnect_host(&host);
+        state.detach_host(&host);
         assert!(
             ids.iter()
                 .all(|id| matches!(state.session(*id).unwrap().status(), SessionStatus::Dormant))

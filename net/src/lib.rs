@@ -83,3 +83,58 @@ pub(crate) fn wake_tcp_listener(addr: std::net::SocketAddr) {
     };
     let _ = TcpStream::connect_timeout(&target, std::time::Duration::from_millis(200));
 }
+
+pub(crate) fn configure_tcp(stream: &std::net::TcpStream) {
+    use socket2::{SockRef, TcpKeepalive};
+    use std::time::Duration;
+    let _ = stream.set_nodelay(true);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
+/// Full-duplex TCP byte splice with clean half-close propagation and optional traffic counters.
+pub(crate) fn splice_tcp(
+    a: std::net::TcpStream,
+    b: std::net::TcpStream,
+    counters: Option<&std::sync::Arc<TrafficCounters>>,
+) {
+    use std::io;
+    use std::net::Shutdown;
+    use std::sync::Arc;
+    use std::thread;
+
+    let _ = a.set_read_timeout(None);
+    let _ = a.set_write_timeout(None);
+    let _ = b.set_read_timeout(None);
+    let _ = b.set_write_timeout(None);
+
+    let (Ok(mut a_read), Ok(mut b_write)) = (a.try_clone(), b.try_clone()) else {
+        return;
+    };
+    let tx_counters = counters.map(Arc::clone);
+    let forward = thread::spawn(move || {
+        match tx_counters.as_ref() {
+            Some(c) => {
+                let _ = traffic::copy_counted(&mut a_read, &mut b_write, Some(c), true);
+            }
+            None => {
+                let _ = io::copy(&mut a_read, &mut b_write);
+            }
+        }
+        let _ = b_write.shutdown(Shutdown::Write);
+    });
+    let mut b_read = b;
+    let mut a_write = a;
+    match counters {
+        Some(c) => {
+            let _ = traffic::copy_counted(&mut b_read, &mut a_write, Some(c), false);
+        }
+        None => {
+            let _ = io::copy(&mut b_read, &mut a_write);
+        }
+    }
+    let _ = a_write.shutdown(Shutdown::Write);
+    let _ = forward.join();
+}

@@ -224,6 +224,7 @@ impl Composer {
 #[derive(Clone, Debug, Default)]
 pub struct SessionCanvas {
     pub layout: CanvasLayout,
+    pub dock_ratio: Option<f32>,
     pub artifacts: Vec<CanvasArtifact>,
     waiting: VecDeque<CanvasArtifact>,
     pub(crate) reveal_active: bool,
@@ -504,12 +505,23 @@ impl Scratchpad {
             canvas.reveal_active = true;
             canvas.unread = 0;
         }
-        self.dock
-            .set_open(session_id, layout == CanvasLayout::Docked);
         if layout == CanvasLayout::Closed {
             self.zoom_target = None;
             self.drop_hover = false;
         }
+    }
+
+    pub fn dock_ratio(&self, session_id: usize) -> f32 {
+        dock::DockState::clamp_ratio(
+            self.canvases
+                .get(&session_id)
+                .and_then(|c| c.dock_ratio)
+                .unwrap_or(dock::DEFAULT_DOCK_RATIO),
+        )
+    }
+
+    pub fn set_dock_ratio(&mut self, session_id: usize, ratio: f32) {
+        self.canvas_mut(session_id).dock_ratio = Some(dock::DockState::clamp_ratio(ratio));
     }
 
     pub fn is_open_full(&self, session_id: usize) -> bool {
@@ -551,12 +563,10 @@ impl Scratchpad {
     /// undo history, but never move a pending delivery to a different PTY.
     pub(crate) fn replace_session(&mut self, old: usize, new: usize) {
         self.invalidate_session(old);
-        self.dock.replace_session(old, new);
+        self.dock.remove_session(old);
         if let Some(mut canvas) = self.canvases.remove(&old) {
             canvas.document_menu = false;
             canvas.reveal_active = true;
-            self.dock
-                .set_open(new, canvas.layout == CanvasLayout::Docked);
             self.canvases.insert(new, canvas);
         }
     }

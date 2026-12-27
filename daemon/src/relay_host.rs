@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -84,6 +85,7 @@ struct RunningAgent {
 
 struct Inner {
     persisted: PersistedRelay,
+    corrupt_blocked: bool,
     server: Option<(PersistedServer, RelayServer)>,
     agents: Vec<RunningAgent>,
 }
@@ -129,6 +131,7 @@ impl RelayHost {
             policy: Arc::new(Mutex::new(MeshPolicy::default())),
             inner: Mutex::new(Inner {
                 persisted: PersistedRelay::default(),
+                corrupt_blocked: false,
                 server: None,
                 agents: Vec::new(),
             }),
@@ -136,13 +139,18 @@ impl RelayHost {
     }
 
     /// Loads `<socket_dir>/relay.json` and starts any persisted relay server / agents.
+    /// Corrupted `relay.json` enters `corrupt_blocked` so mutations refuse to overwrite it.
     pub(crate) fn open(socket_path: &Path) -> Self {
         let path = socket_path.with_file_name("relay.json");
         let received_dir = socket_path.with_file_name("received");
-        let persisted: PersistedRelay = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let (persisted, corrupt_blocked) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<PersistedRelay>(&bytes) {
+                Ok(parsed) => (parsed, false),
+                Err(_) => (PersistedRelay::default(), true),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (PersistedRelay::default(), false),
+            Err(_) => (PersistedRelay::default(), true),
+        };
         let policy = Arc::new(Mutex::new(persisted.policy));
 
         let server = persisted.server.as_ref().and_then(|cfg| {
@@ -167,6 +175,7 @@ impl RelayHost {
             policy,
             inner: Mutex::new(Inner {
                 persisted,
+                corrupt_blocked,
                 server,
                 agents,
             }),
@@ -180,6 +189,12 @@ impl RelayHost {
         token: Option<String>,
     ) -> io::Result<RelayStatus> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.corrupt_blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay.json is corrupted; refusing to overwrite",
+            ));
+        }
         if !enable {
             if let Some((_, mut running)) = inner.server.take() {
                 running.stop();
@@ -241,6 +256,12 @@ impl RelayHost {
         }
 
         let mut inner = self.inner.lock().unwrap();
+        if inner.corrupt_blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay.json is corrupted; refusing to overwrite",
+            ));
+        }
         if remove {
             inner.agents.retain_mut(|running| {
                 if running.cfg.server == server && running.cfg.node == node {
@@ -309,6 +330,12 @@ impl RelayHost {
         allow_send: Option<bool>,
     ) -> io::Result<RelayStatus> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.corrupt_blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay.json is corrupted; refusing to overwrite",
+            ));
+        }
         let mut next = inner.persisted.policy;
         if let Some(v) = allow_exec {
             next.allow_exec = v;
@@ -507,6 +534,7 @@ impl RelayHost {
     }
 
     fn save(&self, persisted: &PersistedRelay) -> io::Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -517,19 +545,25 @@ impl RelayHost {
             let _ = fs::remove_file(path);
             return Ok(());
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("relay.{}.{seq}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(persisted).map_err(io::Error::other)?;
         let mut file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -662,5 +696,23 @@ mod tests {
 
         restarted.shutdown();
         jump.shutdown();
+    }
+
+    #[test]
+    fn corrupt_relay_json_blocks_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let relay_path = dir.path().join("relay.json");
+        let corrupt = b"{ not valid relay json";
+        fs::write(&relay_path, corrupt).unwrap();
+
+        let host = RelayHost::open(&sock);
+        assert!(host.configure_policy(Some(true), Some(false)).is_err());
+        assert!(
+            host.configure_server(true, Some("127.0.0.1:0".into()), Some("tok".into()))
+                .is_err()
+        );
+        assert_eq!(fs::read(&relay_path).unwrap(), corrupt);
+        host.shutdown();
     }
 }

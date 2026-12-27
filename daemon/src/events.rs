@@ -1,7 +1,5 @@
 //! Terminal requests that `retty-vt` reports through callbacks: title, OSC 7 cwd, OSC 52,
 //! OSC 133 command boundaries, bell.
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 /// Larger OSC 52 writes are ignored: every frame repeats the latest one.
@@ -9,7 +7,6 @@ pub(crate) const CLIPBOARD_LIMIT: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Events {
-    #[cfg(unix)]
     pub(crate) graphics: crate::graphics::Graphics,
     pub(crate) links: crate::hyperlinks::Links,
     pub(crate) replies: crate::queries::Replies,
@@ -60,23 +57,19 @@ impl retty_vt::Callbacks for Events {
         self.replies.dcs(screen, kind, data);
     }
 
-    fn on_scroll(&mut self, _: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, alternate_screen: bool) {
         self.shell.scroll(alternate_screen);
-        #[cfg(unix)]
         self.graphics.scroll(alternate_screen, 1);
     }
 
-    #[cfg(unix)]
     fn clear_display(&mut self, alternate: bool) {
         self.graphics.clear(alternate);
     }
 
-    #[cfg(unix)]
     fn kitty_graphics(&mut self, screen: &mut retty_vt::Screen, data: &[u8]) {
         self.graphics.kitty(screen, data, &mut self.replies);
     }
 
-    #[cfg(unix)]
     fn sixel(&mut self, screen: &mut retty_vt::Screen, params: &[u16], data: &[u8]) {
         self.graphics.sixel(screen, params, data);
     }
@@ -86,105 +79,37 @@ impl retty_vt::Callbacks for Events {
     }
 
     fn unhandled_osc(&mut self, screen: &mut retty_vt::Screen, params: &[&[u8]]) {
-        #[cfg(unix)]
         self.graphics.osc(screen, params);
         self.links.osc(screen, params);
         self.replies.osc(params);
         self.program.osc(params);
         self.shell.osc(screen, params);
-        if is_osc_notification(params) {
+        if retty_vt::is_osc_notification(params) {
             self.bell += 1;
         }
         if let [b"7", rest @ ..] = params
-            && let Some(path) = osc7_path(&rest.join(&b';'))
+            && let Some(path) = retty_vt::osc7_path(&rest.join(&b';'))
         {
             self.cwd = Some(path);
         }
     }
 }
 
-/// Recognizes standard terminal desktop-notification sequences (`OSC 9`, `OSC 777`, `OSC 99`)
-/// as typed attention events without allowing untrusted terminal text into UI chrome.
-pub(crate) fn is_osc_notification(params: &[&[u8]]) -> bool {
-    match params {
-        // iTerm2 / Codex / Claude Code / Gemini CLI / OpenCode `OSC 9;<msg>` (excluding `OSC 9;4;...` progress).
-        [b"9", first, ..] => *first != b"4" && !first.is_empty(),
-        // urxvt / Ghostty / Claude Code / Gemini CLI `OSC 777;notify;<title>;<body>`.
-        [b"777", kind, ..] => kind.eq_ignore_ascii_case(b"notify"),
-        // Kitty notification protocol `OSC 99;<meta>;<body>` (ignore capability queries and intermediate chunks).
-        [b"99", meta, ..] => {
-            !meta.is_empty()
-                && !meta
-                    .split(|&b| b == b':')
-                    .any(|kv| kv == b"d=0" || kv == b"p=?")
-        }
-        _ => false,
-    }
-}
-
-/// `file://host/path` (host may be empty) or a bare absolute path, percent-decoded.
-pub(crate) fn osc7_path(value: &[u8]) -> Option<PathBuf> {
-    let path = match value.strip_prefix(b"file://") {
-        Some(rest) => &rest[rest.iter().position(|&b| b == b'/')?..],
-        None if value.starts_with(b"/") => value,
-        None => return None,
-    };
-    let decoded = percent_decode(path);
-    Some(PathBuf::from(OsString::from_vec(decoded)))
-}
-
-fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%'
-            && let (Some(hi), Some(lo)) = (
-                input.get(i + 1).copied().and_then(hex),
-                input.get(i + 2).copied().and_then(hex),
-            )
-        {
-            out.push(hi << 4 | lo);
-            i += 3;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Standard alphabet; padding optional; `None` on any other character.
+/// Standard alphabet; padding optional; ignores ASCII whitespace; `None` on invalid bytes.
 pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let value = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let data = input
+    use base64::Engine;
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let stripped = cleaned
         .strip_suffix(b"==")
-        .or_else(|| input.strip_suffix(b"="));
-    let data = data.unwrap_or(input);
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0);
-    for &c in data {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        acc = acc << 6 | value(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
+        .or_else(|| cleaned.strip_suffix(b"="))
+        .unwrap_or(&cleaned);
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(stripped)
+        .ok()
 }
 
 #[cfg(test)]
@@ -196,6 +121,7 @@ mod tests {
     fn decoders() {
         assert_eq!(base64_decode(b"aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
         assert_eq!(base64_decode(b"aGk=").unwrap(), b"hi");
+        assert_eq!(base64_decode(b"aGk=\n").unwrap(), b"hi");
         assert_eq!(base64_decode(b"aGk").unwrap(), b"hi");
         assert_eq!(base64_decode(b"").unwrap(), b"");
         assert_eq!(base64_decode(b"aGVs\r\n bG8=").unwrap(), b"hello");
@@ -206,20 +132,23 @@ mod tests {
         assert!(base64_decode(b"a*b=").is_none());
 
         assert_eq!(
-            osc7_path(b"file://host/tmp/a%20b").unwrap(),
+            retty_vt::osc7_path(b"file://host/tmp/a%20b").unwrap(),
             PathBuf::from("/tmp/a b")
         );
         assert_eq!(
-            osc7_path(b"file:///x/%e4%bd%a0").unwrap(),
+            retty_vt::osc7_path(b"file:///x/%e4%bd%a0").unwrap(),
             PathBuf::from("/x/你")
         );
         assert_eq!(
-            osc7_path(b"file:///bad%zz%2").unwrap(),
+            retty_vt::osc7_path(b"file:///bad%zz%2").unwrap(),
             PathBuf::from("/bad%zz%2")
         );
-        assert_eq!(osc7_path(b"/plain").unwrap(), PathBuf::from("/plain"));
-        assert!(osc7_path(b"file://hostonly").is_none());
-        assert!(osc7_path(b"relative").is_none());
+        assert_eq!(
+            retty_vt::osc7_path(b"/plain").unwrap(),
+            PathBuf::from("/plain")
+        );
+        assert!(retty_vt::osc7_path(b"file://hostonly").is_none());
+        assert!(retty_vt::osc7_path(b"relative").is_none());
     }
 
     #[test]

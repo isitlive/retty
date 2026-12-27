@@ -317,22 +317,6 @@ pub fn rewrite(url_target: &Target, local_port: u16) -> Option<String> {
     }
 }
 
-/// Like [`rewrite`], but keeps the host name `localhost` when the original
-/// URL used it (useful when a page or an HTTPS certificate is tied to that
-/// name). The local listener only binds `127.0.0.1`, so this relies on the
-/// browser falling back from `::1` to `127.0.0.1`, which all mainstream
-/// browsers do.
-pub fn rewrite_preserving_host(url_target: &Target, local_port: u16) -> Option<String> {
-    match url_target {
-        Target::Loopback {
-            scheme, host, rest, ..
-        } if host.trim_end_matches('.') == "localhost" => {
-            Some(format!("{scheme}://localhost:{local_port}{rest}"))
-        }
-        other => rewrite(other, local_port),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,21 +631,6 @@ mod tests {
         let t = classify("http://127.0.0.1:5173");
         assert_eq!(rewrite(&t, 5173).as_deref(), Some("http://127.0.0.1:5173"));
         assert_eq!(rewrite(&Target::Other, 1), None);
-    }
-
-    #[test]
-    fn rewrite_preserving_host_keeps_localhost() {
-        let t = classify("https://localhost:8443/app?x#y");
-        assert_eq!(
-            rewrite_preserving_host(&t, 9000).as_deref(),
-            Some("https://localhost:9000/app?x#y")
-        );
-        let t = classify("http://0.0.0.0:8000/");
-        assert_eq!(
-            rewrite_preserving_host(&t, 8000).as_deref(),
-            Some("http://127.0.0.1:8000/")
-        );
-        assert_eq!(rewrite_preserving_host(&Target::Other, 1), None);
     }
 
     #[test]

@@ -49,30 +49,50 @@ impl Bitmap {
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
+pub(super) fn decode_image(bytes: &[u8], allow_jpeg: bool) -> Option<Bitmap> {
     use image::{ImageFormat, ImageReader, Limits};
-    let reader = || ImageReader::with_format(io::Cursor::new(bytes), ImageFormat::Png);
-    let (width, height) = reader().into_dimensions().ok()?;
-    if width == 0
-        || height == 0
-        || width > 4096
-        || height > 4096
-        || width * height > MAX_PIXELS as u32
-    {
-        return None;
-    }
     let mut limits = Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(16 << 20);
-    let mut r = reader();
-    r.limits(limits);
-    let rgba = r.decode().ok()?.into_rgba8().into_raw();
+    let mut reader = if allow_jpeg {
+        ImageReader::new(io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+    } else {
+        ImageReader::with_format(io::Cursor::new(bytes), ImageFormat::Png)
+    };
+    let format = reader.format()?;
+    if format != ImageFormat::Png && !(allow_jpeg && format == ImageFormat::Jpeg) {
+        return None;
+    }
+    reader.limits(limits);
+    let image = reader.decode().ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || (width as usize).checked_mul(height as usize)? > MAX_PIXELS
+    {
+        return None;
+    }
+    let rgba = image.into_raw();
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected_len {
+        return None;
+    }
     Some(Bitmap {
         width,
         height,
         rgba,
     })
+}
+
+fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
+    decode_image(bytes, false)
 }
 
 #[derive(Debug, PartialEq)]

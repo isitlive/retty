@@ -1,10 +1,11 @@
-//! Full-window page overview forest and saved-machine connection picker.
+//! Full-window borderless workspace overview forest and saved-machine connection picker.
 //! Browsing never logs in or starts a shell.
 mod tree;
 
 use super::*;
-use crate::app::SwitchMode;
 use rune::Key;
+use rune_kit_core::zoom_pan::CanvasBounds;
+use std::collections::HashMap;
 
 #[derive(Clone)]
 enum Target {
@@ -42,7 +43,6 @@ impl Target {
 struct Choice {
     title: String,
     detail: String,
-    icon: &'static rune::Icon,
     target: Target,
 }
 
@@ -59,7 +59,6 @@ fn connect_choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
                 } else {
                     address
                 },
-                icon: &LINK,
                 target: Target::Machine(machine.id.clone()),
             }
         })
@@ -85,7 +84,7 @@ fn option(ui: &Ui, state: &AppState, item: &Choice, index: usize, selected: bool
         })
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(symbol(
-            item.icon,
+            &LINK,
             16.,
             if selected { ui.accent } else { ui.muted },
         ))
@@ -253,11 +252,10 @@ fn connect_view(
                 Key::Up => active.saturating_sub(1),
                 _ => return false,
             };
-            if let Panel::Switcher {
+            if let Panel::ConnectPicker {
                 selected,
                 selected_for,
                 query,
-                ..
             } = &mut s.panel
             {
                 selected_for.clone_from(&query.text);
@@ -314,49 +312,312 @@ fn connect_view(
     dialog(ui, state, body, width, height)
 }
 
-fn overview_view(ui: &Ui, state: &AppState, selected: usize, selected_for: &str) -> El {
+fn stat_pill(
+    icon_el: El,
+    label: String,
+    fg: rune::Color,
+    bg: rune::Color,
+    border: rune::Color,
+) -> El {
+    row()
+        .shrink_by(0.)
+        .h(24.)
+        .px(8.)
+        .gap(5.)
+        .center_y()
+        .radius(12.)
+        .fill(bg)
+        .border(1., border)
+        .child(row().size(13., 13.).center().shrink_by(0.).child(icon_el))
+        .child(text(label).font(label_font(11., 580.)).color(fg).nowrap())
+}
+
+fn overview_view(
+    ui: &Ui,
+    state: &AppState,
+    selected: Option<usize>,
+    last_child: &HashMap<usize, usize>,
+) -> El {
     let model = tree::build(ui, state);
     let stats = model.stats;
     let count = model.nav.len();
-    let active = if selected_for == tree::OVERVIEW_INIT_MARKER {
-        model.default_selected.min(count.saturating_sub(1))
-    } else {
-        selected.min(count.saturating_sub(1))
-    };
+    let active = selected
+        .unwrap_or(model.default_selected)
+        .min(count.saturating_sub(1));
     let choice = model.nav.get(active).map(|n| n.target.clone());
     let moves: Vec<tree::NavMoves> = model.nav.iter().map(tree::NavNode::moves).collect();
-    let header_h = 52.;
-    let strip_h = if count > 0 { 36. } else { 0. };
-    let viewport_w = ui.panel.width;
-    let viewport_h = (ui.panel.height - header_h - strip_h).max(0.);
-    let narrow = viewport_w < tree::TREE_MIN_WIDTH;
-    let scroll = col().w_full().min_h(0.).grow(1.).key("quick-list");
-    let mut scroller = if narrow {
-        scroll.scroll(rune::ScrollSpec::default())
-    } else {
-        scroll.scroll_xy()
-    };
-    if count == 0 {
-        scroller = scroller.child(
-            row()
-                .key("switch-empty")
-                .w_full()
-                .min_h(viewport_h)
-                .center()
-                .child(
-                    text(tr!(ui, "switch.noActiveConnections"))
-                        .font(field_font())
-                        .color(ui.muted),
-                ),
-        );
-    } else {
-        scroller = scroller.child(tree::view(
-            ui, state, &model, active, viewport_w, viewport_h,
-        ));
-    }
+    let parents: Vec<Option<usize>> = model.nav.iter().map(|n| n.parent).collect();
+    let remembered = last_child.clone();
 
+    let header_h = 52.;
+    let viewport_w = ui.panel.width;
+    let usable_w = viewport_w - ui.panel.chrome.leading - ui.panel.chrome.trailing;
+    let inline_strip = count > 0 && usable_w >= 680.0;
+    let sub_strip = count > 0 && !inline_strip;
+    let sub_h = if sub_strip { 36. } else { 0. };
+    let viewport_h = (ui.panel.height - header_h - sub_h).max(0.);
+    let narrow = viewport_w < tree::LIST_FALLBACK_WIDTH;
+
+    let (canvas_area, node_boxes) = if count == 0 {
+        (
+            col().key("quick-list").w_full().min_h(0.).grow(1.).child(
+                row()
+                    .key("switch-empty")
+                    .w_full()
+                    .min_h(viewport_h)
+                    .center()
+                    .child(
+                        text(tr!(ui, "switch.noActiveConnections"))
+                            .font(field_font())
+                            .color(ui.muted),
+                    ),
+            ),
+            Vec::new(),
+        )
+    } else if narrow {
+        let scroller = col()
+            .key("quick-list")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .scroll(rune::ScrollSpec::default())
+            .child(tree::list(ui, state, &model, active));
+        (scroller, Vec::new())
+    } else {
+        let built = tree::canvas(ui, state, &model, active, viewport_w, viewport_h);
+        let pct = (state.overview_zoom.scale() * 100.0)
+            .round()
+            .clamp(1.0, 999.0) as u32;
+        let show_hint = viewport_w >= 760.0;
+        type CanvasAction = Box<dyn Fn(&mut AppState, &mut Tx)>;
+        let ctrl_btn =
+            |key: &'static str, label: String, active_pill: bool, action: CanvasAction| {
+                button(ui, row())
+                    .key(key)
+                    .role("button")
+                    .label(label.clone())
+                    .h(24.)
+                    .px(8.)
+                    .center()
+                    .radius(6.)
+                    .fill(if active_pill {
+                        ui.foreground.alpha(0.14)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(ui.foreground.alpha(0.10))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| action(s, tx))
+                    .child(
+                        text(label)
+                            .font(label_font(11., 580.).mono())
+                            .color(if active_pill { ui.foreground } else { ui.body })
+                            .nowrap(),
+                    )
+            };
+        let mut pill = row()
+            .key("overview-canvas-controls")
+            .h(34.)
+            .px(8.)
+            .gap(3.)
+            .center_y()
+            .radius(17.)
+            .fill(ui.panel_bg.alpha(0.92))
+            .border(1., ui.border)
+            .on_drag(|_: &mut AppState, _: &mut rune::Drag, _: &mut Tx| {})
+            .child(ctrl_btn(
+                "overview-zoom-out",
+                "−".to_owned(),
+                false,
+                Box::new(|s, tx| {
+                    s.overview_zoom.zoom_by(1.0 / 1.25, tx);
+                }),
+            ))
+            .child(ctrl_btn(
+                "overview-zoom-level",
+                format!("{pct}%"),
+                false,
+                Box::new(|s, tx| s.overview_zoom.fit(tx)),
+            ))
+            .child(ctrl_btn(
+                "overview-zoom-in",
+                "+".to_owned(),
+                false,
+                Box::new(|s, tx| {
+                    s.overview_zoom.zoom_by(1.25, tx);
+                }),
+            ))
+            .child(el().w(1.).h(14.).mx(3.).fill(ui.hairline))
+            .child(ctrl_btn(
+                "overview-zoom-fit",
+                tr!(ui, "switch.canvasFit").to_owned(),
+                false,
+                Box::new(|s, tx| s.overview_zoom.fit(tx)),
+            ))
+            .child(ctrl_btn(
+                "overview-zoom-actual",
+                "1:1".to_owned(),
+                pct == 100,
+                Box::new(move |s, tx| {
+                    s.overview_zoom
+                        .zoom_at(1.0, [viewport_w * 0.5, viewport_h * 0.5], tx);
+                }),
+            ));
+        if show_hint {
+            pill = pill
+                .child(el().w(1.).h(14.).mx(4.).fill(ui.hairline))
+                .child(
+                    text(tr!(ui, "switch.canvasHint"))
+                        .font(label_font(10.5, 500.))
+                        .color(ui.faint)
+                        .px(4.)
+                        .nowrap(),
+                );
+        }
+        let area = col()
+            .key("quick-list")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .clip_soft(0.0)
+            .child(tree::dot_grid_backdrop(ui, viewport_w, viewport_h))
+            .child(
+                rune_kit_core::Canvas::new(
+                    |s: &mut AppState| &mut s.overview_zoom,
+                    [built.content_w, built.content_h],
+                    built.el,
+                )
+                .key("overview-canvas")
+                .label(tr!(ui, "switch.title"))
+                .bounds(CanvasBounds::Unbounded)
+                .wheel_mode(rune_kit_core::WheelMode::Pan)
+                .min_scale(0.22)
+                .max_scale(2.4)
+                .padding(32.0)
+                .grows(false)
+                .build(&state.overview_zoom, [viewport_w, viewport_h]),
+            )
+            .child(
+                row()
+                    .inert()
+                    .absolute(0., (viewport_h - 48.).max(8.))
+                    .w_full()
+                    .h(38.)
+                    .center()
+                    .child(pill),
+            );
+        (area, built.boxes)
+    };
+
+    let nav_boxes = node_boxes;
     let title = tr!(ui, "switch.title");
-    let mut body = col()
+    let status_strip = (count > 0).then(|| {
+        let mut strip = row()
+            .key("overview-status-strip")
+            .min_w(0.)
+            .grow(1.)
+            .gap(if sub_strip { 6. } else { 8. })
+            .center_y()
+            .justify_center()
+            .child(stat_pill(
+                symbol(&SERVER, 12., ui.online),
+                tr!(ui, "switch.treeStatOnline", count = stats.machines),
+                ui.body,
+                ui.raised.alpha(0.75),
+                ui.border,
+            ))
+            .child(stat_pill(
+                symbol(&PROMPT, 12., ui.muted),
+                tr!(ui, "switch.treeStatTotal", count = stats.total),
+                ui.body,
+                ui.raised.alpha(0.75),
+                ui.border,
+            ));
+        if stats.attention > 0 {
+            strip = strip.child(stat_pill(
+                symbol(&ALERT, 12., ui.warning),
+                tr!(ui, "switch.treeStatAttention", count = stats.attention),
+                ui.warning,
+                ui.warning.alpha(0.12),
+                ui.warning.alpha(0.36),
+            ));
+        }
+        if !sub_strip || stats.working > 0 {
+            strip = strip.child(stat_pill(
+                if stats.working > 0 {
+                    spinner(ui, 11.5, ui.accent)
+                } else {
+                    symbol(&PROMPT, 11.5, ui.faint)
+                },
+                tr!(ui, "switch.treeStatWorking", count = stats.working),
+                if stats.working > 0 {
+                    ui.accent
+                } else {
+                    ui.muted
+                },
+                if stats.working > 0 {
+                    ui.accent.alpha(0.12)
+                } else {
+                    ui.raised.alpha(0.55)
+                },
+                if stats.working > 0 {
+                    ui.accent.alpha(0.36)
+                } else {
+                    ui.hairline
+                },
+            ));
+        }
+        if viewport_w >= 860.0 {
+            strip = strip.child(stat_pill(
+                dot(ui.muted.alpha(0.6)),
+                tr!(ui, "switch.treeStatIdle", count = stats.idle),
+                ui.muted,
+                ui.raised.alpha(0.45),
+                ui.hairline,
+            ));
+        }
+        strip
+    });
+    let mut header = row()
+        .w_full()
+        .h(header_h)
+        .pl(20. + ui.panel.chrome.leading)
+        .pr(20. + ui.panel.chrome.trailing)
+        .gap(12.)
+        .center_y()
+        .border_sides([0., 0., if sub_strip { 0. } else { 1. }, 0.], ui.hairline)
+        .child(symbol(&GRID, 17., ui.accent))
+        .child(
+            text(title)
+                .font(label_font(14.5, 650.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .truncate_fade()
+                .nowrap(),
+        );
+    let sub_header = if inline_strip {
+        header = header.children(status_strip);
+        None
+    } else {
+        header = header.child(el().grow(1.));
+        status_strip.map(|strip| {
+            row()
+                .w_full()
+                .h(sub_h)
+                .px(16.)
+                .center_y()
+                .border_sides([0., 0., 1., 0.], ui.hairline)
+                .child(strip)
+        })
+    };
+    header = header.child(glyph_button(
+        ui,
+        "close-panel",
+        tr!(ui, "form.close"),
+        &CLOSE,
+        |s, _| s.close_panel(),
+    ));
+
+    let body = col()
         .key("quick-switcher")
         .label(title)
         .w_full()
@@ -372,6 +633,9 @@ fn overview_view(ui: &Ui, state: &AppState, selected: usize, selected_for: &str)
                 s.close_panel();
                 return true;
             }
+            if !narrow && s.overview_zoom.handle_key(e, tx) {
+                return true;
+            }
             if e.key == Key::Enter {
                 if let Some(item) = &choice {
                     item.open(s);
@@ -382,125 +646,70 @@ fn overview_view(ui: &Ui, state: &AppState, selected: usize, selected_for: &str)
                 return false;
             }
             let m = moves[active];
+            let mut record_parent = None;
             let next = match e.key {
                 Key::Down if narrow => (active + 1).min(count - 1),
                 Key::Up if narrow => active.saturating_sub(1),
                 Key::Down => m.next.unwrap_or_else(|| (active + 1).min(count - 1)),
                 Key::Up => m.prev.unwrap_or_else(|| active.saturating_sub(1)),
-                Key::Left => m.parent.unwrap_or(active),
-                Key::Right => m.first_child.unwrap_or(active),
+                Key::Left => {
+                    if let Some(parent) = m.parent {
+                        record_parent = Some((parent, active));
+                        parent
+                    } else {
+                        active
+                    }
+                }
+                Key::Right => {
+                    if let Some(&saved) = remembered.get(&active)
+                        && parents.get(saved).copied().flatten() == Some(active)
+                    {
+                        saved
+                    } else {
+                        m.first_child.unwrap_or(active)
+                    }
+                }
                 _ => return false,
             };
-            if let Panel::Switcher {
+            if let Panel::Overview {
                 selected,
-                selected_for,
-                ..
+                last_child,
             } = &mut s.panel
             {
-                selected_for.clear();
-                *selected = next;
-                tx.scroll_into_view(format!("switch-item-{next}"));
+                if let Some((parent, child)) = record_parent {
+                    last_child.insert(parent, child);
+                }
+                *selected = Some(next);
+                if narrow {
+                    tx.scroll_into_view(format!("switch-item-{next}"));
+                } else if let Some(&node_box) = nav_boxes.get(next) {
+                    tree::ensure_box_visible(
+                        &mut s.overview_zoom,
+                        node_box,
+                        [viewport_w, viewport_h],
+                        tx,
+                    );
+                }
             }
             true
         })
-        .child(
-            row()
-                .w_full()
-                .h(header_h)
-                .pl(20. + ui.panel.chrome.leading)
-                .pr(20. + ui.panel.chrome.trailing)
-                .gap(10.)
-                .center_y()
-                .border_sides([0., 0., 1., 0.], ui.hairline)
-                .child(symbol(&GRID, 17., ui.accent))
-                .child(
-                    text(title)
-                        .font(label_font(14.5, 650.))
-                        .color(ui.foreground),
-                )
-                .child(el().grow(1.))
-                .child(glyph_button(
-                    ui,
-                    "close-panel",
-                    tr!(ui, "form.close"),
-                    &CLOSE,
-                    |s, _| s.close_panel(),
-                )),
-        );
-    if count > 0 {
-        let stat_item = |icon_el: El, label: String, color: rune::Color| {
-            row()
-                .shrink_by(0.)
-                .gap(5.)
-                .center_y()
-                .child(row().size(14., 14.).center().shrink_by(0.).child(icon_el))
-                .child(
-                    text(label)
-                        .font(label_font(11.5, 550.))
-                        .color(color)
-                        .nowrap(),
-                )
-        };
-        let mut strip = row()
-            .key("overview-status-strip")
-            .w_full()
-            .min_h(strip_h)
-            .px(20.)
-            .py(6.)
-            .gap(16.)
-            .center_y()
-            .flex_wrap()
-            .fill(ui.field_bg.alpha(0.55))
-            .border_sides([0., 0., 1., 0.], ui.hairline)
-            .child(stat_item(
-                symbol(&SERVER, 13., ui.online),
-                tr!(ui, "switch.treeStatOnline", count = stats.machines),
-                ui.body,
-            ))
-            .child(stat_item(
-                if stats.working > 0 {
-                    spinner(ui, 12., ui.accent)
-                } else {
-                    symbol(&PROMPT, 12.5, ui.faint)
-                },
-                tr!(ui, "switch.treeStatWorking", count = stats.working),
-                if stats.working > 0 {
-                    ui.accent
-                } else {
-                    ui.muted
-                },
-            ));
-        if stats.attention > 0 {
-            strip = strip.child(stat_item(
-                symbol(&ALERT, 13., ui.warning),
-                tr!(ui, "switch.treeStatAttention", count = stats.attention),
-                ui.warning,
-            ));
-        }
-        strip = strip.child(stat_item(
-            symbol(&PROMPT, 12.5, ui.muted),
-            tr!(ui, "switch.treeStatIdle", count = stats.idle),
-            ui.muted,
-        ));
-        body = body.child(strip);
-    }
-    body = body.child(scroller);
+        .child(header)
+        .children(sub_header)
+        .child(canvas_area);
     full_overlay(ui, state, body)
 }
 
 pub(super) fn view(ui: &Ui, state: &AppState) -> El {
-    let Panel::Switcher {
-        query,
-        selected,
-        selected_for,
-        mode,
-    } = &state.panel
-    else {
-        unreachable!()
-    };
-    if matches!(mode, SwitchMode::Connect) {
-        connect_view(ui, state, query, *selected, selected_for)
-    } else {
-        overview_view(ui, state, *selected, selected_for)
+    match &state.panel {
+        Panel::ConnectPicker {
+            query,
+            selected,
+            selected_for,
+        } => connect_view(ui, state, query, *selected, selected_for),
+        Panel::Overview {
+            selected,
+            last_child,
+        } => overview_view(ui, state, *selected, last_child),
+        _ => unreachable!(),
     }
 }

@@ -1,8 +1,5 @@
 //! Pointer, wheel, selection, find and link handling for terminal panes.
 
-use std::sync::Arc;
-
-use retty_net::forward::{Connector, SshConnector, TcpConnector};
 use retty_net::links::{self, Target};
 use rune::{Drag, Phase, PointerEvent, TextEdit, Tx, WheelEvent};
 
@@ -964,6 +961,55 @@ impl AppState {
         }
     }
 
+    #[cfg(unix)]
+    fn spawn_file_send(
+        &mut self,
+        machine: &crate::config::Machine,
+        path: String,
+        file_name: String,
+        label_on_err: &str,
+    ) -> Result<(), String> {
+        let machine_name = machine
+            .display_name(self.appearance().language.messages())
+            .to_owned();
+        let tx = self.file_send_tx.clone();
+        let waker = self.wake.clone();
+        let task_file_name = file_name.clone();
+        let task: Box<dyn FnOnce() -> Result<(), String> + Send> = if !machine.is_local() {
+            if !machine.remote_daemon {
+                return Err(tr!("links.fileNeedsDaemon").to_owned());
+            }
+            let target = crate::upload::Target::new(machine, self.hosts.control(&machine.id))?;
+            Box::new(move || target.queue_remote_file(&path).map(|_| ()))
+        } else {
+            let Some(identity) = self.local_daemon_identity() else {
+                return Err(tr!("links.fileNeedsLocalDaemon").to_owned());
+            };
+            let socket = identity.socket.clone();
+            self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
+                host: machine.id.clone(),
+                machine_name: machine_name.clone(),
+                identity,
+            });
+            Box::new(move || queue_local_file(&socket, &path, &task_file_name))
+        };
+        let ack_name = file_name.clone();
+        self.acknowledge(tr!("links.fileSending", name = ack_name));
+        std::thread::Builder::new()
+            .name("retty-file-send".into())
+            .spawn(move || {
+                let result = task();
+                let _ = tx.send(crate::app::FileSendOutcome {
+                    name: file_name,
+                    machine: machine_name,
+                    result,
+                });
+                crate::terminal::wake(&waker);
+            })
+            .map(|_| ())
+            .map_err(|err| tr!("links.fileSendFailed", name = label_on_err, error = err))
+    }
+
     /// Pulls a remote or local file by path directly from the Inbox drawer into Retty's
     /// outbox/inbox pipeline on a background thread, without typing into the foreground PTY.
     #[cfg(unix)]
@@ -1009,76 +1055,24 @@ impl AppState {
             self.inbox.fetch_error = Some(tr!("links.fileBadPath").to_owned());
             return false;
         };
-        let machine_name = machine
-            .display_name(self.appearance().language.messages())
-            .to_owned();
-        let tx = self.file_send_tx.clone();
-        let waker = self.wake.clone();
-
-        if remote {
-            if !machine.remote_daemon {
-                self.inbox.fetch_error = Some(tr!("links.fileNeedsDaemon").to_owned());
-                return false;
+        match self.spawn_file_send(&machine, path, file_name, &raw) {
+            Ok(()) => {
+                self.inbox.fetch_path = TextEdit::new("");
+                self.inbox.fetch_open = false;
+                self.inbox.fetch_error = None;
+                true
             }
-            let target = match crate::upload::Target::new(&machine, self.hosts.control(&machine.id))
-            {
-                Ok(t) => t,
-                Err(err) => {
+            Err(err) => {
+                if err == tr!("links.fileNeedsDaemon")
+                    || err == tr!("upload.disconnected")
+                    || err == tr!("links.fileNeedsLocalDaemon")
+                {
                     self.inbox.fetch_error = Some(err);
-                    return false;
+                } else {
+                    self.warn(err);
                 }
-            };
-            self.inbox.fetch_path = TextEdit::new("");
-            self.inbox.fetch_open = false;
-            self.inbox.fetch_error = None;
-            self.acknowledge(tr!("links.fileSending", name = file_name));
-            let spawn = std::thread::Builder::new()
-                .name("retty-file-send".into())
-                .spawn(move || {
-                    let result = target.queue_remote_file(&path).map(|_| ());
-                    let _ = tx.send(crate::app::FileSendOutcome {
-                        name: file_name,
-                        machine: machine_name,
-                        result,
-                    });
-                    crate::terminal::wake(&waker);
-                });
-            if let Err(err) = spawn {
-                self.warn(tr!("links.fileSendFailed", name = raw, error = err));
-                return false;
+                false
             }
-            true
-        } else {
-            let Some(identity) = self.local_daemon_identity() else {
-                self.inbox.fetch_error = Some(tr!("links.fileNeedsLocalDaemon").to_owned());
-                return false;
-            };
-            let socket = identity.socket.clone();
-            self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
-                host: machine.id.clone(),
-                machine_name: machine_name.clone(),
-                identity,
-            });
-            self.inbox.fetch_path = TextEdit::new("");
-            self.inbox.fetch_open = false;
-            self.inbox.fetch_error = None;
-            self.acknowledge(tr!("links.fileSending", name = file_name));
-            let spawn = std::thread::Builder::new()
-                .name("retty-file-send".into())
-                .spawn(move || {
-                    let result = queue_local_file(&socket, &path, &file_name);
-                    let _ = tx.send(crate::app::FileSendOutcome {
-                        name: file_name,
-                        machine: machine_name,
-                        result,
-                    });
-                    crate::terminal::wake(&waker);
-                });
-            if let Err(err) = spawn {
-                self.warn(tr!("links.fileSendFailed", name = raw, error = err));
-                return false;
-            }
-            true
         }
     }
 
@@ -1102,70 +1096,13 @@ impl AppState {
                 self.warn(tr!("machine.missing"));
                 return;
             };
-            let machine_name = pending.machine_name.clone();
-            let file_name = pending.file_name.clone();
-            let path = pending.path.clone();
-            let tx = self.file_send_tx.clone();
-            let waker = self.wake.clone();
-
-            if pending.remote {
-                let target =
-                    match crate::upload::Target::new(&machine, self.hosts.control(&machine.id)) {
-                        Ok(target) => target,
-                        Err(error) => {
-                            self.warn(error);
-                            return;
-                        }
-                    };
-                self.acknowledge(tr!("links.fileSending", name = file_name));
-                let spawn = std::thread::Builder::new()
-                    .name("retty-file-send".into())
-                    .spawn(move || {
-                        let result = target.queue_remote_file(&path).map(|_| ());
-                        let _ = tx.send(crate::app::FileSendOutcome {
-                            name: file_name,
-                            machine: machine_name,
-                            result,
-                        });
-                        crate::terminal::wake(&waker);
-                    });
-                if let Err(error) = spawn {
-                    self.warn(tr!(
-                        "links.fileSendFailed",
-                        name = pending.file_name,
-                        error = error
-                    ));
-                }
-            } else {
-                let Some(identity) = self.local_daemon_identity() else {
-                    self.warn(tr!("links.fileNeedsLocalDaemon"));
-                    return;
-                };
-                let socket = identity.socket.clone();
-                self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
-                    host: machine.id.clone(),
-                    machine_name: machine_name.clone(),
-                    identity,
-                });
-                self.acknowledge(tr!("links.fileSending", name = file_name));
-                let spawn = std::thread::Builder::new()
-                    .name("retty-file-send".into())
-                    .spawn(move || {
-                        let result = queue_local_file(&socket, &path, &file_name);
-                        let _ = tx.send(crate::app::FileSendOutcome {
-                            name: file_name,
-                            machine: machine_name,
-                            result,
-                        });
-                        crate::terminal::wake(&waker);
-                    });
-                if let Err(error) = spawn {
-                    self.warn(tr!(
-                        "links.fileSendFailed",
-                        name = pending.file_name,
-                        error = error
-                    ));
-                }
+            if let Err(err) = self.spawn_file_send(
+                &machine,
+                pending.path,
+                pending.file_name.clone(),
+                &pending.file_name,
+            ) {
+                self.warn(err);
             }
         }
     }
@@ -1206,20 +1143,7 @@ impl AppState {
             .machine(&page.machine_id)
             .ok_or(tr!("machine.missing"))?
             .clone();
-        let connector: Arc<dyn Connector> = match machine.destination() {
-            #[cfg(unix)]
-            Some(_) if session.hosted_remote => self
-                .hosts
-                .network(&machine.id)
-                .ok_or(tr!("session.disconnected"))?,
-            Some(destination) => Arc::new(SshConnector {
-                destination,
-                port: machine.port,
-                identity_file: machine.identity_file.clone(),
-                control_path: machine.control_path(),
-            }),
-            None => Arc::new(TcpConnector),
-        };
+        let connector = self.connector_for(&machine, session.hosted_remote)?;
         let host = target.connect_host().unwrap_or("127.0.0.1").to_owned();
         let mapping = self
             .forwards

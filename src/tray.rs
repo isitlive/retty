@@ -302,7 +302,7 @@ mod tests {
         rt.update(|s, tx| s.tray_action("notifications", tx));
         assert!(rt.state.notifications_open());
         rt.update(|s, tx| s.tray_action("switcher", tx));
-        assert!(matches!(rt.state.panel, Panel::Switcher { .. }));
+        assert!(matches!(rt.state.panel, Panel::Overview { .. }));
         rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("new_terminal", tx));
         assert_eq!(Summary::read(&rt.state).terminals, 2);

@@ -103,6 +103,7 @@ impl Term {
 }
 
 pub(crate) struct Session {
+    pid: u32,
     term: Mutex<Term>,
     writer: Mutex<Box<dyn Write + Send>>,
     reply: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
@@ -111,6 +112,7 @@ pub(crate) struct Session {
     shell_image: Option<PathBuf>,
     /// Set as soon as the child has been waited for, so its pid is no longer ours to signal.
     reaped: AtomicBool,
+    exited: AtomicBool,
     closed: AtomicBool,
     /// Threads waiting for `term` to read it. The output reader yields to them between chunks,
     /// otherwise a flooding program could starve frames (`Mutex` is not fair).
@@ -233,6 +235,7 @@ impl Session {
             network: Some(network_info),
         };
         let session = Arc::new(Self {
+            pid,
             term: Mutex::new(Term {
                 parser: retty_vt::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events),
                 info,
@@ -244,6 +247,7 @@ impl Session {
             #[cfg(target_os = "linux")]
             shell_image: initial_shell_image(pid),
             reaped: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
             last_read_bytes: AtomicUsize::new(0),
@@ -327,6 +331,7 @@ impl Session {
             Err(error) => Status::Failed(error.to_string()),
         };
         self.reaped.store(true, Ordering::SeqCst);
+        self.exited.store(true, Ordering::SeqCst);
         let _ = lock(&self.network).take();
         // Let the reader drain what the shell wrote last, unless a background job keeps the PTY open.
         let _ = output_done.recv_timeout(Duration::from_millis(500));
@@ -383,7 +388,7 @@ impl Session {
     }
 
     fn is_running(&self) -> bool {
-        self.term().info.status == Status::Running
+        !self.exited.load(Ordering::Acquire)
     }
 
     pub(crate) fn info(&self) -> SessionInfo {
@@ -429,7 +434,7 @@ impl Session {
     /// SIGKILL for a shell that ignored the hangup from [`Session::close`].
     pub(crate) fn kill_now(&self) {
         if !self.is_reaped() {
-            let _ = kill(Pid::from_raw(self.info().pid as i32), Signal::SIGKILL);
+            let _ = kill(Pid::from_raw(self.pid as i32), Signal::SIGKILL);
         }
     }
 
@@ -564,14 +569,13 @@ impl Session {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        let info = self.info();
-        if info.status != Status::Running {
+        if !self.is_running() {
             return false;
         }
         // A shell replaced via exec keeps its pid and foreground group.
         #[cfg(target_os = "linux")]
         if let Some(image) = &self.shell_image
-            && std::fs::read_link(format!("/proc/{}/exe", info.pid))
+            && std::fs::read_link(format!("/proc/{}/exe", self.pid))
                 .as_ref()
                 .ok()
                 != Some(image)
@@ -579,7 +583,7 @@ impl Session {
             return true;
         }
         let leader = lock(&self.master).process_group_leader();
-        leader.is_none_or(|p| p <= 0 || p as u32 != info.pid)
+        leader.is_none_or(|p| p <= 0 || p as u32 != self.pid)
             || self.term().parser.screen().alternate_screen()
     }
 
@@ -624,7 +628,7 @@ impl Session {
 
     /// Delivers a graceful POSIX signal to the session without ever scheduling a forced `SIGKILL`.
     pub(crate) fn signal(&self, sig: SessionSignal) {
-        if self.reaped.load(Ordering::SeqCst) || self.info().status != Status::Running {
+        if self.reaped.load(Ordering::SeqCst) || !self.is_running() {
             return;
         }
         let posix = match sig {
@@ -632,7 +636,7 @@ impl Session {
             SessionSignal::SigHup => Signal::SIGHUP,
             SessionSignal::SigInt => Signal::SIGINT,
         };
-        let shell_pid = Pid::from_raw(self.info().pid as i32);
+        let shell_pid = Pid::from_raw(self.pid as i32);
         if matches!(sig, SessionSignal::SigTerm | SessionSignal::SigInt)
             && let Some(pgid) = lock(&self.master).process_group_leader().filter(|&p| p > 0)
         {
@@ -661,15 +665,17 @@ impl Session {
         if self.reaped.load(Ordering::SeqCst) {
             return;
         }
-        let pid = Pid::from_raw(self.info().pid as i32);
+        let pid = Pid::from_raw(self.pid as i32);
         let _ = killpg(pid, Signal::SIGHUP);
         let _ = kill(pid, Signal::SIGHUP);
-        let session = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         let _ = std::thread::Builder::new()
             .name("retty-pty-kill".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));
-                if !session.reaped.load(Ordering::SeqCst) {
+                if let Some(session) = weak.upgrade()
+                    && !session.reaped.load(Ordering::SeqCst)
+                {
                     let _ = kill(pid, Signal::SIGKILL);
                 }
             });

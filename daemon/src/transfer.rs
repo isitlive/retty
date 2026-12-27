@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -132,6 +132,14 @@ fn remove_copy(dir: &Path) -> io::Result<()> {
 }
 
 impl Outbox {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            queue: Mutex::new(Queue::default()),
+            changed: watch::channel(()).0,
+        }
+    }
+
     pub fn open(socket: &Path) -> Self {
         let dir = socket.with_added_extension("outbox");
         let mut queue = Queue::default();
@@ -272,16 +280,7 @@ impl Outbox {
         Transfer::check_name(&name)?;
         let reservation = self.reserve(bytes)?;
         let id = reservation.id;
-        if !self.dir.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.dir)?;
-        }
-        if !self.dir.symlink_metadata()?.is_dir() {
-            return Err(invalid("outbox directory is a symlink or file"));
-        }
-        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        crate::ensure_private_dir(&self.dir)?;
         if let Ok(stats) = nix::sys::statvfs::statvfs(self.dir.as_path()) {
             let available = stats.blocks_available() as u128 * stats.fragment_size() as u128;
             let pending: u64 = self.queue.lock().unwrap().uploading.values().sum();

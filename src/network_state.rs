@@ -139,45 +139,41 @@ pub enum StaleReason {
 /// binding with the host's live reverse-share port/generation and helper lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTerminalNetwork {
-    pub requested: TerminalNetRequested,
-    pub actual_driver: TerminalNetDriver,
-    pub health: TerminalNetHealth,
-    pub capability: TerminalNetCapability,
-    pub reason: Option<String>,
+    pub info: TerminalNetworkInfo,
     pub stale_reason: Option<StaleReason>,
-    pub upstream_port: Option<u16>,
-    pub upstream_generation: u64,
-    pub cgroup_id: Option<u64>,
     pub is_local: bool,
+}
+
+impl std::ops::Deref for ResolvedTerminalNetwork {
+    type Target = TerminalNetworkInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
 }
 
 impl ResolvedTerminalNetwork {
     pub fn local() -> Self {
         Self {
-            requested: TerminalNetRequested::Off,
-            actual_driver: TerminalNetDriver::None,
-            health: TerminalNetHealth::NotShared,
-            capability: TerminalNetCapability::None,
-            reason: None,
+            info: TerminalNetworkInfo {
+                requested: TerminalNetRequested::Off,
+                actual_driver: TerminalNetDriver::None,
+                health: TerminalNetHealth::NotShared,
+                capability: TerminalNetCapability::None,
+                reason: None,
+                upstream_port: None,
+                upstream_generation: 0,
+                cgroup_id: None,
+            },
             stale_reason: None,
-            upstream_port: None,
-            upstream_generation: 0,
-            cgroup_id: None,
             is_local: true,
         }
     }
 
     pub fn unknown() -> Self {
         Self {
-            requested: TerminalNetRequested::Off,
-            actual_driver: TerminalNetDriver::Unknown,
-            health: TerminalNetHealth::Unknown,
-            capability: TerminalNetCapability::None,
-            reason: None,
+            info: TerminalNetworkInfo::default(),
             stale_reason: None,
-            upstream_port: None,
-            upstream_generation: 0,
-            cgroup_id: None,
             is_local: false,
         }
     }
@@ -223,15 +219,8 @@ pub fn resolve_terminal_network(
         return ResolvedTerminalNetwork::unknown();
     };
     let mut resolved = ResolvedTerminalNetwork {
-        requested: info.requested,
-        actual_driver: info.actual_driver,
-        health: info.health,
-        capability: info.capability,
-        reason: info.reason.clone(),
+        info: info.clone(),
         stale_reason: None,
-        upstream_port: info.upstream_port,
-        upstream_generation: info.upstream_generation,
-        cgroup_id: info.cgroup_id,
         is_local: false,
     };
 
@@ -263,13 +252,13 @@ pub fn resolve_terminal_network(
             && resolved.upstream_generation != live_share_generation;
 
         if port_missing || port_changed || generation_changed {
-            resolved.health = TerminalNetHealth::StaleUpstream;
+            resolved.info.health = TerminalNetHealth::StaleUpstream;
             resolved.stale_reason = Some(if port_missing {
                 StaleReason::TunnelClosed
             } else {
                 StaleReason::UpstreamChanged
             });
-            resolved.reason = Some(if port_missing {
+            resolved.info.reason = Some(if port_missing {
                 "Shared network reverse tunnel is closed; proxy binding is stale".into()
             } else {
                 "Shared network upstream changed after this terminal started; open a new terminal"
@@ -281,9 +270,9 @@ pub fn resolve_terminal_network(
         if resolved.actual_driver == TerminalNetDriver::Ebpf
             && helper_restart_generation > session_helper_generation
         {
-            resolved.health = TerminalNetHealth::StaleUpstream;
+            resolved.info.health = TerminalNetHealth::StaleUpstream;
             resolved.stale_reason = Some(StaleReason::HelperRestarted);
-            resolved.reason = Some(
+            resolved.info.reason = Some(
                 "retty-net-helper was restarted or updated; open a new terminal for eBPF".into(),
             );
             return resolved;
@@ -344,7 +333,7 @@ pub struct CachedTerminalNet {
 #[derive(Clone, Debug)]
 pub struct ModeChangeNotice {
     pub share_enabled: bool,
-    pub mode: crate::core::network_mode::NetworkShareMode,
+    pub mode: crate::config::NetworkShareMode,
 }
 
 /// Version relationship between a remote running helper and this desktop's expected build (#35).

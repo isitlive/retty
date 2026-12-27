@@ -117,8 +117,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             None
         },
         search: state.search_query(id),
-        wide_letter_spacing: state.wide_letter_spacing(),
-        cell_width: state.cell_width,
     };
     let font = terminal_font(state);
     let effective_overlay = Overlay {
@@ -229,12 +227,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         None
     };
 
-    // Zero-height rows that take no space: two measure ASCII and CJK cell advances so wide
-    // glyphs stay pinned to 2× cell_width, and the third anchors the IME candidate window.
+    // Zero-height row measuring ASCII cell advance, plus the IME candidate anchor.
     const CELL_PROBE_TEXT: &str = "MMMMMMMMMMMMMMMMMMMM";
-    const WIDE_PROBE_TEXT: &str = "中中中中中中中中中中中中中中中中中中中中";
     debug_assert_eq!(CELL_PROBE_TEXT.len(), PROBE_CELLS);
-    debug_assert_eq!(WIDE_PROBE_TEXT.chars().count(), PROBE_CELLS);
     let probe = row().key(format!("cell-probe-{slot}")).h(0.0).child(
         text(CELL_PROBE_TEXT)
             .font(font)
@@ -242,15 +237,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .color(rune::Color::srgba(0))
             .on_layout(|s: &mut AppState, rect| {
                 s.set_cell_width(rect[2] / PROBE_CELLS as f32);
-            }),
-    );
-    let wide_probe = row().key(format!("wide-probe-{slot}")).h(0.0).child(
-        text(WIDE_PROBE_TEXT)
-            .font(font)
-            .nowrap()
-            .color(rune::Color::srgba(0))
-            .on_layout(|s: &mut AppState, rect| {
-                s.set_wide_width(rect[2] / PROBE_CELLS as f32);
             }),
     );
     let mut caret = el()
@@ -309,7 +295,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             s.open_command_menu(id, press.x, press.y);
         })
         .child(probe)
-        .child(wide_probe)
         .child(row().h(0.0).child(caret));
     if !rendered.blank || session.alive() {
         let (_, cols) = session.screen().size();
@@ -702,42 +687,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .size(24., 24.),
             );
         body = body.child(present(state, bar, 0., 3.));
-    } else if AppState::status_label(session).is_none()
-        && session.alive()
-        && let Some((msg, _)) = state.restored_notice.get(&id)
-    {
-        let pill = row()
-            .key(format!("session-restored-{slot}"))
-            .absolute(6., (h - 38.).max(0.))
-            .h(30.)
-            .max_w((w - 12.).max(120.))
-            .px(8.)
-            .gap(6.)
-            .center_y()
-            .radius(8.)
-            .fill(ui.raised)
-            .border(1., ui.online.alpha(0.32))
-            .child(symbol(&CHECK, 13., ui.online))
-            .child(
-                text(msg.clone())
-                    .font(label_font(11.5, 550.))
-                    .color(ui.body)
-                    .max_w(280.)
-                    .min_w(0.)
-                    .shrink()
-                    .truncate_fade(),
-            )
-            .child(
-                glyph_button(
-                    ui,
-                    format!("dismiss-restored-{slot}"),
-                    tr!(ui, "freeze.dismissAction"),
-                    &CLOSE,
-                    move |s, _| s.dismiss_restored_notice(id),
-                )
-                .size(22., 22.),
-            );
-        body = body.child(present(state, pill, 0., 3.));
     }
     body
 }

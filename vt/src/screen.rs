@@ -14,7 +14,6 @@ use alacritty_terminal::vte::ansi::{
 
 use unicode_width::UnicodeWidthChar as _;
 
-use crate::capture::{BasicFormattedCaptureRange, row_wrapped};
 use crate::cell::{Attrs, Cell, Color};
 
 /// Rune's logical key events support disambiguation, report-all and associated
@@ -613,7 +612,7 @@ impl Screen {
         let mut contents =
             String::with_capacity(usize::from(rows.get()) * usize::from(cols.get()) / 2 + 256);
         self.write_contents_formatted(&mut contents);
-        self.write_input_mode_formatted(&mut contents);
+        crate::format::write_screen_modes_formatted(self, &mut contents);
         contents
     }
 
@@ -651,49 +650,6 @@ impl Screen {
     pub(crate) fn visible_row_ref(&self, row: u16) -> Option<&Row<AlacCell>> {
         let line = self.visible_line(row)?;
         Some(&self.term.grid()[line])
-    }
-
-    /// Escape sequences turning `prev` into `self`.
-    #[must_use]
-    pub fn state_diff(&self, prev: &Self) -> String {
-        let mut contents = String::new();
-        self.write_contents_diff(&mut contents, prev);
-        self.write_input_mode_diff(&mut contents, prev);
-        contents
-    }
-
-    /// Escape sequences reproducing visible contents, cursor, and active attributes.
-    #[must_use]
-    pub fn contents_formatted(&self) -> String {
-        let mut contents = String::new();
-        self.write_contents_formatted(&mut contents);
-        contents
-    }
-
-    /// Basic SGR + `\n` representation of the visible screen.
-    #[must_use]
-    pub fn contents_formatted_basic(&self) -> String {
-        let mut contents = String::new();
-        let _ =
-            self.write_contents_formatted_basic(&mut contents, BasicFormattedCaptureRange::Visible);
-        contents
-    }
-
-    /// Write basic formatted capture into `writer`.
-    pub fn write_contents_formatted_basic(
-        &self,
-        writer: &mut impl std::fmt::Write,
-        range: BasicFormattedCaptureRange<'_>,
-    ) -> std::fmt::Result {
-        self.write_contents_formatted_basic_impl(writer, range)
-    }
-
-    /// Escape sequences for input modes.
-    #[must_use]
-    pub fn input_mode_formatted(&self) -> String {
-        let mut contents = String::new();
-        self.write_input_mode_formatted(&mut contents);
-        contents
     }
 
     /// Escape sequences for active drawing attributes.
@@ -978,46 +934,6 @@ impl Screen {
     }
 
     #[must_use]
-    pub fn bold(&self) -> bool {
-        self.template_attrs().bold
-    }
-
-    #[must_use]
-    pub fn dim(&self) -> bool {
-        self.template_attrs().dim
-    }
-
-    #[must_use]
-    pub fn italic(&self) -> bool {
-        self.template_attrs().italic
-    }
-
-    #[must_use]
-    pub fn underline(&self) -> bool {
-        self.template_attrs().underline_style != 0
-    }
-
-    #[must_use]
-    pub fn underline_style(&self) -> u8 {
-        self.template_attrs().underline_style
-    }
-
-    #[must_use]
-    pub fn concealed(&self) -> bool {
-        self.template_attrs().concealed
-    }
-
-    #[must_use]
-    pub fn strikethrough(&self) -> bool {
-        self.template_attrs().strikethrough
-    }
-
-    #[must_use]
-    pub fn inverse(&self) -> bool {
-        self.template_attrs().inverse
-    }
-
-    #[must_use]
     pub fn alternate_scroll(&self) -> bool {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
     }
@@ -1198,6 +1114,11 @@ impl Screen {
         };
         self.term.set_cursor_style(alac);
     }
+}
+
+pub(crate) fn row_wrapped(row: &Row<AlacCell>) -> bool {
+    let len = row.len();
+    len > 0 && row[Column(len - 1)].flags.contains(Flags::WRAPLINE)
 }
 
 fn row_is_blank(row: &Row<AlacCell>) -> bool {

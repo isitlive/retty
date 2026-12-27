@@ -674,11 +674,10 @@ mod tests {
         );
         assert_eq!(restored.screen().cell(0, 3).unwrap().contents(), "🇫🇷");
 
-        let blank = parser();
-        let diff = p.screen().state_diff(blank.screen());
-        assert!(diff.starts_with("\x1b[?2027h"));
+        let snapshot = p.screen().state_formatted();
+        assert!(snapshot.starts_with("\x1b[?2027h"));
         let mut restored = parser();
-        restored.process(diff.as_bytes());
+        restored.process(snapshot.as_bytes());
         assert!(!restored.screen().grapheme_cluster_mode());
         assert_eq!(restored.screen().contents_between(0, 0, 0, 7), text);
         assert_eq!(

@@ -4,8 +4,8 @@
 
 use super::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use super::*;
+use crate::config::NetworkShareMode;
 use crate::config::{Machine, ResolvedRoute, RoutePolicy};
-use crate::core::network_mode::NetworkShareMode;
 use crate::latency::{Endpoint, Reading};
 use crate::terminal::SessionStatus;
 use std::collections::{HashMap, HashSet};

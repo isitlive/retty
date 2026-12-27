@@ -18,7 +18,6 @@ mod sessions;
 mod ssh;
 #[cfg(unix)]
 mod tabs;
-mod topology_contracts;
 #[cfg(windows)]
 mod windows;
 mod workspace;

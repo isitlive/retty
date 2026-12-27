@@ -1,6 +1,4 @@
-//! Side-by-side docked `Terminal + Scratchpad` state and text-summary helpers.
-
-use std::collections::{HashMap, HashSet};
+//! Side-by-side docked `Terminal + Scratchpad` interaction state and text-summary helpers.
 
 use rune::{Drag, Phase};
 
@@ -8,11 +6,9 @@ pub(crate) const DEFAULT_DOCK_RATIO: f32 = 0.46;
 const MIN_DOCK_RATIO: f32 = 0.28;
 const MAX_DOCK_RATIO: f32 = 0.68;
 
-/// Per-tab side-by-side docked Scratchpad state (live PTY on left, Scratchpad on right).
+/// Ephemeral interaction state for the side-by-side docked Scratchpad divider and focus.
 #[derive(Default)]
 pub(crate) struct DockState {
-    open_tabs: HashSet<usize>,
-    ratios: HashMap<usize, f32>,
     /// Whether keyboard focus & clipboard paste belong to the docked Scratchpad Composer
     /// rather than the live Terminal PTY on the left.
     pub editor_focused: bool,
@@ -22,53 +18,31 @@ pub(crate) struct DockState {
 }
 
 impl DockState {
-    pub fn set_open(&mut self, id: usize, open: bool) {
-        if open {
-            self.open_tabs.insert(id);
-        } else {
-            self.open_tabs.remove(&id);
-        }
-    }
-
-    pub fn ratio(&self, id: usize) -> f32 {
-        self.ratios
-            .get(&id)
-            .copied()
-            .unwrap_or(DEFAULT_DOCK_RATIO)
-            .clamp(MIN_DOCK_RATIO, MAX_DOCK_RATIO)
-    }
-
-    pub(super) fn replace_session(&mut self, old: usize, new: usize) {
-        if let Some(ratio) = self.ratios.remove(&old) {
-            self.ratios.insert(new, ratio);
-        }
-        self.remove_session(old);
+    pub fn clamp_ratio(ratio: f32) -> f32 {
+        ratio.clamp(MIN_DOCK_RATIO, MAX_DOCK_RATIO)
     }
 
     pub fn remove_session(&mut self, id: usize) {
-        self.open_tabs.remove(&id);
-        self.ratios.remove(&id);
         if self.drag_start.is_some_and(|(sid, _)| sid == id) {
             self.drag_start = None;
         }
     }
 
-    pub fn resize_divider(&mut self, id: usize, drag: &Drag) {
+    pub fn resize_divider(&mut self, id: usize, current_ratio: f32, drag: &Drag) -> Option<f32> {
         match drag.phase {
             Phase::Down => {
-                self.drag_start = Some((id, self.ratio(id)));
+                self.drag_start = Some((id, Self::clamp_ratio(current_ratio)));
+                None
             }
             Phase::Move => {
-                let Some((sid, start_ratio)) = self.drag_start else {
-                    return;
-                };
+                let (sid, start_ratio) = self.drag_start?;
                 if sid != id || self.container_width <= 1.0 {
-                    return;
+                    return None;
                 }
                 // Dragging the divider right shrinks the right-hand Scratchpad pane.
-                let next = (start_ratio - drag.dx / self.container_width)
-                    .clamp(MIN_DOCK_RATIO, MAX_DOCK_RATIO);
-                self.ratios.insert(id, next);
+                Some(Self::clamp_ratio(
+                    start_ratio - drag.dx / self.container_width,
+                ))
             }
             Phase::Up => {
                 let start = self.drag_start.take();
@@ -76,11 +50,12 @@ impl DockState {
                     && sid == id
                 {
                     if drag.cancelled() {
-                        self.ratios.insert(id, start_ratio);
+                        return Some(start_ratio);
                     } else if drag.clicks >= 2 && drag.dx.abs() < 4.0 {
-                        self.ratios.insert(id, DEFAULT_DOCK_RATIO);
+                        return Some(DEFAULT_DOCK_RATIO);
                     }
                 }
+                None
             }
         }
     }

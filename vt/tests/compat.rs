@@ -533,3 +533,25 @@ fn parser_reset_for_frame_matches_fresh_parser() {
     fresh.process(b"fresh\r\nline2");
     assert_screens_equal(reused.screen(), fresh.screen(), 0);
 }
+
+#[test]
+fn incremental_frame_autowrap_false_to_true_preserves_rightmost_pending_wrap() {
+    let rows = NonZeroU16::new(4).unwrap();
+    let cols = NonZeroU16::new(8).unwrap();
+    let mut src = Parser::new(rows, cols, 0);
+    let mut mirror = Parser::new(rows, cols, 0);
+    let mut inc = retty_vt::IncrementalState::default();
+
+    // Seed with autowrap disabled.
+    src.process(b"\x1b[?7l\x1b[1;1Hhello");
+    let (vt0, _) = src.screen().state_formatted_incremental(&mut inc);
+    mirror.process(vt0.as_bytes());
+    assert_screens_equal(mirror.screen(), src.screen(), 0);
+
+    // Flip autowrap back on and write exactly `cols` bytes so row 0 ends in pending wrap.
+    src.process(b"\x1b[?7h\x1b[2;1H12345678");
+    let (vt1, incremental) = src.screen().state_formatted_incremental(&mut inc);
+    assert!(incremental, "expected incremental frame");
+    mirror.process(vt1.as_bytes());
+    assert_screens_equal(mirror.screen(), src.screen(), 1);
+}

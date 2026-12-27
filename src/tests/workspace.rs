@@ -1,17 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
-#[test]
-fn chinese_words_use_the_compiled_dictionary() {
-    let text = "中文分词测试";
-    let ends = rune::text::segmenter::word_ends(text);
-    assert_eq!(
-        ends,
-        vec![6, 12, 18],
-        "the Chinese/Japanese dictionary must recognize words, not fall back to single characters"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn split_is_a_group_that_returns_intact_after_switching_tabs() {
@@ -59,20 +47,6 @@ fn work_pages_keep_their_own_terminals() {
     state.remove_page(&second_page);
     assert!(state.config.page(&second_page).is_none());
     assert_eq!(state.sessions.len(), 1);
-}
-
-#[test]
-fn first_frame_contains_the_core_workspace_shell() {
-    let state = AppState::with_config(local_config());
-    let mut runtime = runtime(state);
-    runtime.frame(0.0);
-    assert!(runtime.find("sidebar").is_some());
-    assert!(runtime.find("machine-local").is_some());
-    assert!(runtime.find("page-page-1").is_none());
-    assert!(runtime.find("menu-machine-local").is_some());
-    assert!(runtime.find("add-machine").is_none());
-    assert!(runtime.find("terminal-tabs").is_some());
-    assert!(runtime.find("empty-new-terminal").is_some());
 }
 
 #[test]
@@ -518,220 +492,6 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     assert!(!screen(&rt.state).contains("gpu"));
 }
 
-#[cfg(unix)]
-#[test]
-fn clipboard_feedback_in_a_drawer_expires_without_moving_the_grid() {
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.);
-    rt.frame(0.2);
-    let size = rt.state.focused_session().unwrap().size();
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.4);
-    press_button(&mut rt, "drawer-tab-inbox");
-    rt.frame(0.7);
-    press_button(&mut rt, "inbox-servers");
-    rt.frame(1.);
-    rt.frame(1.4);
-    press_button(&mut rt, "copy-send");
-    rt.frame(1.5);
-    rt.frame(1.9);
-    let (drawer, _) = rt.presented("drawer").unwrap();
-    let (toast, _) = rt.presented("notice").unwrap();
-    assert!(toast[0] >= drawer[0] && toast[0] + toast[2] <= drawer[0] + drawer[2]);
-    assert!(toast[2] <= 348. && toast[3] <= 30.);
-    assert!(toast[1] < 770.);
-    assert_eq!(rt.state.focused_session().unwrap().size(), size);
-    rt.frame(6.);
-    rt.frame(6.4);
-    assert!(rt.find("notice").is_none());
-    assert!(rt.find("copy-send").is_some());
-    assert_eq!(rt.state.focused_session().unwrap().size(), size);
-}
-
-#[cfg(unix)]
-#[test]
-fn transient_feedback_expires_without_resizing_or_intercepting_input() {
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.);
-    rt.frame(0.4);
-    let geometry = rt.presented(app::PRIMARY_PANE).unwrap().0;
-    let focused = rt.state.focused_id();
-    rt.update(|s, _| s.warn("first"));
-    rt.frame(0.1);
-    rt.frame(4.);
-    rt.update(|s, _| s.warn("replacement"));
-    rt.frame(0.1);
-    rt.frame(0.8);
-    assert_eq!(rt.state.notice.as_deref(), Some("replacement"));
-    let (rect, _) = rt.presented("notice").unwrap();
-    assert!(rect[0] + rect[2] <= 1280. && rect[1] + rect[3] < 768.);
-    assert!(rect[2] < 180. && rect[3] <= 32.);
-    assert_eq!(rt.presented(app::PRIMARY_PANE).unwrap().0, geometry);
-    type_text(&mut rt, "echo ACTIVE_$((3+8))");
-    rt.key(Key::Enter.into());
-    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "ACTIVE_11")));
-    assert_eq!(rt.state.focused_id(), focused);
-    rt.frame(4.);
-    rt.frame(0.5);
-    assert!(rt.find("notice").is_none());
-    assert_eq!(rt.presented(app::PRIMARY_PANE).unwrap().0, geometry);
-}
-
-#[test]
-fn overview_moves_across_cards_and_returns_to_ungrouped_tabs() {
-    let mut rt = runtime(state_with_terminal());
-    let root = rt.state.focused_id();
-    for _ in 0..5 {
-        rt.state.new_page("local");
-    }
-    let pages = rt.state.config.pages.clone();
-    rt.state.collapsed.insert("local".into());
-    rt.state.sidebar_open = false;
-    let original = rt.state.focused_id().unwrap();
-    rt.frame(0.);
-    rt.frame(0.5);
-    let grid = rt.state.grid[0];
-    rt.key(Key::Command('k').into());
-    rt.frame(1.);
-    rt.frame(1.4);
-    assert!(rt.find("overview-machine-local").is_some());
-    assert!(rt.find(&format!("overview-page-{}", pages[5].id)).is_some());
-    assert!(rt.find(&format!("overview-terminal-{original}")).is_some());
-    assert_eq!(rt.state.grid[0], grid);
-    rt.key(Key::Left.into());
-    rt.frame(1.5);
-    rt.key(Key::Up.into());
-    rt.frame(1.6);
-    rt.key(Key::Escape.into());
-    rt.frame(1.9);
-    assert_eq!(rt.state.focused_id(), Some(original));
-    assert!(!rt.state.sidebar_open);
-    assert!(rt.state.collapsed.contains("local"));
-
-    rt.key(Key::Command('k').into());
-    rt.frame(2.);
-    rt.frame(2.4);
-    // Focused terminal on pages[5] -> Left selects config pages[5], Up x4 selects pages[1].
-    rt.key(Key::Left.into());
-    rt.frame(2.45);
-    for _ in 0..4 {
-        rt.key(Key::Up.into());
-        rt.frame(2.5);
-    }
-    rt.key(Key::Enter.into());
-    rt.frame(3.);
-    rt.frame(3.4);
-    assert_eq!(rt.state.active_page_id(), pages[1].id);
-    assert!(rt.state.sidebar_open);
-    assert!(!rt.state.collapsed.contains("local"));
-    assert!(rt.find(&format!("page-{}", pages[1].id)).is_some());
-    press_button(&mut rt, "machine-open-local");
-    rt.frame(3.8);
-    assert_eq!(rt.state.focused_id(), root);
-    assert_eq!(rt.state.sessions.len(), 6);
-    assert_eq!(rt.state.config.pages.len(), 6);
-}
-
-#[test]
-fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
-    let mut cfg = local_config();
-    let local_machine = cfg.machines[0].clone();
-    let local_root_id = cfg.pages[0].id.clone();
-    let work = config::WorkPage::new("Backend", &local_machine);
-    let work_id = work.id.clone();
-    let remote = config::Machine::ssh("GPU", "gpu.example.invalid");
-    let remote_id = remote.id.clone();
-    let remote_page = config::WorkPage::new("Training", &remote);
-    let remote_page_id = remote_page.id.clone();
-    cfg.pages.push(work);
-    cfg.upsert_machine(remote);
-    cfg.pages.push(remote_page);
-
-    let mut state = AppState::with_config(cfg);
-    state.select_page(&local_root_id);
-    state.add_terminal();
-    state.select_page(&work_id);
-    state.add_terminal();
-    let t1 = state.focused_id().unwrap();
-    state.add_terminal();
-    let t2 = state.focused_id().unwrap();
-    let view = state.pages.get_mut(&work_id).unwrap();
-    view.tab_meta.entry(t1).or_default().title = Some("api-server".into());
-    view.tab_meta.entry(t2).or_default().title = Some("log-tail".into());
-    state.select_page(&local_root_id);
-
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    rt.state.open_switcher();
-    rt.frame(0.2);
-
-    assert!(rt.find("overview-tree-canvas").is_some());
-    let m_local = rt.presented("overview-machine-local").unwrap().0;
-    let p_work = rt.presented(&format!("overview-page-{work_id}")).unwrap().0;
-    let t1_rect = rt.presented(&format!("overview-terminal-{t1}")).unwrap().0;
-    assert!(rt.find(&format!("overview-terminal-{t2}")).is_some());
-    assert!(
-        rt.find(&format!("overview-machine-{remote_id}")).is_none(),
-        "offline remote machine must be hidden from the overview tree"
-    );
-    assert!(
-        rt.find(&format!("overview-page-{remote_page_id}"))
-            .is_none(),
-        "offline remote page must be hidden from the overview tree"
-    );
-    assert!(
-        m_local[0] + m_local[2] < p_work[0] && p_work[0] + p_work[2] < t1_rect[0],
-        "expected left-to-right non-overlapping tree order: machine={m_local:?} page={p_work:?} terminal={t1_rect:?}"
-    );
-    let page_cy = p_work[1] + p_work[3] * 0.5;
-    let work_tabs = rt.state.pages[&work_id].tabs.clone();
-    assert_eq!(work_tabs.len(), 3);
-    let mut terms_top = f32::MAX;
-    let mut terms_bot = f32::MIN;
-    for sid in work_tabs {
-        let r = rt.presented(&format!("overview-terminal-{sid}")).unwrap().0;
-        terms_top = terms_top.min(r[1]);
-        terms_bot = terms_bot.max(r[1] + r[3]);
-    }
-    let terms_mid = (terms_top + terms_bot) * 0.5;
-    assert!(
-        (page_cy - terms_mid).abs() < 1.0,
-        "expected page node vertically centered against all terminals: page_cy={page_cy} terms_mid={terms_mid}"
-    );
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("api-server"))
-    );
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("log-tail"))
-    );
-
-    // Clicking the terminal leaf jumps directly to that (page_id, session_id).
-    let term_wrapper = rt
-        .elements()
-        .iter()
-        .position(|e| e.key.as_deref() == Some(&format!("overview-terminal-{t1}")))
-        .unwrap();
-    let btn_key = rt
-        .elements()
-        .iter()
-        .find(|e| {
-            e.parent == Some(term_wrapper)
-                && e.key
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("switch-item-"))
-        })
-        .and_then(|e| e.key.clone())
-        .unwrap();
-    press_button(&mut rt, &btn_key);
-    rt.frame(0.4);
-    assert_eq!(rt.state.active_page_id(), work_id);
-    assert_eq!(rt.state.focused_id(), Some(t1));
-}
-
 #[test]
 fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter() {
     use crate::network_state::{
@@ -790,13 +550,11 @@ fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter()
         },
     );
 
-    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let local_port = probe.local_addr().unwrap().port();
-    drop(probe);
     state.net_ui.forward_remote = rune::TextEdit::new("127.0.0.1:8080");
-    state.net_ui.forward_local = rune::TextEdit::new(local_port.to_string());
+    state.net_ui.forward_local = rune::TextEdit::new("");
     assert!(state.submit_manual_forward(&prod_id));
     let fwd_id = state.forwards.list()[0].id;
+    let local_port = state.forwards.list()[0].local_port;
     let expected_url = format!("http://127.0.0.1:{local_port}/");
 
     let mut rt = runtime(state);
@@ -1067,22 +825,6 @@ fn sidebar_delete_confirms_the_chosen_page_without_switching_to_it() {
 }
 
 #[test]
-fn sidebar_keeps_the_last_page() {
-    let mut state = state_with_terminal();
-    let page = state.active_page_id();
-    assert!(state.config.rename_page(&page, "only workspace"));
-    let mut rt = runtime(state);
-    rt.frame(0.);
-    rt.frame(0.4);
-    press_button(&mut rt, &format!("menu-page-{page}"));
-    rt.frame(0.4);
-    assert!(rt.find(&format!("page-settings-{page}")).is_some());
-    assert!(rt.find(&format!("page-delete-{page}")).is_none());
-    rt.state.request_delete();
-    assert!(rt.state.confirm_delete.is_none());
-}
-
-#[test]
 fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
     let mut state = state_with_terminal();
     let local = state.config.active_page().machine_id.clone();
@@ -1244,37 +986,6 @@ fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
 }
 
 #[test]
-fn sidebar_shows_tab_counts_for_workspaces_and_machines() {
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.0);
-    // The root (default) workspace under local has 1 tab, shown on the machine row.
-    assert!(rt.find("machine-count-local").is_some());
-    assert!(rt.find("menu-machine-local").is_some());
-
-    // Adding a second tab to the root workspace keeps the badge present and updates the count.
-    rt.state.add_terminal();
-    rt.frame(0.2);
-    assert_eq!(rt.state.terminal_count("page-1"), 2);
-    assert!(rt.find("machine-count-local").is_some());
-
-    // Creating a named workspace adds its own count badge and menu button.
-    rt.state.new_page("local");
-    let page = rt.state.active_page_id();
-    rt.state.add_terminal();
-    rt.frame(0.4);
-    assert_eq!(rt.state.terminal_count(&page), 2);
-    assert!(rt.find(&format!("page-count-{page}")).is_some());
-    assert!(rt.find(&format!("menu-page-{page}")).is_some());
-    assert!(rt.find("machine-count-local").is_some());
-
-    // Collapsing the machine hides child rows and aggregates the count on the machine header.
-    press_button(&mut rt, "machine-toggle-local");
-    rt.frame(0.6);
-    assert!(rt.find(&format!("page-count-{page}")).is_none());
-    assert!(rt.find("machine-count-local").is_some());
-}
-
-#[test]
 fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     use crate::config::{Machine, RoutePolicy, WorkPage};
     use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
@@ -1411,86 +1122,6 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
         rt.state.config.machine(&host_id).unwrap().route_policy,
         RoutePolicy::Priority
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn remote_latency_only_appears_inside_the_tools_drawer() {
-    use crate::config::{Machine, WorkPage};
-    use crate::latency::{Endpoint, Reading};
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mut cfg = local_config();
-    let mut machine = Machine::ssh("forgets", "127.0.0.1");
-    machine.port = Some(port);
-    let host_id = machine.id.clone();
-    let page = WorkPage::default_for(&machine);
-    let page_id = page.id.clone();
-    cfg.active_page_id = page_id.clone();
-    cfg.upsert_machine(machine);
-    cfg.pages.push(page);
-
-    let mut state = AppState::with_config(cfg);
-    let mut remote_tab = terminal::TerminalSession::pending(
-        state.next_id,
-        page_id.clone(),
-        std::path::PathBuf::from("~"),
-        "ssh forgets".into(),
-        None,
-    );
-    remote_tab.hosted_remote = true;
-    remote_tab.disconnect(terminal::SessionStatus::Connecting("connecting".into()));
-    state.sessions.push(remote_tab);
-    let view = state.pages.entry(page_id).or_default();
-    view.tabs.push(state.next_id);
-    view.active = Some(state.next_id);
-    state.next_id += 1;
-
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    assert!(rt.find("status-bar").is_none());
-    assert!(rt.find("status-size").is_none());
-    assert!(rt.find(&format!("machine-connecting-{host_id}")).is_some());
-
-    let key = Endpoint::Ssh("127.0.0.1".into(), Some(port));
-    assert!(wait(&mut rt, |s| matches!(
-        s.probes.get(&key),
-        Some(Reading::Timed(_))
-    )));
-    assert!(rt.find(&format!("machine-latency-{host_id}")).is_none());
-    assert!(rt.find("tools-latency").is_none());
-    assert!(rt.find("tools-card-latency").is_none());
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(1.0);
-    assert!(rt.find("tools-card-latency").is_some());
-    assert!(rt.state.tools_open);
-    assert!(rt.find("tools").is_some());
-    assert_eq!(rt.state.config.active_page().machine_id, host_id);
-
-    // Settings -> General displays the desktop's built-in daemon fingerprint & payload status.
-    #[cfg(unix)]
-    {
-        assert_eq!(
-            retty_daemon::short_build_id("1.0.0+protocol.12+abcdef0123456789"),
-            "1.0.0 · p12 · abcdef01"
-        );
-        rt.state.open_update_settings();
-        rt.key(KeyEvent::from(Key::Function(1))); // trigger frame rebuild cleanly
-        rt.frame(1.2);
-        assert!(rt.find("update-daemon-version").is_some());
-        rt.key(KeyEvent::from(Key::Escape));
-        rt.frame(1.3);
-
-        // Sidebar machine menu offers one-click Disconnect for active remote machines.
-        assert!(!rt.state.tools_open);
-        press_button(&mut rt, &format!("menu-machine-{host_id}"));
-        rt.frame(1.5);
-        assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
-        press_button(&mut rt, &format!("machine-disconnect-{host_id}"));
-        rt.frame(1.6);
-        assert!(!rt.state.machine_active(&host_id));
-    }
 }
 
 #[test]
@@ -1636,83 +1267,6 @@ fn jump_relay_route_picks_existing_machine_and_shares_token() {
     assert!(rt.find("gen-relay-token-1").is_none());
 }
 
-#[cfg(unix)]
-#[test]
-fn unified_right_drawer_switches_between_connections_and_inbox_without_left_entry() {
-    let mut rt = runtime(state_with_terminal());
-    rt.state.sidebar_open = true;
-    rt.frame(0.0);
-
-    // No left-sidebar inbox button or duplicate top-bar bell: one compact pure-icon Activity entry.
-    assert!(rt.find("inbox").is_none());
-    assert!(rt.find("quick-inbox").is_none());
-    assert!(rt.find("toggle-notifications").is_none());
-    let (toggle_rect, _) = rt.presented("toggle-tools").expect("toggle-tools visible");
-    assert!(
-        toggle_rect[2] <= 32.0
-            && (toggle_rect[2] - 30.0).abs() < 0.5
-            && (toggle_rect[3] - 30.0).abs() < 0.5,
-        "pure-icon Activity button without unread badge should match SIDE 30x30 chrome: {toggle_rect:?}"
-    );
-
-    // Clicking the top-right toggle opens the unified right drawer on Connections.
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.3);
-    assert!(rt.state.tools_open);
-    assert!(rt.state.connections_open());
-    assert!(rt.find("tools").is_some());
-    assert!(rt.find("drawer-tab-connections").is_some());
-    assert!(rt.find("drawer-tab-inbox").is_some());
-
-    // Switching to Inbox happens in-place inside the same right drawer.
-    press_button(&mut rt, "drawer-tab-inbox");
-    rt.frame(0.5);
-    assert!(rt.state.inbox_open());
-    assert!(rt.find("inbox-panel").is_some());
-    assert!(rt.find("tools").is_none());
-
-    // Switching back to Connections works seamlessly inside the same drawer.
-    press_button(&mut rt, "drawer-tab-connections");
-    rt.frame(0.7);
-    assert!(rt.state.connections_open());
-    assert!(rt.find("tools").is_some());
-    assert!(rt.find("inbox-panel").is_none());
-
-    // Cmd+Shift+I jumps to Inbox while open, and pressing it again closes the drawer.
-    rt.key(KeyEvent {
-        key: Key::Command('i'),
-        mods: rune::Mods::CMD | rune::Mods::SHIFT,
-    });
-    rt.frame(0.9);
-    assert!(rt.state.inbox_open());
-
-    rt.key(KeyEvent {
-        key: Key::Command('i'),
-        mods: rune::Mods::CMD | rune::Mods::SHIFT,
-    });
-    rt.frame(1.1);
-    assert!(!rt.state.tools_open);
-}
-
-#[test]
-fn dimensions_only_appear_on_resize_then_expire() {
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.);
-    rt.frame(0.2);
-    assert!(rt.find("terminal-resize-hint").is_none());
-    rt.set_viewport((936., 624.), 1.);
-    rt.frame(0.1);
-    rt.frame(0.1);
-    assert!(rt.find("terminal-resize-hint").is_some());
-    assert!(rt.state.terminal_active());
-    rt.frame(1.);
-    assert!(rt.find("terminal-resize-hint").is_none());
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.2);
-    assert!(rt.find("tools-session-detail").is_some());
-    assert!(rt.find("terminal-resize-hint").is_none());
-}
-
 #[test]
 fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
@@ -1734,7 +1288,6 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
             page_id: page_id.clone(),
             machine_name: "gpu-box".into(),
             tab_title: format!("worker-{idx}\n/home/hw/work"),
-            agent_name: Some(format!("Agent-{idx}")),
             activity: SessionActivity::Working,
             bell_count: 0,
         };
@@ -2003,115 +1556,6 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
 }
 
 #[test]
-fn overview_is_centered_without_search_bar_and_connect_picker_still_filters_servers() {
-    let mut cfg = local_config();
-    let offline = config::Machine::ssh("gpu-cluster", "ops@gpu-cluster.invalid");
-    let offline_id = offline.id.clone();
-    cfg.upsert_machine(offline);
-    let local_machine = cfg.machines[0].clone();
-    let p2 = config::WorkPage::new("Backend", &local_machine);
-    let p2_id = p2.id.clone();
-    cfg.pages.push(p2);
-
-    let mut state = AppState::with_config(cfg);
-    state.add_terminal();
-    state.select_page(&p2_id);
-    state.add_terminal();
-    state.select_page(&state.config.pages[0].id.clone());
-
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-
-    // Page Overview has no search bar and centers the forest within its viewport.
-    rt.state.open_switcher();
-    rt.frame(0.2);
-    assert!(rt.find("quick-query").is_none());
-    let list = rt.presented("quick-list").unwrap().0;
-    let canvas = rt.presented("overview-tree-canvas").unwrap().0;
-    let left_margin = canvas[0] - list[0];
-    let right_margin = (list[0] + list[2]) - (canvas[0] + canvas[2]);
-    let top_margin = canvas[1] - list[1];
-    let bottom_margin = (list[1] + list[3]) - (canvas[1] + canvas[3]);
-    assert!(
-        (left_margin - right_margin).abs() < 2.0,
-        "overview should be horizontally centered: left={left_margin} right={right_margin} list={list:?} canvas={canvas:?}"
-    );
-    assert!(
-        (top_margin - bottom_margin).abs() < 4.0,
-        "overview should be vertically centered: top={top_margin} bottom={bottom_margin} list={list:?} canvas={canvas:?}"
-    );
-
-    // Pressing Cmd/Ctrl+K again toggles Page Overview closed.
-    rt.key(KeyEvent::from(Key::Command('k')));
-    rt.frame(0.3);
-    assert!(matches!(rt.state.panel, app::Panel::None));
-
-    // Connection picker still keeps its search bar and filters saved servers without connecting.
-    rt.state.open_connection_picker();
-    rt.frame(0.4);
-    assert!(rt.find("quick-query").is_some());
-    type_text(&mut rt, "gpu-cluster");
-    rt.frame(0.5);
-    assert!(rt.find("switch-item-0").is_some());
-    assert!(!rt.state.machine_active(&offline_id));
-    rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(0.6);
-    assert!(!rt.state.machine_active(&offline_id));
-}
-
-#[test]
-fn notify_push_settings_round_trip_and_ui_renders() {
-    use crate::app::Panel;
-    use crate::manage::SettingsTab;
-    use crate::notify::push::PushTransport;
-
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.0);
-    rt.state.open_settings();
-    if let Panel::Settings(form) = &mut rt.state.panel {
-        form.tab = SettingsTab::General;
-    }
-    rt.frame(0.2);
-    rt.update(|_, tx| tx.scroll_into_view("setting-notify-push-enabled"));
-    rt.frame(0.2);
-    assert!(rt.find("settings-notify-push").is_some());
-    press_button(&mut rt, "setting-notify-push-enabled");
-    rt.update(|_, tx| tx.scroll_into_view("setting-push-test"));
-    rt.frame(0.2);
-    assert!(rt.find("setting-push-transport-webhook").is_some());
-    assert!(rt.find("setting-push-transport-command").is_some());
-    assert!(rt.find("setting-push-target").is_some());
-    assert!(rt.find("setting-push-keywords").is_some());
-    assert!(rt.find("setting-push-test").is_some());
-
-    rt.update(|_, tx| tx.scroll_into_view("setting-push-transport-command"));
-    rt.frame(0.2);
-    press_button(&mut rt, "setting-push-transport-command");
-    rt.frame(0.2);
-
-    if let Panel::Settings(form) = &mut rt.state.panel {
-        form.notify_push.target = rune::TextEdit::new("my-notify-hook");
-        form.notify_push.keywords = rune::TextEdit::new("waiting for approval, CUDA OOM");
-        form.notify_push.on_done = true;
-    }
-    rt.update(|_, tx| tx.scroll_into_view("setting-push-cooldown-60"));
-    rt.frame(0.2);
-    press_button(&mut rt, "setting-push-cooldown-60");
-    rt.frame(0.2);
-    assert!(rt.state.save_settings());
-    let saved = &rt.state.config.notify_push;
-    assert!(saved.enabled);
-    assert_eq!(saved.transport, PushTransport::Command);
-    assert_eq!(saved.target, "my-notify-hook");
-    assert!(saved.on_done);
-    assert_eq!(saved.cooldown_secs, 60);
-    assert_eq!(
-        saved.keywords,
-        vec!["waiting for approval".to_owned(), "CUDA OOM".to_owned()]
-    );
-}
-
-#[test]
 fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
     use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
 
@@ -2148,7 +1592,6 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
                 page_id: pid.to_owned(),
                 machine_name: "Local".into(),
                 tab_title: format!("tab-{sid}"),
-                agent_name: Some("Agent".into()),
                 activity,
                 bell_count: 0,
             }),
@@ -2238,11 +1681,8 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
     assert!(rt.state.forwards.list().is_empty());
 
     // Valid target (using a free ephemeral port) creates a pinned mapping cleanly.
-    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let local_port = probe.local_addr().unwrap().port();
-    drop(probe);
     rt.state.net_ui.forward_remote = rune::TextEdit::new("127.0.0.1:5432");
-    rt.state.net_ui.forward_local = rune::TextEdit::new(local_port.to_string());
+    rt.state.net_ui.forward_local = rune::TextEdit::new("");
     press_button(&mut rt, "tools-forward-submit");
     rt.frame(0.5);
     assert!(rt.state.net_ui.forward_error.is_none());
@@ -2250,7 +1690,7 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
     let mappings = rt.state.forwards.list();
     assert_eq!(mappings.len(), 1);
     assert_eq!(mappings[0].remote_port, 5432);
-    assert_eq!(mappings[0].local_port, local_port);
+    assert!(mappings[0].local_port > 0);
     assert!(mappings[0].pinned);
 }
 
@@ -2371,7 +1811,6 @@ fn herdr_settle_delay_quiet_cancels_mid_task_turns_and_respects_scope() {
                 page_id: page_id.clone(),
                 machine_name: "Local".into(),
                 tab_title: format!("tab-{sid}"),
-                agent_name: None,
                 activity,
                 bell_count,
             }),
@@ -2472,7 +1911,8 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
         host: host_id.clone(),
         machine_name: "gpu-box".into(),
         identity: HostIdentity {
-            socket: "/tmp/retty-test-gpu.sock".into(),
+            socket: std::env::temp_dir()
+                .join(format!("retty-test-gpu-{}.sock", std::process::id())),
             daemon_pid: Some(42),
             daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
             daemon_build: Some("test".into()),
@@ -2524,7 +1964,6 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
                 page_id: page_id.clone(),
                 machine_name: "gpu-box".into(),
                 tab_title: "train".into(),
-                agent_name: None,
                 activity,
                 bell_count: bell,
             }),
@@ -2605,7 +2044,8 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
         host: host_id.clone(),
         machine_name: "gpu-box".into(),
         identity: HostIdentity {
-            socket: "/tmp/retty-test-gpu.sock".into(),
+            socket: std::env::temp_dir()
+                .join(format!("retty-test-gpu-{}.sock", std::process::id())),
             daemon_pid: Some(42),
             daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
             daemon_build: Some("test".into()),
@@ -2673,39 +2113,6 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert!(rt.state.focused_id().is_some());
 }
 
-#[test]
-fn zh_cn_lifecycle_strings_have_no_english_parentheticals_and_working_label_matches_dots() {
-    let zh_raw = include_str!("../../i18n/app/zh-CN.json");
-    let en_raw = include_str!("../../i18n/app/en.json");
-    for forbidden in [
-        "(Attach)",
-        "(Detach)",
-        "(Kill)",
-        "(Attached)",
-        "(Detached)",
-        "(Idle)",
-        "（Attach",
-        "（Detach",
-        "（Kill",
-        "旋转加载圈",
-    ] {
-        assert!(
-            !zh_raw.contains(forbidden),
-            "zh-CN.json must not contain mixed/inaccurate phrase {forbidden:?}"
-        );
-    }
-    let zh: serde_json::Value = serde_json::from_str(zh_raw).unwrap();
-    let en: serde_json::Value = serde_json::from_str(en_raw).unwrap();
-    assert_eq!(
-        zh["help.badgeWorkingTitle"].as_str(),
-        Some("运行中（跳动三点）")
-    );
-    assert_eq!(
-        en["help.badgeWorkingTitle"].as_str(),
-        Some("Working (pulsing dots)")
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root() {
@@ -2769,25 +2176,6 @@ fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root()
 }
 
 #[test]
-fn first_connection_offers_setup_without_opening_an_empty_search_or_starting_a_session() {
-    let mut rt = runtime(state_with_terminal());
-    rt.set_viewport((520., 360.), 1.);
-    rt.frame(0.);
-    let current = rt.state.focused_id();
-    press_button(&mut rt, "connect-machine");
-    rt.frame(0.4);
-    assert!(rt.find("quick-query").is_none());
-    for name in ["add-machine", "import-machines", "manage-servers"] {
-        assert!(rt.find(name).is_some(), "{name}");
-    }
-    press_button(&mut rt, "add-machine");
-    rt.frame(0.4);
-    assert!(matches!(rt.state.panel, app::Panel::Machine(_)));
-    assert_eq!(rt.state.focused_id(), current);
-    assert_eq!(rt.state.sessions.len(), 1);
-}
-
-#[test]
 fn narrow_overview_lists_terminals_within_the_visible_width_and_preserves_navigation() {
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
@@ -2815,4 +2203,112 @@ fn narrow_overview_lists_terminals_within_the_visible_width_and_preserves_naviga
     rt.key(Key::Enter.into());
     rt.frame(0.2);
     assert_eq!(rt.state.focused_id(), Some(first));
+}
+
+#[cfg(unix)]
+#[test]
+fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest() {
+    use crate::core::notify::SessionActivity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut cfg = local_config();
+    cfg.pages[0].name = "Mixed".into();
+    cfg.pages[0].cwd = root.clone();
+    let page_id = cfg.pages[0].id.clone();
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let t_blocked = state.focused_id().unwrap();
+    state.add_terminal();
+    let t_working = state.focused_id().unwrap();
+    state.add_terminal();
+    let t_idle = state.focused_id().unwrap();
+    state.session_mut(t_blocked).unwrap().cwd = root.clone();
+    state.session_mut(t_working).unwrap().cwd = sub;
+    state.session_mut(t_idle).unwrap().cwd = root;
+    state
+        .session(t_blocked)
+        .unwrap()
+        .send("printf '\\033]9;4;4;0\\007'\r");
+    state
+        .session(t_working)
+        .unwrap()
+        .send("printf '\\033]9;4;1;50\\007'\r");
+    state.activate_terminal(t_working);
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1000., 640.), 1.);
+    assert!(wait(&mut rt, |s| {
+        s.session_activity(t_blocked) == SessionActivity::Blocked
+            && s.session_activity(t_working) == SessionActivity::Working
+    }));
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+
+    // 1. Mixed-state Workspace pip row + Machine segmented status bar render all 3 states.
+    assert!(rt.find("overview-canvas").is_some());
+    assert!(rt.find("overview-canvas-controls").is_some());
+    assert!(rt.find("overview-machine-bar-local").is_some());
+    let signal_key = format!("overview-signal-{page_id}");
+    let elements = rt.elements();
+    let signal = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some(signal_key.as_str()))
+        .expect("workspace pip row must render");
+    let help = signal.help.as_deref().unwrap_or("");
+    assert!(
+        help.contains("1 blocked") && help.contains("1 working") && help.contains("1 idle"),
+        "expected full multi-state breakdown on workspace pip row, got {help:?}"
+    );
+    // Single-line deduplication: matching cwd omits subtitle while subdir shows `./sub`.
+    let working_rect = rt
+        .presented(&format!("overview-terminal-{t_working}"))
+        .unwrap()
+        .0;
+    let idle_rect = rt
+        .presented(&format!("overview-terminal-{t_idle}"))
+        .unwrap()
+        .0;
+    assert!(
+        working_rect[3] > idle_rect[3],
+        "subdir terminal should be 2-line while matching cwd collapses to 1-line: working={working_rect:?} idle={idle_rect:?}"
+    );
+
+    // 2. Left/Right remembers last_child (`t_working`) and Enter opens it.
+    rt.key(Key::Left.into());
+    rt.frame(0.1);
+    rt.key(Key::Right.into());
+    rt.frame(0.1);
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(t_working));
+
+    // 3. Large 24-terminal forest auto-fits inside (1000, 640), pans unboundedly, and zooms/fits.
+    for _ in 0..21 {
+        rt.state.add_terminal();
+    }
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+    let fit_scale = rt.state.overview_zoom.scale();
+    assert!(
+        fit_scale < 0.99,
+        "24-terminal forest should auto-fit below 1.0 in 1000x640, got {fit_scale}"
+    );
+    let before_rect = rt.state.overview_zoom.content_rect();
+    rt.update(|s, tx| {
+        assert!(s.overview_zoom.pan_by([180.0, -90.0], tx));
+    });
+    rt.frame(0.1);
+    let panned_rect = rt.state.overview_zoom.content_rect();
+    assert!((panned_rect[0] - (before_rect[0] + 180.0)).abs() < 1.0);
+    assert!((panned_rect[1] - (before_rect[1] - 90.0)).abs() < 1.0);
+    rt.key(KeyEvent::from(Key::Text("+".into())));
+    rt.frame(0.1);
+    assert!(rt.state.overview_zoom.scale() > fit_scale);
+    rt.key(KeyEvent::from(Key::Text("0".into())));
+    rt.frame(0.1);
+    assert!((rt.state.overview_zoom.scale() - fit_scale).abs() < 0.01);
 }

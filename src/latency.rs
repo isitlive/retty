@@ -4,7 +4,7 @@
 //! `Endpoint::Ssh` latency is TCP connect time only. The bounded banner read
 //! classifies the service and is never presented as authentication success.
 //! `Endpoint::Tunnel` latency is the existing daemon's hello round trip.
-use crate::app::{AppState, Panel, SwitchMode};
+use crate::app::{AppState, Panel};
 use crate::config::Machine;
 use crate::import::{parse_address, valid_host, valid_user};
 use crate::terminal::{SharedWaker, wake};
@@ -824,8 +824,7 @@ impl AppState {
                     }
                 }
             }
-            Panel::Switcher {
-                mode: SwitchMode::Connect,
+            Panel::ConnectPicker {
                 query,
                 selected,
                 selected_for,

@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -540,29 +540,6 @@ pub(crate) fn run_local_exec(
     })
 }
 
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-    {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = path.symlink_metadata()?;
-    if !meta.is_dir() || meta.uid() != nix::unistd::Uid::effective().as_raw() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "mesh received directory is not a private directory",
-        ));
-    }
-    if meta.mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 fn receive_file(
     stream: &mut TcpStream,
     node: &str,
@@ -577,7 +554,7 @@ fn receive_file(
             "file exceeds the 4 GiB limit",
         ));
     }
-    ensure_private_dir(received_dir)?;
+    crate::ensure_private_dir(received_dir)?;
     if let Ok(stats) = nix::sys::statvfs::statvfs(received_dir) {
         let available = stats.blocks_available() as u128 * stats.fragment_size() as u128;
         if available < u128::from(bytes) + 16 * 1024 * 1024 {
@@ -611,7 +588,8 @@ fn receive_file(
             hasher.update(&buf[..chunk]);
             remaining -= chunk as u64;
         }
-        let actual: [u8; SHA256_LEN] = hasher.finalize().into();
+        let digest = hasher.finalize();
+        let actual: [u8; SHA256_LEN] = digest.into();
         let mut expected = [0u8; SHA256_LEN];
         stream.read_exact(&mut expected)?;
         if !ct_eq(&actual, &expected) {
@@ -634,11 +612,7 @@ fn receive_file(
             let _ = dir_handle.sync_all();
         }
         let remote_path = fs::canonicalize(&remote_path).unwrap_or(remote_path);
-        let mut sha256 = String::with_capacity(64);
-        for b in actual {
-            use std::fmt::Write as _;
-            let _ = write!(&mut sha256, "{b:02x}");
-        }
+        let sha256 = format!("{digest:x}");
         Ok(MeshSendResult {
             node: node.to_owned(),
             name,

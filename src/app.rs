@@ -2,7 +2,6 @@
 
 #[cfg(unix)]
 mod drop;
-pub(crate) mod freeze;
 mod groups;
 mod input;
 mod network;
@@ -170,8 +169,6 @@ pub struct AppState {
     pane_rects: Vec<Option<[f32; 4]>>,
     /// Measured advance of one monospace cell.
     pub cell_width: f32,
-    /// Measured advance of one double-width CJK glyph in the active terminal font.
-    pub wide_width: Option<f32>,
     /// Input-method composition in progress.
     pub preedit: String,
     /// UTF-8 byte offset within the active preedit, if supplied by the host.
@@ -242,6 +239,8 @@ pub struct AppState {
     pub renaming: Option<(String, TextEdit)>,
     /// Transient layer above the workspace.
     pub panel: Panel,
+    /// Infinite pan/zoom camera for the Workspace Overview forest canvas.
+    pub(crate) overview_zoom: rune_kit_core::ZoomPan,
     /// Preserve uncommitted preferences while a server subform is open.
     pub(crate) server_other_tab: Option<Panel>,
     pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
@@ -264,13 +263,6 @@ pub struct AppState {
     /// One-shot guard preventing repeated automatic rebuilds of the same missing remote session.
     #[cfg(unix)]
     pub(crate) auto_rebuilt_remote: HashSet<usize>,
-    /// Agent-first Freeze / Thaw pure state machine and in-memory unconsumed snapshot.
-    pub(crate) freeze_core: crate::core::freeze::FreezeCore,
-    pub(crate) frozen_snapshot: Option<crate::config::FreezeSnapshot>,
-    pub(crate) auto_thaw_resumes: HashSet<usize>,
-    pub(crate) pending_thaw_env: HashMap<usize, Vec<(String, String)>>,
-    pub(crate) restored_notice: HashMap<usize, (String, u64)>,
-    pub(crate) shutdown_watcher: Option<crate::shutdown::ShutdownWatcher>,
     pub(crate) notify_core: crate::core::notify::NotifyCore,
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
@@ -396,11 +388,6 @@ pub struct TerminalRename {
     pub error: Option<String>,
 }
 
-pub enum SwitchMode {
-    Pages,
-    Connect,
-}
-
 /// Active section inside the unified right-hand floating drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -415,8 +402,11 @@ pub enum DrawerTab {
 pub enum Panel {
     None,
     Split(Box<crate::split::Draft>),
-    Switcher {
-        mode: SwitchMode,
+    Overview {
+        selected: Option<usize>,
+        last_child: HashMap<usize, usize>,
+    },
+    ConnectPicker {
         query: Box<TextEdit>,
         selected_for: String,
         selected: usize,
@@ -450,7 +440,6 @@ impl AppState {
             }
         });
         state.updater = crate::update::Manager::new(true);
-        state.shutdown_watcher = Some(crate::shutdown::ShutdownWatcher::start(state.wake.clone()));
         state
     }
 
@@ -528,7 +517,6 @@ impl AppState {
         #[cfg(unix)]
         state.discover_remote_daemons();
         state.notice = state.notice.or(startup_notice);
-        state.load_initial_freeze();
         state.save();
         state
     }
@@ -593,7 +581,6 @@ impl AppState {
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
             cell_width: 7.8,
-            wide_width: None,
             preedit: String::new(),
             preedit_cursor: None,
             ime_owner: None,
@@ -642,6 +629,7 @@ impl AppState {
             search: None,
             renaming: None,
             panel: Panel::None,
+            overview_zoom: rune_kit_core::ZoomPan::new(),
             settings_parent: None,
             server_other_tab: None,
             focus_form: false,
@@ -657,12 +645,6 @@ impl AppState {
             pending_resumes: HashMap::new(),
             #[cfg(unix)]
             auto_rebuilt_remote: HashSet::new(),
-            freeze_core: crate::core::freeze::FreezeCore::new(),
-            frozen_snapshot: None,
-            auto_thaw_resumes: HashSet::new(),
-            pending_thaw_env: HashMap::new(),
-            restored_notice: HashMap::new(),
-            shutdown_watcher: None,
             notify_core: crate::core::notify::NotifyCore::new(crate::core::notify::NotifyPolicy {
                 hud_enabled: notify_hud_enabled,
                 sound_enabled: notify_sound_enabled,
@@ -1035,18 +1017,21 @@ impl AppState {
         session_instance: u64,
         input_version: u64,
     ) -> u64 {
-        static NEXT_SYNTHETIC_JOB: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(100_000);
-        let job_id = NEXT_SYNTHETIC_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let guard = crate::core::paste_guard::PasteGuard {
-            terminal,
-            session_instance,
-            input_version,
-            job_id,
-        };
-        let _ = self
+        let fx = self
             .paste_core
-            .step(crate::core::paste_guard::PasteEvent::RegisterSyntheticJob { guard });
+            .step(crate::core::paste_guard::PasteEvent::StartUpload {
+                terminal,
+                session_instance,
+                input_version,
+                can_paste: true,
+            });
+        let job_id = fx
+            .into_iter()
+            .find_map(|e| match e {
+                crate::core::paste_guard::PasteEffect::SpawnUpload { guard } => Some(guard.job_id),
+                _ => None,
+            })
+            .expect("expected SpawnUpload");
         self.upload_cancels
             .insert(terminal, crate::upload::Cancellation::default());
         job_id
@@ -1094,12 +1079,12 @@ impl AppState {
         self.config.active_page().id.clone()
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(test)]
     pub fn page_view(&self, page_id: &str) -> PageView {
         self.pages.get(page_id).cloned().unwrap_or_default()
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(test)]
     pub fn active_view(&self) -> PageView {
         self.page_view(&self.config.active_page().id)
     }
@@ -1170,32 +1155,6 @@ impl AppState {
         }
     }
 
-    /// Records the measured advance of one CJK wide glyph in the terminal font.
-    pub fn set_wide_width(&mut self, width: f32) {
-        if width.is_finite()
-            && width > 2.0
-            && self
-                .wide_width
-                .is_none_or(|prev| (width - prev).abs() > 0.01)
-        {
-            self.wide_width = Some(width);
-        }
-    }
-
-    /// Extra letter spacing (in logical points) needed so each CJK wide glyph occupies
-    /// exactly two monospace cells instead of drifting against cursor, selection, and backgrounds.
-    pub fn wide_letter_spacing(&self) -> f32 {
-        let Some(wide) = self.wide_width else {
-            return 0.0;
-        };
-        let target = 2.0 * self.cell_width;
-        let delta = target - wide;
-        if delta.abs() <= 0.05 || wide > self.cell_width * 2.5 {
-            return 0.0;
-        }
-        delta.clamp(-self.cell_width * 0.5, self.cell_width * 1.2)
-    }
-
     pub fn pane_size(&self, slot: usize) -> (f32, f32) {
         self.pane_rects
             .get(slot)
@@ -1256,22 +1215,117 @@ impl AppState {
 
     /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
     pub(crate) fn terminal_active(&self) -> bool {
-        self.window_focused
-            && self.pane_unobscured()
-            && !self.scratchpad_open()
-            && !self.scratchpad_dock_captures_input()
+        self.window_focused && self.pane_unobscured()
+    }
+
+    pub(crate) fn has_modal_overlay(&self) -> bool {
+        self.confirm_delete.is_some()
+            || self.closing.is_some()
+            || self.scratchpad.closing_document().is_some()
+            || self.pending_paste.is_some()
+            || self.pending_file_send.is_some()
+            || !matches!(self.panel, Panel::None)
+            || self.tools_open
+            || self.search.is_some()
+            || self.renaming.is_some()
+    }
+
+    pub(crate) fn has_blocking_overlay(&self) -> bool {
+        self.has_modal_overlay() || self.scratchpad_open() || self.scratchpad_dock_captures_input()
     }
 
     pub(crate) fn pane_unobscured(&self) -> bool {
-        matches!(self.panel, Panel::None)
-            && self.search.is_none()
-            && self.closing.is_none()
-            && self.scratchpad.closing_document().is_none()
-            && !self.tools_open
-            && self.pending_paste.is_none()
-            && self.pending_file_send.is_none()
-            && self.renaming.is_none()
-            && !self.freeze_modal_open()
+        !self.has_blocking_overlay()
+    }
+
+    pub(crate) fn clear_transient_overlays(&mut self) {
+        self.closing = None;
+        #[cfg(unix)]
+        {
+            self.inbox.actions = None;
+            self.inbox.clear_confirmations();
+            self.close_probe = None;
+        }
+        self.tools_open = false;
+        self.tools_machine = None;
+        self.pending_paste = None;
+        self.pending_file_send = None;
+        self.confirm_delete = None;
+    }
+
+    pub(crate) fn purge_session_state(&mut self, id: usize, clear_notifications: bool) {
+        self.scratchpad.remove_session(id);
+        self.net_ui.remove_terminal(id);
+        if self.closing.as_ref().is_some_and(|r| r.id == id) {
+            self.closing = None;
+        }
+        #[cfg(unix)]
+        if self.close_probe.as_ref().is_some_and(|(r, _)| r.id == id) {
+            self.close_probe = None;
+        }
+        if self.pending_paste.as_ref().is_some_and(|p| p.id == id) {
+            self.pending_paste = None;
+        }
+        if self.pending_file_send.as_ref().is_some_and(|s| s.id == id) {
+            self.pending_file_send = None;
+        }
+        if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
+            self.cancel_ime();
+        }
+        #[cfg(unix)]
+        {
+            self.hosts.cancel(id);
+            self.cancel_recovery(id);
+            self.reset_terminal_paste(id);
+            self.upload_cancels.remove(&id);
+            self.signals_seen.remove(&id);
+            self.auto_rebuilt_remote.remove(&id);
+        }
+        self.parked.retain(|&tab| tab != id);
+        self.selections.remove(&id);
+        if self.selection_scroll.is_some_and(|s| s.id == id) {
+            self.selection_scroll = None;
+        }
+        self.command_selection.remove(&id);
+        self.command_flash = self.command_flash.filter(|flash| flash.id != id);
+        self.bells_seen.remove(&id);
+        self.bell_flash.remove(&id);
+        self.cursor_tracks.borrow_mut().remove(&id);
+        self.grid_caches.borrow_mut().remove(&id);
+        self.pending_resumes.remove(&id);
+        self.reattaching_notify_seed.remove(&id);
+        if self.link_hover.as_ref().is_some_and(|h| h.id == id) {
+            self.link_hover = None;
+        }
+        if self.link_miss.is_some_and(|(sid, ..)| sid == id) {
+            self.link_miss = None;
+        }
+        if self.pointer_cell.is_some_and(|(sid, ..)| sid == id) {
+            self.pointer_cell = None;
+        }
+        if self.mouse_hover.is_some_and(|(sid, ..)| sid == id) {
+            self.mouse_hover = None;
+        }
+        if self
+            .pressed_link
+            .as_ref()
+            .is_some_and(|(sid, _)| *sid == id)
+        {
+            self.pressed_link = None;
+        }
+        if self.mouse_report.is_some_and(|(sid, _)| sid == id) {
+            self.mouse_report = None;
+        }
+        if clear_notifications {
+            #[cfg(unix)]
+            self.clear_session_notifications(id);
+            #[cfg(not(unix))]
+            self.notify_session_removed(id);
+        } else {
+            self.notify_session_removed(id);
+        }
+        self.notify_center.remove_session(id);
+        self.notify_push.monitor.remove_session(id);
     }
 
     fn cursor_reduce_motion(&self) -> bool {
@@ -1299,81 +1353,78 @@ impl AppState {
         #[cfg(unix)]
         {
             changed |= self.poll_net_helper_exits();
-        }
-        #[cfg(unix)]
-        while let Ok(done) = self.file_send_rx.try_recv() {
-            changed = true;
-            match done.result {
-                Ok(()) => self.acknowledge(tr!(
-                    "links.fileQueued",
-                    name = done.name,
-                    machine = done.machine
-                )),
-                Err(error) => {
-                    self.warn(tr!("links.fileSendFailed", name = done.name, error = error))
+            while let Ok(done) = self.file_send_rx.try_recv() {
+                changed = true;
+                match done.result {
+                    Ok(()) => self.acknowledge(tr!(
+                        "links.fileQueued",
+                        name = done.name,
+                        machine = done.machine
+                    )),
+                    Err(error) => {
+                        self.warn(tr!("links.fileSendFailed", name = done.name, error = error))
+                    }
                 }
             }
-        }
-        #[cfg(unix)]
-        while let Ok(done) = self.paste_rx.try_recv() {
-            let id = done.terminal;
-            let current_session =
-                self.session(id)
+            while let Ok(done) = self.paste_rx.try_recv() {
+                let id = done.terminal;
+                let current_session =
+                    self.session(id)
+                        .map(|s| crate::core::paste_guard::PasteSessionSnapshot {
+                            terminal: id,
+                            alive: s.alive(),
+                            visible: self.visible_ids().contains(&id),
+                            session_instance: s.instance(),
+                            input_version: s.input_version(),
+                        });
+                let guard = crate::core::paste_guard::PasteGuard {
+                    terminal: id,
+                    session_instance: done.session,
+                    input_version: done.input_version,
+                    job_id: done.job,
+                };
+                let was_uploading = self.paste_core.is_uploading(id);
+                let effects =
+                    self.paste_core
+                        .step(crate::core::paste_guard::PasteEvent::UploadCompleted {
+                            guard,
+                            result: done.result,
+                            current_session,
+                            can_paste: self.can_paste(id),
+                            preedit_active: !self.preedit.is_empty(),
+                        });
+                if was_uploading && !self.paste_core.is_uploading(id) {
+                    self.upload_cancels.remove(&id);
+                    changed = true;
+                }
+                changed |= self.apply_paste_effects(effects);
+            }
+            if self.paste_core.needs_sync() {
+                let visible = self.visible_ids();
+                let sessions = self
+                    .sessions
+                    .iter()
                     .map(|s| crate::core::paste_guard::PasteSessionSnapshot {
-                        terminal: id,
+                        terminal: s.id,
                         alive: s.alive(),
-                        visible: self.visible_ids().contains(&id),
+                        visible: visible.contains(&s.id),
                         session_instance: s.instance(),
                         input_version: s.input_version(),
-                    });
-            let guard = crate::core::paste_guard::PasteGuard {
-                terminal: id,
-                session_instance: done.session,
-                input_version: done.input_version,
-                job_id: done.job,
-            };
-            let was_uploading = self.paste_core.is_uploading(id);
-            let effects =
-                self.paste_core
-                    .step(crate::core::paste_guard::PasteEvent::UploadCompleted {
-                        guard,
-                        result: done.result,
-                        current_session,
-                        can_paste: self.can_paste(id),
-                        preedit_active: !self.preedit.is_empty(),
-                    });
-            if was_uploading && !self.paste_core.is_uploading(id) {
-                self.upload_cancels.remove(&id);
-                changed = true;
+                    })
+                    .collect();
+                let ui_blocks_hover = self.has_blocking_overlay();
+                let prev_hover = self.paste_core.drop_hover();
+                let effects =
+                    self.paste_core
+                        .step(crate::core::paste_guard::PasteEvent::SyncSessions {
+                            sessions,
+                            ui_blocks_hover,
+                        });
+                if self.paste_core.drop_hover() != prev_hover {
+                    changed = true;
+                }
+                changed |= self.apply_paste_effects(effects);
             }
-            changed |= self.apply_paste_effects(effects);
-        }
-        #[cfg(unix)]
-        if self.paste_core.needs_sync() {
-            let visible = self.visible_ids();
-            let sessions = self
-                .sessions
-                .iter()
-                .map(|s| crate::core::paste_guard::PasteSessionSnapshot {
-                    terminal: s.id,
-                    alive: s.alive(),
-                    visible: visible.contains(&s.id),
-                    session_instance: s.instance(),
-                    input_version: s.input_version(),
-                })
-                .collect();
-            let ui_blocks_hover = self.overlay_snapshot().blocks_drop_hover();
-            let prev_hover = self.paste_core.drop_hover();
-            let effects =
-                self.paste_core
-                    .step(crate::core::paste_guard::PasteEvent::SyncSessions {
-                        sessions,
-                        ui_blocks_hover,
-                    });
-            if self.paste_core.drop_hover() != prev_hover {
-                changed = true;
-            }
-            changed |= self.apply_paste_effects(effects);
         }
         let scheme = self.appearance().theme.scheme();
         if self.applied_scheme != Some(scheme) {
@@ -1394,7 +1445,6 @@ impl AppState {
             self.warn(error);
             changed = true;
         }
-        changed |= self.poll_freeze(clock, tx);
         let (update_changed, effect) = self
             .updater
             .poll(self.config.auto_check_updates, Arc::clone(&self.wake));
@@ -1711,15 +1761,20 @@ impl AppState {
             let field = self.form_field(index);
             field.anchor = 0;
             field.focus = field.text.len();
-            if let Panel::Switcher { mode, selected, .. } = &self.panel {
-                if matches!(mode, SwitchMode::Connect) {
+            match &self.panel {
+                Panel::ConnectPicker { selected, .. } => {
                     tx.focus("quick-query", false);
-                } else {
-                    tx.focus("quick-switcher", false);
+                    tx.scroll_into_view(format!("switch-item-{selected}"));
                 }
-                tx.scroll_into_view(format!("switch-item-{selected}"));
-            } else {
-                tx.focus(format!("form-field-{index}"), false);
+                Panel::Overview { selected, .. } => {
+                    tx.focus("quick-switcher", false);
+                    if let Some(sel) = selected {
+                        tx.scroll_into_view(format!("switch-item-{sel}"));
+                    }
+                }
+                _ => {
+                    tx.focus(format!("form-field-{index}"), false);
+                }
             }
             changed = true;
         }
@@ -1770,8 +1825,7 @@ impl AppState {
                 changed = true;
             }
         } else if active_tab_titles_changed
-            && self.renaming.is_none()
-            && matches!(self.panel, Panel::None)
+            && !self.has_modal_overlay()
             && let Some(id) = self.focused_id()
         {
             // Keep the active tab revealed if an earlier tab widens on a late OSC title/cwd update.

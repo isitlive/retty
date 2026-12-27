@@ -98,14 +98,6 @@ impl Attrs {
             inverse: flags.contains(Flags::INVERSE),
         }
     }
-
-    #[must_use]
-    pub(crate) fn has_visible_style(self) -> bool {
-        self.bgcolor != Color::Default
-            || self.underline_style != 0
-            || self.inverse
-            || self.strikethrough
-    }
 }
 
 /// Snapshot of a single terminal cell projected from `alacritty_terminal`.

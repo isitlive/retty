@@ -7,8 +7,8 @@ use std::time::Instant;
 use retty_net::{TrafficRates, TrafficSnapshot};
 
 use super::{AppState, DrawerTab};
+use crate::config::NetworkShareMode;
 use crate::config::{Machine, WorkPage};
-use crate::core::network_mode::NetworkShareMode;
 use crate::network_state::{
     CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ModeChangeNotice,
     ResolvedTerminalNetwork, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry,
@@ -358,11 +358,40 @@ impl AppState {
         Some((host.to_owned(), port))
     }
 
+    pub(crate) fn connector_for(
+        &self,
+        machine: &Machine,
+        prefer_hosted: bool,
+    ) -> Result<std::sync::Arc<dyn retty_net::forward::Connector>, String> {
+        use retty_net::forward::{SshConnector, TcpConnector};
+        use std::sync::Arc;
+        if machine.is_local() {
+            return Ok(Arc::new(TcpConnector));
+        }
+        #[cfg(unix)]
+        if prefer_hosted {
+            if let Some(net) = self.hosts.network(&machine.id) {
+                return Ok(net);
+            }
+            if machine.remote_daemon {
+                return Err(tr!("session.disconnected").to_owned());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = prefer_hosted;
+        let Some(destination) = machine.destination() else {
+            return Err(tr!("deploy.destination").to_owned());
+        };
+        Ok(Arc::new(SshConnector {
+            destination,
+            port: machine.port,
+            identity_file: machine.identity_file.clone(),
+            control_path: machine.control_path(),
+        }))
+    }
+
     /// Creates a pinned manual port forward for `machine_id` from the Connections drawer form.
     pub fn submit_manual_forward(&mut self, machine_id: &str) -> bool {
-        use retty_net::forward::{Connector, SshConnector, TcpConnector};
-        use std::sync::Arc;
-
         self.net_ui.forward_error = None;
         let Some((remote_host, remote_port)) =
             Self::parse_forward_target(&self.net_ui.forward_remote.text)
@@ -386,27 +415,19 @@ impl AppState {
             self.net_ui.forward_error = Some(tr!("machine.missing").to_owned());
             return false;
         };
-        let connector: Arc<dyn Connector> = if machine.is_local() {
-            Arc::new(TcpConnector)
-        } else {
-            #[cfg(unix)]
-            let hosted = machine
-                .remote_daemon
-                .then(|| self.hosts.network(&machine.id))
-                .flatten();
-            #[cfg(not(unix))]
-            let hosted: Option<Arc<dyn Connector>> = None;
-            if let Some(net) = hosted {
-                net
-            } else if let Some(destination) = machine.destination() {
-                Arc::new(SshConnector {
-                    destination,
-                    port: machine.port,
-                    identity_file: machine.identity_file.clone(),
-                    control_path: machine.control_path(),
-                })
-            } else {
-                self.net_ui.forward_error = Some(tr!("deploy.destination").to_owned());
+        let connector = match self.connector_for(&machine, machine.remote_daemon) {
+            Ok(c) => c,
+            Err(err) if machine.remote_daemon && machine.destination().is_some() => {
+                match self.connector_for(&machine, false) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        self.net_ui.forward_error = Some(err);
+                        return false;
+                    }
+                }
+            }
+            Err(err) => {
+                self.net_ui.forward_error = Some(err);
                 return false;
             }
         };

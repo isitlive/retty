@@ -7,20 +7,10 @@
 //!   returned as explicit `Effect` values executed by the Desktop Shell.
 //! - Derived views are computed on demand instead of stored as duplicated mutable state.
 
-pub mod freeze;
 pub mod host_lifecycle;
-pub mod network_mode;
 pub mod notify;
-pub mod overlay;
 pub mod paste_guard;
 pub mod recovery;
 
-#[cfg(any(test, feature = "harness"))]
-pub mod graphs;
-#[cfg(any(test, feature = "harness"))]
-pub mod harness;
-
 #[cfg(test)]
 mod contracts;
-#[cfg(test)]
-mod graph_walks;

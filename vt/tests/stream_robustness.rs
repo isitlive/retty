@@ -22,7 +22,7 @@ enum Event {
     Osc(Vec<Vec<u8>>),
     OscCancelled,
     Resize(u16, u16),
-    Scroll(String, bool),
+    Scroll(bool),
     Title(Vec<u8>),
 }
 
@@ -78,15 +78,8 @@ impl Callbacks for Events {
         self.log.push(Event::OscCancelled);
     }
 
-    const CAPTURE_SCROLL_ROWS: bool = true;
-
-    fn on_scroll(&mut self, contents: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
-        let mut row = String::new();
-        let mut state = retty_vt::capture::BasicFormattedCaptureState::default();
-        contents
-            .write_formatted_basic(&mut row, &mut state)
-            .unwrap();
-        self.log.push(Event::Scroll(row, alternate_screen));
+    fn on_scroll(&mut self, alternate_screen: bool) {
+        self.log.push(Event::Scroll(alternate_screen));
     }
 }
 
@@ -260,7 +253,7 @@ fn assert_callback_coverage(events: &Events) {
         events
             .log
             .iter()
-            .any(|event| matches!(event, Event::Scroll(_, false)))
+            .any(|event| matches!(event, Event::Scroll(false)))
     );
     assert_eq!(
         events

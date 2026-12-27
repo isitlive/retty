@@ -10,7 +10,7 @@ Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/d
 - 识别 `scheme://…`（http、https、file、ftp、ssh、git、ws、vscode 等任意 ≥2 字符的 scheme）以及 `mailto:`、`magnet:` 等少数无 `//` 的 scheme。
 - 空白、控制字符、`<`、`>`、`"`、反引号、`|`、`\`、制表符边框（TUI 边框）与全角中文标点会结束 URL；末尾的 `. , ; : ! ? *` 会被去掉，`' ) ] }` 仅在不配对时去掉（Wikipedia 式的 `…_(language)` 会保留括号）。
 - `classify(url)`：http/https 且主机为 `localhost`、`127.0.0.0/8`、`0.0.0.0`、`::1`、`::`、`::ffff:127.x` 时为 `Target::Loopback`，缺省端口按 scheme 取 80/443。`Target::connect_host()` 把 `0.0.0.0`/`::` 映射为对应的 loopback 地址，用于远端连接。
-- `rewrite(target, local_port)`：生成 `scheme://127.0.0.1:<local_port><rest>`，路径、查询参数、fragment 原样保留（用户信息会被丢弃）。`rewrite_preserving_host` 在原链接使用 `localhost` 时保留该主机名。
+- `rewrite(target, local_port)`：生成 `scheme://127.0.0.1:<local_port><rest>`，路径、查询参数、fragment 原样保留（用户信息会被丢弃）。
 
 ### `forward`：按需转发与自动回收
 
@@ -39,17 +39,16 @@ Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/d
 
 - `NetworkShare::ssh_args()`：`-R 127.0.0.1:PORT -o ExitOnForwardFailure=no`，即 OpenSSH 反向动态转发（远端 loopback 上的 SOCKS5 入口，需要客户端 OpenSSH ≥ 7.6）。转发失败只会警告，不会断开会话。
 - `control_args(enable)`：在已运行的 ControlMaster 上用 `-O forward` / `-O cancel` 增删该转发。
-- `env()`：`ALL_PROXY`/`HTTP_PROXY`/`HTTPS_PROXY` 的大小写两种形式都设为 `socks5h://127.0.0.1:PORT`，`NO_PROXY`/`no_proxy=localhost,127.0.0.1,::1`。
-- `shell_exports()`：`export K='V'; …; `，带正确的单引号转义，可直接作为远程命令前缀。
+- `env()`：`HTTP_PROXY`/`HTTPS_PROXY` 设为 `http://127.0.0.1:PORT`，`ALL_PROXY` 设为 `socks5h://127.0.0.1:PORT`（大小写两种形式），`NO_PROXY`/`no_proxy=localhost,127.0.0.1,::1`。
 - `default_share_port(machine_id)`：基于 FNV-1a，每个 Machine 稳定落在 20000..30000。
 
 ## 限制与注意事项
 
-- **只绑定 IPv4 loopback**：本地监听只在 `127.0.0.1` 上，`rewrite` 也总是生成 `127.0.0.1`。使用 `rewrite_preserving_host` 生成 `localhost` 链接时，依赖浏览器从 `::1` 回退到 `127.0.0.1`。
-- **HTTPS 与主机名**：主机仍是 loopback，转发是纯 TCP，TLS 端到端不受影响；但 `rewrite` 把 `localhost` 改写成 `127.0.0.1` 后，只签发给 `localhost` 的证书会出现名称不匹配，此时请用 `rewrite_preserving_host`。基于主机名的 cookie、OAuth 回调地址、`*.localhost` 子域名同理（子域名不被识别为 loopback）。端口变化（原端口被占用时）也可能影响把端口写死在重定向或 CORS 配置里的应用。
+- **只绑定 IPv4 loopback**：本地监听只在 `127.0.0.1` 上，`rewrite` 也总是生成 `127.0.0.1`。
+- **HTTPS 与主机名**：主机仍是 loopback，转发是纯 TCP，TLS 端到端不受影响；但 `rewrite` 把 `localhost` 改写成 `127.0.0.1` 后，只签发给 `localhost` 的证书会出现名称不匹配。基于主机名的 cookie、OAuth 回调地址、`*.localhost` 子域名同理（子域名不被识别为 loopback）。端口变化（原端口被占用时）也可能影响把端口写死在重定向或 CORS 配置里的应用。
 - **远程端口检测**：`ssh -W` 在通道打开前不会给出信号，因此“远程服务拒绝连接”只能在第一条连接（或 `probe`）结束时得知；成功的 `probe` 总会等待完整的 `wait` 时长。
 - **ssh 前提**：`SshConnector` 假设 Machine 的 ControlMaster 已由主会话建立（或可用密钥免交互登录）；没有 TTY 时无法输入密码。若 master 由 `ssh -W` 首次启动，它会以 `ControlPersist=10m` 在后台存活。`-W` 主机名在远端解析（`localhost` 可能先尝试 `::1`）。
 - **端口占用判断** 通过 socket2 独占绑定回环地址。同端口被占用时交给系统分配新端口，不向本机已有服务发送探测连接。
 - **崩溃遗留**：所有资源属于进程本身，客户端崩溃时由操作系统回收监听；后台的 ControlMaster 会按 `ControlPersist` 自行退出。
-- **网络共享**：只对读取代理环境变量的工具生效；`socks5h` 在 `http_proxy` 中被 curl、Go、Python requests（需 PySocks）等支持，但并非所有工具都支持。`shell_exports` 适用于 sh/bash/zsh/fish ≥ 3.0，不支持 csh。服务器 `AllowTcpForwarding no` 或远端端口被占用时转发会失败（只有警告）。
+- **网络共享**：只对读取代理环境变量的工具生效。服务器 `AllowTcpForwarding no` 或远端端口被占用时转发会失败（只有警告）。
 - 未识别不带 scheme 的 `localhost:8080`。

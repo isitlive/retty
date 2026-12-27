@@ -25,7 +25,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use socket2::{SockRef, TcpKeepalive};
 
 pub const DEFAULT_RELAY_PORT: u16 = 7443;
 const MAGIC: &[u8; 4] = b"RTR1";
@@ -229,14 +228,6 @@ pub fn ct_eq(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
     diff == 0
 }
 
-fn configure_tcp(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
-    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
-}
-
 fn connect_tcp(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     let normalized = normalize_server_addr(addr)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid relay address"))?;
@@ -244,7 +235,7 @@ fn connect_tcp(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     for sock in normalized.to_socket_addrs()? {
         match TcpStream::connect_timeout(&sock, timeout) {
             Ok(stream) => {
-                configure_tcp(&stream);
+                crate::configure_tcp(&stream);
                 return Ok(stream);
             }
             Err(err) => last_err = Some(err),
@@ -330,25 +321,8 @@ fn client_handshake(
     Ok(())
 }
 
-/// Full-duplex blind byte splice with clean half-close propagation.
 fn splice_tcp(a: TcpStream, b: TcpStream) {
-    let _ = a.set_read_timeout(None);
-    let _ = a.set_write_timeout(None);
-    let _ = b.set_read_timeout(None);
-    let _ = b.set_write_timeout(None);
-
-    let (Ok(mut a_read), Ok(mut b_write)) = (a.try_clone(), b.try_clone()) else {
-        return;
-    };
-    let forward = thread::spawn(move || {
-        let _ = io::copy(&mut a_read, &mut b_write);
-        let _ = b_write.shutdown(Shutdown::Write);
-    });
-    let mut b_read = b;
-    let mut a_write = a;
-    let _ = io::copy(&mut b_read, &mut a_write);
-    let _ = a_write.shutdown(Shutdown::Write);
-    let _ = forward.join();
+    crate::splice_tcp(a, b, None);
 }
 
 // ---- Node Metadata & Peer Discovery --------------------------------------------------------
@@ -468,6 +442,7 @@ enum ControlCmd {
     Dial([u8; STREAM_ID_LEN]),
     DialDaemon([u8; STREAM_ID_LEN]),
     Probe([u8; STREAM_ID_LEN]),
+    Pong,
     Close,
 }
 
@@ -541,7 +516,7 @@ impl RelayServer {
                     }
                     match incoming {
                         Ok(stream) => {
-                            configure_tcp(&stream);
+                            crate::configure_tcp(&stream);
                             let state = Arc::clone(&accept_state);
                             let token = Arc::clone(&token);
                             let stop = Arc::clone(&stop_flag);
@@ -583,6 +558,17 @@ impl RelayServer {
     pub fn stop(&mut self) {
         if !self.stop.swap(true, Ordering::AcqRel) {
             crate::wake_tcp_listener(self.addr);
+            let senders: Vec<_> = self
+                .state
+                .lock()
+                .unwrap()
+                .nodes
+                .values()
+                .map(|reg| reg.cmd_tx.clone())
+                .collect();
+            for tx in senders {
+                let _ = tx.try_send(ControlCmd::Close);
+            }
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -724,6 +710,11 @@ fn serve_register(
                         break;
                     }
                 }
+                Ok(ControlCmd::Pong) => {
+                    if writer.write_all(&[CTRL_PONG]).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
                 Ok(ControlCmd::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -738,7 +729,7 @@ fn serve_register(
         match stream.read_exact(&mut op) {
             Ok(()) => match op[0] {
                 CTRL_PING => {
-                    if stream.write_all(&[CTRL_PONG]).is_err() || stream.flush().is_err() {
+                    if cmd_tx.try_send(ControlCmd::Pong).is_err() {
                         break;
                     }
                 }
@@ -977,6 +968,7 @@ impl AgentConfig {
 struct AgentSignal {
     meta_ver: u64,
     meta: NodeMeta,
+    active_stream: Option<TcpStream>,
 }
 
 /// Outbound relay agent that keeps a NAT/intranet host permanently reachable
@@ -1023,6 +1015,7 @@ impl RelayAgent {
             Mutex::new(AgentSignal {
                 meta_ver: 1,
                 meta: config.meta.clone(),
+                active_stream: None,
             }),
             Condvar::new(),
         ));
@@ -1072,9 +1065,14 @@ impl RelayAgent {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let (lock, cvar) = &*self.signal;
-        let _guard = lock.lock().unwrap();
-        cvar.notify_all();
-        drop(_guard);
+        let stream = {
+            let mut guard = lock.lock().unwrap();
+            cvar.notify_all();
+            guard.active_stream.take()
+        };
+        if let Some(s) = stream {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1161,7 +1159,19 @@ fn run_agent_session(
     }
     connected.store(true, Ordering::Release);
 
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let writer_clone = stream.try_clone()?;
+    {
+        let mut guard = signal.0.lock().unwrap();
+        guard.active_stream = stream.try_clone().ok();
+    }
+    struct ClearStream<'a>(&'a Mutex<AgentSignal>);
+    impl Drop for ClearStream<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().active_stream = None;
+        }
+    }
+    let _clear_stream = ClearStream(&signal.0);
+    let writer = Arc::new(Mutex::new(writer_clone));
     {
         let w = writer.lock().unwrap();
         let _ = w.set_write_timeout(Some(Duration::from_secs(10)));

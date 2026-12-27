@@ -132,21 +132,16 @@ fn daemon_view_stateless_integrity_and_sibling_isolation() {
             .any(|n| n.session_id == Some(s2) && n.title == "S2 Copy")
     );
 
-    // Push past MAX_STORED_NOTES (32) and verify deterministic FIFO cap.
-    let note_file = cwd.path().join("item.md");
-    fs::write(&note_file, "item body").unwrap();
+    // Push past MAX_STORED_NOTES (32) in-process and verify deterministic FIFO cap.
     for i in 0..34 {
-        let out = daemon
-            .cli(Some(s2))
-            .args([
-                "view",
-                note_file.to_str().unwrap(),
-                "--title",
-                &format!("Item {i}"),
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
+        Client::post_note(
+            &daemon.socket,
+            format!("Item {i}"),
+            Some(s2),
+            "item body",
+            &mut [],
+        )
+        .unwrap();
     }
     let capped = client.notes().unwrap();
     assert_eq!(capped.len(), 32);

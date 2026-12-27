@@ -1048,7 +1048,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signal_badge_for_separates_network_from_error_and_respects_precedence() {
-        use crate::core::network_mode::NetworkShareMode;
+        use crate::config::NetworkShareMode;
         use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
         use crate::network_state::{
             CachedTerminalNet, HelperDeployStatus, TerminalNetCapability, TerminalNetDriver,
@@ -1124,7 +1124,6 @@ mod tests {
                 page_id: page_id.clone(),
                 machine_name: "gpu-box".into(),
                 tab_title: "ssh".into(),
-                agent_name: None,
                 activity: SessionActivity::Working,
                 bell_count: 0,
             }),
@@ -1136,7 +1135,6 @@ mod tests {
                 page_id,
                 machine_name: "gpu-box".into(),
                 tab_title: "ssh".into(),
-                agent_name: None,
                 activity: SessionActivity::Error,
                 bell_count: 0,
             }),

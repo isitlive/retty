@@ -1,4 +1,4 @@
-use alacritty_terminal::grid::{Dimensions as _, Grid, Row};
+use alacritty_terminal::grid::{Dimensions as _, Grid};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell as AlacCell, Flags};
@@ -12,17 +12,11 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::Callbacks;
-use crate::capture::RowContents;
 use crate::cell::CONTENT_BYTES;
 use crate::screen::{CursorStyle, Screen, sanitize_grid_wide_chars, sanitize_row_wide_chars};
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \t\r\n";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
-
-enum Evicted {
-    Count(usize),
-    Rows(Vec<Row<AlacCell>>),
-}
 
 pub(crate) struct WrappedScreen<CB: Callbacks> {
     pub(crate) screen: Screen,
@@ -46,7 +40,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         }
 
         let alt = self.screen.alternate_screen();
-        let evicted = self.capture_resize_evictions(old_rows, old_cols, new_rows, new_cols);
+        let evicted = self.count_resize_evictions(old_rows, old_cols, new_rows, new_cols);
 
         self.screen
             .resize_term_preserving_bottom_blanks(new_rows, new_cols);
@@ -55,13 +49,13 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         self.emit_evicted(evicted, alt);
     }
 
-    fn capture_resize_evictions(
+    fn count_resize_evictions(
         &self,
         old_rows: usize,
         old_cols: usize,
         new_rows: usize,
         new_cols: usize,
-    ) -> Evicted {
+    ) -> usize {
         let grid = self.screen.term.grid();
         let history = grid.history_size();
         let cap = self.screen.scrollback_capacity();
@@ -70,62 +64,34 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             let cursor_line = grid.cursor.point.line.0.max(0) as usize;
             let required_scroll = (cursor_line + 1).saturating_sub(new_rows);
             let evicted = (history + required_scroll).saturating_sub(cap);
-            return self.capture_top_evictions(evicted);
+            return evicted.min(grid.total_lines());
         }
 
-        Evicted::Count(0)
-    }
-
-    fn capture_top_evictions(&self, count: usize) -> Evicted {
-        if count == 0 {
-            return Evicted::Count(0);
-        }
-        let grid = self.screen.term.grid();
-        let max_lines = grid.total_lines();
-        let n = count.min(max_lines);
-        if !CB::CAPTURE_SCROLL_ROWS {
-            return Evicted::Count(n);
-        }
-        let history = grid.history_size() as i32;
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
-            rows.push(grid[Line(-history + i as i32)].clone());
-        }
-        Evicted::Rows(rows)
+        0
     }
 
     fn active_scroll_region(&self) -> (u16, u16) {
         self.screen.scroll_regions[usize::from(self.screen.alternate_screen())]
     }
 
-    fn capture_scroll_up_evictions(&self, lines: usize) -> Evicted {
+    fn count_scroll_up_evictions(&self, lines: usize) -> usize {
         let (top, bottom) = self.active_scroll_region();
         if top != 0 || lines == 0 {
-            return Evicted::Count(0);
+            return 0;
         }
         let region_height = usize::from(bottom - top) + 1;
         let actual = lines.min(region_height);
-        let history = self.screen.term.grid().history_size();
-        let cap = self.screen.scrollback_capacity();
-        let free = cap.saturating_sub(history);
-        let evicted = actual.saturating_sub(free);
-        self.capture_top_evictions(evicted)
+        let grid = self.screen.term.grid();
+        let free = self
+            .screen
+            .scrollback_capacity()
+            .saturating_sub(grid.history_size());
+        actual.saturating_sub(free).min(grid.total_lines())
     }
 
-    fn emit_evicted(&mut self, evicted: Evicted, alt: bool) {
-        match evicted {
-            Evicted::Count(0) => {}
-            Evicted::Count(n) => {
-                let empty = Row::new(1);
-                for _ in 0..n {
-                    self.callbacks.on_scroll(RowContents(&empty), alt);
-                }
-            }
-            Evicted::Rows(rows) => {
-                for row in &rows {
-                    self.callbacks.on_scroll(RowContents(row), alt);
-                }
-            }
+    fn emit_evicted(&mut self, count: usize, alt: bool) {
+        for _ in 0..count {
+            self.callbacks.on_scroll(alt);
         }
     }
 
@@ -136,9 +102,9 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let cursor_line = self.screen.term.grid().cursor.point.line.0.max(0) as u16;
         let (top, bottom) = self.active_scroll_region();
         let evicted = if top == 0 && cursor_line == bottom {
-            self.capture_scroll_up_evictions(1)
+            self.count_scroll_up_evictions(1)
         } else {
-            Evicted::Count(0)
+            0
         };
         self.screen.term.linefeed();
         self.screen.clamp_display_offset();
@@ -149,7 +115,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         self.screen.last_char = None;
         self.screen.term.grid_mut().cursor.input_needs_wrap = false;
         let alt = self.screen.alternate_screen();
-        let evicted = self.capture_scroll_up_evictions(lines);
+        let evicted = self.count_scroll_up_evictions(lines);
         self.screen.term.scroll_up(lines);
         self.screen.clamp_display_offset();
         self.emit_evicted(evicted, alt);
@@ -164,9 +130,9 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let in_region = cursor_line >= top && cursor_line <= bottom;
         let evicted = if top == 0 && cursor_line == 0 && cursor_line <= bottom {
             let max_lines = usize::from(bottom) + 1;
-            self.capture_scroll_up_evictions(lines.min(max_lines))
+            self.count_scroll_up_evictions(lines.min(max_lines))
         } else {
-            Evicted::Count(0)
+            0
         };
         self.screen.term.delete_lines(lines);
         if in_region {
@@ -257,20 +223,59 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         }
     }
 
-    fn do_reset_state(&mut self) {
-        self.screen.term.reset_state();
-        let (rows, _) = self.screen.size();
-        self.screen.scroll_regions = [(0, rows.get() - 1); 2];
-        self.screen.keyboard = Default::default();
-        self.screen.active_hyperlink = 0;
-        self.screen.grapheme_cluster = false;
-        self.screen.report_color_scheme = false;
-        self.screen.mouse_press_mode = false;
-        self.screen.cursor_style = CursorStyle::Default;
+    fn dispatch_clear_screen(&mut self, params: &Params, intermediates: &[u8], c: char) {
+        match param1(params, 0) {
+            0 => self.do_clear_screen(ClearMode::Below),
+            1 => self.do_clear_screen(ClearMode::Above),
+            2 => self.do_clear_screen(ClearMode::All),
+            3 => self.do_clear_screen(ClearMode::Saved),
+            _ => {
+                let collected: Vec<&[u16]> = params.iter().collect();
+                self.callbacks.unhandled_csi(
+                    &mut self.screen,
+                    intermediates.first().copied(),
+                    intermediates.get(1).copied(),
+                    &collected,
+                    c,
+                );
+            }
+        }
+    }
+
+    fn dispatch_clear_line(&mut self, params: &Params, intermediates: &[u8], c: char) {
+        let mode = match param1(params, 0) {
+            0 => LineClearMode::Right,
+            1 => LineClearMode::Left,
+            2 => LineClearMode::All,
+            _ => {
+                let collected: Vec<&[u16]> = params.iter().collect();
+                self.callbacks.unhandled_csi(
+                    &mut self.screen,
+                    intermediates.first().copied(),
+                    intermediates.get(1).copied(),
+                    &collected,
+                    c,
+                );
+                return;
+            }
+        };
         self.screen.last_char = None;
-        self.screen.saved_primary_cursor = None;
-        self.screen.saved_alt_cursor = alacritty_terminal::grid::Cursor::default();
-        self.screen.has_saved_cursor = false;
+        let cols = self.screen.term.columns();
+        let grid = self.screen.term.grid_mut();
+        grid.cursor.input_needs_wrap = false;
+        let point = grid.cursor.point;
+        match mode {
+            LineClearMode::Right => clean_wide_boundary(grid, point.line, point.column.0),
+            LineClearMode::Left => {
+                clean_wide_boundary(grid, point.line, point.column.0.min(cols - 1));
+            }
+            LineClearMode::All => {}
+        }
+        self.screen.term.clear_line(mode);
+    }
+
+    fn do_reset_state(&mut self) {
+        self.screen.reset_in_place();
         self.callbacks.clear_display(false);
         self.callbacks.clear_display(true);
     }
@@ -489,9 +494,9 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                 let cursor_line = line.0.max(0) as u16;
                 let (top, bottom) = self.active_scroll_region();
                 let evicted = if top == 0 && cursor_line == bottom {
-                    self.capture_scroll_up_evictions(1)
+                    self.count_scroll_up_evictions(1)
                 } else {
-                    Evicted::Count(0)
+                    0
                 };
                 self.screen.term.linefeed();
                 self.screen.clamp_display_offset();
@@ -614,9 +619,9 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let will_wrap = autowrap && (needs_wrap || wide_wraps_from_last_col);
         let will_scroll = will_wrap && top == 0 && (cur_line.0.max(0) as u16) == bottom;
         let evicted = if will_scroll {
-            self.capture_scroll_up_evictions(1)
+            self.count_scroll_up_evictions(1)
         } else {
-            Evicted::Count(0)
+            0
         };
 
         // Clean wide-char partner cells (including hyperlinks) before overwriting.
@@ -1101,39 +1106,8 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                     self.screen.term.grid_mut().cursor.input_needs_wrap = false;
                     self.screen.term.move_forward_tabs(param1(params, 1));
                 }
-                'J' => match param1(params, 0) {
-                    0 => self.do_clear_screen(ClearMode::Below),
-                    1 => self.do_clear_screen(ClearMode::Above),
-                    2 => self.do_clear_screen(ClearMode::All),
-                    3 => self.do_clear_screen(ClearMode::Saved),
-                    _ => unhandled(self),
-                },
-                'K' => {
-                    let mode = match param1(params, 0) {
-                        0 => LineClearMode::Right,
-                        1 => LineClearMode::Left,
-                        2 => LineClearMode::All,
-                        _ => {
-                            unhandled(self);
-                            return;
-                        }
-                    };
-                    self.screen.last_char = None;
-                    let cols = self.screen.term.columns();
-                    let grid = self.screen.term.grid_mut();
-                    grid.cursor.input_needs_wrap = false;
-                    let point = grid.cursor.point;
-                    match mode {
-                        LineClearMode::Right => {
-                            clean_wide_boundary(grid, point.line, point.column.0)
-                        }
-                        LineClearMode::Left => {
-                            clean_wide_boundary(grid, point.line, point.column.0.min(cols - 1));
-                        }
-                        LineClearMode::All => {}
-                    }
-                    self.screen.term.clear_line(mode);
-                }
+                'J' => self.dispatch_clear_screen(params, intermediates, c),
+                'K' => self.dispatch_clear_line(params, intermediates, c),
                 'L' => {
                     self.screen.last_char = None;
                     self.screen.term.grid_mut().cursor.input_needs_wrap = false;
@@ -1316,39 +1290,8 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                 _ => unhandled(self),
             },
             [b'?'] => match c {
-                'J' => match param1(params, 0) {
-                    0 => self.do_clear_screen(ClearMode::Below),
-                    1 => self.do_clear_screen(ClearMode::Above),
-                    2 => self.do_clear_screen(ClearMode::All),
-                    3 => self.do_clear_screen(ClearMode::Saved),
-                    _ => unhandled(self),
-                },
-                'K' => {
-                    let mode = match param1(params, 0) {
-                        0 => LineClearMode::Right,
-                        1 => LineClearMode::Left,
-                        2 => LineClearMode::All,
-                        _ => {
-                            unhandled(self);
-                            return;
-                        }
-                    };
-                    self.screen.last_char = None;
-                    let cols = self.screen.term.columns();
-                    let grid = self.screen.term.grid_mut();
-                    grid.cursor.input_needs_wrap = false;
-                    let point = grid.cursor.point;
-                    match mode {
-                        LineClearMode::Right => {
-                            clean_wide_boundary(grid, point.line, point.column.0)
-                        }
-                        LineClearMode::Left => {
-                            clean_wide_boundary(grid, point.line, point.column.0.min(cols - 1));
-                        }
-                        LineClearMode::All => {}
-                    }
-                    self.screen.term.clear_line(mode);
-                }
+                'J' => self.dispatch_clear_screen(params, intermediates, c),
+                'K' => self.dispatch_clear_line(params, intermediates, c),
                 'W' => {
                     let mut iter = params.iter();
                     if matches!((iter.next(), iter.next()), (Some(&[5]), None)) {
@@ -1460,83 +1403,56 @@ fn cell_utf8_len(cell: &AlacCell) -> usize {
     len
 }
 
-fn cell_grapheme_width(cell: &AlacCell) -> usize {
-    let mut buf = [0u8; CONTENT_BYTES + 4];
+fn encode_cell_utf8<'a>(
+    cell: &AlacCell,
+    extra: Option<char>,
+    buf: &'a mut [u8],
+) -> Option<&'a str> {
     let mut len = 0usize;
     let n = cell.c.len_utf8();
-    if n <= buf.len() {
-        cell.c.encode_utf8(&mut buf[..]);
-        len = n;
+    if n > CONTENT_BYTES || n > buf.len() {
+        return None;
     }
-    if let Some(extra) = cell.zerowidth() {
-        for &ch in extra {
+    cell.c.encode_utf8(&mut buf[..]);
+    len += n;
+    if let Some(zw) = cell.zerowidth() {
+        for &ch in zw {
             let k = ch.len_utf8();
-            if len + k > buf.len() {
+            if len + k > CONTENT_BYTES || len + k > buf.len() {
                 break;
             }
             ch.encode_utf8(&mut buf[len..]);
             len += k;
         }
     }
-    std::str::from_utf8(&buf[..len])
+    if let Some(ch) = extra {
+        let k = ch.len_utf8();
+        if len + k > buf.len() {
+            return None;
+        }
+        ch.encode_utf8(&mut buf[len..]);
+        len += k;
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
+fn cell_grapheme_width(cell: &AlacCell) -> usize {
+    let mut buf = [0u8; CONTENT_BYTES + 4];
+    encode_cell_utf8(cell, None, &mut buf)
         .map(str::width)
         .unwrap_or(1)
 }
 
 fn cell_extended_grapheme_width(cell: &AlacCell, c: char) -> usize {
     let mut buf = [0u8; CONTENT_BYTES + 8];
-    let mut len = 0usize;
-    let n = cell.c.len_utf8();
-    if n <= CONTENT_BYTES {
-        cell.c.encode_utf8(&mut buf[..]);
-        len += n;
-    }
-    if let Some(extra) = cell.zerowidth() {
-        for &ch in extra {
-            let k = ch.len_utf8();
-            if len + k > CONTENT_BYTES {
-                break;
-            }
-            ch.encode_utf8(&mut buf[len..]);
-            len += k;
-        }
-    }
-    let k = c.len_utf8();
-    if len + k <= buf.len() {
-        c.encode_utf8(&mut buf[len..]);
-        len += k;
-    }
-    std::str::from_utf8(&buf[..len])
+    encode_cell_utf8(cell, Some(c), &mut buf)
         .map(str::width)
         .unwrap_or(1)
 }
 
 fn cell_extends_grapheme(cell: &AlacCell, c: char) -> bool {
     let mut buf = [0u8; CONTENT_BYTES + 8];
-    let mut len = 0usize;
-    let n = cell.c.len_utf8();
-    if n > CONTENT_BYTES {
-        return false;
-    }
-    cell.c.encode_utf8(&mut buf[..]);
-    len += n;
-    if let Some(extra) = cell.zerowidth() {
-        for &ch in extra {
-            let k = ch.len_utf8();
-            if len + k > CONTENT_BYTES {
-                break;
-            }
-            ch.encode_utf8(&mut buf[len..]);
-            len += k;
-        }
-    }
-    let k = c.len_utf8();
-    if len + k > buf.len() {
-        return false;
-    }
-    c.encode_utf8(&mut buf[len..]);
-    len += k;
-    let Ok(candidate) = std::str::from_utf8(&buf[..len]) else {
+    let Some(candidate) = encode_cell_utf8(cell, Some(c), &mut buf) else {
         return false;
     };
     let mut graphemes = candidate.graphemes(true);

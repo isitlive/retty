@@ -1,13 +1,14 @@
 //! Managing machines, work pages and terminals: settings forms, renaming, restarting, dragging.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, DrawerTab, Panel, SwitchMode};
+use crate::app::{AppState, DrawerTab, Panel};
+use crate::config::NetworkShareMode;
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
-use crate::core::network_mode::NetworkShareMode;
 use crate::import::{ImportForm, expand_home, valid_host, valid_proxy_jump, valid_user};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,7 +260,7 @@ impl AppState {
                 }
             }
             Panel::Import(form) => &mut form.input,
-            Panel::Switcher { query, .. } => query,
+            Panel::ConnectPicker { query, .. } => query,
             Panel::Machine(form) => {
                 if index < form.fields.len() {
                     &mut form.fields[index]
@@ -301,24 +302,13 @@ impl AppState {
     }
 
     pub fn close_panel(&mut self) {
-        #[cfg(unix)]
-        {
-            self.inbox.actions = None;
-            self.inbox.clear_confirmations();
-            self.close_probe = None;
-        }
+        self.clear_transient_overlays();
         self.panel = Panel::None;
-        self.tools_open = false;
-        self.tools_machine = None;
         self.scratchpad.zoom_target = None;
         self.scratchpad.drop_hover = false;
         self.settings_parent = None;
         self.server_other_tab = None;
         self.focus_form = false;
-        self.confirm_delete = None;
-        self.closing = None;
-        self.pending_paste = None;
-        self.pending_file_send = None;
         self.focus_requested = true;
     }
 
@@ -486,19 +476,17 @@ impl AppState {
 
     pub fn open_switcher(&mut self) {
         self.begin_panel();
-        self.panel = Panel::Switcher {
-            mode: SwitchMode::Pages,
-            query: Box::new(edit("")),
-            selected_for: "__overview_init__".into(),
-            selected: 0,
+        self.overview_zoom = rune_kit_core::ZoomPan::new();
+        self.panel = Panel::Overview {
+            selected: None,
+            last_child: HashMap::new(),
         };
     }
 
     pub fn open_connection_picker(&mut self) {
         self.begin_panel();
         self.focus_form = self.config.machines.iter().any(|m| !m.is_local());
-        self.panel = Panel::Switcher {
-            mode: SwitchMode::Connect,
+        self.panel = Panel::ConnectPicker {
             query: Box::new(edit("")),
             selected_for: String::new(),
             selected: 0,
@@ -594,24 +582,10 @@ impl AppState {
     }
 
     pub(crate) fn begin_panel(&mut self) {
-        self.closing = None;
-        #[cfg(unix)]
-        {
-            self.close_probe = None;
-        }
-        self.tools_open = false;
-        self.tools_machine = None;
-        #[cfg(unix)]
-        {
-            self.inbox.actions = None;
-            self.inbox.clear_confirmations();
-        }
-        self.pending_paste = None;
-        self.pending_file_send = None;
+        self.clear_transient_overlays();
         self.close_search();
         self.focus_form = true;
         self.renaming = None;
-        self.confirm_delete = None;
         self.cancel_ime();
         self.focus_requested = false;
     }
@@ -633,7 +607,8 @@ impl AppState {
             }
             Panel::Import(_) => self.import_selected(),
             Panel::None
-            | Panel::Switcher { .. }
+            | Panel::Overview { .. }
+            | Panel::ConnectPicker { .. }
             | Panel::MachineMenu(_)
             | Panel::PageMenu(_)
             | Panel::CommandMenu { .. }
@@ -1639,7 +1614,7 @@ impl AppState {
         self.config.upsert_machine(machine);
         if changed_endpoint {
             #[cfg(unix)]
-            self.disconnect_host(&id);
+            self.detach_host(&id);
             for tab in retry {
                 self.close_terminal(tab);
             }
@@ -1675,7 +1650,7 @@ impl AppState {
             self.pages.remove(page);
         }
         #[cfg(unix)]
-        self.disconnect_host(id);
+        self.detach_host(id);
         self.net_ui.invalidate_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);

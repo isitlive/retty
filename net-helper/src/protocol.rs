@@ -77,6 +77,21 @@ pub enum HelperResponse {
     },
 }
 
+pub const FAMILY_IPV4: u8 = 4;
+pub const FAMILY_IPV6: u8 = 6;
+/// Legacy Linux AF_INET / AF_INET6 wire values accepted defensively by helper.
+pub const AF_INET_LEGACY: u8 = 2;
+pub const AF_INET6_LEGACY: u8 = 10;
+
+/// Normalizes a wire address family byte (`4`/`2` -> IPv4, `6`/`10` -> IPv6).
+pub fn normalize_family(family: Option<u8>) -> Option<u8> {
+    match family {
+        Some(FAMILY_IPV4 | AF_INET_LEGACY) => Some(FAMILY_IPV4),
+        Some(FAMILY_IPV6 | AF_INET6_LEGACY) => Some(FAMILY_IPV6),
+        _ => None,
+    }
+}
+
 /// Validates a session ID before embedding it in a cgroup leaf directory name.
 pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()

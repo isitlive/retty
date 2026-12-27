@@ -8,10 +8,6 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
-  retty freeze [--timeout SECS] [--force] [--no-stop] [--json]
-                                   snapshot live session cwd and gracefully stop sessions before reboot
-  retty thaw [--no-resume] [--keep] [--json]
-                                   recreate frozen sessions with restored env/PATH
   retty view [FILE] [--file FILE] [--title TITLE] [--session UUID] [--json]
                                    display Markdown, code, tables, math, Mermaid, or images in the Canvas beside the terminal
   retty skill [--json]             print embedded runtime SKILL.md
@@ -418,34 +414,84 @@ pub fn relay_cli(
     let rest: Vec<String> = iter
         .map(|a| a.into_string().map_err(|_| invalid("non-UTF-8 argument")))
         .collect::<io::Result<_>>()?;
-    let take_flag = |flag: &str| -> io::Result<Option<String>> {
-        let mut it = rest.iter();
-        while let Some(arg) = it.next() {
-            if arg == flag {
-                let val = it
-                    .next()
-                    .ok_or_else(|| invalid(format!("missing value for {flag}")))?;
-                return Ok(Some(val.clone()));
-            }
-            if let Some(val) = arg.strip_prefix(&format!("{flag}=")) {
-                return Ok(Some(val.to_owned()));
-            }
+    let mut server = None;
+    let mut node = None;
+    let mut target = None;
+    let mut token_flag = None;
+    let mut listen = None;
+    let mut sock_flag = None;
+    let mut off = false;
+    let mut json = false;
+    let mut help = false;
+    let mut allow_exec = None;
+    let mut allow_send = None;
+    let mut it = rest.into_iter();
+    let take_val =
+        |it: &mut std::vec::IntoIter<String>, inline: Option<&str>, flag: &str| match inline {
+            Some(v) => Ok(v.to_owned()),
+            None => it
+                .next()
+                .ok_or_else(|| invalid(format!("missing value for {flag}"))),
+        };
+    let set_toggle = |slot: &mut Option<bool>, val: bool, pos: &str, neg: &str| {
+        if *slot == Some(!val) {
+            return Err(invalid(format!("cannot pass both {pos} and {neg}")));
         }
-        Ok(None)
+        *slot = Some(val);
+        Ok(())
     };
-    let has_flag = |flag: &str| rest.iter().any(|arg| arg == flag);
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match (flag, inline) {
+            ("-h" | "--help", None) => help = true,
+            ("--json", None) if sub == "policy" => json = true,
+            ("--off", None) if sub == "host" => off = true,
+            ("--allow-exec", None) if matches!(sub.as_str(), "join" | "policy") => {
+                set_toggle(&mut allow_exec, true, "--allow-exec", "--no-exec")?;
+            }
+            ("--no-exec", None) if matches!(sub.as_str(), "join" | "policy") => {
+                set_toggle(&mut allow_exec, false, "--allow-exec", "--no-exec")?;
+            }
+            ("--allow-send", None) if matches!(sub.as_str(), "join" | "policy") => {
+                set_toggle(&mut allow_send, true, "--allow-send", "--no-send")?;
+            }
+            ("--no-send", None) if matches!(sub.as_str(), "join" | "policy") => {
+                set_toggle(&mut allow_send, false, "--allow-send", "--no-send")?;
+            }
+            ("--socket", v) => sock_flag = Some(PathBuf::from(take_val(&mut it, v, "--socket")?)),
+            ("--server", v) if matches!(sub.as_str(), "join" | "leave") => {
+                server = Some(take_val(&mut it, v, "--server")?);
+            }
+            ("--node", v) if matches!(sub.as_str(), "join" | "leave") => {
+                node = Some(take_val(&mut it, v, "--node")?);
+            }
+            ("--target", v) if sub == "join" => target = Some(take_val(&mut it, v, "--target")?),
+            ("--token", v) if matches!(sub.as_str(), "join" | "host") => {
+                token_flag = Some(take_val(&mut it, v, "--token")?);
+            }
+            ("--listen", v) if sub == "host" => listen = Some(take_val(&mut it, v, "--listen")?),
+            _ => return Err(invalid(format!("unknown option '{arg}' for relay {sub}"))),
+        }
+    }
+    if help && sub == "policy" {
+        println!(
+            "usage: retty relay policy [--allow-exec | --no-exec] [--allow-send | --no-send] [--json]"
+        );
+        return Ok(true);
+    }
     let resolve_token = || -> io::Result<String> {
-        if let Some(t) = take_flag("--token")?
-            && !t.is_empty()
-        {
-            return Ok(t);
+        if let Some(t) = token_flag.as_deref().filter(|t| !t.is_empty()) {
+            return Ok(t.to_owned());
         }
         std::env::var("RETTY_RELAY_TOKEN")
             .ok()
             .filter(|t| !t.is_empty())
             .ok_or_else(|| invalid("missing relay token: pass --token or set RETTY_RELAY_TOKEN"))
     };
-    let socket = match take_flag("--socket")?.map(PathBuf::from).or(explicit) {
+    let socket = match sock_flag.or(explicit) {
         Some(path) => path,
         None => socket()?,
     };
@@ -459,29 +505,9 @@ pub fn relay_cli(
 
     match sub.as_str() {
         "join" => {
-            let server =
-                take_flag("--server")?.ok_or_else(|| invalid("missing --server HOST[:PORT]"))?;
-            let node = take_flag("--node")?.ok_or_else(|| invalid("missing --node ID"))?;
-            let target = take_flag("--target")?;
+            let server = server.ok_or_else(|| invalid("missing --server HOST[:PORT]"))?;
+            let node = node.ok_or_else(|| invalid("missing --node ID"))?;
             let token = resolve_token()?;
-            let allow_exec = if has_flag("--allow-exec") && has_flag("--no-exec") {
-                return Err(invalid("cannot pass both --allow-exec and --no-exec"));
-            } else if has_flag("--allow-exec") {
-                Some(true)
-            } else if has_flag("--no-exec") {
-                Some(false)
-            } else {
-                None
-            };
-            let allow_send = if has_flag("--allow-send") && has_flag("--no-send") {
-                return Err(invalid("cannot pass both --allow-send and --no-send"));
-            } else if has_flag("--allow-send") {
-                Some(true)
-            } else if has_flag("--no-send") {
-                Some(false)
-            } else {
-                None
-            };
             if allow_exec.is_some() || allow_send.is_some() {
                 client.set_relay_policy(allow_exec, allow_send)?;
             }
@@ -489,18 +515,16 @@ pub fn relay_cli(
             println!("retty-daemon relay joined: {node} -> {server}");
         }
         "leave" => {
-            let server =
-                take_flag("--server")?.ok_or_else(|| invalid("missing --server HOST[:PORT]"))?;
-            let node = take_flag("--node")?.ok_or_else(|| invalid("missing --node ID"))?;
+            let server = server.ok_or_else(|| invalid("missing --server HOST[:PORT]"))?;
+            let node = node.ok_or_else(|| invalid("missing --node ID"))?;
             client.set_relay_agent(server.clone(), node.clone(), String::new(), None, true)?;
             println!("retty-daemon relay left: {node} -> {server}");
         }
         "host" => {
-            if has_flag("--off") {
+            if off {
                 client.set_relay_server(false, None, None)?;
                 println!("retty-daemon jump relay server disabled");
             } else {
-                let listen = take_flag("--listen")?;
                 let token = resolve_token()?;
                 let status = client.set_relay_server(true, listen, Some(token))?;
                 println!(
@@ -510,38 +534,12 @@ pub fn relay_cli(
             }
         }
         "policy" => {
-            if has_flag("-h") || has_flag("--help") {
-                println!(
-                    "usage: retty relay policy [--allow-exec | --no-exec] [--allow-send | --no-send] [--json]"
-                );
-                return Ok(true);
-            }
-            if has_flag("--allow-exec") && has_flag("--no-exec") {
-                return Err(invalid("cannot pass both --allow-exec and --no-exec"));
-            }
-            if has_flag("--allow-send") && has_flag("--no-send") {
-                return Err(invalid("cannot pass both --allow-send and --no-send"));
-            }
-            let allow_exec = if has_flag("--allow-exec") {
-                Some(true)
-            } else if has_flag("--no-exec") {
-                Some(false)
-            } else {
-                None
-            };
-            let allow_send = if has_flag("--allow-send") {
-                Some(true)
-            } else if has_flag("--no-send") {
-                Some(false)
-            } else {
-                None
-            };
             let status = if allow_exec.is_some() || allow_send.is_some() {
                 client.set_relay_policy(allow_exec, allow_send)?
             } else {
                 client.relay_status()?
             };
-            if has_flag("--json") {
+            if json {
                 println!("{}", serde_json::to_string(&status.policy)?);
             } else {
                 println!(
@@ -601,16 +599,6 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                     session.id, session.size.cols, session.size.rows, session.status
                 );
             }
-            return Ok(true);
-        }
-        Some("freeze") => {
-            let path = resolve_socket()?;
-            crate::freeze::freeze_cli(args, &path)?;
-            return Ok(true);
-        }
-        Some("thaw") => {
-            let path = resolve_socket()?;
-            crate::freeze::thaw_cli(args, &path)?;
             return Ok(true);
         }
         Some("observe") => {
@@ -1018,7 +1006,6 @@ fn view_cli(
     };
     let session_id = session_arg.or_else(|| {
         std::env::var("RETTY_SESSION_ID")
-            .or_else(|_| std::env::var("RETTY_SESSION"))
             .ok()
             .and_then(|raw| raw.parse().ok())
     });

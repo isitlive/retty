@@ -1,8 +1,8 @@
 //! Adaptive, protocol-compatible pacing for complete observation frames.
 //!
 //! The pure [`AdaptivePacer`] makes scheduling decisions from input ACKs and
-//! downstream frame pressure. [`LatestMailbox`] is the other half: a producer
-//! never waits for a slow UI, and only self-contained frames are superseded.
+//! downstream frame pressure. [`FrameMailbox`] is the other half: a producer
+//! never waits for a slow UI on full snapshots, and incrementals apply gentle backpressure.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -16,8 +16,6 @@ const SLOW_ACK: Duration = Duration::from_millis(120);
 const FAST_ACK: Duration = Duration::from_millis(80);
 const SLOW_DELIVERY: Duration = Duration::from_millis(12);
 const FAST_DELIVERY: Duration = Duration::from_millis(4);
-const SLOW_HANDLING: Duration = Duration::from_millis(20);
-const FAST_HANDLING: Duration = Duration::from_millis(8);
 const SAMPLE_WINDOW: usize = 120;
 const ACK_FRESH: Duration = Duration::from_secs(2);
 
@@ -26,8 +24,6 @@ const ACK_FRESH: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FrameSample {
     pub at: Duration,
-    pub payload_bytes: usize,
-    pub handling: Duration,
     pub downstream_wait: Duration,
     pub coalesced: usize,
 }
@@ -102,13 +98,10 @@ pub(crate) struct PacingSnapshot {
     pub input_to_frame: LatencySummary,
     pub frame_interval: LatencySummary,
     pub frames: u64,
-    pub payload_bytes: u64,
     pub coalesced_frames: u64,
     pub peak_coalesced: usize,
     pub downstream_wait: Duration,
     pub peak_downstream_wait: Duration,
-    pub handling: Duration,
-    pub peak_handling: Duration,
 }
 
 impl PacingSnapshot {
@@ -223,10 +216,6 @@ impl AdaptivePacer {
     /// a change. Complete frames keep flowing even when the UI is congested.
     pub fn frame_delivered(&mut self, sample: FrameSample) -> Option<Duration> {
         self.snapshot.frames = self.snapshot.frames.saturating_add(1);
-        self.snapshot.payload_bytes = self
-            .snapshot
-            .payload_bytes
-            .saturating_add(sample.payload_bytes.min(u64::MAX as usize) as u64);
         self.snapshot.coalesced_frames = self
             .snapshot
             .coalesced_frames
@@ -240,8 +229,6 @@ impl AdaptivePacer {
             .snapshot
             .peak_downstream_wait
             .max(sample.downstream_wait);
-        self.snapshot.handling = self.snapshot.handling.saturating_add(sample.handling);
-        self.snapshot.peak_handling = self.snapshot.peak_handling.max(sample.handling);
         self.snapshot.first_frame.get_or_insert(sample.at);
         if let Some(previous) = self.last_frame.replace(sample.at)
             && self.visible
@@ -270,11 +257,9 @@ impl AdaptivePacer {
         };
         let pressured = sample.coalesced > 0
             || sample.downstream_wait >= SLOW_DELIVERY
-            || sample.handling >= SLOW_HANDLING
             || ack.is_some_and(|rtt| rtt >= SLOW_ACK);
         let healthy = sample.coalesced == 0
             && sample.downstream_wait <= FAST_DELIVERY
-            && sample.handling <= FAST_HANDLING
             && ack.is_none_or(|rtt| rtt <= FAST_ACK);
         if pressured {
             self.pressured = self.pressured.saturating_add(1);
@@ -420,79 +405,6 @@ impl<T, E> FrameMailbox<T, E> {
     }
 }
 
-/// A one-slot rendezvous for values that are safe to replace wholesale.
-/// Closing preserves the last value, which is essential for terminal exit
-/// frames. There is no unbounded producer queue and no producer-side wait.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct LatestMailbox<T> {
-    state: Mutex<MailboxState<T>>,
-    ready: Condvar,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct MailboxState<T> {
-    value: Option<T>,
-    superseded: usize,
-    closed: bool,
-}
-
-#[cfg(test)]
-impl<T> Default for LatestMailbox<T> {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(MailboxState {
-                value: None,
-                superseded: 0,
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl<T> LatestMailbox<T> {
-    /// Returns false after close. The count returned to the consumer includes
-    /// every replacement since the previously delivered value.
-    pub fn offer(&self, value: T) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        if state.closed {
-            return false;
-        }
-        if state.value.replace(value).is_some() {
-            state.superseded = state.superseded.saturating_add(1);
-        }
-        self.ready.notify_one();
-        true
-    }
-
-    /// Waits for a value, or returns `None` once closed and drained.
-    pub fn recv(&self) -> Option<(T, usize)> {
-        let mut state = self.state.lock().ok()?;
-        loop {
-            if let Some(value) = state.value.take() {
-                let superseded = std::mem::take(&mut state.superseded);
-                return Some((value, superseded));
-            }
-            if state.closed {
-                return None;
-            }
-            state = self.ready.wait(state).ok()?;
-        }
-    }
-
-    pub fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            self.ready.notify_all();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,14 +412,12 @@ mod tests {
     fn frame(at: u64, rtt_pressure: bool) -> FrameSample {
         FrameSample {
             at: Duration::from_millis(at),
-            payload_bytes: 100,
             downstream_wait: if rtt_pressure {
                 SLOW_DELIVERY
             } else {
                 Duration::ZERO
             },
             coalesced: usize::from(rtt_pressure),
-            ..FrameSample::default()
         }
     }
 
@@ -662,27 +572,12 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_replaces_stale_values_but_drains_the_final_one() {
-        let mailbox = LatestMailbox::default();
-        assert!(mailbox.offer(1));
-        assert!(mailbox.offer(2));
-        assert!(mailbox.offer(3));
-        assert_eq!(mailbox.recv(), Some((3, 2)));
-        assert!(mailbox.offer(4));
-        mailbox.close();
-        assert!(!mailbox.offer(5));
-        assert_eq!(mailbox.recv(), Some((4, 0)));
-        assert_eq!(mailbox.recv(), None);
-    }
-
-    #[test]
     fn summaries_separate_first_frame_echo_and_stable_refresh() {
         let mut pacer = AdaptivePacer::default();
         pacer.input_started(Duration::from_millis(10));
         pacer.input_acked(Duration::from_millis(10), Duration::from_millis(30));
         pacer.frame_delivered(FrameSample {
             at: Duration::from_millis(60),
-            payload_bytes: 500,
             ..FrameSample::default()
         });
         pacer.frame_delivered(frame(100, false));
@@ -691,7 +586,6 @@ mod tests {
         assert_eq!(snapshot.input_to_frame.p50, Some(Duration::from_millis(50)));
         assert_eq!(snapshot.frame_interval.p50, Some(Duration::from_millis(40)));
         assert_eq!(snapshot.input_ack.p99, Some(Duration::from_millis(30)));
-        assert_eq!(snapshot.payload_bytes, 600);
         assert_eq!(snapshot.frames, 2);
     }
 

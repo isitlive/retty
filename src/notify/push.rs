@@ -554,6 +554,17 @@ pub struct PushMonitor {
 }
 
 impl PushMonitor {
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn needs_observe(&self, id: usize, activity: SessionActivity, bell_count: u64) -> bool {
+        let Some(track) = self.sessions.get(&id) else {
+            return true;
+        };
+        track.activity != activity || track.bell_count != bell_count
+    }
+
     pub fn remove_session(&mut self, id: usize) {
         self.sessions.remove(&id);
         self.pending.remove(&id);

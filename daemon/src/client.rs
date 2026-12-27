@@ -765,12 +765,7 @@ impl Client {
         })?;
         let mut bytes = vec![0u8; expected_bytes as usize];
         client.stream.read_exact(&mut bytes)?;
-        let digest = Sha256::digest(&bytes);
-        let mut actual = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut actual, "{b:02x}");
-        }
+        let actual = format!("{:x}", Sha256::digest(&bytes));
         if actual != sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -795,19 +790,9 @@ impl Client {
         self.pipeline_with_options(false, abort, |_| {})
     }
 
-    /// Sample the delay from submitting an input chunk to its ordered ACK.
-    /// Includes time queued behind earlier commands. Runs on the ACK reader,
-    /// so the callback must not block or call back into the same pipeline.
-    pub fn pipeline_with_input_ack(
-        self,
-        abort: Option<ShutdownHandle>,
-        on_ack: impl FnMut(Duration) + Send + 'static,
-    ) -> io::Result<Pipeline> {
-        self.pipeline_with_options(false, abort, on_ack)
-    }
-
-    /// Like [`Self::pipeline_with_input_ack`], optionally framing `input()` as
-    /// raw Protocol 18 binary packets (`0x82`) without JSON byte-array encoding.
+    /// Opens an ordered control pipeline, optionally framing `input()` as
+    /// raw binary packets (`0x82`) without JSON byte-array encoding. `on_ack`
+    /// runs on the ACK reader thread and must not block or re-enter this pipeline.
     pub fn pipeline_with_options(
         self,
         binary_input: bool,

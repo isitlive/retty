@@ -94,7 +94,7 @@ pub(super) fn layout_violations(elements: &[ElementInfo], viewport: (f32, f32)) 
             && !is_terminal_grid_element(el)
             && let Some(parent_idx) = el.parent
             && let Some(parent) = elements.get(parent_idx)
-            && !is_mermaid_edge_hit_box(el, parent)
+            && !is_clipped_canvas_child(el, parent)
             && !parent.exiting
             && !parent.virtual_extent
             && parent.raised == el.raised
@@ -259,9 +259,12 @@ fn is_terminal_grid_element(el: &ElementInfo) -> bool {
         .is_some_and(|k| k.starts_with("terminal-output-") || k.starts_with("terminal-background-"))
 }
 
-fn is_mermaid_edge_hit_box(el: &ElementInfo, parent: &ElementInfo) -> bool {
-    // rune-mermaid pads SVG edge hit-target boxes (`e:*`) by 12px around bezier curves inside `diagram/fit`.
-    parent.key.as_deref() == Some("fit") && el.key.as_deref().is_some_and(|k| k.starts_with("e:"))
+fn is_clipped_canvas_child(el: &ElementInfo, parent: &ElementInfo) -> bool {
+    // rune-mermaid pads SVG edge hit-target boxes (`e:*`) by 12px around bezier curves inside `diagram/fit`,
+    // and `overview-canvas` pans/zooms `overview-tree-canvas` freely inside a soft-clipped infinite viewport.
+    (parent.key.as_deref() == Some("fit") && el.key.as_deref().is_some_and(|k| k.starts_with("e:")))
+        || (parent.key.as_deref() == Some("overview-canvas")
+            && el.key.as_deref() == Some("overview-tree-canvas"))
 }
 
 fn is_floating_layer_root(el: &ElementInfo) -> bool {
@@ -404,6 +407,70 @@ fn assert_clean_frame(rt: &mut Runtime<AppState>, label: &str, vp: (f32, f32)) {
         "layout audit failed for {label} at {vp:?}:\n{}",
         issues.join("\n")
     );
+}
+
+#[cfg(unix)]
+fn assert_stable_frames(
+    rt: &mut Runtime<AppState>,
+    label: &str,
+    vp: (f32, f32),
+    expect_dock: bool,
+) {
+    // Let initial layout settle, then run 10 consecutive 60Hz frames checking zero
+    // layout violations, zero Canvas Dock/Full oscillation, and <= 0.5px rect drift.
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut prev_mode: Option<(bool, bool)> = None;
+    let mut prev_pane: Option<[f32; 4]> = None;
+    let mut prev_dock: Option<[f32; 4]> = None;
+    for frame_idx in 0..10 {
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let issues = layout_violations(&elements, vp);
+        assert!(
+            issues.is_empty(),
+            "layout audit failed for {label} frame={frame_idx} at {vp:?}:\n{}",
+            issues.join("\n")
+        );
+        let mode = (
+            rt.state.scratchpad_dock_visible(),
+            rt.state.scratchpad_open(),
+        );
+        if expect_dock {
+            assert!(
+                mode.0 && !mode.1 && rt.find("tab-scratchpad-dock").is_some(),
+                "{label} frame={frame_idx} at {vp:?}: expected Docked Canvas (`tab-scratchpad-dock`), got mode={mode:?}"
+            );
+        }
+        if let Some(prev) = prev_mode {
+            assert_eq!(
+                mode, prev,
+                "{label} frame={frame_idx} at {vp:?}: Canvas mode oscillated {prev:?} -> {mode:?}"
+            );
+        }
+        prev_mode = Some(mode);
+        let pane_rect = rt.presented(app::PRIMARY_PANE).map(|(r, _)| r);
+        let dock_rect = rt.presented("tab-scratchpad-dock").map(|(r, _)| r);
+        if let (Some(a), Some(b)) = (prev_pane, pane_rect) {
+            for k in 0..4 {
+                assert!(
+                    (a[k] - b[k]).abs() <= 0.5,
+                    "{label} frame={frame_idx} at {vp:?}: primary pane drifted {a:?} -> {b:?}"
+                );
+            }
+        }
+        if let (Some(a), Some(b)) = (prev_dock, dock_rect) {
+            for k in 0..4 {
+                assert!(
+                    (a[k] - b[k]).abs() <= 0.5,
+                    "{label} frame={frame_idx} at {vp:?}: canvas dock drifted {a:?} -> {b:?}"
+                );
+            }
+        }
+        prev_pane = pane_rect;
+        prev_dock = dock_rect;
+    }
 }
 
 #[test]
@@ -868,11 +935,24 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
         (Theme::System, false),
         (Theme::System, true),
     ] {
-        for (w, h) in [(820.0_f32, 560.0_f32), (1280.0_f32, 800.0_f32)] {
+        for (w, h) in [
+            (600.0_f32, 480.0_f32),
+            (820.0_f32, 560.0_f32),
+            (960.0_f32, 640.0_f32),
+            (1280.0_f32, 800.0_f32),
+        ] {
             let mut cfg = local_config();
             cfg.appearance.theme = theme;
             cfg.reduce_motion = true;
             let mut state = AppState::with_config(cfg);
+            if (w - 960.0).abs() < 1.0 {
+                state.sidebar_open = false;
+            }
+            let expect_dock_when_requested = w - if state.sidebar_open {
+                ui::sidebar_width(w)
+            } else {
+                0.0
+            } >= 720.0;
             state.add_terminal();
             let tab_id = state.focused_id().unwrap();
             state.scratchpad.push_artifact(
@@ -906,10 +986,11 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
                         s.scratchpad.set_layout(tab_id, layout);
                         s.scratchpad.set_view_mode(tab_id, mode);
                     });
-                    assert_clean_frame(
+                    assert_stable_frames(
                         &mut rt,
                         &format!("canvas-{layout:?}-{mode:?}(theme={theme:?},dark={dark})"),
                         (w, h),
+                        layout == CanvasLayout::Docked && expect_dock_when_requested,
                     );
                 }
             }

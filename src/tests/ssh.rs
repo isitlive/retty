@@ -156,7 +156,7 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
     rt.state.focused_session().unwrap().send(format!(
         "sleep 0.3; printf offline > '{name}'; \"$RETTY_CLI\" send --json '{name}'\r"
     ));
-    rt.state.disconnect_host(&host);
+    rt.state.detach_host(&host);
     assert!(wait(&mut rt, |_| client.outbox().unwrap().len() == 1));
     assert_eq!(rt.state.inbox.entries.len(), 1);
     rt.state.config.auto_receive = false;
@@ -307,7 +307,7 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     let ratio = rt.state.active_group().unwrap().sizes.clone();
     assert_ne!(ratio, split::Sizes::default());
     rt.state.focused_session().unwrap().send("export KEEP=41\r");
-    rt.state.disconnect_host(&host);
+    rt.state.detach_host(&host);
     assert!(wait(&mut rt, |_| !control.exists()));
     rt.state.resume_page();
     assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
@@ -660,7 +660,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
         .unwrap()
         .daemon()
         .and_then(|session| session.pacing_snapshot());
-    rt.state.disconnect_host(&host);
+    rt.state.detach_host(&host);
     assert!(wait(&mut rt, |_| !control.exists()));
     let part = partial.metadata().unwrap();
     assert!(part.len() > 0 && part.len() < item.bytes);
@@ -711,14 +711,12 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
             after.interval,
         );
         eprintln!(
-            "pacing load: frames={}, payload={} B, coalesced={} (peak {}), downstream_wait={:?} (peak {:?}), handling={:?}",
+            "pacing load: frames={}, coalesced={} (peak {}), downstream_wait={:?} (peak {:?})",
             after.frames - before.frames,
-            after.payload_bytes - before.payload_bytes,
             after.coalesced_frames - before.coalesced_frames,
             after.peak_coalesced,
             after.downstream_wait.saturating_sub(before.downstream_wait),
             after.peak_downstream_wait,
-            after.handling.saturating_sub(before.handling),
         );
     }
     drop(rt);
@@ -1042,7 +1040,7 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     press_button(&mut rt, &send);
     rt.frame(6.7);
     assert!(rt.file_dialog_multiple());
-    rt.state.disconnect_host(&host);
+    rt.state.detach_host(&host);
     rt.resolve_file_dialog_files(Some(vec![source])).unwrap();
     rt.frame(7.);
     assert_eq!(rt.state.inbox.sent.len(), 1);
@@ -1223,7 +1221,7 @@ fn loopback_ssh_network_changes_reattach_each_shell_once_without_replaying_input
         "one initialization for each original PTY"
     );
 
-    rt.state.disconnect_host(&host);
+    rt.state.detach_host(&host);
     rt.state.network_changed();
     rt.frame(20.);
     rt.frame(20.2);
@@ -1617,7 +1615,7 @@ fn loopback_ssh_net_helper_probe_stage_and_status_refresh() {
 
     let mut machine = config::Machine::ssh("helper-box", "retty-test");
     machine.share_network = true;
-    machine.network_share_mode = crate::core::network_mode::NetworkShareMode::Auto;
+    machine.network_share_mode = crate::config::NetworkShareMode::Auto;
     let base = crate::deploy::test_install_dir(&machine).unwrap();
 
     let conn = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();

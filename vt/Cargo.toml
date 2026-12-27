@@ -8,5 +8,5 @@ description = "Retty terminal emulation layer powered by alacritty_terminal"
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
 itoa = "1.0.18"
-unicode-segmentation = "1.14.0"
+unicode-segmentation = { workspace = true }
 unicode-width = "0.2.2"

@@ -1,15 +1,7 @@
-//! Shell & Workspace boundary contract tests (State × Command × Blast-Radius).
-//!
-//! Complements the zero-I/O `src/core/contracts.rs` matrices by verifying:
-//! 1. Modal overlays (Search, PendingPaste, ConfirmClose, Settings, Switcher) enforce
-//!    strictly zero L3 PTY keystroke leakage to both focused and sibling terminals.
-//! 2. Split group dissolve and inactive tab close stay within their declared blast radius
-//!    (layout-only / non-focused target only; never kills or steals focus from siblings).
-//! 3. Shell adapters (`apply_host_lifecycle`, `PasteUploadCore` execution) preserve
-//!    horizontal entity isolation when executing Core `Effect`s.
+//! Architecture purity, single-writer persistence, modal isolation, and real daemon contracts.
 
 use super::*;
-use crate::split::{Choice, Layout};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TermFrame {
@@ -27,318 +19,210 @@ fn term_frame(state: &AppState, id: usize) -> TermFrame {
     }
 }
 
-#[test]
-fn workspace_modal_state_command_pty_isolation_matrix() {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ModalState {
-        TerminalActive,
-        SearchOpen,
-        PendingMultilinePaste,
-        ConfirmCloseOpen,
-        SettingsPanelOpen,
-        SwitcherOpen,
+fn strip_cfg_test_tail(source: &str) -> &str {
+    for (idx, _) in source.match_indices("\n#[cfg(test)]") {
+        let tail = &source[idx + 1..];
+        if tail.starts_with("#[cfg(test)]\nmod tests")
+            || tail.starts_with("#[cfg(test)]\r\nmod tests")
+            || tail.starts_with("#[cfg(test)]\npub")
+        {
+            return &source[..idx];
+        }
     }
+    source
+}
 
-    let mut state = state_with_terminal();
-    let t1 = state.focused_id().unwrap();
-    state.add_terminal();
-    let t2 = state.focused_id().unwrap();
-    state.activate_terminal(t1);
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    rt.frame(0.3);
-    assert_eq!(rt.state.focused_id(), Some(t1));
+fn non_comment_code_lines(source: &str) -> Vec<(usize, &str)> {
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let trimmed = line.trim();
+            (!trimmed.starts_with("//")).then_some((i + 1, line))
+        })
+        .collect()
+}
 
-    for modal in [
-        ModalState::TerminalActive,
-        ModalState::SearchOpen,
-        ModalState::PendingMultilinePaste,
-        ModalState::ConfirmCloseOpen,
-        ModalState::SettingsPanelOpen,
-        ModalState::SwitcherOpen,
-    ] {
-        // Enter the canonical modal state.
-        match modal {
-            ModalState::TerminalActive => {}
-            ModalState::SearchOpen => {
-                rt.update(|s, tx| s.open_search(tx));
-                rt.frame(0.1);
-                assert!(rt.state.search.is_some());
-            }
-            ModalState::PendingMultilinePaste => {
-                rt.paste("echo LINE_ONE\necho LINE_TWO\n");
-                rt.frame(0.1);
-                assert!(rt.state.pending_paste.is_some());
-            }
-            ModalState::ConfirmCloseOpen => {
-                rt.state.closing = crate::manage::CloseRequest::new(&rt.state, t1);
-                rt.frame(0.1);
-                assert!(rt.state.closing.is_some());
-            }
-            ModalState::SettingsPanelOpen => {
-                rt.state.open_settings();
-                rt.frame(0.1);
-                assert!(!matches!(rt.state.panel, app::Panel::None));
-            }
-            ModalState::SwitcherOpen => {
-                rt.state.open_switcher();
-                rt.frame(0.1);
-                assert!(matches!(rt.state.panel, app::Panel::Switcher { .. }));
-            }
-        }
-
-        let t1_before = term_frame(&rt.state, t1);
-        let t2_before = term_frame(&rt.state, t2);
-
-        // Issue printable text + Enter while in `modal`.
-        rt.key(KeyEvent::from(Key::Text("x".into())));
-        rt.frame(0.05);
-        if modal != ModalState::ConfirmCloseOpen && modal != ModalState::SwitcherOpen {
-            rt.key(KeyEvent::from(Key::Enter));
-            rt.frame(0.05);
-        }
-
-        let t1_after = term_frame(&rt.state, t1);
-        let t2_after = term_frame(&rt.state, t2);
-
-        // Horizontal isolation: sibling T2 must NEVER receive input in ANY state.
-        assert_eq!(
-            t2_after, t2_before,
-            "[{modal:?}] sibling T2 mutated by keystroke on T1"
-        );
-
-        match modal {
-            ModalState::TerminalActive => {
-                assert!(
-                    t1_after.input_version > t1_before.input_version,
-                    "[TerminalActive] expected focused T1 to receive keystroke"
-                );
-            }
-            _ => {
-                // Vertical blast-radius fence: NO modal may leak printable keys to T1 PTY.
-                assert_eq!(
-                    t1_after, t1_before,
-                    "[{modal:?}] keystroke leaked into focused terminal T1 PTY!"
-                );
-                // Escape cleanly dismisses modal with zero PTY impact.
-                rt.key(KeyEvent::from(Key::Escape));
-                rt.frame(0.2);
-                assert_eq!(
-                    term_frame(&rt.state, t1),
-                    t1_before,
-                    "[{modal:?}] Escape leaked into T1 PTY"
-                );
-                assert_eq!(
-                    term_frame(&rt.state, t2),
-                    t2_before,
-                    "[{modal:?}] Escape mutated sibling T2"
-                );
-                assert!(rt.state.search.is_none());
-                assert!(rt.state.pending_paste.is_none());
-                assert!(rt.state.closing.is_none());
-                assert!(matches!(rt.state.panel, app::Panel::None));
-            }
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
         }
     }
 }
 
 #[test]
-fn workspace_split_dissolve_and_inactive_close_blast_radius() {
-    let mut state = state_with_terminal();
-    let t1 = state.focused_id().unwrap();
-    state.add_terminal();
-    let t2 = state.focused_id().unwrap();
-    state.add_terminal();
-    let t3 = state.focused_id().unwrap();
-    state.activate_terminal(t1);
+fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    rt.frame(0.3);
-
-    // Combine T1 + T2 into a split group; T3 stays an independent sibling tab.
-    rt.state.open_split();
-    {
-        let draft = rt.state.split_draft().unwrap();
-        draft.selected.push(Choice::Tab(t2));
-        draft.layout = Layout::Columns;
+    // 1. `retty-core` (`core/src/`): strictly zero I/O, zero threads, zero wall clock, zero UI/daemon.
+    let mut core_files = Vec::new();
+    collect_rs_files(&root.join("core/src"), &mut core_files);
+    assert!(!core_files.is_empty());
+    let core_forbidden = [
+        "std::fs",
+        "std::{fs",
+        "std::net",
+        "std::process",
+        "std::thread",
+        "Instant::now",
+        "SystemTime::now",
+        "std::time::Instant",
+        "std::time::SystemTime",
+        "tokio::",
+        "rune::",
+        "portable_pty::",
+        "retty_daemon::",
+    ];
+    for file in &core_files {
+        if file.file_name().and_then(|n| n.to_str()) == Some("contracts.rs") {
+            continue;
+        }
+        let rel = file.strip_prefix(root).unwrap().to_string_lossy();
+        let raw = std::fs::read_to_string(file).unwrap();
+        for (line_no, line) in non_comment_code_lines(strip_cfg_test_tail(&raw)) {
+            for forbidden in core_forbidden {
+                assert!(
+                    !line.contains(forbidden),
+                    "[CORE-PURITY FAIL] {rel}:{line_no}: forbidden `{forbidden}` in `{}`",
+                    line.trim()
+                );
+            }
+        }
     }
-    rt.state.apply_split();
-    rt.frame(0.2);
-    assert!(rt.state.current_view().unwrap().group_of(t1).is_some());
-    assert!(rt.state.current_view().unwrap().group_of(t3).is_none());
 
-    let t1_before = term_frame(&rt.state, t1);
-    let t2_before = term_frame(&rt.state, t2);
-    let t3_before = term_frame(&rt.state, t3);
+    // 2. Rune UI (`src/ui/`): zero direct disk/network/daemon I/O or thread spawning.
+    let mut ui_files = Vec::new();
+    collect_rs_files(&root.join("src/ui"), &mut ui_files);
+    assert!(!ui_files.is_empty());
+    let ui_forbidden = [
+        "std::fs::write",
+        "std::fs::remove_file",
+        "std::fs::OpenOptions",
+        "std::net::",
+        "std::process::Command",
+        "std::thread::spawn",
+        "retty_daemon::Client",
+    ];
+    for file in &ui_files {
+        let rel = file.strip_prefix(root).unwrap().to_string_lossy();
+        let raw = std::fs::read_to_string(file).unwrap();
+        for (line_no, line) in non_comment_code_lines(strip_cfg_test_tail(&raw)) {
+            for forbidden in ui_forbidden {
+                assert!(
+                    !line.contains(forbidden),
+                    "[UI-PURITY FAIL] {rel}:{line_no}: forbidden `{forbidden}` in `{}`",
+                    line.trim()
+                );
+            }
+        }
+    }
 
-    // 1. Dissolving a split group has blast radius = layout only (never kills PTYs or touches T3).
-    rt.state.dissolve(t1);
-    rt.frame(0.2);
-    assert!(rt.state.current_view().unwrap().group_of(t1).is_none());
-    assert_eq!(term_frame(&rt.state, t1), t1_before);
-    assert_eq!(term_frame(&rt.state, t2), t2_before);
-    assert_eq!(term_frame(&rt.state, t3), t3_before);
+    // 3. DeskDB single-writer discipline.
+    let mut src_files = Vec::new();
+    collect_rs_files(&root.join("src"), &mut src_files);
+    for file in &src_files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("src/tests/") || rel == "src/tests.rs" || rel == "src/inbox/tests.rs" {
+            continue;
+        }
+        let raw = std::fs::read_to_string(file).unwrap();
+        for (line_no, line) in non_comment_code_lines(strip_cfg_test_tail(&raw)) {
+            assert!(
+                !((line.contains("\"config.json\"") || line.contains("\"state.json\""))
+                    && rel != "src/storage.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: config.json/state.json outside src/storage.rs"
+            );
+            assert!(
+                !(line.contains("\"sent.json\"")
+                    && rel != "src/inbox/outgoing.rs"
+                    && rel != "src/inbox/changes.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: sent.json outside inbox single writers"
+            );
+            assert!(
+                !(line.contains("\"receipt.json\"") && rel != "src/inbox/disk.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: receipt.json outside src/inbox/disk.rs"
+            );
+            assert!(
+                !(line.contains("write_json(")
+                    && rel != "src/config.rs"
+                    && rel != "src/inbox/changes.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: unregistered write_json( caller"
+            );
+        }
+    }
 
-    // 2. Closing inactive sibling T3 must never steal focus from T1 or touch T1/T2.
-    rt.state.activate_terminal(t1);
-    rt.frame(0.1);
-    let t1_pre_close = term_frame(&rt.state, t1);
-    let t2_pre_close = term_frame(&rt.state, t2);
-    rt.state.request_close(t3);
-    rt.frame(0.1);
-    if rt.state.closing.is_some() {
-        assert_eq!(rt.state.focused_id(), Some(t1));
-        rt.state.confirm_removal();
+    // 4. Daemon zero-vendor guardrail and DaemonDB single-writer discipline.
+    let mut daemon_files = Vec::new();
+    collect_rs_files(&root.join("daemon/src"), &mut daemon_files);
+    let daemon_forbidden = [
+        "ANTIGRAVITY_",
+        "CLAUDE_CODE_",
+        "CODEX_SUBAGENT",
+        "SYSTEM_MESSAGE",
+        "inspect_transcript_role",
+        "transcript_role_from_hook",
+        "is_subagent_transcript_step0",
+        "\"agents.json\"",
+        "\"PREFS.md\"",
+    ];
+    for file in &daemon_files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = std::fs::read_to_string(file).unwrap();
+        for (line_no, line) in non_comment_code_lines(strip_cfg_test_tail(&raw)) {
+            for forbidden in daemon_forbidden {
+                assert!(
+                    !line.contains(forbidden),
+                    "[DAEMON-GUARDRAIL FAIL] {rel}:{line_no}: forbidden `{forbidden}`"
+                );
+            }
+            assert!(
+                !(line.contains("\"note.json\"") && rel != "daemon/src/notes.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: note.json outside daemon/src/notes.rs"
+            );
+            assert!(
+                !(line.contains("\"transfer.json\"") && rel != "daemon/src/transfer.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: transfer.json outside daemon/src/transfer.rs"
+            );
+        }
+    }
+}
+
+#[test]
+fn corrupted_config_json_stays_untouched_on_disk() {
+    let broken_dir = tempfile::tempdir().unwrap();
+    let corrupt_config_bytes = b"{ this is intentionally malformed config json";
+    let config_path = broken_dir.path().join("config.json");
+    std::fs::write(&config_path, corrupt_config_bytes).unwrap();
+
+    {
+        let mut state = AppState::open(broken_dir.path().to_path_buf(), || Ok(None));
+        assert!(state.notice.as_ref().is_some_and(|n| n.warning));
+        state.config.notify_hud = !state.config.notify_hud;
+        state.sync_notify_policy();
+        let mut rt = runtime(state);
+        rt.frame(0.0);
         rt.frame(0.2);
     }
-    assert_eq!(rt.state.focused_id(), Some(t1));
-    assert!(rt.state.session(t3).is_none());
-    assert_eq!(term_frame(&rt.state, t1), t1_pre_close);
-    assert_eq!(term_frame(&rt.state, t2), t2_pre_close);
-}
-
-#[cfg(unix)]
-#[test]
-fn shell_host_lifecycle_and_paste_guard_effect_wiring_contracts() {
-    use crate::core::host_lifecycle::{HostEvent, HostIdentity};
-    use crate::core::paste_guard::{PasteEvent, PasteGuard, PasteSessionSnapshot};
-
-    let mut state = state_with_terminal();
-    let t1 = state.focused_id().unwrap();
-    state.add_terminal();
-    let t2 = state.focused_id().unwrap();
-    state.activate_terminal(t1);
-
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    rt.frame(0.3);
-
-    // 1. HostLifecycle Shell wiring: upgrading h1 on the SAME socket advances h1's generation
-    //    while leaving sibling host h2's generation untouched.
-    let h1_v1 = HostIdentity {
-        socket: std::path::PathBuf::from("/tmp/retty-contract-h1.sock"),
-        daemon_pid: Some(1001),
-        daemon_protocol: Some(15),
-        daemon_build: Some("1.0.1+p15".into()),
-    };
-    let h1_v2 = HostIdentity {
-        socket: std::path::PathBuf::from("/tmp/retty-contract-h1.sock"),
-        daemon_pid: Some(2002),
-        daemon_protocol: Some(16),
-        daemon_build: Some("1.0.2+p16".into()),
-    };
-    let h2_id = HostIdentity {
-        socket: std::path::PathBuf::from("/tmp/retty-contract-h2.sock"),
-        daemon_pid: Some(3003),
-        daemon_protocol: Some(16),
-        daemon_build: Some("1.0.2+p16".into()),
-    };
-    rt.state.apply_host_lifecycle(HostEvent::Attach {
-        host: "h2".into(),
-        machine_name: "Sibling".into(),
-        identity: h2_id,
-    });
-    let h2_gen_before = rt.state.host_lifecycle.generation("h2").cloned();
-
-    rt.state.apply_host_lifecycle(HostEvent::Attach {
-        host: "h1".into(),
-        machine_name: "Primary".into(),
-        identity: h1_v1,
-    });
-    let h1_gen_v1 = rt.state.host_lifecycle.generation("h1").unwrap().generation;
-
-    rt.state.apply_host_lifecycle(HostEvent::DaemonUpgraded {
-        host: "h1".into(),
-        machine_name: "Primary".into(),
-        identity: h1_v2.clone(),
-    });
-    let h1_after = rt.state.host_lifecycle.generation("h1").unwrap();
-    assert!(h1_after.generation > h1_gen_v1);
-    assert_eq!(h1_after.identity, h1_v2);
-    assert_eq!(
-        rt.state.host_lifecycle.generation("h2").cloned(),
-        h2_gen_before
-    );
-
-    // Cleanly detach h1 without disturbing h2.
-    rt.state
-        .apply_host_lifecycle(HostEvent::Detach { host: "h1".into() });
-    assert!(rt.state.host_lifecycle.generation("h1").is_none());
-    assert_eq!(
-        rt.state.host_lifecycle.phase("h1"),
-        crate::core::host_lifecycle::HostPhase::Detached
-    );
-    assert_eq!(
-        rt.state.host_lifecycle.generation("h2").cloned(),
-        h2_gen_before
-    );
-
-    // 2. PasteUploadCore Shell wiring: stale instance -> zero PTY write; input-changed ->
-    //    defers strictly to T1; TakeDeferred writes ONLY to T1 and leaves T2 untouched.
-    let t1_snap = term_frame(&rt.state, t1);
-    let t2_snap = term_frame(&rt.state, t2);
-
-    let stale_guard = PasteGuard {
-        terminal: t1,
-        session_instance: t1_snap.instance + 99,
-        input_version: t1_snap.input_version,
-        job_id: 41,
-    };
-    rt.state
-        .paste_core
-        .step(PasteEvent::RegisterSyntheticJob { guard: stale_guard });
-    let t1_cur = Some(PasteSessionSnapshot {
-        terminal: t1,
-        alive: t1_snap.alive,
-        visible: true,
-        session_instance: t1_snap.instance,
-        input_version: t1_snap.input_version,
-    });
-    let stale_fx = rt.state.paste_core.step(PasteEvent::UploadCompleted {
-        guard: stale_guard,
-        result: Ok("'/tmp/stale.png'".into()),
-        current_session: t1_cur,
-        can_paste: true,
-        preedit_active: false,
-    });
-    rt.state.apply_paste_effects(stale_fx);
-    assert_eq!(term_frame(&rt.state, t1), t1_snap);
-    assert_eq!(term_frame(&rt.state, t2), t2_snap);
-    assert!(!rt.state.has_deferred_paste(t1));
-
-    // Input moved during upload -> deferred to T1 only.
-    let moved_guard = PasteGuard {
-        terminal: t1,
-        session_instance: t1_snap.instance,
-        input_version: t1_snap.input_version.saturating_sub(1),
-        job_id: 42,
-    };
-    rt.state
-        .paste_core
-        .step(PasteEvent::RegisterSyntheticJob { guard: moved_guard });
-    let defer_fx = rt.state.paste_core.step(PasteEvent::UploadCompleted {
-        guard: moved_guard,
-        result: Ok("'/tmp/deferred.png'".into()),
-        current_session: t1_cur,
-        can_paste: true,
-        preedit_active: false,
-    });
-    rt.state.apply_paste_effects(defer_fx);
-    assert!(rt.state.has_deferred_paste(t1));
-    assert!(!rt.state.has_deferred_paste(t2));
-    assert_eq!(term_frame(&rt.state, t1), t1_snap);
-    assert_eq!(term_frame(&rt.state, t2), t2_snap);
-
-    // Explicit TakeDeferred pastes ONLY into T1; T2 stays bit-for-bit identical.
-    rt.state.take_deferred_paste(t1);
-    assert!(!rt.state.has_deferred_paste(t1));
-    assert!(term_frame(&rt.state, t1).input_version > t1_snap.input_version);
-    assert_eq!(term_frame(&rt.state, t2), t2_snap);
+    assert_eq!(std::fs::read(&config_path).unwrap(), corrupt_config_bytes);
 }
 
 #[test]
-fn workspace_stacked_overlays_zero_pty_leakage_and_top_down_unwind() {
+fn workspace_modal_and_stacked_overlays_enforce_zero_pty_leakage() {
     let mut state = state_with_terminal();
     let t1 = state.focused_id().unwrap();
     state.add_terminal();
@@ -348,28 +232,24 @@ fn workspace_stacked_overlays_zero_pty_leakage_and_top_down_unwind() {
     rt.frame(0.0);
     rt.frame(0.2);
 
-    // Stack 1: Search + ToolsDrawer + ConfirmClose simultaneously active.
+    // Stacked: Search + ToolsDrawer + ConfirmClose block typing/pasting and unwind top-down.
     rt.update(|s, tx| s.open_search(tx));
     rt.state.toggle_tools();
     rt.state.closing = crate::manage::CloseRequest::new(&rt.state, t1);
     rt.frame(0.1);
-    assert!(!rt.state.overlay_snapshot().can_paste_to_terminal());
-    assert!(!rt.state.overlay_snapshot().allows_terminal_keystrokes());
+    assert!(rt.state.has_blocking_overlay());
     assert!(!rt.state.can_paste(t1));
 
     let t1_before = term_frame(&rt.state, t1);
     let t2_before = term_frame(&rt.state, t2);
-
-    // Typing and pasting while stacked MUST NOT touch T1 or sibling T2 PTY!
     rt.key(KeyEvent::from(Key::Text("a".into())));
-    rt.paste("echo MUST_NOT_LEAK");
+    rt.paste("echo MUST_NOT_LEAK\nline2\n");
     rt.frame(0.1);
     assert_eq!(term_frame(&rt.state, t1), t1_before);
     assert_eq!(term_frame(&rt.state, t2), t2_before);
 
-    // Pressing Escape while any overlay is open unwinds top-down with zero PTY leakage.
     let mut unwind_steps = 0usize;
-    while !rt.state.overlay_snapshot().allows_terminal_keystrokes() {
+    while rt.state.has_blocking_overlay() {
         unwind_steps += 1;
         assert!(unwind_steps <= 6, "stacked overlays failed to unwind");
         rt.key(KeyEvent::from(Key::Escape));
@@ -378,21 +258,138 @@ fn workspace_stacked_overlays_zero_pty_leakage_and_top_down_unwind() {
         assert_eq!(term_frame(&rt.state, t2), t2_before);
     }
     assert!(unwind_steps >= 2);
-    assert!(rt.state.overlay_snapshot().allows_terminal_keystrokes());
+}
 
-    // Stack 2: Settings panel + PendingMultilinePaste simultaneously.
-    rt.state.close_search();
-    rt.state.tools_open = false;
-    rt.state.close_panel();
-    rt.frame(0.1);
-    rt.paste("echo L1\necho L2\n");
-    rt.state.open_settings();
-    rt.frame(0.1);
-    assert!(!rt.state.overlay_snapshot().can_paste_to_terminal());
-    assert!(!rt.state.can_paste(t1));
+#[cfg(unix)]
+#[test]
+fn shell_daemon_osc_quarantine_upgrade_generation_and_canvas_isolation() {
+    use crate::core::host_lifecycle::{HostEvent, HostIdentity};
+    use crate::core::notify::{AlertKind, SessionActivity};
 
-    rt.key(KeyEvent::from(Key::Text("z".into())));
-    rt.frame(0.1);
-    assert_eq!(term_frame(&rt.state, t1), t1_before);
-    assert_eq!(term_frame(&rt.state, t2), t2_before);
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let mut server = Some(std::thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    }));
+
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.save(&dir.path().join("config.json")).unwrap();
+
+    let connect_sock = sock.clone();
+    let state = AppState::open(dir.path().to_path_buf(), || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(connect_sock.clone()) {
+                return Ok(Some(link));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Err("daemon did not start".to_owned())
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let t1 = rt.state.focused_id().unwrap();
+    rt.update(|s, _| s.add_terminal());
+    let t2 = rt.state.focused_id().unwrap();
+    rt.state.activate_terminal(t1);
+    rt.frame(0.3);
+
+    let s1 = rt.state.session(t1).unwrap().daemon_id().unwrap();
+    let s2 = rt.state.session(t2).unwrap().daemon_id().unwrap();
+    let mut client = retty_daemon::Client::connect(&sock).unwrap();
+
+    // 1. Real PTY OSC 9;4 Working -> Blocked + hostile OSC 777/9 quarantine.
+    client.input(s2, b"printf '\\033]9;4;1;45\\007'\r").unwrap();
+    assert!(wait(&mut rt, |s| s.session_activity(t2)
+        == SessionActivity::Working));
+    client
+        .input(
+            s2,
+            b"printf '\\033]9;4;4;45\\007\\007\\033]777;notify;EVIL_TITLE;EVIL_BODY\\007\\033]9;EVIL_OSC9\\007'\r",
+        )
+        .unwrap();
+    assert!(wait(&mut rt, |s| {
+        s.notify_core
+            .active_alerts()
+            .iter()
+            .any(|a| a.session_id == t2 && a.kind == AlertKind::Blocked)
+    }));
+    for alert in rt.state.notify_core.active_alerts() {
+        let serialized = format!("{} {}", alert.machine_name, alert.tab_title);
+        for forbidden in ["EVIL_TITLE", "EVIL_BODY", "EVIL_OSC9"] {
+            assert!(!serialized.contains(forbidden));
+        }
+    }
+
+    // 2. Stateless Canvas note targets ONLY s1 without polluting sibling s2.
+    retty_daemon::Client::post_note(&sock, "Arch".into(), Some(s1), "# Report", &mut []).unwrap();
+    assert!(wait(&mut rt, |s| {
+        s.scratchpad
+            .canvas(t1)
+            .active()
+            .is_some_and(|a| a.title == "Arch")
+    }));
+    assert!(rt.state.scratchpad.canvas(t2).artifacts.is_empty());
+
+    // 3. Same-socket daemon restart advances HostLifecycleCore generation and restores Notes watch.
+    let local_host = rt
+        .state
+        .config
+        .machines
+        .iter()
+        .find(|m| m.is_local())
+        .unwrap()
+        .id
+        .clone();
+    let gen_v1 = rt
+        .state
+        .host_lifecycle
+        .generation(&local_host)
+        .unwrap()
+        .generation;
+    client.shutdown(true).unwrap();
+    let _ = server.take().unwrap().join();
+    let srv_sock_2 = sock.clone();
+    let server2 = std::thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock_2);
+    });
+    let mut client2 = loop {
+        if let Ok(c) = retty_daemon::Client::connect(&sock) {
+            break c;
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    let info_v2 = client2.hello().unwrap();
+    rt.state.apply_host_lifecycle(HostEvent::DaemonUpgraded {
+        host: local_host.clone(),
+        machine_name: "Local".into(),
+        identity: HostIdentity {
+            socket: sock.clone(),
+            daemon_pid: Some(info_v2.pid),
+            daemon_protocol: Some(info_v2.protocol),
+            daemon_build: Some(format!("{}+upgraded", info_v2.build)),
+        },
+    });
+    assert!(
+        rt.state
+            .host_lifecycle
+            .generation(&local_host)
+            .unwrap()
+            .generation
+            > gen_v1
+    );
+    retty_daemon::Client::post_note(&sock, "Post-Upgrade".into(), None, "after restart", &mut [])
+        .unwrap();
+    assert!(wait(&mut rt, |s| {
+        s.focused_id().is_some_and(|id| {
+            s.scratchpad
+                .canvas(id)
+                .artifacts
+                .iter()
+                .any(|a| a.title == "Post-Upgrade")
+        })
+    }));
+    let _ = client2.shutdown(true);
+    let _ = server2.join();
 }

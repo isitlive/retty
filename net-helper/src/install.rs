@@ -661,16 +661,27 @@ mod tests {
 
     #[test]
     fn issue_37_atomic_install_enforces_0755_under_restrictive_umask_and_repairs_0700() {
+        static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct UmaskGuard(libc::mode_t);
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                unsafe { libc::umask(self.0) };
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src-helper");
         let dst = dir.path().join("bin/retty-net-helper");
         fs::write(&src, b"#!/bin/sh\necho helper\n").unwrap();
         fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Set restrictive process umask 0o077 during install to prove mode 0755 is explicit.
-        let prev_umask = unsafe { libc::umask(0o077) };
-        let res = install_binary_atomic(&src, &dst, false);
-        unsafe { libc::umask(prev_umask) };
+        // Set restrictive process umask 0o077 under a lock with RAII restore to prove mode 0755 is explicit.
+        let _lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let res = {
+            let _guard = UmaskGuard(unsafe { libc::umask(0o077) });
+            install_binary_atomic(&src, &dst, false)
+        };
+        drop(_lock);
         res.unwrap();
 
         let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o7777;

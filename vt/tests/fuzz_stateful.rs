@@ -89,7 +89,7 @@ impl Callbacks for EventTrace {
         self.clears.push(alternate);
     }
 
-    fn on_scroll(&mut self, _: retty_vt::capture::RowContents<'_>, _: bool) {
+    fn on_scroll(&mut self, _: bool) {
         self.scrolls += 1;
     }
 

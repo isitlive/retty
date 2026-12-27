@@ -39,16 +39,12 @@
 Linux 窗口测试依赖 Xvfb、xwininfo 和 XTest，图片测试另需 Pillow。各脚本使用私有显示器或隔离的临时目录。真实 CLI 启动检查需要 bwrap 和对应的本地程序，注意区分跳过与通过。
 
 ```sh
-cargo test --workspace --locked -- --test-threads=1
+cargo test --workspace --locked
 scripts/bundle.sh
 python3 scripts/test-terminal.py
 python3 scripts/test-keys.py
 python3 scripts/test-terminal-graphics.py
-python3 scripts/test-grid-background.py
 python3 scripts/test-terminal-tui.py
-# 用旧版后台程序验证跨版本重挂与链接点击
-RETTY_TEST_DAEMON_PREVIOUS=/path/to/old/retty-daemon python3 scripts/test-link-upgrade.py
-python3 scripts/test-agent-startup.py
 scripts/test-ssh.sh
 ```
 

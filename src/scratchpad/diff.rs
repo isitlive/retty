@@ -11,17 +11,9 @@ pub fn unified_diff(title: &str, original: &str, edited: &str) -> Option<String>
     }
     let old: Vec<&str> = original.lines().collect();
     let new: Vec<&str> = edited.lines().collect();
-    let mut ops = diff_ops(&old, &new);
-    if ops.is_empty() {
-        // Only trailing-newline differences remain; emit a single metadata hunk.
-        return Some(format!(
-            "--- a/{title}\n+++ b/{title}\n@@ -{},0 +{},0 @@\n\\ Trailing newline changed\n",
-            old.len(),
-            new.len()
-        ));
-    }
-    // Check if there are any non-equal ops at all.
+    let ops = diff_ops(&old, &new);
     if !ops.iter().any(|op| !matches!(op, DiffOp::Equal(_, _))) {
+        // Only trailing-newline differences remain; emit a single metadata hunk.
         return Some(format!(
             "--- a/{title}\n+++ b/{title}\n@@ -{},0 +{},0 @@\n\\ Trailing newline changed\n",
             old.len(),
@@ -129,7 +121,6 @@ pub fn unified_diff(title: &str, original: &str, edited: &str) -> Option<String>
         }
         i = hunk_end;
     }
-    ops.clear();
     Some(out)
 }
 

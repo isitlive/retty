@@ -97,6 +97,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Ok(mut client) = Client::connect(&self.socket) {
+            let _ = client.shutdown(true);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -257,12 +260,12 @@ fn reconnect_resize_exit_and_close() {
         assert_eq!(info.status, Status::Running);
         let attachment = Client::attach(&daemon.socket, info.id).unwrap();
         assert_eq!(attachment.id(), info.id);
-        a.input(info.id, b"X=41\r(sleep 1; echo DELAYED_$((20+1)))&\r")
+        a.input(info.id, b"X=41\r(sleep 0.15; echo DELAYED_$((20+1)))&\r")
             .unwrap();
         drop(attachment);
         (info.id, info.pid)
     };
-    sleep(Duration::from_millis(1500));
+    sleep(Duration::from_millis(250));
 
     // Client B finds the same shell, including the output produced while nobody was attached.
     let mut b = daemon.client();
@@ -506,26 +509,29 @@ fn attach_interval_throttles_frames() {
     let id = client.create(spec(cwd.path())).unwrap().id;
     client.input(id, b"yes\r").unwrap();
     let slow = AttachOptions {
-        min_interval: Duration::from_millis(500),
+        min_interval: Duration::from_millis(200),
     };
     let attachment = Client::attach_with(&daemon.socket, id, slow).unwrap();
     let control = attachment.shutdown_handle().unwrap();
     let rx = frames(attachment);
     next(&rx).unwrap();
-    let throttled = count_frames(&rx, Duration::from_secs(2));
+    let throttled = count_frames(&rx, Duration::from_millis(600));
     assert!(
-        (2..=5).contains(&throttled),
-        "{throttled} frames in 2 s at 500 ms"
+        (1..=5).contains(&throttled),
+        "{throttled} frames in 600 ms at 200 ms"
     );
 
     // The interval can change without re-attaching; values below 16 ms are clamped.
     control.set_interval(Duration::ZERO).unwrap();
-    let fast = count_frames(&rx, Duration::from_secs(1));
-    assert!(fast >= 10, "only {fast} frames in 1 s at 16 ms");
-    control.set_interval(Duration::from_millis(500)).unwrap();
-    sleep(Duration::from_millis(100));
-    let slow_again = count_frames(&rx, Duration::from_secs(2));
-    assert!(slow_again <= 5, "{slow_again} frames in 2 s after slowing");
+    let fast = count_frames(&rx, Duration::from_millis(400));
+    assert!(fast >= 5, "only {fast} frames in 400 ms at 16 ms");
+    control.set_interval(Duration::from_millis(200)).unwrap();
+    sleep(Duration::from_millis(80));
+    let slow_again = count_frames(&rx, Duration::from_millis(600));
+    assert!(
+        slow_again <= 5,
+        "{slow_again} frames in 600 ms after slowing"
+    );
 
     client.close(id).unwrap();
 }

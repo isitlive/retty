@@ -6,8 +6,6 @@
 mod preedit;
 
 use preedit::Mark;
-#[cfg(test)]
-use rune::SpanStyle;
 use rune::{Color, DecorationStyle, GridRow, Span, TextDecoration, TextStyle};
 
 /// Colors the renderer needs from the surrounding theme.
@@ -116,7 +114,9 @@ impl Style {
     fn has_decoration(&self) -> bool {
         !self.concealed && (self.underline != 0 || self.strikethrough)
     }
+}
 
+impl Style {
     fn span(&self, start: usize, end: usize, palette: &Palette) -> Option<Span> {
         let solid_underline = self.underline == 1 && !self.concealed;
         if self.fg.is_none() && !self.bold && !self.italic && !solid_underline && !self.concealed {
@@ -177,87 +177,6 @@ impl Style {
 
 /// A horizontal run of terminal cells sharing one resolved background color.
 ///
-/// Unlike a text-span background, this covers the complete terminal row height and is not tied to
-/// font metrics. Adjacent runs derive their shared edge from the same cell coordinate.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CellBackground {
-    pub row: u16,
-    pub col: u16,
-    pub cells: u16,
-    pub color: u32,
-}
-
-#[cfg(test)]
-impl CellBackground {
-    pub fn rect(self, cell_width: f32, line_height: f32) -> [f32; 4] {
-        [
-            f32::from(self.col) * cell_width,
-            f32::from(self.row) * line_height,
-            f32::from(self.cells) * cell_width,
-            line_height,
-        ]
-    }
-}
-
-#[cfg(test)]
-fn push_background(
-    backgrounds: &mut Vec<CellBackground>,
-    row: u16,
-    col: u16,
-    cells: u16,
-    color: u32,
-) {
-    if let Some(last) = backgrounds.last_mut()
-        && last.row == row
-        && last.col + last.cells == col
-        && last.color == color
-    {
-        last.cells += cells;
-        return;
-    }
-    backgrounds.push(CellBackground {
-        row,
-        col,
-        cells,
-        color,
-    });
-}
-
-/// Styled text and cell-precise backgrounds ready for a terminal canvas and text element.
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-pub struct Rendered {
-    pub text: String,
-    pub spans: Vec<Span>,
-    pub span_styles: Vec<SpanStyle>,
-    pub decorations: Vec<TextDecoration>,
-    /// Draw these in one square-cornered canvas below the glyphs.
-    pub backgrounds: Vec<CellBackground>,
-    /// Geometry for cursor shapes that cannot be represented by a text span.
-    pub cursor: Option<Cursor>,
-    /// Visible insertion point in the IME composition. At the right edge, col can equal cols.
-    pub preedit_caret: Option<(u16, u16)>,
-    /// Temporary vertical offset of the screen under a multiline composition.
-    pub row_shift: u16,
-}
-
-#[cfg(test)]
-impl Rendered {
-    /// Batches every horizontal run into one Rune shape. `Shape::rect` uses the same window-space
-    /// device-pixel snapping as ordinary box fills, so shared row and column edges meet exactly.
-    pub fn background_shape(&self, cell_width: f32, line_height: f32) -> rune::Shape {
-        let mut shape = rune::Shape::with_capacity(self.backgrounds.len());
-        for background in &self.backgrounds {
-            shape = shape.rect(
-                background.rect(cell_width, line_height),
-                Color::srgb(background.color),
-            );
-        }
-        shape
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
     Block,
@@ -334,19 +253,6 @@ pub struct Overlay<'a> {
     pub command: Option<(Point, Point)>,
     /// Highlight every case-insensitive occurrence of this text.
     pub search: &'a str,
-    /// Per-glyph letter spacing (in logical points) applied to wide CJK cells so each spans
-    /// exactly `2.0 * cell_width` instead of drifting at the fallback CJK font's natural advance.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub wide_letter_spacing: f32,
-    /// Measured monospace single-cell advance in logical points, used to pad bundled single-cell
-    /// glyphs whose Unicode display width is 2 (such as `⚡`, `｛`, `｝`) to `2.0 * cell_width`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub cell_width: f32,
-}
-
-#[cfg(test)]
-fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
-    selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) <= end)
 }
 
 /// A lowercase character can span multiple bytes or originate in a wide
@@ -407,7 +313,7 @@ pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
 
 enum RenderCell<'a> {
     Cell(retty_vt::Cell),
-    Literal(&'a str, #[cfg_attr(not(test), allow(dead_code))] u16),
+    Literal(&'a str),
 }
 
 impl RenderCell<'_> {
@@ -415,255 +321,9 @@ impl RenderCell<'_> {
         match self {
             Self::Cell(cell) if cell.has_contents() => cell.contents(),
             Self::Cell(_) => " ",
-            Self::Literal(text, _) => text,
+            Self::Literal(text) => text,
         }
     }
-
-    #[cfg(test)]
-    fn wide_spacing(&self, overlay: &Overlay<'_>) -> Option<f32> {
-        let text = match self {
-            Self::Cell(cell) if cell.is_wide() => cell.contents(),
-            Self::Literal(text, 2) => *text,
-            _ => return None,
-        };
-        let mut chars = text.chars();
-        let ch = chars.next()?;
-        let has_vs16 = chars.any(|c| c == '\u{FE0F}');
-        // East Asian Wide/Fullwidth codepoints present directly in bundled JetBrainsMonoNL
-        // render at `1.0 * cell_width` unless VS16 selects a color emoji fallback; pad them
-        // by one full cell so the following glyphs stay locked to the terminal column grid.
-        if !has_vs16 && matches!(ch, '\u{26A1}' | '\u{FE62}' | '\u{FF5B}' | '\u{FF5D}') {
-            return (overlay.cell_width.is_finite() && overlay.cell_width > 0.05)
-                .then_some(overlay.cell_width);
-        }
-        if !overlay.wide_letter_spacing.is_finite() || overlay.wide_letter_spacing.abs() <= 0.05 {
-            return None;
-        }
-        matches!(
-            ch,
-            '\u{1100}'..='\u{115F}'
-                | '\u{2E80}'..='\u{303E}'
-                | '\u{3040}'..='\u{33FF}'
-                | '\u{3400}'..='\u{4DBF}'
-                | '\u{4E00}'..='\u{9FFF}'
-                | '\u{A000}'..='\u{A4CF}'
-                | '\u{A960}'..='\u{A97F}'
-                | '\u{AC00}'..='\u{D7A3}'
-                | '\u{F900}'..='\u{FAFF}'
-                | '\u{FE10}'..='\u{FE19}'
-                | '\u{FE30}'..='\u{FE6F}'
-                | '\u{FF01}'..='\u{FF60}'
-                | '\u{FFE0}'..='\u{FFE6}'
-                | '\u{20000}'..='\u{3FFFF}'
-        )
-        .then_some(overlay.wide_letter_spacing)
-    }
-}
-
-/// Renders the visible viewport of `screen` (honoring its scrollback offset).
-#[cfg(test)]
-pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
-    let (rows, cols) = screen.size();
-    let (rows, cols) = (rows.get(), cols.get());
-    let (cursor_row, cursor_col) = cursor_cell(screen);
-    let layout = preedit::Layout::new(screen, overlay.preedit, overlay.preedit_cursor);
-    let show_cursor = overlay.cursor
-        && layout.caret.is_none()
-        && !screen.hide_cursor()
-        && screen.scrollback() == 0;
-    let shape = cursor_shape(overlay.cursor_style);
-    let mut cursor = None;
-    let mut out = Rendered {
-        preedit_caret: layout.caret,
-        row_shift: layout.shift,
-        ..Rendered::default()
-    };
-    let mut cells: Vec<(RenderCell<'_>, Style)> = Vec::with_capacity(cols as usize);
-    let needle: Vec<_> = overlay
-        .search
-        .chars()
-        .flat_map(char::to_lowercase)
-        .collect();
-    let mut chars = Vec::new();
-    let mut matches = vec![
-        false;
-        if needle.is_empty() {
-            0
-        } else {
-            usize::from(cols)
-        }
-    ];
-
-    for row in 0..rows {
-        cells.clear();
-        let mut cursor_index = None;
-        let source = row.saturating_add(layout.shift);
-        let marks = layout.line(row);
-        if !needle.is_empty() && source < rows {
-            match_columns(screen, source, &needle, &mut chars, &mut matches);
-        }
-        for col in 0..cols {
-            // Replace only the grid cells occupied by the composition. Cells
-            // after it keep their column and the VT screen remains untouched.
-            match marks.get(usize::from(col)) {
-                Some(Mark::Text(text, width)) => {
-                    cells.push((
-                        RenderCell::Literal(text, *width),
-                        Style {
-                            fg: Some(palette.preedit),
-                            underline: 1,
-                            ..Style::default()
-                        },
-                    ));
-                    continue;
-                }
-                Some(Mark::Continuation) => continue,
-                Some(Mark::Blank) => {
-                    cells.push((RenderCell::Literal(" ", 1), Style::default()));
-                    continue;
-                }
-                Some(Mark::Unmarked) | None => {}
-            }
-            let Some(cell) = screen.cell(source, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                // A one-cell preedit may cover only the left half of a wide
-                // terminal glyph. Leave a blank under its former right half.
-                if usize::from(col) == marks.len()
-                    && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
-                {
-                    cells.push((RenderCell::Literal(" ", 1), Style::default()));
-                }
-                continue;
-            }
-            let mut fg = resolve(cell.fgcolor(), palette);
-            let mut bg = resolve(cell.bgcolor(), palette);
-            if cell.bold()
-                && let retty_vt::Color::Idx(index @ 0..=7) = cell.fgcolor()
-            {
-                fg = Some(indexed(index + 8, palette.ansi));
-            }
-            if cell.dim() && fg.is_none() {
-                fg = Some(palette.ansi[8]);
-            }
-            if cell.inverse() {
-                let (f, b) = (
-                    fg.unwrap_or(palette.foreground),
-                    bg.unwrap_or(palette.background),
-                );
-                fg = Some(b);
-                bg = Some(f);
-            }
-            if !matches.is_empty() && matches[usize::from(col)] {
-                bg = Some(palette.search);
-                fg = Some(palette.foreground);
-            }
-            if selected(
-                overlay.selection.or(overlay.command),
-                i32::from(source),
-                col,
-            ) {
-                bg = Some(palette.selection);
-            }
-            let mut style = Style {
-                fg,
-                bg,
-                bold: cell.bold(),
-                italic: cell.italic(),
-                underline: cell.underline_style(),
-                strikethrough: cell.strikethrough(),
-                concealed: cell.concealed(),
-            };
-            let at_cursor = row == cursor_row && col == cursor_col;
-            if at_cursor && show_cursor {
-                cursor_index = Some(cells.len());
-                cursor = Some(Cursor {
-                    row,
-                    col,
-                    cells: if cell.is_wide() && col + 1 < cols {
-                        2
-                    } else {
-                        1
-                    },
-                    style: overlay.cursor_style,
-                });
-                if shape == CursorShape::Block {
-                    if !overlay.cursor_layer {
-                        style.fg = Some(palette.background);
-                        style.bg = Some(palette.cursor);
-                    } else if overlay.cursor_invert {
-                        style.fg = Some(palette.background);
-                    }
-                }
-            }
-            let width = if cell.is_wide() && col + 1 < cols {
-                2
-            } else {
-                1
-            };
-            if let Some(bg) = style.bg {
-                push_background(&mut out.backgrounds, row, col, width, bg);
-            }
-            cells.push((RenderCell::Cell(cell), style));
-        }
-        // Trailing blanks without a background or decoration carry no information.
-        let keep = cells
-            .iter()
-            .rposition(|(text, style)| {
-                text.as_str() != " " || style.bg.is_some() || style.has_decoration()
-            })
-            .map_or(0, |index| index + 1)
-            .max(cursor_index.map_or(0, |index| index + 1));
-
-        if row > 0 {
-            out.text.push('\n');
-        }
-        let mut run: Option<(usize, Style)> = None;
-        let mut wide_run: Option<(usize, f32)> = None;
-        for (text, style) in &cells[..keep] {
-            match run {
-                Some((_, current)) if current == *style => {}
-                _ => {
-                    if let Some((start, current)) = run.take() {
-                        if let Some(span) = current.span(start, out.text.len(), palette) {
-                            out.spans.push(span);
-                        }
-                        current.write_decorations(
-                            start,
-                            out.text.len(),
-                            palette,
-                            &mut out.decorations,
-                        );
-                    }
-                    run = Some((out.text.len(), *style));
-                }
-            }
-            match (wide_run, text.wide_spacing(&overlay)) {
-                (Some((_, active)), Some(spacing)) if (active - spacing).abs() <= 0.001 => {}
-                (prev, next) => {
-                    if let Some((start, spacing)) = prev {
-                        out.span_styles
-                            .push(SpanStyle::new(start, out.text.len()).letter_spacing(spacing));
-                    }
-                    wide_run = next.map(|spacing| (out.text.len(), spacing));
-                }
-            }
-            out.text.push_str(text.as_str());
-        }
-        if let Some((start, current)) = run {
-            if let Some(span) = current.span(start, out.text.len(), palette) {
-                out.spans.push(span);
-            }
-            current.write_decorations(start, out.text.len(), palette, &mut out.decorations);
-        }
-        if let Some((start, spacing)) = wide_run {
-            out.span_styles
-                .push(SpanStyle::new(start, out.text.len()).letter_spacing(spacing));
-        }
-    }
-    out.cursor = cursor;
-    out
 }
 
 /// Per-pane memoized `rune::GridRow` cache so unchanged rows and 1-line scrolls reuse
@@ -926,7 +586,7 @@ pub fn render_grid(
             match marks.get(usize::from(col)) {
                 Some(Mark::Text(text, width)) => {
                     cells.push((
-                        RenderCell::Literal(text, *width),
+                        RenderCell::Literal(text),
                         Style {
                             fg: Some(palette.preedit),
                             underline: 1,
@@ -939,7 +599,7 @@ pub fn render_grid(
                 }
                 Some(Mark::Continuation) => continue,
                 Some(Mark::Blank) => {
-                    cells.push((RenderCell::Literal(" ", 1), Style::default(), col, 1));
+                    cells.push((RenderCell::Literal(" "), Style::default(), col, 1));
                     continue;
                 }
                 Some(Mark::Unmarked) | None => {}
@@ -951,7 +611,7 @@ pub fn render_grid(
                 if usize::from(col) == marks.len()
                     && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
                 {
-                    cells.push((RenderCell::Literal(" ", 1), Style::default(), col, 1));
+                    cells.push((RenderCell::Literal(" "), Style::default(), col, 1));
                 }
                 continue;
             }
@@ -1138,22 +798,48 @@ mod tests {
         parser
     }
 
+    fn render_screen(
+        screen: &retty_vt::Screen,
+        palette: &Palette,
+        overlay: Overlay<'_>,
+    ) -> RenderedGrid {
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = GridRenderCache::default();
+        render_grid(screen, palette, font, overlay, &mut cache)
+    }
+
+    fn row_text(row: &GridRow) -> String {
+        row.reading().0.to_string()
+    }
+
     #[test]
     fn plain_text_has_no_spans_and_trims_trailing_blanks() {
         let parser = screen(b"hello\r\nworld");
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert_eq!(rendered.text, "hello\nworld\n\n");
-        assert!(rendered.spans.is_empty());
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(row_text(&rendered.rows[0]), "hello");
+        assert_eq!(row_text(&rendered.rows[1]), "world");
+        assert_eq!(row_text(&rendered.rows[2]), "");
+        assert!(rendered.rows[0].fills.is_empty());
+        assert_eq!(rendered.rows[0].cell_count(), 0);
     }
 
     #[test]
     fn colors_become_spans_over_the_right_bytes() {
         let parser = screen(b"a\x1b[31mred\x1b[0m b");
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert!(rendered.text.starts_with("ared b"));
-        assert_eq!(rendered.spans.len(), 1);
-        assert_eq!((rendered.spans[0].start, rendered.spans[0].end), (1, 4));
-        assert_eq!(rendered.spans[0].color, Some(Color::srgb(ANSI[1])));
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(row_text(&rendered.rows[0]), "ared b");
+        assert_eq!(rendered.rows[0].spans().len(), 1);
+        assert_eq!(
+            (
+                rendered.rows[0].spans()[0].start,
+                rendered.rows[0].spans()[0].end
+            ),
+            (1, 4)
+        );
+        assert_eq!(
+            rendered.rows[0].spans()[0].color,
+            Some(Color::srgb(ANSI[1]))
+        );
     }
 
     #[test]
@@ -1161,92 +847,68 @@ mod tests {
         let parser = screen(
             b"\x1b[48;2;49;49;58m                    \r\n> input             \r\n                    \x1b[0m",
         );
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert!(rendered.spans.is_empty());
-        assert_eq!(rendered.backgrounds.len(), 3);
-        for (row, background) in rendered.backgrounds.iter().enumerate() {
-            assert_eq!(background.row, row as u16);
-            assert_eq!(background.col, 0);
-            assert_eq!(background.cells, 20);
-            assert_eq!(background.color, 0x31313a);
-        }
-
-        let shape = rendered.background_shape(7.3, 19.5);
-        assert_eq!(shape.ops.len(), 3);
-        let mut previous_bottom = None;
-        for op in &shape.ops {
-            let rune::shape::Op::Rect {
-                rect,
-                radius,
-                color,
-            } = op
-            else {
-                panic!("terminal backgrounds must be rectangle primitives");
-            };
-            assert_eq!(*radius, 0.0);
-            assert_eq!(*color, Color::srgb(0x31313a));
-            assert_eq!(rect[0], 0.0);
-            assert_eq!(rect[2], 20.0 * 7.3);
-            if let Some(bottom) = previous_bottom {
-                assert_eq!(rect[1], bottom, "adjacent rows must share an edge");
-            }
-            previous_bottom = Some(rect[1] + rect[3]);
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        for row in rendered.rows.iter().take(3) {
+            assert!(row.spans().is_empty());
+            assert_eq!(row.fill_count(), 1);
+            let fill = row.fills[0];
+            assert_eq!((fill.start, fill.end), (0, 20));
+            assert_eq!(fill.color, Color::srgb(0x31313a));
         }
     }
 
     #[test]
     fn background_runs_cover_wide_characters_and_trailing_spaces() {
         let parser = screen("\x1b[41m你\x1b[42m  ".as_bytes());
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert_eq!(rendered.text, "你  \n\n\n");
-        assert!(rendered.spans.is_empty());
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(rendered.rows[0].text(), "    ");
+        assert_eq!(row_text(&rendered.rows[0]), "你");
+        assert_eq!(rendered.rows[0].cell_count(), 1);
+        assert!(rendered.rows[0].spans().is_empty());
+        assert_eq!(rendered.rows[0].fill_count(), 2);
+        let fills = &rendered.rows[0].fills;
         assert_eq!(
-            rendered.backgrounds,
-            [
-                CellBackground {
-                    row: 0,
-                    col: 0,
-                    cells: 2,
-                    color: ANSI[1],
-                },
-                CellBackground {
-                    row: 0,
-                    col: 2,
-                    cells: 2,
-                    color: ANSI[2],
-                },
-            ]
+            (fills[0].start, fills[0].end, fills[0].color),
+            (0, 2, Color::srgb(ANSI[1]))
         );
-        let red = rendered.backgrounds[0].rect(9.75, 20.25);
-        let green = rendered.backgrounds[1].rect(9.75, 20.25);
-        assert_eq!(red[2], 19.5);
-        assert_eq!(red[0] + red[2], green[0]);
-        assert_eq!(green[0] + green[2], 39.0);
+        assert_eq!(
+            (fills[1].start, fills[1].end, fills[1].color),
+            (2, 4, Color::srgb(ANSI[2]))
+        );
     }
 
     #[test]
     fn inverse_video_is_a_cell_background() {
         let parser = screen(b"\x1b[7m \x1b[0m");
         let palette = Palette::default();
-        let rendered = render(parser.screen(), &palette, Overlay::default());
-        assert_eq!(rendered.backgrounds.len(), 1);
-        assert_eq!(rendered.backgrounds[0].color, palette.foreground);
-        assert_eq!(rendered.backgrounds[0].cells, 1);
+        let rendered = render_screen(parser.screen(), &palette, Overlay::default());
+        assert_eq!(rendered.rows[0].fill_count(), 1);
+        let fill = rendered.rows[0].fills[0];
         assert_eq!(
-            rendered.spans[0].color,
+            (fill.start, fill.end, fill.color),
+            (0, 1, Color::srgb(palette.foreground))
+        );
+        assert_eq!(
+            rendered.rows[0].spans()[0].color,
             Some(Color::srgb(palette.background))
         );
-        assert!(rendered.spans.iter().all(|span| span.bg.is_none()));
+        assert!(
+            rendered.rows[0]
+                .spans()
+                .iter()
+                .all(|span| span.bg.is_none())
+        );
     }
 
     #[test]
     fn strike_and_conceal_render_and_clear_independently() {
         let parser = screen(b"a\x1b[9mb\x1b[8;4:3mc\x1b[29;28;24md");
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert!(rendered.text.starts_with("abcd"));
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(row_text(&rendered.rows[0]), "abcd");
 
-        assert_eq!(rendered.decorations.len(), 1);
-        let strike = rendered.decorations[0];
+        let decorations = rendered.rows[0].decorations();
+        assert_eq!(decorations.len(), 1);
+        let strike = decorations[0];
         assert_eq!(strike.range(), 1..2);
         assert_eq!(
             strike.decoration_line(),
@@ -1254,8 +916,8 @@ mod tests {
         );
         assert_eq!(strike.decoration_style(), DecorationStyle::Solid);
 
-        assert_eq!(rendered.spans.len(), 1);
-        let concealed = &rendered.spans[0];
+        assert_eq!(rendered.rows[0].spans().len(), 1);
+        let concealed = &rendered.rows[0].spans()[0];
         assert_eq!((concealed.start, concealed.end), (2, 3));
         assert_eq!(concealed.color, Some(Color::srgba(0)));
         assert!(concealed.underline.is_none());
@@ -1264,10 +926,10 @@ mod tests {
     #[test]
     fn underline_variants_render_with_their_exact_styles() {
         let parser = screen(b"\x1b[4mx");
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert_eq!(rendered.spans.len(), 1);
-        assert!(rendered.spans[0].underline.is_some());
-        assert!(rendered.decorations.is_empty());
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(rendered.rows[0].spans().len(), 1);
+        assert!(rendered.rows[0].spans()[0].underline.is_some());
+        assert!(rendered.rows[0].decorations().is_empty());
 
         for (params, expected) in [
             ("4:2", DecorationStyle::Double),
@@ -1276,10 +938,10 @@ mod tests {
             ("4:5", DecorationStyle::Dashed),
         ] {
             let parser = screen(format!("\x1b[{params}mx").as_bytes());
-            let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-            assert!(rendered.spans.is_empty(), "SGR {params}");
-            assert_eq!(rendered.decorations.len(), 1, "SGR {params}");
-            let underline = rendered.decorations[0];
+            let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+            assert!(rendered.rows[0].spans().is_empty(), "SGR {params}");
+            assert_eq!(rendered.rows[0].decorations().len(), 1, "SGR {params}");
+            let underline = rendered.rows[0].decorations()[0];
             assert_eq!(underline.range(), 0..1, "SGR {params}");
             assert_eq!(underline.decoration_line(), rune::DecorationLine::Underline);
             assert_eq!(underline.decoration_style(), expected, "SGR {params}");
@@ -1289,10 +951,10 @@ mod tests {
     #[test]
     fn decorated_trailing_blanks_are_retained() {
         let parser = screen(b"x\x1b[4:5m ");
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert!(rendered.text.starts_with("x "));
-        assert_eq!(rendered.decorations.len(), 1);
-        assert_eq!(rendered.decorations[0].range(), 1..2);
+        let rendered = render_screen(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(rendered.rows[0].text(), "x ");
+        assert_eq!(rendered.rows[0].decorations().len(), 1);
+        assert_eq!(rendered.rows[0].decorations()[0].range(), 1..2);
     }
 
     #[test]
@@ -1302,20 +964,16 @@ mod tests {
             cursor: true,
             ..Overlay::default()
         };
-        let rendered = render(parser.screen(), &Palette::default(), overlay);
-        assert!(rendered.text.starts_with("$  "));
-        let span = &rendered.spans[0];
+        let rendered = render_screen(parser.screen(), &Palette::default(), overlay);
+        assert_eq!(rendered.rows[0].text(), "$  ");
+        let span = &rendered.rows[0].spans()[0];
         assert_eq!((span.start, span.end), (2, 3));
         assert_eq!(span.bg, None);
         assert_eq!(span.color, Some(Color::srgb(Palette::default().background)));
+        let fill = rendered.rows[0].fills[0];
         assert_eq!(
-            rendered.backgrounds,
-            [CellBackground {
-                row: 0,
-                col: 2,
-                cells: 1,
-                color: Palette::default().cursor,
-            }]
+            (fill.start, fill.end, fill.color),
+            (2, 3, Color::srgb(Palette::default().cursor))
         );
     }
 
@@ -1342,7 +1000,7 @@ mod tests {
     #[test]
     fn beam_and_underline_have_rune_geometry_without_block_inversion() {
         let parser = screen(b"x\x1b[4 q");
-        let rendered = render(
+        let rendered = render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
@@ -1351,13 +1009,13 @@ mod tests {
                 ..Overlay::default()
             },
         );
-        assert!(rendered.spans.is_empty());
+        assert!(rendered.rows[0].spans().is_empty());
         let cursor = rendered.cursor.unwrap();
         assert_eq!(cursor.shape(), CursorShape::Underline);
         assert_eq!(cursor.rect(10.0, 20.0), [10.0, 18.0, 10.0, 2.0]);
 
         let parser = screen(b"x\x1b[6 q");
-        let rendered = render(
+        let rendered = render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
@@ -1366,7 +1024,7 @@ mod tests {
                 ..Overlay::default()
             },
         );
-        assert!(rendered.spans.is_empty());
+        assert!(rendered.rows[0].spans().is_empty());
         assert_eq!(
             rendered.cursor.unwrap().rect(10.0, 20.0),
             [10.0, 0.0, 2.0, 20.0]
@@ -1376,7 +1034,7 @@ mod tests {
     #[test]
     fn underline_covers_a_wide_character_and_stays_inside_the_right_edge() {
         let parser = screen("你\x1b[H\x1b[4 q".as_bytes());
-        let rendered = render(
+        let rendered = render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
@@ -1390,7 +1048,7 @@ mod tests {
         assert_eq!(cursor.rect(10.0, 20.0), [0.0, 18.0, 20.0, 2.0]);
 
         let parser = screen(b"                    \x1b[6 q");
-        let rendered = render(
+        let rendered = render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
@@ -1410,16 +1068,16 @@ mod tests {
             preedit: "中文",
             ..Overlay::default()
         };
-        let rendered = render(parser.screen(), &Palette::default(), overlay);
-        assert!(rendered.text.starts_with("$ 中文"));
-        assert!(rendered.spans[0].underline.is_some());
+        let rendered = render_screen(parser.screen(), &Palette::default(), overlay);
+        assert_eq!(row_text(&rendered.rows[0]), "$ 中文");
+        assert_eq!(rendered.rows[0].cell_count(), 2);
         assert!(rendered.cursor.is_none());
     }
 
     #[test]
     fn preedit_is_independent_of_cursor_blink_and_visibility() {
         let parser = screen(b"$ \x1b[?25l");
-        let rendered = render(
+        let rendered = render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
@@ -1428,8 +1086,8 @@ mod tests {
                 ..Overlay::default()
             },
         );
-        assert!(rendered.text.starts_with("$ e\u{301}👩\u{200d}💻"));
-        assert!(rendered.spans[0].underline.is_some());
+        assert_eq!(row_text(&rendered.rows[0]), "$ e\u{301}👩\u{200d}💻");
+        assert_eq!(rendered.rows[0].cell_count(), 2);
         assert!(rendered.cursor.is_none());
     }
 
@@ -1444,13 +1102,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_characters_take_one_text_slot() {
-        let parser = screen("你好x".as_bytes());
-        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
-        assert!(rendered.text.starts_with("你好x"));
-    }
-
-    #[test]
     fn selection_and_search_are_highlighted() {
         let parser = screen(b"find me here\r\nand me");
         let palette = Palette::default();
@@ -1458,47 +1109,35 @@ mod tests {
             selection: Some(((0, 5), (0, 6))),
             ..Overlay::default()
         };
-        let rendered = render(parser.screen(), &palette, overlay);
-        assert!(rendered.spans.is_empty());
+        let rendered = render_screen(parser.screen(), &palette, overlay);
+        assert!(rendered.rows[0].spans().is_empty());
+        let fill = rendered.rows[0].fills[0];
         assert_eq!(
-            rendered.backgrounds,
-            [CellBackground {
-                row: 0,
-                col: 5,
-                cells: 2,
-                color: palette.selection,
-            }]
+            (fill.start, fill.end, fill.color),
+            (5, 7, Color::srgb(palette.selection))
         );
 
         let overlay = Overlay {
             search: "ME",
             ..Overlay::default()
         };
-        let rendered = render(parser.screen(), &palette, overlay);
-        let hits: Vec<&str> = rendered
-            .spans
-            .iter()
-            .map(|span| &rendered.text[span.start as usize..span.end as usize])
-            .collect();
-        assert_eq!(hits, ["me", "me"]);
+        let rendered = render_screen(parser.screen(), &palette, overlay);
+        let fill0 = rendered.rows[0].fills[0];
+        let fill1 = rendered.rows[1].fills[0];
         assert_eq!(
-            rendered.backgrounds,
-            [
-                CellBackground {
-                    row: 0,
-                    col: 5,
-                    cells: 2,
-                    color: palette.search,
-                },
-                CellBackground {
-                    row: 1,
-                    col: 4,
-                    cells: 2,
-                    color: palette.search,
-                },
-            ]
+            (fill0.start, fill0.end, fill0.color),
+            (5, 7, Color::srgb(palette.search))
         );
-        assert!(rendered.spans.iter().all(|span| span.bg.is_none()));
+        assert_eq!(
+            (fill1.start, fill1.end, fill1.color),
+            (4, 6, Color::srgb(palette.search))
+        );
+        assert!(
+            rendered.rows[0]
+                .spans()
+                .iter()
+                .all(|span| span.bg.is_none())
+        );
     }
 
     #[test]
@@ -1516,100 +1155,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release-mode render baseline"]
-    fn perf_render() {
-        let mut parser =
-            retty_vt::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 1000);
-        let line = format!("\x1b[32mINFO\x1b[0m 任务 {}\r\n", "output=42 ".repeat(10));
-        parser.process(line.repeat(80).as_bytes());
-        for search in ["", "output"] {
-            let mut times = Vec::with_capacity(500);
-            for _ in 0..500 {
-                let start = std::time::Instant::now();
-                let out = render(
-                    parser.screen(),
-                    &Palette::default(),
-                    Overlay {
-                        search,
-                        ..Overlay::default()
-                    },
-                );
-                std::hint::black_box(out);
-                times.push(start.elapsed().as_nanos());
-            }
-            times.sort_unstable();
-            eprintln!(
-                "render 120x40 search={search:?} n=500 p50={}µs p95={}µs",
-                times[250] / 1000,
-                times[475] / 1000
-            );
-        }
-    }
-
-    #[test]
     fn indexed_palette_covers_cube_and_grays() {
         assert_eq!(indexed(16, &ANSI), 0x000000);
         assert_eq!(indexed(231, &ANSI), 0xffffff);
         assert_eq!(indexed(232, &ANSI), 0x080808);
     }
 
-    #[test]
-    fn cjk_wide_runs_receive_pinning_letter_spacing_only_for_cjk_cells() {
-        let parser = screen("ab中文，x─🚀⚡｛好".as_bytes());
-        let rendered = render(
-            parser.screen(),
-            &Palette::default(),
-            Overlay {
-                wide_letter_spacing: 2.6,
-                cell_width: 8.4,
-                ..Overlay::default()
-            },
-        );
-        let pinned: Vec<(&str, Option<f32>)> = rendered
-            .span_styles
-            .iter()
-            .map(|style| (&rendered.text[style.range()], style.span_letter_spacing()))
-            .collect();
-        assert_eq!(
-            pinned,
-            [
-                ("中文，", Some(2.6)),
-                ("⚡｛", Some(8.4)),
-                ("好", Some(2.6)),
-            ]
-        );
-
-        // Strict 2:1 dual-width fonts need zero CJK overrides, while bundled 1-cell EAW-wide
-        // glyphs (`⚡`, `｛`) still receive one cell width of padding.
-        let unpinned = render(
-            parser.screen(),
-            &Palette::default(),
-            Overlay {
-                wide_letter_spacing: 0.0,
-                cell_width: 8.4,
-                ..Overlay::default()
-            },
-        );
-        let unpinned_runs: Vec<(&str, Option<f32>)> = unpinned
-            .span_styles
-            .iter()
-            .map(|style| (&unpinned.text[style.range()], style.span_letter_spacing()))
-            .collect();
-        assert_eq!(unpinned_runs, [("⚡｛", Some(8.4))]);
-    }
-
-    fn compose(parser: &retty_vt::Parser, text: &str, cursor: Option<usize>) -> Rendered {
-        render(
+    fn compose(parser: &retty_vt::Parser, text: &str, cursor: Option<usize>) -> RenderedGrid {
+        render_screen(
             parser.screen(),
             &Palette::default(),
             Overlay {
                 cursor: true,
                 preedit: text,
                 preedit_cursor: cursor,
-                wide_letter_spacing: 2.6,
                 ..Overlay::default()
             },
         )
+    }
+
+    fn grid_text(rendered: &RenderedGrid) -> String {
+        rendered
+            .rows
+            .iter()
+            .map(|r| row_text(r))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -1618,12 +1189,10 @@ mod tests {
         let text = "e\u{301}中👩\u{200d}💻🇨🇳";
         let preview = compose(&parser, text, None);
         assert_eq!(
-            preview.text,
+            grid_text(&preview),
             format!("{}e\u{301}\n中👩\u{200d}💻🇨🇳\n\n", " ".repeat(18))
         );
         assert_eq!(preview.preedit_caret, Some((1, 6)));
-        assert_eq!(preview.span_styles.len(), 1);
-        assert_eq!(&preview.text[preview.span_styles[0].range()], "中");
         for (index, position) in [
             (0, (0, 18)),
             (1, (0, 18)),
@@ -1644,13 +1213,13 @@ mod tests {
         let parser = screen(b"12345678901234567890");
         assert_eq!(parser.screen().cursor_position(), (0, 20));
         let preview = compose(&parser, "中", None);
-        assert_eq!(preview.text, "12345678901234567890\n中\n\n");
+        assert_eq!(grid_text(&preview), "12345678901234567890\n中\n\n");
         assert_eq!(preview.preedit_caret, Some((1, 2)));
         let parser = screen(b"123456789012345678");
         for br in ["\r", "\n", "\r\n"] {
             let text = format!("中{br}次{br}{br}尾");
             let preview = compose(&parser, &text, None);
-            assert_eq!(preview.text, "123456789012345678中\n次\n\n尾");
+            assert_eq!(grid_text(&preview), "123456789012345678中\n次\n\n尾");
             assert_eq!(preview.preedit_caret, Some((3, 2)));
             assert_eq!(preview.row_shift, 0);
         }
@@ -1663,18 +1232,16 @@ mod tests {
         let parser = screen(b"top\r\n\x1b[41mred\x1b[0m\r\nmiddle\r\n> ");
         let before = compose(&parser, "", None);
         let preview = compose(&parser, "第一段\r\n第二段", None);
-        assert_eq!(preview.text, "red\nmiddle\n> 第一段\n第二段");
+        assert_eq!(grid_text(&preview), "red\nmiddle\n> 第一段\n第二段");
         assert_eq!(preview.row_shift, 1);
         assert_eq!(preview.preedit_caret, Some((3, 6)));
-        assert_eq!(preview.backgrounds[0].row, 0);
-        assert_eq!(preview.backgrounds[0].cells, 3);
+        assert_eq!(preview.rows[0].fill_count(), 1);
         let short = compose(&parser, "a", None);
-        assert_eq!(short.text, "top\nred\nmiddle\n> a");
+        assert_eq!(grid_text(&short), "top\nred\nmiddle\n> a");
         assert_eq!(short.row_shift, 0);
-        assert_eq!(short.backgrounds[0].row, 1);
+        assert_eq!(short.rows[1].fill_count(), 1);
         let after = compose(&parser, "", None);
-        assert_eq!(before.text, after.text);
-        assert_eq!(before.backgrounds, after.backgrounds);
+        assert_eq!(grid_text(&before), grid_text(&after));
         assert_eq!(after.preedit_caret, None);
         assert_eq!(parser.screen().cursor_position(), (3, 2));
         assert_eq!(parser.screen().scrollback(), 0);
@@ -1687,16 +1254,19 @@ mod tests {
         assert_eq!(compose(&parser, text, None).preedit_caret, Some((0, 16)));
         parser.set_size(4.try_into().unwrap(), 13.try_into().unwrap());
         let narrow = compose(&parser, text, None);
-        assert_eq!(narrow.text, "prompt> test\n中文\n\n");
+        assert_eq!(grid_text(&narrow), "prompt> test\n中文\n\n");
         assert_eq!(narrow.preedit_caret, Some((1, 4)));
         parser.set_size(4.try_into().unwrap(), 20.try_into().unwrap());
-        assert_eq!(compose(&parser, text, None).text, "prompt> test中文\n\n\n");
+        assert_eq!(
+            grid_text(&compose(&parser, text, None)),
+            "prompt> test中文\n\n\n"
+        );
         parser.process(b"\r\n1\r\n2\r\n3\r\n4");
         let count = parser.screen().scrollback_len();
         parser.screen_mut().set_scrollback(1);
         let scrolled = compose(&parser, text, None);
         assert_eq!(scrolled.preedit_caret, None);
-        assert!(!scrolled.text.contains(text));
+        assert!(!grid_text(&scrolled).contains(text));
         assert_eq!(parser.screen().scrollback_len(), count);
         assert_eq!(parser.screen().scrollback(), 1);
     }
@@ -1706,21 +1276,21 @@ mod tests {
         let parser = screen(b"\x1b[4;1H");
         let text = format!("a\nb\nc\nd\ne\n{}尾", "x\n".repeat(10_000));
         let preview = compose(&parser, &text, None);
-        assert_eq!(preview.text, "x\nx\nx\n尾");
+        assert_eq!(grid_text(&preview), "x\nx\nx\n尾");
         assert_eq!(preview.preedit_caret, Some((3, 2)));
         let earlier = compose(&parser, &text, Some(2));
-        assert_eq!(earlier.text, "b\nc\nd\ne");
+        assert_eq!(grid_text(&earlier), "b\nc\nd\ne");
         assert_eq!(earlier.preedit_caret, Some((0, 0)));
-        assert_eq!(compose(&parser, "", None).text, "\n\n\n ");
+        assert_eq!(compose(&parser, "", None).rows[3].text(), " ");
     }
 
     #[test]
     fn preedit_covers_cells_without_moving_following_text_or_leaving_half_a_glyph() {
         let parser = screen("a中bc\x1b[1;2H".as_bytes());
-        assert_eq!(compose(&parser, "x", None).text, "ax bc\n\n\n");
-        assert_eq!(compose(&parser, "宽", None).text, "a宽bc\n\n\n");
-        assert_eq!(compose(&parser, "yz", None).text, "ayzbc\n\n\n");
-        assert_eq!(compose(&parser, "", None).text, "a中bc\n\n\n");
+        assert_eq!(grid_text(&compose(&parser, "x", None)), "ax bc\n\n\n");
+        assert_eq!(grid_text(&compose(&parser, "宽", None)), "a宽bc\n\n\n");
+        assert_eq!(grid_text(&compose(&parser, "yz", None)), "ayzbc\n\n\n");
+        assert_eq!(grid_text(&compose(&parser, "", None)), "a中bc\n\n\n");
     }
 
     #[test]

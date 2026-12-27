@@ -82,15 +82,27 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         }
     }
     let abs_public = std::path::absolute(public)?;
-    let skill_path = crate::skill::sync_skill_file(&abs_public).ok();
+    let skill_path = if private {
+        None
+    } else {
+        crate::skill::sync_skill_file(&abs_public).ok()
+    };
     let state = Arc::new(Shared {
         holder,
         private,
         exe: std::env::current_exe().ok(),
         skill_path,
         stopping: Default::default(),
-        outbox: crate::transfer::Outbox::open(path),
-        notes: crate::notes::Notes::open(path),
+        outbox: if private {
+            crate::transfer::Outbox::disabled()
+        } else {
+            crate::transfer::Outbox::open(path)
+        },
+        notes: if private {
+            crate::notes::Notes::disabled()
+        } else {
+            crate::notes::Notes::open(path)
+        },
         relay: if private {
             crate::relay_host::RelayHost::disabled()
         } else {

@@ -16,30 +16,13 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = path.symlink_metadata()?;
-            if !meta.is_dir() || meta.uid() != nix::unistd::Uid::effective().as_raw() {
-                return Err(invalid("expected a private Retty directory"));
-            }
-            if meta.mode() & 0o077 != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
 fn root() -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.to_str().is_some_and(|s| !s.chars().any(char::is_control)))
         .ok_or_else(|| invalid("set HOME to an absolute UTF-8 path"))?;
     let root = home.join(".retty");
-    private_dir(&root)?;
+    crate::ensure_private_dir(&root)?;
     Ok(root)
 }
 
@@ -99,7 +82,7 @@ fn scan(dir: &Path, expire: bool, now: SystemTime) -> io::Result<Vec<Delivery>> 
 
 pub(crate) fn inbox() -> io::Result<Vec<Delivery>> {
     let dir = root()?.join("inbox");
-    private_dir(&dir)?;
+    crate::ensure_private_dir(&dir)?;
     let mut list = scan(&dir, false, SystemTime::now())?;
     list.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.received_at));
     Ok(list)
@@ -112,7 +95,7 @@ pub(crate) fn stage() -> io::Result<PathBuf> {
 
 fn stage_in(base: &Path) -> io::Result<PathBuf> {
     let dir = base.join("staging");
-    private_dir(&dir)?;
+    crate::ensure_private_dir(&dir)?;
     let lock = File::open(&dir)?;
     lock.lock()?;
     scan(&dir, true, SystemTime::now())?;
@@ -123,7 +106,7 @@ fn stage_in(base: &Path) -> io::Result<PathBuf> {
 
 fn staged_file(base: &Path, id: TransferId) -> io::Result<PathBuf> {
     let parent = base.join("staging");
-    private_dir(&parent)?;
+    crate::ensure_private_dir(&parent)?;
     let dir = parent.join(id.to_string());
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("invalid staging directory"));
@@ -214,7 +197,7 @@ fn store(
         }
         file.sync_all()?;
         let dir = base.join(if inbox { "inbox" } else { "cache" });
-        private_dir(&dir)?;
+        crate::ensure_private_dir(&dir)?;
         // Count and publish under one lock, without blocking other uploads on network I/O.
         let lock = File::open(&dir)?;
         lock.lock()?;

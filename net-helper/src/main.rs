@@ -175,8 +175,24 @@ fn run_linux() -> std::io::Result<()> {
                 )?)
             };
             let stop = Arc::new(AtomicBool::new(false));
+            install_stop_signal_handlers();
+            let stop_poll = Arc::clone(&stop);
+            let watcher = std::thread::Builder::new()
+                .name("retty-net-helper-sig".into())
+                .spawn(move || {
+                    while !stop_poll.load(std::sync::atomic::Ordering::Relaxed) {
+                        if SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+                            stop_poll.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                })?;
             let server = Arc::new(HelperServer::new(socket, cgroup_root, !mock_bpf, backend));
-            server.run(stop)
+            let result = server.run(Arc::clone(&stop));
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = watcher.join();
+            result
         }
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -184,5 +200,29 @@ fn run_linux() -> std::io::Result<()> {
                 "unknown subcommand '{other}' (expected serve|install|uninstall|status|--version)"
             ),
         )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn install_stop_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_stop_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_stop_signal as *const () as libc::sighandler_t,
+        );
     }
 }

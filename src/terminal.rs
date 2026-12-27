@@ -311,7 +311,7 @@ impl retty_vt::Callbacks for Tracker {
         self.replies.dcs(screen, kind, data);
     }
 
-    fn on_scroll(&mut self, _: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, alternate_screen: bool) {
         self.shell.scroll(alternate_screen);
         #[cfg(unix)]
         self.graphics.scroll(alternate_screen, 1);
@@ -347,11 +347,11 @@ impl retty_vt::Callbacks for Tracker {
             self.reports.osc(params);
             self.program = self.reports.current();
         }
-        if is_osc_notification(params) {
+        if retty_vt::is_osc_notification(params) {
             self.bell += 1;
         }
         if let [b"7", url, ..] = params
-            && let Some(path) = osc7_path(&String::from_utf8_lossy(url))
+            && let Some(path) = retty_vt::osc7_path(url)
             && self.cwd.as_ref() != Some(&path)
         {
             self.cwd = Some(path);
@@ -373,45 +373,6 @@ impl retty_vt::Callbacks for Tracker {
     fn audible_bell(&mut self, _: &mut retty_vt::Screen) {
         self.bell += 1;
     }
-}
-
-/// Recognizes standard terminal desktop-notification sequences (`OSC 9`, `OSC 777`, `OSC 99`)
-/// as typed attention events without letting untrusted terminal strings cross into UI chrome.
-fn is_osc_notification(params: &[&[u8]]) -> bool {
-    match params {
-        [b"9", first, ..] => *first != b"4" && !first.is_empty(),
-        [b"777", kind, ..] => kind.eq_ignore_ascii_case(b"notify"),
-        [b"99", meta, ..] => {
-            !meta.is_empty()
-                && !meta
-                    .split(|&b| b == b':')
-                    .any(|kv| kv == b"d=0" || kv == b"p=?")
-        }
-        _ => false,
-    }
-}
-
-/// The path of an OSC 7 `file://host/path` URL, percent-decoded.
-pub fn osc7_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Some(PathBuf::from(String::from_utf8(out).ok()?))
 }
 
 fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
@@ -895,7 +856,6 @@ impl TerminalSession {
     }
 
     #[cfg(unix)]
-    #[allow(dead_code)] // Connection-detail views use this without accessing raw errors.
     pub fn connection_diagnostic(&self) -> Option<&crate::diagnostics::ConnectionDiagnostic> {
         self.diagnostic.as_ref()
     }
@@ -1662,9 +1622,7 @@ pub fn is_env_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
+use retty_net::share::shell_quote;
 
 pub fn ssh_control_path(machine_id: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
@@ -2452,14 +2410,17 @@ mod tests {
             term.screen().cursor_style(),
             retty_vt::CursorStyle::BlinkUnderline
         );
-        let rendered = crate::render::render(
+        let mut cache = crate::render::GridRenderCache::default();
+        let rendered = crate::render::render_grid(
             term.screen(),
             &Palette::default(),
+            rune::TextStyle::new(13.0, 400.0).mono().lh(20.0),
             Overlay {
                 cursor: true,
                 cursor_style: term.screen().cursor_style(),
                 ..Overlay::default()
             },
+            &mut cache,
         );
         assert_eq!(
             rendered.cursor.unwrap().style,

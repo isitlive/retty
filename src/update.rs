@@ -602,13 +602,18 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg_attr(not(windows), allow(unused_mut))]
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
-    Ok(hex)
+    cmd
 }
 
 // ---- Transport (OS curl) -----------------------------------------------------------------
@@ -625,12 +630,7 @@ fn curl_program() -> &'static str {
 
 fn curl_command(url: &str, allowed_origin: Option<&str>) -> Result<Command, String> {
     validate_url(url, allowed_origin)?;
-    let mut cmd = Command::new(curl_program());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    let mut cmd = hidden_command(curl_program());
     let proto = if is_loopback_http(url) && allowed_origin.is_some() {
         "=http,https"
     } else {
@@ -850,18 +850,14 @@ pub fn install_update_with(
             let parent = app_dir
                 .parent()
                 .ok_or_else(|| "application bundle has no parent directory".to_owned())?;
-            let stage = make_private_staging_dir(parent, "retty-update")?;
+            let (stage, extract) = stage_and_extract(
+                parent,
+                asset,
+                &expected_sha256,
+                allowed_origin,
+                safe_extract_tar_gz,
+            )?;
             let result = (|| {
-                let archive = stage.join(&asset.name);
-                download_and_verify(
-                    &asset.download_url,
-                    &archive,
-                    &expected_sha256,
-                    allowed_origin,
-                )?;
-                let extract = stage.join("extract");
-                fs::create_dir(&extract).map_err(|e| format!("create extract dir: {e}"))?;
-                safe_extract_tar_gz(&archive, &extract)?;
                 let staged_app = find_staged_mac_app(&extract)?;
                 verify_staged_mac_app(&staged_app, &update.version)?;
                 atomic_replace_dir(app_dir, &staged_app, &stage)?;
@@ -877,18 +873,14 @@ pub fn install_update_with(
             result
         }
         InstallMode::UnixPortable { dir } => {
-            let stage = make_private_staging_dir(dir, "retty-update")?;
+            let (stage, extract) = stage_and_extract(
+                dir,
+                asset,
+                &expected_sha256,
+                allowed_origin,
+                safe_extract_tar_gz,
+            )?;
             let result = (|| {
-                let archive = stage.join(&asset.name);
-                download_and_verify(
-                    &asset.download_url,
-                    &archive,
-                    &expected_sha256,
-                    allowed_origin,
-                )?;
-                let extract = stage.join("extract");
-                fs::create_dir(&extract).map_err(|e| format!("create extract dir: {e}"))?;
-                safe_extract_tar_gz(&archive, &extract)?;
                 let root = find_staged_unix_root(&extract)?;
                 let staged_bin = root.join("retty");
                 verify_staged_binary(&staged_bin, &update.version)?;
@@ -938,25 +930,13 @@ pub fn install_update_with(
             }
         }
         InstallMode::WindowsPortable { dir } => {
-            let stage = make_private_staging_dir(dir, "retty-update")?;
-            let archive = stage.join(&asset.name);
-            if let Err(err) = download_and_verify(
-                &asset.download_url,
-                &archive,
+            let (stage, extract) = stage_and_extract(
+                dir,
+                asset,
                 &expected_sha256,
                 allowed_origin,
-            ) {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(err);
-            }
-            let extract = stage.join("extract");
-            if let Err(err) = fs::create_dir(&extract)
-                .map_err(|e| format!("create extract dir: {e}"))
-                .and_then(|_| safe_extract_zip_windows(&archive, &extract))
-            {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(err);
-            }
+                safe_extract_zip_windows,
+            )?;
             let staged_exe = extract.join("Retty").join("retty.exe");
             if let Err(err) = verify_staged_binary(&staged_exe, &update.version) {
                 let _ = fs::remove_dir_all(&stage);
@@ -1062,15 +1042,51 @@ fn validate_archive_entry(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
-    let listing = Command::new("tar")
-        .arg("-tzf")
+fn stage_and_extract(
+    parent: &Path,
+    asset: &ReleaseAsset,
+    expected_sha256: &str,
+    allowed_origin: Option<&str>,
+    extract_fn: fn(&Path, &Path) -> Result<(), String>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let stage = make_private_staging_dir(parent, "retty-update")?;
+    let result = (|| {
+        let archive = stage.join(&asset.name);
+        download_and_verify(
+            &asset.download_url,
+            &archive,
+            expected_sha256,
+            allowed_origin,
+        )?;
+        let extract = stage.join("extract");
+        fs::create_dir(&extract).map_err(|e| format!("create extract dir: {e}"))?;
+        extract_fn(&archive, &extract)?;
+        Ok(extract)
+    })();
+    match result {
+        Ok(extract) => Ok((stage, extract)),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            Err(err)
+        }
+    }
+}
+
+fn safe_extract_archive(
+    program: &str,
+    list_flag: &str,
+    extract_flag: &str,
+    archive: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    let listing = hidden_command(program)
+        .arg(list_flag)
         .arg(archive)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("failed to run tar: {e}"))?;
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
     if !listing.status.success() {
         return Err(format!(
             "invalid archive: {}",
@@ -1080,8 +1096,8 @@ fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     for line in String::from_utf8_lossy(&listing.stdout).lines() {
         validate_archive_entry(line)?;
     }
-    let extract = Command::new("tar")
-        .arg("-xzf")
+    let extract = hidden_command(program)
+        .arg(extract_flag)
         .arg(archive)
         .arg("-C")
         .arg(dest)
@@ -1099,47 +1115,12 @@ fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+    safe_extract_archive("tar", "-tzf", "-xzf", archive, dest)
+}
+
 fn safe_extract_zip_windows(archive: &Path, dest: &Path) -> Result<(), String> {
-    let mut list = Command::new("tar.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        list.creation_flags(0x0800_0000);
-    }
-    let listing = list
-        .arg("-tf")
-        .arg(archive)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to inspect zip: {e}"))?;
-    if !listing.status.success() {
-        return Err("invalid zip archive".into());
-    }
-    for line in String::from_utf8_lossy(&listing.stdout).lines() {
-        validate_archive_entry(line)?;
-    }
-    let mut extract = Command::new("tar.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        extract.creation_flags(0x0800_0000);
-    }
-    let out = extract
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to extract zip: {e}"))?;
-    if !out.status.success() {
-        return Err("zip extraction failed".into());
-    }
-    Ok(())
+    safe_extract_archive("tar.exe", "-tf", "-xf", archive, dest)
 }
 
 fn find_staged_unix_root(extract: &Path) -> Result<PathBuf, String> {
@@ -1178,12 +1159,7 @@ fn verify_regular_non_symlink(path: &Path) -> Result<(), String> {
 
 fn verify_staged_binary(binary: &Path, expected: &Version) -> Result<(), String> {
     verify_regular_non_symlink(binary)?;
-    let mut cmd = Command::new(binary);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    let mut cmd = hidden_command(binary);
     let output = cmd
         .arg("--version")
         .stdin(Stdio::null())
@@ -1264,10 +1240,10 @@ fn atomic_replace_unix_portable(
     portable::atomic_replace_unix_portable(target_dir, staged_root, stage)
 }
 
-fn spawn_mac_relaunch(app_dir: &Path) -> Result<(), String> {
+fn spawn_detached_shell(script: &str, arg: &Path, err_ctx: &str) -> Result<(), String> {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 0.5; open -n \"$1\"", "_"])
-        .arg(app_dir)
+    cmd.args(["-c", script, "_"])
+        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1276,36 +1252,29 @@ fn spawn_mac_relaunch(app_dir: &Path) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn()
-        .map_err(|e| format!("failed to relaunch app: {e}"))?;
+    cmd.spawn().map_err(|e| format!("{err_ctx}: {e}"))?;
     Ok(())
+}
+
+fn spawn_mac_relaunch(app_dir: &Path) -> Result<(), String> {
+    spawn_detached_shell(
+        "sleep 0.5; open -n \"$1\"",
+        app_dir,
+        "failed to relaunch app",
+    )
 }
 
 fn spawn_unix_relaunch(binary: &Path) -> Result<(), String> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 0.5; exec \"$1\"", "_"])
-        .arg(binary)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    cmd.spawn()
-        .map_err(|e| format!("failed to relaunch binary: {e}"))?;
-    Ok(())
+    spawn_detached_shell(
+        "sleep 0.5; exec \"$1\"",
+        binary,
+        "failed to relaunch binary",
+    )
 }
 
 fn spawn_windows_msi(msi: &Path) -> Result<(), String> {
-    let mut cmd = Command::new("msiexec.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.arg("/i")
+    hidden_command("msiexec.exe")
+        .arg("/i")
         .arg(msi)
         .arg("/passive")
         .stdin(Stdio::null())
@@ -1331,30 +1300,25 @@ fn spawn_windows_portable_swap(
                 Start-Sleep -Milliseconds 500\n\
                 Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue\n";
     fs::write(&script, body).map_err(|e| format!("write swap script: {e}"))?;
-    let mut cmd = Command::new("powershell.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.args([
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-    ])
-    .arg(&script)
-    .arg(pid.to_string())
-    .arg(staged_root)
-    .arg(target_dir)
-    .arg(stage)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|e| format!("failed to start Windows swap helper: {e}"))?;
+    hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script)
+        .arg(pid.to_string())
+        .arg(staged_root)
+        .arg(target_dir)
+        .arg(stage)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start Windows swap helper: {e}"))?;
     Ok(())
 }
 

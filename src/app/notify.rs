@@ -7,7 +7,7 @@ use rune::Tx;
 
 use super::{AppState, DrawerTab};
 use crate::core::notify::{
-    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot, merge_activity,
+    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
 };
 #[cfg(unix)]
 use crate::terminal::TerminalSession;
@@ -30,8 +30,7 @@ impl AppState {
             None
         };
 
-        let agent: Option<SessionActivity> = None;
-        merge_activity(terminal, agent)
+        terminal.unwrap_or(SessionActivity::Idle)
     }
 
     pub(crate) fn sync_notify_policy(&mut self) {
@@ -377,13 +376,11 @@ impl AppState {
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
             let tab_title = self.short_notification_title(id, &page_id, home_ref);
-            let agent_name = None;
             let snap = SessionSignalSnapshot {
                 session_id: id,
                 page_id,
                 machine_name,
                 tab_title,
-                agent_name,
                 activity,
                 bell_count,
             };
@@ -423,6 +420,13 @@ impl AppState {
             }
             let activity = self.session_activity(id);
             let focused = window_focused && focused_sid == Some(id);
+            let needs_obs = self
+                .notify_push
+                .monitor
+                .needs_observe(id, activity, bell_count);
+            if !needs_obs && !scan_kw {
+                continue;
+            }
             let home_ref = home.get_or_insert_with(crate::config::home_dir);
             let Some(session) = self.session(id) else {
                 continue;
@@ -435,23 +439,24 @@ impl AppState {
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
             let tab_title = self.short_notification_title(id, &page_id, home_ref);
-            let agent_name = None;
             let meta = crate::notify::push::PushSessionMeta {
                 machine_name,
                 tab_title,
-                agent_name,
+                agent_name: None,
             };
-            let snap = crate::notify::push::PushSessionSnap {
-                session_id: id,
-                activity,
-                bell_count,
-                meta: meta.clone(),
-            };
-            to_send.extend(
-                self.notify_push
-                    .monitor
-                    .observe_session(&push_cfg, delay_secs, clock, focused, &snap),
-            );
+            if needs_obs {
+                let snap = crate::notify::push::PushSessionSnap {
+                    session_id: id,
+                    activity,
+                    bell_count,
+                    meta: meta.clone(),
+                };
+                to_send.extend(
+                    self.notify_push
+                        .monitor
+                        .observe_session(&push_cfg, delay_secs, clock, focused, &snap),
+                );
+            }
             if scan_kw {
                 let screen = self.sessions[idx].screen();
                 let rows = screen.size().0.get();
@@ -469,12 +474,14 @@ impl AppState {
                 ));
             }
         }
-        to_send.extend(self.notify_push.monitor.tick(
-            &push_cfg,
-            clock,
-            window_focused,
-            focused_sid,
-        ));
+        if self.notify_push.monitor.has_pending() {
+            to_send.extend(self.notify_push.monitor.tick(
+                &push_cfg,
+                clock,
+                window_focused,
+                focused_sid,
+            ));
+        }
         for msg in to_send {
             self.notify_push
                 .enqueue(&push_cfg, msg, lang, std::sync::Arc::clone(&self.wake));
