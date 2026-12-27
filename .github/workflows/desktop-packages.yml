@@ -11,6 +11,14 @@ on:
         description: 'Release tag (default: v<Cargo.toml version>)'
         type: string
         default: ''
+      macos_runner:
+        description: 'Primary macOS runner (falls back to macos-15-intel automatically on failure)'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
+        default: macos-latest
   push:
     tags: ['v*']
   pull_request:
@@ -19,6 +27,7 @@ on:
       - 'scripts/build-*'
       - 'scripts/bundle.sh'
       - 'scripts/verify-*'
+      - 'scripts/render_homebrew_cask.py'
       - 'scripts/linux/**'
       - 'scripts/windows/**'
 
@@ -31,25 +40,204 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_RELEASE_STRIP: symbols
-  CARGO_BUILD_JOBS: 3
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  MACOSX_DEPLOYMENT_TARGET: '12.0'
   RUSTUP_TOOLCHAIN: stable
   CARGO_TARGET_DIR: target
 
 jobs:
-  package:
+  linux-payloads:
+    name: Build static Linux musl payloads (once)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and musl targets
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: installers-linux-payloads
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Build dual-arch static retty-daemon and retty-net-helper
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          sysroot=$(rustc --print sysroot)
+          rust_lld="$sysroot/lib/rustlib/$host/bin/rust-lld"
+          test -x "$rust_lld"
+          mkdir -p dist-payloads/daemons dist-payloads/helpers
+          for arch in x86_64 aarch64; do
+            musl_target="$arch-unknown-linux-musl"
+            linker_key=$(printf 'CARGO_TARGET_%s_LINKER' "$musl_target" | tr '[:lower:]-' '[:upper:]_')
+            env "$linker_key=$rust_lld" cargo build --locked --release \
+              -p retty-daemon -p retty-net-helper --target "$musl_target"
+            cp "$CARGO_TARGET_DIR/$musl_target/release/retty-daemon" "dist-payloads/daemons/retty-daemon-linux-$arch"
+            cp "$CARGO_TARGET_DIR/$musl_target/release/retty-net-helper" "dist-payloads/helpers/retty-net-helper-linux-$arch"
+            chmod 755 "dist-payloads/daemons/retty-daemon-linux-$arch" "dist-payloads/helpers/retty-net-helper-linux-$arch"
+          done
+
+      - name: Verify skill and version parity against built daemon
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            python3 -I scripts/check_skill_version.py --tag "${{ github.ref_name }}" \
+              --retty-daemon-bin dist-payloads/daemons/retty-daemon-linux-x86_64
+          else
+            python3 -I scripts/check_skill_version.py \
+              --retty-daemon-bin dist-payloads/daemons/retty-daemon-linux-x86_64
+          fi
+
+      - name: Upload shared Linux musl payloads
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-musl-payloads
+          path: dist-payloads/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  macos:
+    name: macos (arm64 + x86_64 cross)
+    needs: linux-payloads
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and Apple targets
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: installers-macos-${{ inputs.macos_runner || 'macos-latest' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Download shared Linux musl payloads
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-musl-payloads
+          path: prebuilt-payloads
+
+      - name: Build and verify macOS arm64 and x86_64 bundles and DMGs
+        env:
+          RETTY_PREBUILT_PAYLOADS_DIR: ${{ github.workspace }}/prebuilt-payloads
+        run: |
+          set -euo pipefail
+          ./scripts/build-macos.sh --dmg --target aarch64-apple-darwin
+          ./scripts/verify-unix-package.sh --target aarch64-apple-darwin target/installers-arm64
+          ./scripts/build-macos.sh --dmg --target x86_64-apple-darwin
+          ./scripts/verify-unix-package.sh --target x86_64-apple-darwin target/installers-x86_64
+          rm -rf target/installers-macos
+          mkdir -p target/installers-macos
+          cp target/installers-arm64/* target/installers-x86_64/* target/installers-macos/
+
+      - name: Upload verified macOS packages and checksums
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: retty-macos
+          path: target/installers-macos/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Link downloads from the run summary
+        env:
+          ARTIFACT_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: |
+          {
+            printf '### [Retty · macos (arm64 + x86_64)](%s)\n\n' "$ARTIFACT_URL"
+            printf 'SHA-256\n\n```\n'
+            cat target/installers-macos/*.sha256
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos-x86-fallback:
+    name: macos fallback (x86_64 runner -> arm64 cross)
+    needs: [linux-payloads, macos]
+    if: >-
+      always() &&
+      needs.linux-payloads.result == 'success' &&
+      (needs.macos.result == 'failure' || needs.macos.result == 'cancelled') &&
+      (inputs.macos_runner || 'macos-latest') != 'macos-15-intel'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and Apple targets
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: installers-macos-macos-15-intel
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Download shared Linux musl payloads
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-musl-payloads
+          path: prebuilt-payloads
+
+      - name: Build and verify macOS arm64 (cross) and x86_64 (native) bundles and DMGs
+        env:
+          RETTY_PREBUILT_PAYLOADS_DIR: ${{ github.workspace }}/prebuilt-payloads
+        run: |
+          set -euo pipefail
+          ./scripts/build-macos.sh --dmg --target aarch64-apple-darwin
+          ./scripts/verify-unix-package.sh --target aarch64-apple-darwin target/installers-arm64
+          ./scripts/build-macos.sh --dmg --target x86_64-apple-darwin
+          ./scripts/verify-unix-package.sh --target x86_64-apple-darwin target/installers-x86_64
+          rm -rf target/installers-macos
+          mkdir -p target/installers-macos
+          cp target/installers-arm64/* target/installers-x86_64/* target/installers-macos/
+
+      - name: Upload verified macOS fallback packages and checksums
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: retty-macos-fallback
+          path: target/installers-macos/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Link downloads from the run summary
+        env:
+          ARTIFACT_URL: ${{ steps.packages.outputs.artifact-url }}
+        run: |
+          {
+            printf '### [Retty · macos-fallback (x86_64 runner -> arm64 cross)](%s)\n\n' "$ARTIFACT_URL"
+            printf 'SHA-256\n\n```\n'
+            cat target/installers-macos/*.sha256
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  package-linux-windows:
     name: ${{ matrix.name }}
+    needs: linux-payloads
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            runner: macos-15
-          - name: macos-x86_64
-            runner: macos-15-intel
           - name: linux-x86_64
             runner: ubuntu-22.04
           - name: linux-arm64
@@ -67,6 +255,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: installers-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Download shared Linux musl payloads
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-musl-payloads
+          path: prebuilt-payloads
 
       - name: Install Linux build tools
         if: runner.os == 'Linux'
@@ -78,21 +273,13 @@ jobs:
 
       - name: Build DEB and portable archive
         if: runner.os == 'Linux'
+        env:
+          RETTY_PREBUILT_PAYLOADS_DIR: ${{ github.workspace }}/prebuilt-payloads
         run: ./scripts/build-linux.sh
 
-      - name: Build signed app and DMG
-        if: runner.os == 'macOS'
-        run: ./scripts/build-macos.sh --dmg
-
-      - name: Verify archives, installer, skill parity and embedded daemons
-        if: runner.os != 'Windows'
-        run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            python3 -I scripts/check_skill_version.py --tag "${{ github.ref_name }}" --retty-daemon-bin target/release/retty-daemon
-          else
-            python3 -I scripts/check_skill_version.py --retty-daemon-bin target/release/retty-daemon
-          fi
-          ./scripts/verify-unix-package.sh target/installers
+      - name: Verify archives, installer, and embedded daemons
+        if: runner.os == 'Linux'
+        run: ./scripts/verify-unix-package.sh target/installers
 
       - name: Test Debian installation and removal
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
@@ -109,6 +296,8 @@ jobs:
       - name: Build Windows MSI and portable ZIP
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RETTY_PREBUILT_PAYLOADS_DIR: ${{ github.workspace }}\prebuilt-payloads
         run: ./scripts/build-windows.ps1
 
       - name: Test Windows installation and removal
@@ -143,8 +332,13 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: package
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    needs: [linux-payloads, macos, macos-x86-fallback, package-linux-windows]
+    if: >-
+      always() &&
+      (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
+      needs.linux-payloads.result == 'success' &&
+      needs.package-linux-windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos-x86-fallback.result == 'success')
     runs-on: ubuntu-22.04
     outputs:
       release_tag: ${{ steps.publish.outputs.tag }}
@@ -160,9 +354,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
+          MACOS_RESULT: ${{ needs.macos.result }}
         run: |
+          set -euo pipefail
+          if [ "$MACOS_RESULT" = "success" ]; then
+            MACOS_ARTIFACT="retty-macos"
+          else
+            MACOS_ARTIFACT="retty-macos-fallback"
+          fi
           mkdir -p dist/raw dist/release
-          for name in retty-macos-arm64 retty-macos-x86_64 retty-linux-x86_64 retty-linux-arm64 retty-windows-x86_64; do
+          for name in "$MACOS_ARTIFACT" retty-linux-x86_64 retty-linux-arm64 retty-windows-x86_64; do
             gh run download "$RUN_ID" --name "$name" --dir "dist/raw/$name"
             cp "dist/raw/$name"/* dist/release/
           done

@@ -15,37 +15,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   RUSTUP_TOOLCHAIN: stable
   CARGO_TARGET_DIR: target
 
 jobs:
-  governance:
-    name: Governance & script checks
+  ci:
+    name: CI (format, clippy, musl, tests)
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install rustfmt
-        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run script tests, line ratchet, and skill/version parity
-        run: |
-          python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
-          python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
-          python3 -I scripts/check_skill_version.py
-
-  linux:
-    name: Linux (headless tests + clippy + musl)
-    needs: governance
-    runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,8 +32,15 @@ jobs:
 
       - name: Install Rust toolchain and musl target
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
           rustup target add x86_64-unknown-linux-musl
+
+      - name: Fast governance checks (fmt, scripts, line ratchet, version parity)
+        run: |
+          cargo fmt --all -- --check
+          python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
+          python3 -I scripts/check_skill_version.py
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -67,11 +53,6 @@ jobs:
             pkg-config clang binutils linux-libc-dev \
             libxkbcommon-dev libwayland-dev libfontconfig1-dev \
             libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
-
-      - name: Verify clean workspace metadata and standalone helper build
-        run: |
-          cargo metadata --locked --format-version 1 >/dev/null
-          cargo build --release -p retty-net-helper --locked
 
       - name: Run Clippy across workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -1,9 +1,46 @@
 #!/bin/sh
-# Validate the archived files and installer on their native runner. Only copy
-# the four expected assets into the supplied empty artifact directory.
+# Validate the archived files and installer on their native (or cross-compile macOS)
+# runner. Only copy the four expected assets into the supplied empty artifact directory.
 set -eu
 cd "$(dirname "$0")/.."
-dest=${1:?provide an artifact directory}
+
+usage() {
+    printf '%s\n' \
+        'Usage: ./scripts/verify-unix-package.sh [--target <triple>] <dest>' \
+        '  --target <triple>  macOS target triple (aarch64-apple-darwin or x86_64-apple-darwin).'
+}
+
+target=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target)
+            [ "$#" -ge 2 ] || { echo 'Missing value for --target.' >&2; exit 2; }
+            target=$2
+            shift 2
+            ;;
+        --target=*)
+            target=${1#--target=}
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage >&2
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+[ "$#" -eq 1 ] || { usage >&2; exit 2; }
+dest=$1
 rm -rf "$dest"
 mkdir -p "$dest"
 dest=$(cd "$dest" && pwd -P)
@@ -17,15 +54,36 @@ cleanup() {
 trap cleanup EXIT
 version=$(cargo pkgid -p retty --locked | sed -E 's/.*[#@]//')
 case "$(uname -m)" in
-    aarch64|arm64) cpu=aarch64; deb=arm64; mac=arm64 ;;
-    x86_64) cpu=x86_64; deb=amd64; mac=x86_64 ;;
+    aarch64|arm64) host_cpu=aarch64; deb=arm64; mac=arm64 ;;
+    x86_64) host_cpu=x86_64; deb=amd64; mac=x86_64 ;;
     *) exit 2 ;;
 esac
 case "$(uname -s)" in
-    Linux) os=linux; installer="retty_${version}_${deb}.deb" ;;
-    Darwin) os=macos; installer="Retty-$version-$mac.dmg" ;;
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
     *) exit 2 ;;
 esac
+cpu=$host_cpu
+cross=no
+if [ -n "$target" ]; then
+    if [ "$os" != macos ]; then
+        echo '--target is only supported for macOS cross-compilation verification.' >&2
+        exit 2
+    fi
+    case "$target" in
+        aarch64-apple-darwin) cpu=aarch64; mac=arm64 ;;
+        x86_64-apple-darwin) cpu=x86_64; mac=x86_64 ;;
+        *) echo "Unsupported macOS target: $target" >&2; exit 2 ;;
+    esac
+    if [ "$cpu" != "$host_cpu" ]; then
+        cross=yes
+    fi
+fi
+if [ "$os" = linux ]; then
+    installer="retty_${version}_${deb}.deb"
+else
+    installer="Retty-$version-$mac.dmg"
+fi
 name="retty-$os-$cpu"
 for file in "$installer" "$name.tar.gz"; do
     test -s "$release/$file"
@@ -46,8 +104,8 @@ check_cli() {
 }
 tar -xzf "$dest/$name.tar.gz" -C "$work"
 root="$work/$name"
-check_cli "$root"
 if [ "$os" = linux ]; then
+    check_cli "$root"
     test "$(dpkg-deb -f "$dest/$installer" Architecture)" = "$deb"
     test "$(dpkg-deb -f "$dest/$installer" Version)" = "$version"
     dpkg-deb -x "$dest/$installer" "$work/install"
@@ -74,7 +132,16 @@ else
     test -s "$app/Contents/Resources/retty.icns"
     plutil -lint "$app/Contents/Info.plist"
     codesign --verify --deep --strict "$app"
-    check_cli "$app/Contents/MacOS"
+    if [ "$cross" = no ]; then
+        check_cli "$root"
+        check_cli "$app/Contents/MacOS"
+    else
+        lipo "$root/retty" -verify_arch "$mac"
+        lipo "$root/retty-daemon" -verify_arch "$mac"
+        lipo "$app/Contents/MacOS/retty" -verify_arch "$mac"
+        lipo "$app/Contents/MacOS/retty-daemon" -verify_arch "$mac"
+        test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+    fi
     packaged="$app/Contents/MacOS/retty"
     lipo "$packaged" -verify_arch "$mac"
 fi
