@@ -9,6 +9,7 @@ mod notify;
 #[cfg(unix)]
 mod recovery;
 mod restore;
+pub(crate) mod wake;
 mod workspace;
 
 pub use self::network::DaemonSummary;
@@ -16,7 +17,6 @@ pub use self::network::DaemonSummary;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-
 use std::time::Duration;
 
 use retty_net::forward::ForwardManager;
@@ -1346,7 +1346,7 @@ impl AppState {
                 self.ime_reset_shown.set(false);
                 changed = true;
             } else {
-                tx.wake_after(Duration::from_millis(16));
+                tx.wake_after_key(wake::IME_RESET, Duration::from_millis(16));
             }
         }
         changed |= self.poll_latency(clock, tx);
@@ -1506,10 +1506,7 @@ impl AppState {
                 self.finish_staged_injection(done);
             }
             changed |= self.tick_canvas_submits(clock);
-            if let Some(due) = self.scratchpad.next_submit_due() {
-                let wait_ms = ((due - clock).max(0.005) * 1000.0).ceil() as u64;
-                tx.wake_after(Duration::from_millis(wait_ms.min(500)));
-            }
+            wake::set_deadline(tx, wake::CANVAS_SUBMIT, self.scratchpad.next_submit_due());
         }
         let focused = self.focused_id();
         if self
@@ -1521,6 +1518,7 @@ impl AppState {
             changed = true;
         }
         let mut more = false;
+        let mut min_sync_delay: Option<Duration> = None;
         let mut active_tab_titles_changed = false;
         let terminal_active = self.terminal_active();
         let colors = self.terminal_colors();
@@ -1555,7 +1553,7 @@ impl AppState {
                     }
                     session.report_focus(terminal_active && Some(session.id) == focused);
                     if let Some(delay) = session.sync_delay() {
-                        tx.wake_after(delay);
+                        min_sync_delay = Some(min_sync_delay.map_or(delay, |cur| cur.min(delay)));
                     }
                     if session_changed
                         && self.link_hover.as_ref().is_some_and(|h| h.id == session.id)
@@ -1597,23 +1595,23 @@ impl AppState {
                     .retain(|id, _| ids.contains(id));
             }
         }
-        if let Some(hit) = &mut self.link_hover
-            && let Some(until) = hit.flash_until
-        {
-            if clock >= until {
-                hit.flash_until = None;
-                changed = true;
-            } else {
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.32)));
+        wake::set_delay(tx, wake::SYNC_OUTPUT, min_sync_delay);
+        let link_wake = self.link_hover.as_mut().and_then(|hit| {
+            let until = hit.flash_until?;
+            if clock < until {
+                return Some(until);
             }
-        }
-        if self.command_flash.is_some() {
-            if let Some(until) = self.expire_command_flash(clock) {
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.7)));
-            } else {
-                changed = true;
-            }
-        }
+            hit.flash_until = None;
+            changed = true;
+            None
+        });
+        wake::set_deadline(tx, wake::LINK_FLASH, link_wake);
+        let cmd_wake = self
+            .command_flash
+            .is_some()
+            .then(|| self.expire_command_flash(clock));
+        changed |= cmd_wake == Some(None);
+        wake::set_deadline(tx, wake::COMMAND_FLASH, cmd_wake.flatten());
         let blink_active = terminal_active
             && self.preedit.is_empty()
             && !self.cursor_reduce_motion()
@@ -1626,9 +1624,7 @@ impl AppState {
             });
         let (blink_changed, blink_delay) = self.cursor_blink.advance(clock, blink_active);
         changed |= blink_changed;
-        if let Some(delay) = blink_delay {
-            tx.wake_after(delay);
-        }
+        wake::set_delay(tx, wake::CURSOR_BLINK, blink_delay);
         // An SSH exit can be the last event before the window sleeps.
         #[cfg(unix)]
         {
@@ -1669,9 +1665,11 @@ impl AppState {
             self.finish_file_send(false);
             changed = true;
         }
-        if more {
-            tx.wake_after(Duration::from_millis(1));
-        }
+        wake::set_delay(
+            tx,
+            wake::DRAIN_MORE,
+            more.then_some(Duration::from_millis(1)),
+        );
         if let Some(id) = self.focused_id()
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)
         {
@@ -1688,48 +1686,25 @@ impl AppState {
                 self.signals_seen.insert(id, seq);
             }
         }
+        let mut bell_wake: Option<f64> = None;
         if !self.bell_flash.is_empty() {
-            let mut next_wake: Option<f64> = None;
             let before = self.bell_flash.len();
             self.bell_flash.retain(|_, &mut (_, until)| {
                 if clock >= until {
                     false
                 } else {
-                    next_wake = Some(next_wake.map_or(until, |cur| cur.min(until)));
+                    bell_wake = Some(bell_wake.map_or(until, |cur| cur.min(until)));
                     true
                 }
             });
-            if self.bell_flash.len() != before {
-                changed = true;
-            }
-            if let Some(until) = next_wake {
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.48)));
-            }
+            changed |= self.bell_flash.len() != before;
         }
-        #[cfg(unix)]
-        let connected = self.hosts.has_connections();
-        #[cfg(not(unix))]
-        let connected = false;
-        // Refresh the tiny connection badges even when the drawer is closed.
-        if self.tools_open || connected || !self.forward_urls.is_empty() {
-            tx.wake_after(Duration::from_secs(if self.tools_open { 1 } else { 4 }));
-            if clock - self.last_tools_tick >= 1.0 {
-                self.last_tools_tick = clock;
-                #[cfg(unix)]
-                {
-                    changed |= self.hosts.expire_disconnected();
-                }
-                let before = self.forward_urls.len();
-                let mappings = self.forwards.list();
-                self.forward_urls
-                    .retain(|id, _| mappings.iter().any(|m| m.id == *id));
-                self.tick_network_ui();
-                changed |= self.tools_open || self.forward_urls.len() != before;
-            }
-        }
+        wake::set_deadline(tx, wake::BELL_FLASH, bell_wake);
+        changed |= self.poll_tools_and_network(clock, tx);
         changed |= self.update_tray(clock, tx);
         self.last_clock = clock;
         self.poll_notifications(clock, tx);
+        let mut resize_wake = None;
         if let Some((id, deadline)) = self.resize_hint {
             let until = deadline.unwrap_or(clock + 0.7);
             if clock >= until || self.focused_id() != Some(id) || !self.terminal_active() {
@@ -1738,9 +1713,11 @@ impl AppState {
             } else {
                 changed |= deadline.is_none();
                 self.resize_hint = Some((id, Some(until)));
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.7)));
+                resize_wake = Some(until);
             }
         }
+        wake::set_deadline(tx, wake::RESIZE_HINT, resize_wake);
+        let mut toast_wake = None;
         if let Some(toast) = &mut self.notice {
             let duration = if toast.warning { 4.5 } else { 2.4 };
             let until = *toast.until.get_or_insert(clock + duration);
@@ -1748,9 +1725,10 @@ impl AppState {
                 self.notice = None;
                 changed = true;
             } else {
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(duration)));
+                toast_wake = Some(until);
             }
         }
+        wake::set_deadline(tx, wake::TOAST, toast_wake);
         // Tabs switched or panes swapped without a layout change still need the right size.
         self.fit_visible();
         if std::mem::take(&mut self.focus_form) && !matches!(self.panel, Panel::None) {

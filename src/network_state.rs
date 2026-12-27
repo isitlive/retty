@@ -463,23 +463,47 @@ impl Default for HostTrafficSampler {
 
 impl HostTrafficSampler {
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn update(&mut self, snap: TrafficSnapshot, now: Instant) {
+    pub fn update(&mut self, snap: TrafficSnapshot, now: Instant) -> bool {
         if self
             .last_sampled
             .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250))
         {
-            return;
+            return false;
         }
+        let was_sampled = self.last_sampled.is_some();
+        let prev = self.snapshot;
+        let prev_rates = self.rates;
         self.rates = self.tracker.sample_at(&snap, now);
         self.snapshot = snap;
         self.last_sampled = Some(now);
+        !was_sampled
+            || (
+                snap.source,
+                snap.tx_bytes,
+                snap.rx_bytes,
+                snap.active_conns,
+                snap.total_conns,
+                snap.failed_conns,
+                snap.last_error,
+            ) != (
+                prev.source,
+                prev.tx_bytes,
+                prev.rx_bytes,
+                prev.active_conns,
+                prev.total_conns,
+                prev.failed_conns,
+                prev.last_error,
+            )
+            || self.rates != prev_rates
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self) -> bool {
+        let was_sampled = self.last_sampled.is_some();
         self.snapshot = TrafficSnapshot::empty(TrafficSource::ReverseShare);
         self.rates = TrafficRates::default();
         self.tracker.reset();
         self.last_sampled = None;
+        was_sampled
     }
 }
 
@@ -694,5 +718,27 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
         assert_eq!(format_rate(2048), "2.0 KB/s");
+    }
+
+    #[test]
+    fn traffic_sampler_ignores_idle_for_only_changes() {
+        let mut sampler = HostTrafficSampler::default();
+        let t0 = Instant::now();
+        let mut snap = TrafficSnapshot::empty(TrafficSource::ReverseShare);
+        snap.total_conns = 1;
+        snap.tx_bytes = 128;
+        snap.idle_for = Some(Duration::from_secs(1));
+        assert!(sampler.update(snap, t0));
+
+        // Advancing idle_for with identical counters & zero rate must not trigger redraws.
+        snap.idle_for = Some(Duration::from_secs(2));
+        assert!(!sampler.update(snap, t0 + Duration::from_secs(1)));
+
+        // Real counter progress returns true.
+        snap.tx_bytes = 256;
+        assert!(sampler.update(snap, t0 + Duration::from_secs(2)));
+
+        assert!(sampler.clear());
+        assert!(!sampler.clear());
     }
 }

@@ -38,7 +38,7 @@ Retty 的网络层由 `#![forbid(unsafe_code)]` 纯 Rust crate `retty-net` 与�
 在没有公网出口或访问特定资源受限的服务器上，可以在机器设置或网络抽屉中按机器一键开启 **共享本机网络**：
 
 - Retty 通过独立网络 ControlMaster 建立 SSH `-R` 反向混合代理通道（每个 Machine 基于 FNV-1a 稳定映射到远端 `127.0.0.1:20000..30000`，失败只给警告、绝不断开终端会话）；
-- 驱动选择由纯核状态机 `NetworkModeCore` 管理，遵循严格权限分层：
+- 驱动选择由 `retty-daemon` 结合 `retty-net-helper` 实时探活决定，遵循严格权限分层：
 
 | 驱动模式 | 原理 | 权限要求 | 适用场景 |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ Retty 的网络层由 `#![forbid(unsafe_code)]` 纯 Rust crate `retty-net` 与�
 | **`eBPF`（Linux 可选透明桥接）** | 通过 `retty-net-helper` 在当前会话专属 cgroup 挂载 BPF 重定向 + Fake-IP DNS（`198.18.0.0/15`） | 仅需一次性显式 `sudo retty-net-helper install` | 让不读代理环境变量的二进制/构建工具/SDK 自动走本机网络，同时绝不污染宿主机其他进程 |
 
 ::: warning 为什么 `Auto` 永不静默降级到全局 TUN
-`NetworkModeCore` 在 `Auto` 模式下只会在探测到已安装的 `retty-net-helper` 就绪时启用会话级 `eBPF`，否则直接优雅降级为无特权 `Env`，**绝不静默接管全局 TUN**。原因是全局 TUN 容易破坏 `sudo`、宿主机 `127.0.0.1` 语义以及本机已有代理/VPN（如 Tailscale、`dae`）路由。
+`retty-daemon` 在 `Auto` 模式下只会在探测到已安装的 `retty-net-helper` 就绪时启用会话级 `eBPF`，否则直接优雅降级为无特权 `Env`，**绝不静默接管全局 TUN**。原因是全局 TUN 容易破坏 `sudo`、宿主机 `127.0.0.1` 语义以及本机已有代理/VPN（如 Tailscale、`dae`）路由。
 :::
 
 ### 安装与隔离边界（`retty-net-helper`）

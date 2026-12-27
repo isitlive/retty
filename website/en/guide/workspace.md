@@ -4,7 +4,7 @@ A workspace groups related terminals on one machine. For a quick task, open a ta
 
 ## Workspace overview
 
-Press `⌘ K` or `Ctrl Shift K`, or choose **Overview** in the sidebar. Click a terminal or use the arrow keys and Enter. Press `Esc` to return. On narrow windows, scroll down to find terminals grouped by machine and workspace.
+Press `⌘ K` or `Ctrl Shift K`, or choose **Overview** in the sidebar to open a full-window, borderless pan/zoom canvas of every online machine, workspace, and terminal (with floating zoom and fit controls). Workspaces roll up mixed terminal states via a status pip row and machines show a 3px segmented proportion bar. Move the orthogonal high-contrast selection frame with `↑↓←→` (Left/Right remembers the last visited child), press Enter to jump, or `Esc` to return. Narrow windows fall back to a vertically scrollable grouped list.
 
 <RettyShot
   src="/images/overview-en.png"
@@ -50,7 +50,7 @@ Click a status indicator on a tab to focus the relevant terminal, including a pa
 
 ### Workspace, Tab & Machine Status Badges
 
-Inactive sidebar pages, the `⌘K` page overview, and top tabs share a 5-level prioritized status cue (`Blocked > Error > Network > Done > Working`; only the highest-priority badge is shown), aligned with Notification Center colors:
+Inactive sidebar pages and top tabs share a 5-level prioritized status cue (`Blocked > Error > Network > Done > Working`; only the highest-priority badge is shown), aligned with Notification Center colors. The `⌘K` Workspace overview expands this with bottom-up status pip rows and 3px proportion bars so mixed states stay visible instead of being swallowed by a single badge:
 
 | Location | Visual cue | Meaning | Cleared when |
 | --- | --- | --- | --- |

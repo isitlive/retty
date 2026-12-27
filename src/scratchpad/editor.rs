@@ -7,17 +7,11 @@
 use rune::TextEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum MarkdownAction {
     Bold,
     Italic,
     InlineCode,
-    CodeBlock,
-    Heading,
-    Quote,
     BulletList,
-    TaskList,
-    MathBlock,
     Link,
 }
 
@@ -48,12 +42,7 @@ pub fn apply_markdown_action(edit: &mut TextEdit, action: MarkdownAction) {
                 toggle_inline_wrap(edit, "`", "`");
             }
         }
-        MarkdownAction::CodeBlock => wrap_fenced_block(edit, "```", "```"),
-        MarkdownAction::MathBlock => wrap_fenced_block(edit, "$$", "$$"),
-        MarkdownAction::Heading => toggle_line_prefix(edit, "## "),
-        MarkdownAction::Quote => toggle_line_prefix(edit, "> "),
         MarkdownAction::BulletList => toggle_line_prefix(edit, "- "),
-        MarkdownAction::TaskList => toggle_line_prefix(edit, "- [ ] "),
         MarkdownAction::Link => insert_link(edit),
     }
 }
@@ -504,21 +493,27 @@ mod tests {
     fn line_prefixes_and_code_blocks_act_on_current_line_and_selection() {
         let mut edit = TextEdit::new("first\nsecond\nthird");
         edit.set_caret(8); // inside "second"
-        apply_markdown_action(&mut edit, MarkdownAction::Heading);
-        assert_eq!(edit.text, "first\n## second\nthird");
-        apply_markdown_action(&mut edit, MarkdownAction::Heading);
+        apply_markdown_action(&mut edit, MarkdownAction::BulletList);
+        assert_eq!(edit.text, "first\n- second\nthird");
+        apply_markdown_action(&mut edit, MarkdownAction::BulletList);
         assert_eq!(edit.text, "first\nsecond\nthird");
 
-        // Multiline selection toggles task list across selected lines.
+        // Multiline selection toggles bullet prefix across selected lines.
         edit.set_selection(0, 12);
-        apply_markdown_action(&mut edit, MarkdownAction::TaskList);
-        assert_eq!(edit.text, "- [ ] first\n- [ ] second\nthird");
+        apply_markdown_action(&mut edit, MarkdownAction::BulletList);
+        assert_eq!(edit.text, "- first\n- second\nthird");
 
-        // Code block wraps selection cleanly.
-        let mut code = TextEdit::new("let x = 1;");
-        code.set_selection(0, 10);
-        apply_markdown_action(&mut code, MarkdownAction::CodeBlock);
-        assert_eq!(code.text, "```\nlet x = 1;\n```");
+        // Multiline InlineCode wraps selection as a fenced code block.
+        let mut code = TextEdit::new("let x = 1;\nlet y = 2;");
+        code.set_selection(0, code.text.len());
+        apply_markdown_action(&mut code, MarkdownAction::InlineCode);
+        assert_eq!(code.text, "```\nlet x = 1;\nlet y = 2;\n```");
+
+        // Link wraps the selected label cleanly.
+        let mut link = TextEdit::new("docs");
+        link.set_selection(0, 4);
+        apply_markdown_action(&mut link, MarkdownAction::Link);
+        assert_eq!(link.text, "[docs](url)");
     }
 
     #[test]

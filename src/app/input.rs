@@ -176,7 +176,7 @@ impl AppState {
         self.ime_reset_pending = true;
         self.ime_reset_shown.set(false);
         if let Some(tx) = tx {
-            tx.wake_after(Duration::from_millis(16));
+            tx.wake_after_key(crate::app::wake::IME_RESET, Duration::from_millis(16));
         }
     }
 

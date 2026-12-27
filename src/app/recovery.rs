@@ -215,6 +215,7 @@ impl AppState {
             sessions,
         });
 
+        let mut min_wake: Option<Duration> = None;
         for effect in effects {
             match effect {
                 RecoveryEffect::StartProbe { host, probe_id } => {
@@ -251,9 +252,14 @@ impl AppState {
                     changed = true;
                 }
                 RecoveryEffect::WakeAfter(delay) => {
-                    tx.wake_after(delay);
+                    min_wake = Some(min_wake.map_or(delay, |cur| cur.min(delay)));
                 }
             }
+        }
+        if let Some(delay) = min_wake {
+            tx.wake_after_key(super::wake::RECOVERY, delay);
+        } else {
+            tx.cancel_wake(super::wake::RECOVERY);
         }
 
         changed

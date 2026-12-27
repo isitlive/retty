@@ -51,12 +51,6 @@ When a local computer or remote server actually reboots, OS processes and PTYs a
   - **Per-tab reboot command**: right-click a tab → **Rename tab** to set an optional single-line **Reboot resume command** (e.g. `tmux attach || tmux`, ≤512 bytes, control characters rejected).
   - Review any saved restart command before running it. Automatic execution is optional under **Settings → Behavior**.
 
-### Prepare for maintenance
-
-Save files and any feedback still in Canvas. In the sidebar, right-click the machine and choose the freeze action. Check the selected sessions carefully. Confirming can stop running programs.
-
-The host CLI also supports `retty freeze` and `retty thaw`. By default, freeze records working directories and terminal sizes for running sessions on that daemon and requests that they exit. Use `--no-stop` to record a snapshot without stopping programs. Thaw creates new sessions. Application memory and unsaved work cannot be recovered from this snapshot. A separate terminal running `retty sessions` can help you check the scope.
-
 ---
 
 ## Read-Only Session Observation

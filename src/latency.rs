@@ -635,6 +635,7 @@ impl Probes {
                 || targets.contains(&s.target)
                 || (s.reading != Reading::Pending && clock < s.due)
         });
+        let mut min_wake: Option<Duration> = None;
         for target in targets {
             let busy = self.0.iter().filter(|s| s.pending.is_some()).count();
             let sample = if let Some(s) = self.0.iter_mut().find(|s| s.target == *target) {
@@ -662,18 +663,21 @@ impl Probes {
             if let Some(pending) = &sample.pending
                 && !pending.expired
             {
-                tx.wake_after(
-                    PROBE_TIMEOUT
-                        .saturating_sub(pending.started.elapsed())
-                        .max(Duration::from_millis(10)),
-                );
+                let delay = PROBE_TIMEOUT
+                    .saturating_sub(pending.started.elapsed())
+                    .max(Duration::from_millis(10));
+                min_wake = Some(min_wake.map_or(delay, |cur| cur.min(delay)));
             }
             if sample.due > clock {
-                tx.wake_after(
-                    Duration::from_secs_f64((sample.due - clock).min(30.))
-                        .max(Duration::from_millis(10)),
-                );
+                let delay = Duration::from_secs_f64((sample.due - clock).min(30.))
+                    .max(Duration::from_millis(10));
+                min_wake = Some(min_wake.map_or(delay, |cur| cur.min(delay)));
             }
+        }
+        if let Some(delay) = min_wake {
+            tx.wake_after_key(crate::app::wake::LATENCY, delay);
+        } else {
+            tx.cancel_wake(crate::app::wake::LATENCY);
         }
         changed
     }

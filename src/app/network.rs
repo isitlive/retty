@@ -297,24 +297,68 @@ impl AppState {
 
     /// Low-frequency (~1 Hz) sampling of data-plane traffic counters while the
     /// Connections & Ports drawer is visible (#40). Zero per-packet IPC.
-    pub(crate) fn tick_network_ui(&mut self) {
+    pub(crate) fn tick_network_ui(&mut self) -> bool {
         #[cfg(unix)]
-        if self.tools_open {
+        if self.tools_open && self.drawer_tab == DrawerTab::Connections {
             let host = self
                 .tools_machine
                 .clone()
                 .unwrap_or_else(|| self.config.active_page().machine_id.clone());
             let now = Instant::now();
             if let Some(snap) = self.hosts.share_traffic(&host) {
-                self.net_ui
+                return self
+                    .net_ui
                     .traffic
                     .entry(host)
                     .or_default()
                     .update(snap, now);
-            } else if let Some(sampler) = self.net_ui.traffic.get_mut(&host) {
-                sampler.clear();
+            }
+            if let Some(sampler) = self.net_ui.traffic.get_mut(&host) {
+                return sampler.clear();
             }
         }
+        false
+    }
+
+    pub(crate) fn poll_tools_and_network(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+        let mut changed = false;
+        let connections_open = self.tools_open && self.drawer_tab == DrawerTab::Connections;
+        #[cfg(unix)]
+        let connected = self.hosts.has_connections();
+        #[cfg(not(unix))]
+        let connected = false;
+        // Refresh connection state and traffic only when visible or a tunnel/host exists.
+        if connections_open || connected || !self.forward_urls.is_empty() {
+            let interval = if connections_open { 1.0 } else { 4.0 };
+            if clock - self.last_tools_tick >= interval {
+                self.last_tools_tick = clock;
+                #[cfg(unix)]
+                {
+                    changed |= self.hosts.expire_disconnected();
+                }
+                let before = self.forward_urls.len();
+                let mappings = self.forwards.list();
+                self.forward_urls
+                    .retain(|id, _| mappings.iter().any(|m| m.id == *id));
+                changed |= self.forward_urls.len() != before;
+                changed |= self.tick_network_ui();
+            }
+            tx.wake_at_key(super::wake::TOOLS_TICK, self.last_tools_tick + interval);
+        } else {
+            tx.cancel_wake(super::wake::TOOLS_TICK);
+        }
+        if self.notifications_open() && !self.notify_center.records().is_empty() {
+            if (clock / 30.0).floor() != (self.last_clock / 30.0).floor() {
+                changed = true;
+            }
+            tx.wake_at_key(
+                super::wake::NOTIFY_AGE,
+                ((clock / 30.0).floor() + 1.0) * 30.0,
+            );
+        } else {
+            tx.cancel_wake(super::wake::NOTIFY_AGE);
+        }
+        changed
     }
 
     /// Latest low-frequency traffic snapshot and computed throughput for `host` (#40).

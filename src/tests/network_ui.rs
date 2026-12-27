@@ -253,9 +253,10 @@ fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     // Open Connections & Ports drawer and verify stale anomaly surfaces concisely:
     // abnormal terminal shown directly, unshared terminal folded behind toggle,
     // no duplicate env-vars accordion or badge switch in drawer.
-    rt.state
-        .set_machine_network_mode(&host, NetworkShareMode::Env);
-    rt.state.open_network_details_for_pane(id2);
+    rt.update(|s, _| {
+        s.set_machine_network_mode(&host, NetworkShareMode::Env);
+        s.open_network_details_for_pane(id2);
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tools-net-scope-notice").is_some());
     assert!(rt.find("tools-net-new-terminal").is_some());

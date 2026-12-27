@@ -37,7 +37,7 @@ For services that never print a clickable URL—such as PostgreSQL (`5432`), Red
 
 Enable **Share Local Network** per machine to let remote tools reach the internet through your desktop's network via SSH `-R` reverse mixed proxy (deterministic per-machine remote port in `127.0.0.1:20000..30000`, warnings only on failure—never drops the shell).
 
-Driver selection is governed by zero-I/O state machine `NetworkModeCore`:
+Driver selection is decided by `retty-daemon` probing `retty-net-helper`:
 
 | Driver | Mechanism | Privileges | Best for |
 | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ Driver selection is governed by zero-I/O state machine `NetworkModeCore`:
 | **`eBPF` (optional Linux transparent bridge)** | Uses `retty-net-helper` to attach per-session cgroup BPF redirection + Fake-IP DNS (`198.18.0.0/15`) | Explicit one-time `sudo retty-net-helper install` | Binaries or build tools that ignore proxy env vars, without affecting non-Retty processes |
 
 ::: warning Why `Auto` never silently falls back to global TUN
-Under `Auto`, `NetworkModeCore` upgrades to session-scoped `eBPF` only when an installed `retty-net-helper` probes healthy, and otherwise degrades cleanly to unprivileged `Env`. It never silently activates global TUN so `sudo`, host `127.0.0.1` semantics, and existing VPNs/proxies (such as Tailscale or `dae`) remain intact.
+Under `Auto`, `retty-daemon` upgrades to session-scoped `eBPF` only when an installed `retty-net-helper` probes healthy, and otherwise degrades cleanly to unprivileged `Env`. It never silently activates global TUN so `sudo`, host `127.0.0.1` semantics, and existing VPNs/proxies (such as Tailscale or `dae`) remain intact.
 :::
 
 ### Isolation Guarantees (`retty-net-helper`)

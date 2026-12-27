@@ -179,7 +179,10 @@ impl AppState {
         // change, without a permanent refresh timer when the desktop is idle.
         let elapsed = clock - self.tray.sampled_at;
         if self.tray.last.is_some() && (0.0..0.5).contains(&elapsed) {
-            tx.wake_after(std::time::Duration::from_secs_f64(0.501 - elapsed));
+            tx.wake_after_key(
+                crate::app::wake::TRAY,
+                std::time::Duration::from_secs_f64(0.501 - elapsed),
+            );
             return false;
         }
         self.tray.sampled_at = clock;

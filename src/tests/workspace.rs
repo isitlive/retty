@@ -1106,8 +1106,10 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     rt.frame(0.8);
 
     // Open the tools drawer for this multi-channel machine and toggle route policy live.
-    rt.state.tools_machine = Some(host_id.clone());
-    rt.state.tools_open = true;
+    rt.update(|s, _| {
+        s.tools_machine = Some(host_id.clone());
+        s.tools_open = true;
+    });
     rt.frame(1.0);
     rt.frame(1.2);
     assert!(rt.find("tools-routes").is_some());
@@ -1190,8 +1192,10 @@ fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     assert_eq!(saved_relay.token, token);
 
     // Tools drawer probes the relay route end-to-end and shows live RTT.
-    rt.state.tools_machine = Some(host_id.clone());
-    rt.state.tools_open = true;
+    rt.update(|s, _| {
+        s.tools_machine = Some(host_id.clone());
+        s.tools_open = true;
+    });
     let endpoint = Endpoint::Relay {
         server: relay_addr,
         node: "office-gpu".into(),
@@ -2311,4 +2315,21 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     rt.key(KeyEvent::from(Key::Text("0".into())));
     rt.frame(0.1);
     assert!((rt.state.overview_zoom.scale() - fit_scale).abs() < 0.01);
+}
+
+#[test]
+fn idle_drawers_do_not_report_changed_on_repeated_polls() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.1);
+    rt.update(|s, _| s.open_inbox());
+    rt.frame(1.5);
+    rt.frame(1.5);
+    rt.update(|s, tx| {
+        assert!(!s.poll_tools_and_network(5.0, tx));
+        assert!(!s.poll_tools_and_network(6.5, tx));
+        s.select_drawer_tab(crate::app::DrawerTab::Connections);
+        // First tick at a 1s boundary with no host traffic still reports no visible change.
+        assert!(!s.poll_tools_and_network(8.0, tx));
+        assert!(!s.poll_tools_and_network(9.5, tx));
+    });
 }

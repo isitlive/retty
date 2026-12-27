@@ -1397,8 +1397,10 @@ fn loopback_ssh_multi_route_failover_and_seamless_live_switch() {
     let expected_share_port = rt.state.shared_port(&host);
 
     // Open tools drawer and trigger Make-Before-Break live route switch to "内网直连".
-    rt.state.tools_machine = Some(host.clone());
-    rt.state.tools_open = true;
+    rt.update(|s, _| {
+        s.tools_machine = Some(host.clone());
+        s.tools_open = true;
+    });
     rt.frame(0.5);
     rt.frame(0.8);
     assert!(rt.find(&format!("route-active-{ts_id}")).is_some());

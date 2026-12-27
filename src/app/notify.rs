@@ -487,7 +487,9 @@ impl AppState {
                 .enqueue(&push_cfg, msg, lang, std::sync::Arc::clone(&self.wake));
         }
         if let Some(wait) = self.notify_push.monitor.next_wake(clock) {
-            tx.wake_after(wait);
+            tx.wake_after_key(super::wake::NOTIFY_PUSH, wait);
+        } else {
+            tx.cancel_wake(super::wake::NOTIFY_PUSH);
         }
     }
 
@@ -496,14 +498,11 @@ impl AppState {
         self.apply_notify_effects(effects, None);
     }
 
-    pub(super) fn apply_notify_effects(
-        &mut self,
-        effects: Vec<NotifyEffect>,
-        mut tx: Option<&mut Tx>,
-    ) {
+    pub(super) fn apply_notify_effects(&mut self, effects: Vec<NotifyEffect>, tx: Option<&mut Tx>) {
         let dark =
             crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
         let now = Instant::now();
+        let mut min_wake: Option<std::time::Duration> = None;
         for effect in effects {
             match effect {
                 NotifyEffect::SyncHud(alerts) => {
@@ -522,10 +521,15 @@ impl AppState {
                     self.focus_notification_target(session_id, &page_id);
                 }
                 NotifyEffect::WakeAfter(duration) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.wake_after(duration);
-                    }
+                    min_wake = Some(min_wake.map_or(duration, |cur| cur.min(duration)));
                 }
+            }
+        }
+        if let Some(tx) = tx {
+            if let Some(delay) = min_wake {
+                tx.wake_after_key(super::wake::NOTIFY_CORE, delay);
+            } else {
+                tx.cancel_wake(super::wake::NOTIFY_CORE);
             }
         }
     }
