@@ -39,37 +39,6 @@ pub(super) fn upload_status(ui: &Ui, id: usize) -> El {
         )
 }
 
-fn format_button(
-    ui: &Ui,
-    id: usize,
-    key: &'static str,
-    symbol: &'static str,
-    name: &'static str,
-    action: MarkdownAction,
-) -> El {
-    button(ui, row())
-        .key(key)
-        .role("button")
-        .label(name)
-        .help(name)
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(1.5, 1., ui.accent)
-        .size(26., 26.)
-        .center()
-        .radius(6.)
-        .fill(ui.raised)
-        .on_press(move |s: &mut AppState| {
-            s.scratchpad.apply_markdown_action(id, action);
-            s.focus_canvas_editor();
-        })
-        .child(
-            text(symbol)
-                .font(label_font(11.5, 650.).mono())
-                .color(ui.body),
-        )
-}
-
 pub(super) fn delivery_blocked(
     ui: &Ui,
     state: &AppState,
@@ -113,7 +82,7 @@ fn delivery_button(ui: &Ui, send: bool, file: bool, blocked: Option<&str>, keys:
     };
     let binding = KeyBinding::new(true, false, false, !send, ShortcutKey::Enter).display();
     let description = format!("{hint}  {binding}");
-    let color = if send { ui.foreground } else { ui.accent_text };
+    let color = if send { ui.accent_text } else { ui.foreground };
     let mut control = button(ui, row())
         .key(key)
         .role("button")
@@ -131,8 +100,8 @@ fn delivery_button(ui: &Ui, send: bool, file: bool, blocked: Option<&str>, keys:
         .gap(5.)
         .center()
         .radius(7.)
-        .fill(if send { ui.raised } else { ui.accent })
-        .border(1., if send { ui.border } else { ui.accent })
+        .fill(if send { ui.accent } else { ui.raised })
+        .border(1., if send { ui.accent } else { ui.border })
         .children(send.then(|| symbol(&SEND, 12., color)))
         .child(
             text(title)
@@ -163,98 +132,54 @@ pub(super) fn composer_actions(ui: &Ui, state: &AppState, id: usize, width: f32)
     let bracketed = state
         .session(id)
         .is_some_and(|s| s.screen().bracketed_paste());
-    let auto = state.scratchpad.auto_as_file(id, bracketed);
-    let file = auto || composer.as_file;
-    let file_label = if auto {
-        tr!(ui, "canvas.autoFileShort")
-    } else {
-        tr!(ui, "canvas.file")
-    };
-    let mut file_button = button(ui, row())
-        .key("scratchpad-as-file")
-        .role("switch")
-        .label(file_label)
-        .checked(file)
+    let file = state.scratchpad.auto_as_file(id, bracketed) || composer.as_file;
+    let attach_label = tr!(ui, "canvas.attach");
+    let attach_button = button(ui, row())
+        .key("scratchpad-attach")
+        .role("button")
+        .label(attach_label)
+        .help(attach_label)
         .focusable(true)
         .press_on_return()
         .focus_ring(1.5, 1., ui.accent)
-        .help(if auto {
-            tr!(ui, "canvas.autoFile")
-        } else {
-            tr!(ui, "scratchpad.asFileHelp")
-        })
         .h(26.)
-        .px(7.)
-        .gap(4.)
+        .px(8.)
+        .gap(5.)
         .center()
         .radius(6.)
-        .fill(if file {
-            ui.accent.alpha(0.16)
-        } else {
-            ui.raised
-        })
-        .child(symbol(
-            &DOCUMENT,
-            12.,
-            if file { ui.accent } else { ui.muted },
-        ))
-        .child(
-            text(if file {
-                format!("✓ {file_label}")
-            } else {
-                file_label.to_owned()
-            })
-            .font(label_font(11.5, 580.))
-            .color(if file { ui.foreground } else { ui.body })
-            .nowrap(),
-        );
-    if auto {
-        file_button = file_button.disabled(true);
-    } else {
-        file_button = file_button.on_press(move |s: &mut AppState| {
-            let c = &mut s.scratchpad.canvas_mut(id).composer;
-            c.as_file = !c.as_file;
+        .fill(ui.raised)
+        .border(1., ui.border)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            tx.open_files(
+                rune::FileDialogOptions {
+                    title: tr!("canvas.attach").to_owned(),
+                    confirm_label: Some(tr!("canvas.attach").to_owned()),
+                    add_to_recent: false,
+                    ..Default::default()
+                },
+                |state: &mut AppState, selection, _| {
+                    if let Ok(Some(paths)) = selection
+                        && !paths.is_empty()
+                    {
+                        state.drop_scratchpad_composer_files(paths);
+                    }
+                },
+            );
             s.focus_canvas_editor();
-        });
-    }
+        })
+        .child(symbol(&PAPERCLIP, 12., ui.muted))
+        .child(
+            text(attach_label)
+                .font(label_font(11.5, 580.))
+                .color(ui.body)
+                .nowrap(),
+        );
     let format = row()
         .key("canvas-format-actions")
         .h(28.)
         .gap(4.)
         .center_y()
-        .child(format_button(
-            ui,
-            id,
-            "canvas-fmt-bold",
-            "B",
-            tr!(ui, "canvas.formatBold"),
-            MarkdownAction::Bold,
-        ))
-        .child(format_button(
-            ui,
-            id,
-            "canvas-fmt-code",
-            "<>",
-            tr!(ui, "canvas.formatCode"),
-            MarkdownAction::InlineCode,
-        ))
-        .child(format_button(
-            ui,
-            id,
-            "canvas-fmt-list",
-            "•",
-            tr!(ui, "canvas.formatList"),
-            MarkdownAction::BulletList,
-        ))
-        .child(format_button(
-            ui,
-            id,
-            "canvas-fmt-link",
-            "[]",
-            tr!(ui, "canvas.formatLink"),
-            MarkdownAction::Link,
-        ))
-        .child(file_button);
+        .child(attach_button);
     let failed = composer
         .attachments
         .iter()

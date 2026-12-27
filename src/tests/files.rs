@@ -15,7 +15,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.4);
     rt.frame(0.4);
-    press_button(&mut rt, "inbox-pending");
+    press_button(&mut rt, "inbox-sent");
     rt.frame(0.4);
     rt.key(KeyEvent::from(Key::Command(',')));
     rt.frame(0.4);
@@ -26,24 +26,12 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.frame(0.4);
     assert!(!rt.state.config.auto_receive);
     assert!(rt.state.inbox_open());
-    assert!(rt.state.inbox.filter == inbox::Filter::Pending);
+    assert!(rt.state.inbox.filter == inbox::Filter::Sent);
     rt.set_viewport((520.0, 360.0), 1.0);
     rt.frame(0.5);
     rt.frame(0.5);
-    press_button(&mut rt, "inbox-servers");
-    rt.frame(1.0);
-    rt.frame(1.2);
-    assert!(rt.find("inbox-settings").is_none());
-    for key in ["copy-agent", "copy-send", "send-back", "close-panel"] {
-        let (x, y) = rt.find(key).unwrap();
-        assert!(
-            x > 0.0 && x < 520.0 && y > 0.0 && y < 360.0,
-            "{key}: {x},{y}"
-        );
-    }
-    rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(1.5);
-    assert!(rt.state.inbox.filter == inbox::Filter::Pending);
+    assert!(rt.find("inbox-send").is_some());
+    assert!(rt.find("inbox-fetch-toggle").is_some());
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.9);
     assert_eq!(terminal, rt.state.focused_id());
@@ -254,9 +242,7 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     assert!(rt.find(&format!("show-file-{other}")).is_none());
     assert!(rt.find(&format!("more-file-{other}")).is_none());
     assert!(rt.take_path_requests().is_empty());
-    press_button(&mut rt, "inbox-unread");
-    rt.frame(1.);
-    assert_eq!(rt.state.inbox.matching().count(), 1);
+    assert_eq!(rt.state.inbox.matching().count(), 2);
     press_button(&mut rt, &format!("more-file-{id}"));
     rt.frame(1.2);
     rt.frame(1.7);
@@ -281,7 +267,7 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].action, rune::PathAction::Reveal);
     assert_eq!(shown[0].path, file);
-    assert_eq!(rt.state.inbox.matching().count(), 0);
+    assert_eq!(rt.state.inbox.matching().count(), 2);
     press_button(&mut rt, "inbox-all");
     rt.frame(3.1);
     rt.frame(3.4);

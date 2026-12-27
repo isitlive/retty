@@ -50,6 +50,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.notify_push.enabled = !f.notify_push.enabled;
+                    s.apply_settings_now();
                 }
             },
         ));
@@ -84,6 +85,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
                         f.notify_push.transport = transport;
+                        s.apply_settings_now();
                     }
                 })
                 .child(
@@ -109,7 +111,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .fill(ui.raised)
         .border(1., ui.border)
         .color(ui.foreground)
-        .on_edit(|s: &mut AppState| s.form_field(2));
+        .on_edit(|s: &mut AppState| s.form_field(1));
 
     let toggle_pill =
         |key: &'static str,
@@ -134,6 +136,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
                         on_toggle(&mut f.notify_push);
+                        s.apply_settings_now();
                     }
                 })
                 .child(
@@ -187,7 +190,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .fill(ui.raised)
         .border(1., ui.border)
         .color(ui.foreground)
-        .on_edit(|s: &mut AppState| s.form_field(3));
+        .on_edit(|s: &mut AppState| s.form_field(2));
 
     let mut cooldowns = row().gap(5.).center_y().flex_wrap();
     for secs in [15u64, 30, 60, 300] {
@@ -216,6 +219,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
                         f.notify_push.cooldown_secs = secs;
+                        s.apply_settings_now();
                     }
                 })
                 .child(
@@ -321,6 +325,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.notify_push.only_when_unfocused = !f.notify_push.only_when_unfocused;
+                    s.apply_settings_now();
                 }
             },
         ))

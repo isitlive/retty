@@ -460,18 +460,6 @@ impl AppState {
         true
     }
 
-    fn file_send_key(&mut self, event: &KeyEvent) -> bool {
-        if self.pending_file_send.is_none() {
-            return false;
-        }
-        if event.key == Key::Escape {
-            self.finish_file_send(false);
-        } else if event.key == Key::Enter && (event.mods.cmd || event.mods.ctrl) {
-            self.finish_file_send(true);
-        }
-        true
-    }
-
     /// AppKit can finish a composition and dispatch its click in one frame.
     /// Rune can rebuild the view between those events. Keep that click from
     /// activating a link or reporting a mouse press under the visible text.
@@ -493,10 +481,7 @@ impl AppState {
 
     /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
-        if self.pending_paste.is_some()
-            || self.pending_file_send.is_some()
-            || self.closing.is_some()
-        {
+        if self.pending_paste.is_some() || self.closing.is_some() {
             self.cancel_ime();
             return true;
         }
@@ -564,7 +549,6 @@ impl AppState {
                 let machine = self.config.active_page().machine_id.clone();
                 self.new_page(&machine);
             }
-            ShortcutAction::OpenSplit => self.open_split(),
             ShortcutAction::SplitRight => self.split_right(),
             ShortcutAction::SplitDown => self.split_down(),
             ShortcutAction::ToggleSidebar => {
@@ -588,7 +572,6 @@ impl AppState {
             #[cfg(unix)]
             ShortcutAction::OpenInbox => self.open_inbox(),
             ShortcutAction::ToggleScratchpad => self.toggle_scratchpad(),
-            ShortcutAction::ToggleScratchpadDock => self.toggle_scratchpad_dock(),
             ShortcutAction::NextTerminal => self.cycle_terminal(1),
             ShortcutAction::PrevTerminal => self.cycle_terminal(-1),
             _ => return false,
@@ -598,7 +581,7 @@ impl AppState {
 
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.paste_key(event) || self.file_send_key(event) {
+        if self.paste_key(event) {
             return true;
         }
         if self.confirming_removal() {
@@ -638,7 +621,6 @@ impl AppState {
                 event,
                 &[
                     ShortcutAction::ToggleScratchpad,
-                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::OpenNotifications,
@@ -649,7 +631,7 @@ impl AppState {
                 ],
             ) {
                 match action {
-                    ShortcutAction::ToggleScratchpad | ShortcutAction::ToggleScratchpadDock => {
+                    ShortcutAction::ToggleScratchpad => {
                         self.close_drawer();
                         return self.dispatch_shortcut(action, tx);
                     }
@@ -694,36 +676,17 @@ impl AppState {
             tx.focus("import-filter", false);
             return true;
         }
-        if let Panel::Split(draft) = &mut self.panel {
-            if event.key == Key::Enter {
-                self.apply_split();
-                return true;
-            }
-            if let Key::Text(text) = &event.key
-                && event.mods == rune::Mods::NONE
-                && let [digit @ b'1'..=b'9'] = text.as_bytes()
-            {
-                if let Some(&choice) = draft.options.get(usize::from(*digit - b'1')) {
-                    draft.toggle(choice);
-                    tx.scroll_into_view(choice.picker_key());
-                }
-                return true;
-            }
-        }
         if !matches!(self.panel, Panel::None) {
             if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
                 self.dismiss_panel();
-            } else if event.is_command('s')
-                || (event.mods.cmd && event.key == Key::Enter)
-                || (matches!(self.panel, Panel::RenameTerminal(_)) && event.key == Key::Enter)
-            {
+            } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
                 self.submit_form();
             } else {
                 return false;
             }
             return true;
         }
-        if self.renaming.is_some() {
+        if self.renaming.is_some() || self.tab_renaming.is_some() {
             return false;
         }
         if self.search.is_some() {
@@ -767,21 +730,27 @@ impl AppState {
             if event.mods.cmd
                 && event.key == Key::Enter
                 && let Some(id) = self.focused_id()
-                && self.scratchpad.can_shortcut_inject(id)
             {
-                if event.mods.shift {
-                    self.inject_scratchpad_only();
-                } else {
-                    self.inject_scratchpad();
+                if self.scratchpad.canvas(id).view_mode
+                    == crate::scratchpad::ArtifactViewMode::Source
+                {
+                    self.send_canvas_diff(!event.mods.shift);
+                    return true;
                 }
-                return true;
+                if self.scratchpad.can_shortcut_inject(id) {
+                    if event.mods.shift {
+                        self.inject_scratchpad_only();
+                    } else {
+                        self.inject_scratchpad();
+                    }
+                    return true;
+                }
             }
             if let Some(action) = crate::shortcuts::match_action(
                 &self.config.shortcuts,
                 event,
                 &[
                     ShortcutAction::ToggleScratchpad,
-                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::Find,
                     ShortcutAction::AddTerminal,
                     ShortcutAction::ToggleSidebar,
@@ -841,7 +810,6 @@ impl AppState {
                     ShortcutAction::AddTerminal,
                     ShortcutAction::CloseTerminal,
                     ShortcutAction::NewPage,
-                    ShortcutAction::OpenSplit,
                     ShortcutAction::SplitRight,
                     ShortcutAction::SplitDown,
                     ShortcutAction::ToggleSidebar,
@@ -860,7 +828,6 @@ impl AppState {
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
                     ShortcutAction::ToggleScratchpad,
-                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::NextTerminal,
                     ShortcutAction::PrevTerminal,
                 ],

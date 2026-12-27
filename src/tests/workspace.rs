@@ -212,7 +212,6 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     rt.state.form_field(0).text = "33".into();
     assert!(!rt.state.save_settings());
     rt.state.form_field(0).text = "15".into();
-    rt.state.form_field(1).text = "42".into();
     rt.set_viewport((520.0, 360.0), 1.0);
     rt.frame(1.7);
     rt.frame(2.5);
@@ -221,7 +220,6 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     press_button(&mut rt, "form-save");
     rt.frame(3.3);
     assert_eq!(rt.state.config.font_size, 15.0);
-    assert_eq!(rt.state.forwards.idle_lease(), Duration::from_secs(42 * 60));
     assert!(rt.find(app::PRIMARY_PANE).is_some());
     let active = rt.state.focused_id();
     let mut form = import::ImportForm {
@@ -451,8 +449,7 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     press_button(&mut rt, "connect-machine");
     rt.frame(0.8);
     assert!(rt.find("switch-item-0").is_some());
-    assert!(rt.find("switch-item-1").is_none());
-    assert!(rt.find("add-machine").is_none());
+    assert!(rt.find("add-machine").is_some());
     assert!(rt.find("import-machines").is_none());
     assert_eq!(rt.state.sessions.len(), 1);
     press_button(&mut rt, "manage-servers");
@@ -485,7 +482,7 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     type_text(&mut rt, "gpu");
     rt.frame(3.4);
     assert!(rt.find("switch-item-0").is_some());
-    assert!(rt.find("switch-item-1").is_none());
+    assert!(rt.find("switch-item-1").is_some()); // Direct SSH omnibox action for "gpu"
     rt.key(Key::Escape.into());
     rt.frame(3.8);
     assert_eq!(rt.state.sessions.len(), 1);
@@ -1360,12 +1357,15 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         rt.frame(0.1);
     }
 
-    // Clicking the unified Activity button smart-routes directly to Notifications when alerts are unread.
+    // Clicking the unified Activity button preserves drawer tab on wide viewports instead of
+    // hijacking to Notifications when the button badge did not show alert unreads.
     press_button(&mut rt, "toggle-tools");
     rt.frame(10.2);
     assert!(rt.find("drawer-tab-connections").is_some());
     assert!(rt.find("drawer-tab-notifications").is_some());
     assert!(rt.find("drawer-notifications-count").is_some());
+    press_button(&mut rt, "drawer-tab-notifications");
+    rt.frame(10.3);
     assert!(rt.state.notifications_open());
     assert!(rt.find("notifications-drawer").is_some());
 

@@ -10,7 +10,6 @@ use rune::Waker;
 #[cfg(all(test, unix))]
 use crate::render::{Overlay, Palette};
 
-#[cfg(unix)]
 mod frame;
 
 pub const INITIAL_ROWS: u16 = 30;
@@ -1215,28 +1214,6 @@ impl TerminalSession {
     /// Zero-syscall directory for the status bar: OSC 7 or daemon-cached cwd, else initial cwd.
     pub fn display_cwd(&self) -> &Path {
         self.parser.callbacks().cwd.as_deref().unwrap_or(&self.cwd)
-    }
-
-    /// The directory the program is in now: what the shell reported with OSC 7, else (for
-    /// local sessions) the working directory of the shell process.
-    pub fn current_cwd(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        if !self.remote
-            && self.alive()
-            && let Some(cwd) = self.pid.and_then(retty_daemon::process_cwd)
-        {
-            return Some(cwd);
-        }
-        if let Some(cwd) = &self.parser.callbacks().cwd {
-            return Some(cwd.clone());
-        }
-        #[cfg(unix)]
-        if !self.remote
-            && let Some(pid) = self.pid
-        {
-            return retty_daemon::process_cwd(pid);
-        }
-        None
     }
 
     /// A clipboard write the program requested (OSC 52) that hasn't been taken yet.

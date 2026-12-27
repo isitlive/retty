@@ -5,8 +5,11 @@
 //! checksum in pure Rust before touching any installed file, and applies
 //! atomic in-place updates (with backup rollback) where writable.
 
+mod http;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod portable;
+
+use http::{is_loopback_http, split_status_and_effective_url, url_origin, validate_url};
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -34,14 +37,6 @@ const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const CHECK_TIMEOUT_SECS: &str = "25";
 const DOWNLOAD_TIMEOUT_SECS: &str = "300";
 
-const ALLOWED_GITHUB_HOSTS: &[&str] = &[
-    "api.github.com",
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "github-releases.githubusercontent.com",
-];
-
 // ---- SemVer ------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,13 +60,10 @@ impl Version {
             Some(_) => return None,
             None => (without_build, None),
         };
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next()?.parse::<u64>().ok()?;
-        if parts.next().is_some() {
+        if core.split('.').count() != 3 {
             return None;
         }
+        let (major, minor, patch) = crate::network_state::parse_semver_triple(core)?;
         Some(Self {
             major,
             minor,
@@ -504,52 +496,7 @@ fn select_asset(
     None
 }
 
-// ---- URL & SHA-256 verification ----------------------------------------------------------
-
-fn url_origin(url: &str) -> Option<&str> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    let end = scheme.len() + 3 + authority.len();
-    Some(&url[..end])
-}
-
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost")
-}
-
-fn validate_url(url: &str, allowed_origin: Option<&str>) -> Result<(), String> {
-    if url.is_empty()
-        || url
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err("invalid update URL".into());
-    }
-    if let Some(origin) = allowed_origin
-        && url_origin(url) == Some(origin)
-        && (url.starts_with("https://") || is_loopback_http(url))
-    {
-        return Ok(());
-    }
-    let Some(rest) = url.strip_prefix("https://") else {
-        return Err("update URL must use HTTPS".into());
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    if ALLOWED_GITHUB_HOSTS.contains(&host) {
-        Ok(())
-    } else {
-        Err(format!("untrusted update host: {host}"))
-    }
-}
+// ---- SHA-256 verification ----------------------------------------------------------------
 
 pub fn parse_sha256_for_asset(content: &str, asset_name: &str) -> Result<String, String> {
     let mut single_hash = None;
@@ -640,7 +587,11 @@ fn curl_command(url: &str, allowed_origin: Option<&str>) -> Result<Command, Stri
         "--silent",
         "--show-error",
         "--location",
+        "--max-redirs",
+        "5",
         "--proto",
+        proto,
+        "--proto-redir",
         proto,
         "--connect-timeout",
         "15",
@@ -669,7 +620,7 @@ fn fetch_bytes(
         "--max-filesize",
         &max_bytes.to_string(),
         "--write-out",
-        "\n%{http_code}",
+        "\n%{http_code}\n%{url_effective}",
     ]);
     if let Some(accept) = accept {
         cmd.args(["--header", accept]);
@@ -690,23 +641,15 @@ fn fetch_bytes(
             detail
         });
     }
-    let stdout = output.stdout;
-    let Some(split) = stdout.iter().rposition(|&b| b == b'\n') else {
-        return Err("unexpected HTTP response format".into());
-    };
-    let status_str = std::str::from_utf8(&stdout[split + 1..])
-        .unwrap_or("")
-        .trim();
-    let status = status_str
-        .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status: {status_str}"))?;
+    let (body_slice, status, effective_url) = split_status_and_effective_url(&output.stdout)?;
+    validate_url(effective_url, allowed_origin)?;
     if status == 404 {
         return Ok(HttpFetch::NotFound);
     }
     if !(200..300).contains(&status) {
         return Ok(HttpFetch::HttpError(status));
     }
-    let body = stdout[..split].to_vec();
+    let body = body_slice.to_vec();
     if body.len() > max_bytes {
         return Err("update metadata exceeded size limit".into());
     }
@@ -721,13 +664,15 @@ fn download_file(url: &str, dest: &Path, allowed_origin: Option<&str>) -> Result
         DOWNLOAD_TIMEOUT_SECS,
         "--max-filesize",
         &MAX_PACKAGE_BYTES.to_string(),
+        "--write-out",
+        "\n%{url_effective}",
         "--output",
     ])
     .arg(dest)
     .arg("--")
     .arg(url)
     .stdin(Stdio::null())
-    .stdout(Stdio::null())
+    .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
     let output = cmd
@@ -741,6 +686,11 @@ fn download_file(url: &str, dest: &Path, allowed_origin: Option<&str>) -> Result
         } else {
             detail
         });
+    }
+    let effective_url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if let Err(err) = validate_url(&effective_url, allowed_origin) {
+        let _ = fs::remove_file(dest);
+        return Err(err);
     }
     Ok(())
 }
@@ -1790,6 +1740,12 @@ mod tests {
             )
             .is_ok()
         );
+        let (body, status, effective) =
+            split_status_and_effective_url(b"payload\n200\nhttps://evil.example/redirected.tar.gz")
+                .unwrap();
+        assert_eq!(body, b"payload");
+        assert_eq!(status, 200);
+        assert!(validate_url(effective, None).is_err());
     }
 
     #[test]

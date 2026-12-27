@@ -11,7 +11,9 @@ pub enum MarkdownAction {
     Bold,
     Italic,
     InlineCode,
+    #[cfg(test)]
     BulletList,
+    #[cfg(test)]
     Link,
 }
 
@@ -42,7 +44,9 @@ pub fn apply_markdown_action(edit: &mut TextEdit, action: MarkdownAction) {
                 toggle_inline_wrap(edit, "`", "`");
             }
         }
+        #[cfg(test)]
         MarkdownAction::BulletList => toggle_line_prefix(edit, "- "),
+        #[cfg(test)]
         MarkdownAction::Link => insert_link(edit),
     }
 }
@@ -104,6 +108,7 @@ fn wrap_fenced_block(edit: &mut TextEdit, open: &str, close: &str) {
     }
 }
 
+#[cfg(test)]
 fn insert_link(edit: &mut TextEdit) {
     let (start, end) = edit.range();
     let selected = edit.text[start..end].to_owned();
@@ -130,6 +135,7 @@ fn expanded_line_bounds(text: &str, start: usize, end: usize) -> (usize, usize) 
     (line_start, line_end)
 }
 
+#[cfg(test)]
 fn toggle_line_prefix(edit: &mut TextEdit, prefix: &str) {
     let (start, end) = edit.range();
     let (line_start, line_end) = expanded_line_bounds(&edit.text, start, end);

@@ -62,17 +62,15 @@ fn inactive_tab_menu_preserves_input_and_keyboard_uses_the_same_actions() {
         rt.frame(0.8);
     }
 
-    // An action chosen from an inactive tab retains that tab's identity.
+    // An action chosen from an inactive tab starts inline rename for that tab.
     secondary_click(&mut rt, &format!("terminal-tab-{first}"));
     press_button(&mut rt, &format!("rename-tab-{first}"));
     rt.frame(1.0);
-    assert!(matches!(&rt.state.panel, app::Panel::RenameTerminal(form) if form.terminal == first));
-    assert_eq!(focused_key(&rt).as_deref(), Some("form-field-0"));
+    assert!(matches!(&rt.state.tab_renaming, Some((id, _)) if *id == first));
+    assert_eq!(focused_key(&rt).as_deref(), Some(manage::RENAME_FIELD));
     type_text(&mut rt, "构建 🚀");
     rt.frame(0.01);
-    assert!(
-        matches!(&rt.state.panel, app::Panel::RenameTerminal(form) if form.edit.text == "构建 🚀")
-    );
+    assert!(matches!(&rt.state.tab_renaming, Some((_, f)) if f.text == "构建 🚀"));
     rt.key(Key::Enter.into());
     rt.frame(1.2);
     assert_eq!(rt.state.custom_tab_title(first), Some("构建 🚀"));
@@ -155,8 +153,8 @@ fn grouped_rename_and_pin_apply_to_every_member() {
     let right = state.focused_id().unwrap();
     let mut rt = runtime(state);
     rt.update(|state, tx| state.start_terminal_rename(b, tx));
-    rt.state.form_field(0).text = "共享构建".into();
-    assert!(rt.state.save_terminal_rename());
+    rt.state.tab_rename_field().text = "共享构建".into();
+    assert!(rt.state.commit_tab_rename());
     assert_eq!(rt.state.custom_tab_title(b), Some("共享构建"));
     assert_eq!(rt.state.custom_tab_title(right), Some("共享构建"));
     assert_eq!(rt.state.custom_tab_title(a), None);
@@ -275,27 +273,15 @@ fn issue_52_tab_restart_cmd_resume_pill_and_settings_toggles() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // 1. Open Rename dialog and set only `restart_cmd` (field 1) without altering the title:
-    //    auto-title remains unfrozen while `restart_cmd` is persisted.
+    // 1. Inline rename edits only the tab title cleanly (Esc cancels, Enter commits).
     secondary_click(&mut rt, &format!("terminal-tab-{first}"));
     press_button(&mut rt, &format!("rename-tab-{first}"));
     rt.frame(0.4);
-    assert!(matches!(&rt.state.panel, app::Panel::RenameTerminal(f) if f.terminal == first));
-    if let app::Panel::RenameTerminal(form) = &mut rt.state.panel {
-        form.restart_cmd = rune::TextEdit::new("echo RESUME_BAD\nrm -rf /");
-    }
-    assert!(!rt.state.save_terminal_rename());
-    assert!(matches!(&rt.state.panel, app::Panel::RenameTerminal(f) if f.error.is_some()));
-
-    if let app::Panel::RenameTerminal(form) = &mut rt.state.panel {
-        form.restart_cmd = rune::TextEdit::new("printf 'RESUMED_OK\\n'");
-    }
-    assert!(rt.state.save_terminal_rename());
+    assert!(matches!(&rt.state.tab_renaming, Some((id, _)) if *id == first));
+    rt.key(Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.tab_renaming.is_none());
     assert_eq!(rt.state.custom_tab_title(first), None);
-    assert_eq!(
-        rt.state.custom_tab_restart_cmd(first),
-        Some("printf 'RESUMED_OK\\n'")
-    );
 
     // 2. Manual Resume pill appears when `pending_resumes` is set and runs command on click.
     rt.state.pending_resumes.insert(
@@ -348,14 +334,9 @@ fn issue_52_tab_restart_cmd_resume_pill_and_settings_toggles() {
     }
     rt.frame(1.4);
     rt.frame(1.6);
-    rt.update(|_, tx| tx.scroll_into_view("setting-auto-resume-sessions"));
-    rt.frame(1.8);
-    assert!(rt.find("setting-auto-resume-sessions").is_some());
-    press_button(&mut rt, "setting-auto-resume-sessions");
-    rt.frame(2.0);
+    assert!(rt.find("setting-auto-resume-sessions").is_none());
     assert!(rt.find("setting-auto-rebuild-remote").is_none());
     assert!(rt.state.save_settings());
-    assert!(rt.state.config.auto_resume_sessions);
 }
 
 #[cfg(unix)]

@@ -360,6 +360,14 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         > 0
         && has_result_line(&screen(s), "REMOTE_hello_1_42")));
     rt.state.close_search();
+    assert!(wait(&mut rt, |s| s
+        .focused_session()
+        .unwrap()
+        .scroll_offset()
+        > 0
+        && has_result_line(&screen(s), "REMOTE_hello_1_42")));
+    let focused = rt.state.focused_id().unwrap();
+    rt.state.session_mut(focused).unwrap().scroll_to(0);
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OUTPUT_12")));
     // A request alone does not light the badge. Wait for the SSH master to
     // acknowledge both the reverse SOCKS listener and its cancellation.

@@ -200,15 +200,26 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     }
     if ready {
         let path = entry.record.path(&state.inbox.root);
+        let is_md = crate::scratchpad::is_markdown_path(&file.name);
         document = document
             .cursor(rune::Cursor::Grab)
             .help(tr!(ui, "file.drag"))
             .drag_out(move |_: &AppState| Some(rune::DragItem::new().file(&path)));
         details = details
             .role("button")
-            .label(tr!(ui, "file.openReceipt", name = file.name))
+            .label(if is_md {
+                tr!(ui, "scratchpad.openFromInbox").to_owned()
+            } else {
+                tr!(ui, "file.openReceipt", name = file.name)
+            })
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.inbox.request_path(id, rune::PathAction::Open));
+            .on_press(move |s: &mut AppState| {
+                if is_md {
+                    s.open_inbox_file_in_scratchpad(id);
+                } else {
+                    s.inbox.request_path(id, rune::PathAction::Open);
+                }
+            });
     }
     let mut line = row()
         .key(format!("file-row-{id}"))
@@ -515,31 +526,18 @@ fn filters(ui: &Ui, state: &AppState) -> El {
         .px(3.)
         .fill(ui.field_bg)
         .radius(9.);
+    let recv_count = inbox.unread() + inbox.pending();
     for (id, label, choice) in [
         (
             "inbox-all",
-            tr!(ui, "inbox.everything").to_owned(),
+            if recv_count == 0 {
+                tr!(ui, "inbox.everything").to_owned()
+            } else {
+                format!("{} {recv_count}", tr!(ui, "inbox.everything"))
+            },
             Filter::All,
         ),
         ("inbox-sent", tr!(ui, "inbox.sent").to_owned(), Filter::Sent),
-        (
-            "inbox-unread",
-            if inbox.unread() == 0 {
-                tr!(ui, "inbox.unreadLabel").to_owned()
-            } else {
-                tr!(ui, "inbox.unread", count = inbox.unread())
-            },
-            Filter::Unread,
-        ),
-        (
-            "inbox-pending",
-            if inbox.pending() == 0 {
-                tr!(ui, "inbox.queue").to_owned()
-            } else {
-                tr!(ui, "inbox.transfers", count = inbox.pending())
-            },
-            Filter::Pending,
-        ),
     ] {
         let selected = inbox.filter == choice;
         let mut tab = button(ui, row())
@@ -788,12 +786,53 @@ fn list(ui: &Ui, state: &AppState) -> El {
                         .color(ui.muted)
                         .wrap_anywhere()
                         .w_full(),
+                )
+                .children(
+                    (inbox.filter == Filter::All && inbox.query.text.trim().is_empty()).then(
+                        || {
+                            row()
+                                .w_full()
+                                .h(38.)
+                                .center_y()
+                                .px(10.)
+                                .gap(8.)
+                                .radius(8.)
+                                .fill(ui.field_bg)
+                                .child(symbol(&PROMPT, 14., ui.accent))
+                                .child(
+                                    text("retty send ./report.pdf")
+                                        .font(field_font().mono())
+                                        .color(ui.foreground)
+                                        .truncate_fade()
+                                        .min_w(0.)
+                                        .grow(1.),
+                                )
+                                .child(glyph_button(
+                                    ui,
+                                    "copy-send",
+                                    tr!(ui, "inbox.command"),
+                                    &COPY,
+                                    |s, tx| {
+                                        tx.copy("retty send ./report.pdf".to_owned());
+                                        s.acknowledge(tr!("inbox.copiedCommand"));
+                                    },
+                                ))
+                        },
+                    ),
                 ),
         );
     }
+    let mut items: Vec<_> = matches.collect();
+    if inbox.filter == Filter::All {
+        items.sort_by_key(|entry| match (&entry.phase, entry.unread) {
+            (FilePhase::Received, false) => 2u8,
+            (FilePhase::Received, true) => 1u8,
+            _ => 0u8,
+        });
+    }
     let today = Local::now().date_naive();
     let mut last = None;
-    for entry in matches.by_ref().take(inbox.limit) {
+    for entry in items.into_iter().take(inbox.limit) {
         let day = receipt_time(entry).map(|t| t.date_naive());
         if day != last && day.is_some() {
             list = list.child(day_title(ui, day, today));
@@ -801,7 +840,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
         last = day;
         list = list.child(item(ui, state, entry));
     }
-    if matches.next().is_some() {
+    if inbox.matching().count() > inbox.limit {
         list = list.child(row().w_full().center().child(text_button(
             ui,
             "inbox-more",
@@ -842,6 +881,69 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         .child(page.child(list(ui, state)));
     if !sending {
         if inbox.fetch_open {
+            let candidates: Vec<(String, String)> = state
+                .config
+                .machines
+                .iter()
+                .filter(|m| m.is_local() || (m.remote_daemon && state.hosts.connected(&m.id)))
+                .map(|m| (m.id.clone(), m.display_name(ui.messages).to_owned()))
+                .collect();
+            let active_host_id = state
+                .inbox
+                .fetch_host
+                .as_ref()
+                .filter(|id| candidates.iter().any(|(cid, _)| cid == *id))
+                .cloned()
+                .or_else(|| {
+                    let cur = &state.config.active_page().machine_id;
+                    candidates
+                        .iter()
+                        .find(|(cid, _)| {
+                            cid == cur && state.config.machine(cid).is_some_and(|m| !m.is_local())
+                        })
+                        .or_else(|| {
+                            candidates.iter().find(|(cid, _)| {
+                                state.config.machine(cid).is_some_and(|m| !m.is_local())
+                            })
+                        })
+                        .or_else(|| candidates.first())
+                        .map(|(cid, _)| cid.clone())
+                });
+            let active_host_label = active_host_id
+                .as_deref()
+                .and_then(|id| candidates.iter().find(|(cid, _)| cid == id))
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| tr!(ui, "machine.local").to_owned());
+            let next_host_id = active_host_id.as_deref().and_then(|cur| {
+                let idx = candidates.iter().position(|(cid, _)| cid == cur)?;
+                (candidates.len() > 1).then(|| candidates[(idx + 1) % candidates.len()].0.clone())
+            });
+            let host_pill = button(ui, row())
+                .key("inbox-fetch-host")
+                .role("button")
+                .label(active_host_label.clone())
+                .help(tr!(ui, "inbox.fetchHostHint"))
+                .h(32.)
+                .max_w(118.)
+                .px(8.)
+                .gap(4.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.raised)
+                .border(1., ui.border)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(next) = next_host_id.clone() {
+                        s.inbox.fetch_host = Some(next);
+                    }
+                })
+                .child(symbol(&SERVER, 12., ui.muted))
+                .child(
+                    text(active_host_label)
+                        .font(label_font(11.5, 600.))
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .truncate_fade(),
+                );
             let mut fetch_bar = col()
                 .key("inbox-fetch-bar")
                 .w_full()
@@ -855,6 +957,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                         .w_full()
                         .gap(6.)
                         .center_y()
+                        .child(host_pill)
                         .child(
                             text_input(&inbox.fetch_path, field_font().mono())
                                 .key("inbox-fetch-input")
@@ -905,6 +1008,16 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             }
             body = body.child(fetch_bar);
         }
+        let send_host = state.config.active_page().machine_id.clone();
+        let send_ready = state
+            .config
+            .machine(&send_host)
+            .is_some_and(|m| m.is_local() || state.hosts.connected(&m.id));
+        let has_remote_daemon = state
+            .config
+            .machines
+            .iter()
+            .any(|m| !m.is_local() && m.remote_daemon);
         let mut footer = row()
             .h(if ui.panel.short { 48. } else { 58. })
             .w_full()
@@ -915,7 +1028,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             .fill(ui.raised)
             .child(
                 button(ui, row())
-                    .key("inbox-servers")
+                    .key("inbox-send")
                     .role("button")
                     .label(tr!(ui, "inbox.send"))
                     .px(8.)
@@ -923,7 +1036,13 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .gap(7.)
                     .center_y()
                     .radius(7.)
-                    .on_press(|s: &mut AppState| s.inbox.select(Filter::Servers))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if send_ready {
+                            s.pick_delivery(&send_host, tx);
+                        } else {
+                            s.inbox.select(Filter::Servers);
+                        }
+                    })
                     .child(symbol(&SEND, 15., ui.muted))
                     .child(
                         text(tr!(ui, "inbox.send"))
@@ -931,6 +1050,16 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             .font(label_font(12., 600.)),
                     ),
             )
+            .children(has_remote_daemon.then(|| {
+                glyph_button(
+                    ui,
+                    "inbox-servers",
+                    tr!(ui, "inbox.servers"),
+                    &SERVER,
+                    |s, _| s.inbox.select(Filter::Servers),
+                )
+                .size(30., 30.)
+            }))
             .child(
                 glyph_button(
                     ui,

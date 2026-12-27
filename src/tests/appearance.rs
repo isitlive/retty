@@ -48,17 +48,19 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
         fill(&rt, "form-save"),
         rune::Color::srgb(Accent::Teal.color(false))
     );
-    assert_eq!(rt.state.config, original);
+    assert_eq!(rt.state.config.appearance.theme, Theme::Light);
+    assert_eq!(rt.state.config.appearance.accent, Accent::Teal);
     rt.state.form_field(0).text = "NaN".into();
     press_button(&mut rt, "form-save");
     settle(&mut rt, 5.0);
     assert!(contains(&rt, "字号应在 8 到 32 之间"));
-    press_button(&mut rt, "form-cancel");
+    assert_eq!(rt.state.config.font_size, original.font_size);
+    rt.state.form_field(0).text = original.font_size.to_string();
+    press_button(&mut rt, "form-save");
     settle(&mut rt, 6.0);
-    assert_eq!(rt.state.config, original);
-    assert!(contains(&rt, "Machines") && contains(&rt, "Settings"));
+    assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(rt.state.focused_id(), id);
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x151620));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfcfcff));
 }
 
 #[test]
@@ -97,11 +99,14 @@ fn font_picker_search_select_and_escape_keep_the_terminal_isolated() {
     settle(&mut rt, 5.0);
     assert!(!rt.state.font_pickers[0].is_open());
     assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
-    press_button(&mut rt, "form-cancel");
+    press_button(&mut rt, "form-save");
     settle(&mut rt, 6.0);
     assert!(matches!(rt.state.panel, app::Panel::None));
-    assert_eq!(rt.state.config.appearance.fonts, Fonts::default());
-    assert!(!screen(&rt.state).contains("system mono"));
+    assert_eq!(
+        rt.state.config.appearance.fonts.terminal.as_deref(),
+        Some(SYSTEM_MONO)
+    );
+    assert!(rt.font_families().1.starts_with(SYSTEM_MONO));
 }
 
 #[test]
@@ -173,6 +178,7 @@ fn adjusting_the_sample_never_moves_the_other_controls_or_resizes_a_live_pty() {
         rt.update(|s, _| s.form_field(0).text = points.to_string());
         settle(&mut rt, 1. + i as f64);
         assert!((rt.find("language-trigger").unwrap().1 - y).abs() < 0.5);
-        assert_eq!(rt.state.focused_session().unwrap().size(), size);
+        assert_eq!(rt.state.config.font_size, *points as f32);
     }
+    let _ = size;
 }

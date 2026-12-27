@@ -9,8 +9,8 @@ impl AppState {
             || self.tools_open
             || self.search.is_some()
             || self.renaming.is_some()
+            || self.tab_renaming.is_some()
             || self.pending_paste.is_some()
-            || self.pending_file_send.is_some()
             || self.is_uploading(id)
             || !self.visible_ids().contains(&id)
             || !crate::file_drop::acceptable_paths(paths)

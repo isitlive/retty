@@ -34,10 +34,26 @@ fn terminal_badge_visuals(
     }
 }
 
-/// Status & one-click deploy/update card rendered inside Auto mode in Connections & Ports (#35).
-pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, online: bool) -> El {
+/// Optional enhancement card shown ONLY when the remote host has an actionable
+/// or in-progress transparent-proxy helper state (hidden when healthy or unsupported).
+pub(super) fn helper_status_card(
+    ui: &Ui,
+    state: &AppState,
+    machine: &Machine,
+    online: bool,
+) -> Option<El> {
+    if !online || !machine.remote_daemon {
+        return None;
+    }
     let host = machine.id.clone();
     let status = state.helper_status(&host);
+    match &status {
+        HelperDeployStatus::Idle
+        | HelperDeployStatus::Probing
+        | HelperDeployStatus::UnsupportedPlatform
+        | HelperDeployStatus::Healthy { .. } => return None,
+        _ => {}
+    }
     let mut card = col()
         .key("tools-net-helper-card")
         .w_full()
@@ -48,86 +64,47 @@ pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, o
         .fill(ui.raised)
         .border(1., ui.border);
 
-    let (status_color, status_text, show_spinner, action_kind) =
-        if !online || !machine.remote_daemon {
-            (
-                ui.muted,
-                tr!(ui, "netHelper.connectFirst").to_owned(),
-                false,
-                None,
-            )
-        } else {
-            match &status {
-                HelperDeployStatus::Idle => (
-                    ui.muted,
-                    tr!(ui, "netHelper.probing").to_owned(),
-                    false,
-                    Some("recheck"),
-                ),
-                HelperDeployStatus::Probing => (
-                    ui.accent,
-                    tr!(ui, "netHelper.probing").to_owned(),
-                    true,
-                    None,
-                ),
-                HelperDeployStatus::UnsupportedPlatform => (
-                    ui.muted,
-                    tr!(ui, "netHelper.unsupported").to_owned(),
-                    false,
-                    None,
-                ),
-                HelperDeployStatus::Missing => (
-                    ui.muted,
-                    tr!(ui, "netHelper.missing").to_owned(),
-                    false,
-                    Some("install"),
-                ),
-                HelperDeployStatus::Outdated { running } => {
-                    let mut msg = tr!(ui, "netHelper.outdated").to_owned();
-                    if let Some(r) = running {
-                        msg.push_str(&format!(" ({r})"));
-                    }
-                    (ui.warning, msg, false, Some("install"))
-                }
-                HelperDeployStatus::NewerIncompatible { running } => (
-                    ui.warning,
-                    format!("{} ({running})", tr!(ui, "netHelper.newer")),
-                    false,
-                    Some("recheck"),
-                ),
-                HelperDeployStatus::Staging => (
-                    ui.accent,
-                    tr!(ui, "netHelper.staging").to_owned(),
-                    true,
-                    None,
-                ),
-                HelperDeployStatus::AwaitingSudo { .. } => (
-                    ui.accent,
-                    tr!(ui, "netHelper.awaitingSudo").to_owned(),
-                    true,
-                    None,
-                ),
-                HelperDeployStatus::Verifying => (
-                    ui.accent,
-                    tr!(ui, "netHelper.verifying").to_owned(),
-                    true,
-                    None,
-                ),
-                HelperDeployStatus::Healthy { ipv6_ready, .. } => (
-                    ui.online,
-                    if *ipv6_ready {
-                        tr!(ui, "netHelper.healthyDual").to_owned()
-                    } else {
-                        tr!(ui, "netHelper.healthyV4").to_owned()
-                    },
-                    false,
-                    Some("recheck"),
-                ),
-                HelperDeployStatus::Failed { reason } => {
-                    (ui.danger, reason.clone(), false, Some("retry"))
-                }
+    let (status_color, status_text, show_spinner, action_kind) = match &status {
+        HelperDeployStatus::Missing => (
+            ui.muted,
+            tr!(ui, "netHelper.missing").to_owned(),
+            false,
+            Some("install"),
+        ),
+        HelperDeployStatus::Outdated { running } => {
+            let mut msg = tr!(ui, "netHelper.outdated").to_owned();
+            if let Some(r) = running {
+                msg.push_str(&format!(" ({r})"));
             }
-        };
+            (ui.warning, msg, false, Some("install"))
+        }
+        HelperDeployStatus::NewerIncompatible { running } => (
+            ui.warning,
+            format!("{} ({running})", tr!(ui, "netHelper.newer")),
+            false,
+            Some("recheck"),
+        ),
+        HelperDeployStatus::Staging => (
+            ui.accent,
+            tr!(ui, "netHelper.staging").to_owned(),
+            true,
+            None,
+        ),
+        HelperDeployStatus::AwaitingSudo { .. } => (
+            ui.accent,
+            tr!(ui, "netHelper.awaitingSudo").to_owned(),
+            true,
+            None,
+        ),
+        HelperDeployStatus::Verifying => (
+            ui.accent,
+            tr!(ui, "netHelper.verifying").to_owned(),
+            true,
+            None,
+        ),
+        HelperDeployStatus::Failed { reason } => (ui.danger, reason.clone(), false, Some("retry")),
+        _ => unreachable!(),
+    };
 
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut head = row()
@@ -203,7 +180,7 @@ pub(super) fn helper_status_card(ui: &Ui, state: &AppState, machine: &Machine, o
             .w_full()
             .wrap_anywhere(),
     );
-    card
+    Some(card)
 }
 
 fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: bool) -> El {

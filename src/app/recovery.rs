@@ -205,6 +205,16 @@ impl AppState {
             }
         }
 
+        let needs_tick = !self.recovery.core.is_idle()
+            || self.sessions.iter().any(|s| {
+                s.hosted_remote
+                    || (s.daemon_id().is_some() && matches!(s.status(), SessionStatus::Lost(_)))
+            });
+        if !needs_tick {
+            tx.cancel_wake(super::wake::RECOVERY);
+            return changed;
+        }
+
         let now_mono_ms = self.recovery.now_mono_ms();
         let now_wall_ms = Recovery::now_wall_ms();
         let sessions = self.recovery_session_snapshots();

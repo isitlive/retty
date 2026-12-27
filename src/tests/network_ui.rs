@@ -91,13 +91,13 @@ fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() 
     assert!(rt.find("pane-net-badge-0").is_none());
     assert!(rt.find("session-net-stale-0").is_none());
 
-    // Opening Connections drawer renders the optional eBPF helper card directly without
+    // Opening Connections drawer omits the helper card while offline, and omits
     // Auto/Env radio clutter or an empty/healthy per-terminal status card.
     rt.update(|s, _| s.open_network_details_for_pane(id1));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.tools_open);
     assert_eq!(rt.state.drawer_tab, app::DrawerTab::Connections);
-    assert!(rt.find("tools-net-helper-card").is_some());
+    assert!(rt.find("tools-net-helper-card").is_none());
     assert!(rt.find("tools-net-mode-auto").is_none());
     assert!(rt.find("tools-net-mode-env").is_none());
     assert!(rt.find("tools-net-scope-notice").is_none());

@@ -1,9 +1,13 @@
 //! Daemon frame consumption, incremental in-place replay, and clipboard baseline tracking.
 
+#[cfg(unix)]
 use std::num::NonZeroU16;
 
-use super::{Backend, DrainBudget, SessionStatus, TerminalSession};
+use super::TerminalSession;
+#[cfg(unix)]
+use super::{Backend, DrainBudget, SessionStatus};
 
+#[cfg(unix)]
 impl TerminalSession {
     pub(super) fn note_frame_clipboard(&mut self, clipboard: &Option<(u64, String)>) {
         if !self.clipboard_baseline_pending {
@@ -145,5 +149,37 @@ impl TerminalSession {
                 ));
             }
         }
+    }
+}
+
+impl TerminalSession {
+    /// Zero-syscall cached working directory (OSC 7 if reported, else initial `cwd`).
+    pub fn cached_cwd(&self) -> std::path::PathBuf {
+        self.parser
+            .callbacks()
+            .cwd
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// Current working directory: OSC 7 if reported, else (local) shell process cwd.
+    pub fn current_cwd(&self) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        if !self.remote
+            && self.alive()
+            && let Some(cwd) = self.pid.and_then(retty_daemon::process_cwd)
+        {
+            return Some(cwd);
+        }
+        if let Some(cwd) = &self.parser.callbacks().cwd {
+            return Some(cwd.clone());
+        }
+        #[cfg(unix)]
+        if !self.remote
+            && let Some(pid) = self.pid
+        {
+            return retty_daemon::process_cwd(pid);
+        }
+        None
     }
 }

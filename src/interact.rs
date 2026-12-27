@@ -945,19 +945,10 @@ impl AppState {
                 self.warn(tr!("links.fileNeedsLocalDaemon"));
                 return;
             }
-            let machine_name = machine
-                .display_name(self.appearance().language.messages())
-                .to_owned();
-            self.pending_file_send = Some(crate::app::PendingFileSend {
-                id,
-                machine_id: machine.id,
-                machine_name,
-                remote,
-                file_name,
-                path,
-                location: file.location,
-            });
-            self.cancel_ime();
+            let _ = file.location;
+            if let Err(err) = self.spawn_file_send(&machine, path, file_name.clone(), &file_name) {
+                self.warn(err);
+            }
         }
     }
 
@@ -1029,6 +1020,18 @@ impl AppState {
                     .machine(id)
                     .is_some_and(|m| m.is_local() || (m.remote_daemon && self.hosts.connected(id)))
             })
+            .or_else(|| {
+                let cur = &self.config.active_page().machine_id;
+                self.config
+                    .machine(cur)
+                    .filter(|m| !m.is_local() && m.remote_daemon && self.hosts.connected(&m.id))
+                    .or_else(|| {
+                        self.config.machines.iter().find(|m| {
+                            !m.is_local() && m.remote_daemon && self.hosts.connected(&m.id)
+                        })
+                    })
+                    .map(|m| m.id.clone())
+            })
             .unwrap_or_else(|| self.config.active_page().machine_id.clone());
         let Some(machine) = self.config.machine(&target_host).cloned() else {
             self.inbox.fetch_error = Some(tr!("machine.missing").to_owned());
@@ -1072,37 +1075,6 @@ impl AppState {
                     self.warn(err);
                 }
                 false
-            }
-        }
-    }
-
-    /// Complete or cancel a pending clicked-file transfer confirmation.
-    pub fn finish_file_send(&mut self, accept: bool) {
-        let Some(pending) = self.pending_file_send.take() else {
-            return;
-        };
-        self.focus_requested = true;
-        if !accept {
-            return;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pending;
-            self.warn(tr!("links.fileUnsupported"));
-        }
-        #[cfg(unix)]
-        {
-            let Some(machine) = self.config.machine(&pending.machine_id).cloned() else {
-                self.warn(tr!("machine.missing"));
-                return;
-            };
-            if let Err(err) = self.spawn_file_send(
-                &machine,
-                pending.path,
-                pending.file_name.clone(),
-                &pending.file_name,
-            ) {
-                self.warn(err);
             }
         }
     }
@@ -1179,6 +1151,7 @@ impl AppState {
         self.focus_requested = false;
         self.search = Some(Search {
             terminal: id,
+            last_live_query: text,
             edit,
             indexed: None,
             matches: Vec::new(),
@@ -1188,12 +1161,63 @@ impl AppState {
     }
 
     pub fn close_search(&mut self) {
-        if let Some(search) = self.search.take()
-            && let Some(session) = self.session_mut(search.terminal)
-        {
-            session.scroll_to(0);
-        }
+        self.search = None;
         self.focus_requested = true;
+    }
+
+    /// Updates live search matches immediately on input change (for local/in-memory screens).
+    pub fn search_changed(&mut self) {
+        let Some((id, query)) = self
+            .search
+            .as_ref()
+            .map(|s| (s.terminal, s.edit.text.to_lowercase()))
+        else {
+            return;
+        };
+        if query.is_empty() {
+            if let Some(search) = self.search.as_mut() {
+                search.indexed = None;
+                search.matches.clear();
+                search.current = None;
+            }
+            return;
+        }
+        #[cfg(unix)]
+        if self.session(id).is_some_and(|s| s.daemon().is_some()) {
+            // Remote daemon history search stays explicit on Enter/Step or runs directly;
+            // still clear stale match markers while the query changes.
+            if let Some(search) = self.search.as_mut() {
+                search.indexed = None;
+                search.matches.clear();
+                search.current = None;
+            }
+            return;
+        }
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        let lines = session.all_lines();
+        let matches: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, cells)| {
+                cells_text(cells, 0, u16::MAX)
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let first_hit = matches.last().copied();
+        if let Some(search) = self.search.as_mut() {
+            search.indexed = Some(query);
+            search.matches = matches;
+            search.current = first_hit.map(|_| search.matches.len() - 1);
+        }
+        if let Some(line) = first_hit
+            && let Some(session) = self.session_mut(id)
+        {
+            session.reveal_line(line);
+        }
     }
 
     /// Moves to the previous (older) or next match and scrolls it into view.

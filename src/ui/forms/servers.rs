@@ -339,7 +339,8 @@ fn server_topology_pill(
         tooltip_lines.push(tr!(ui, "servers.networkShareOn").to_owned());
     }
 
-    let edit_id = machine.id.clone();
+    let node_id = machine.id.clone();
+    let is_connected = phase == HostPhase::Attached;
     button(ui, row())
         .key(format!("topo-node-{}", machine.id))
         .role("button")
@@ -354,7 +355,13 @@ fn server_topology_pill(
         .fill(ui.raised)
         .border(1., border_color)
         .hover_border(ui.accent.alpha(0.70))
-        .on_press(move |s: &mut AppState| s.open_machine_form(Some(&edit_id)))
+        .on_press(move |s: &mut AppState| {
+            if is_connected {
+                s.open_machine_form(Some(&node_id));
+            } else {
+                s.connect_from_settings(&node_id);
+            }
+        })
         .child(dot(dot_color).shrink_by(0.))
         .child(
             text(name)
@@ -1079,7 +1086,7 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         .child(super::server_actions(ui));
     if remotes.is_empty() {
         content = content.child(super::hint(ui, tr!(ui, "switch.firstServer")));
-    } else {
+    } else if indirect_routes > 0 || total_routes > configured_count {
         content = content
             .child(
                 row()

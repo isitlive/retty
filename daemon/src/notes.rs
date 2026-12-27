@@ -1,9 +1,9 @@
 //! Stateless Canvas Artifact views and bundled local/remote images owned by the daemon.
 //!
 //! Users or programs push Markdown, code, or images via `retty view` (file or stdin).
-//! Referenced local image files are validated, streamed over the daemon socket without
-//! base64 JSON inflation, persisted under `<socket>.notes/`, and pushed live to every
-//! watching desktop client.
+//! Note metadata lives in a bounded in-memory ring with a monotonic sequence counter for
+//! incremental watch pushes; referenced image blobs are validated, streamed over the daemon
+//! socket without base64 JSON inflation, and stored ephemerally under `<socket>.notes/`.
 
 use crate::protocol::{RESPONSE_LIMIT, Response, SessionId, write_message};
 use serde::{Deserialize, Serialize};
@@ -381,16 +381,18 @@ fn remove_note_dir(dir: &Path) {
 
 #[derive(Default)]
 struct Store {
-    /// Newest Canvas view first.
-    items: VecDeque<Note>,
+    seq: u64,
+    /// Newest Canvas view first, tagged with monotonic sequence number.
+    items: VecDeque<(u64, Note)>,
 }
 
 impl Store {
     fn push_with_cap(&mut self, note: Note, cap: usize) -> Vec<NoteId> {
-        self.items.push_front(note);
+        self.seq = self.seq.saturating_add(1);
+        self.items.push_front((self.seq, note));
         let mut evicted = Vec::new();
         while self.items.len() > cap {
-            if let Some(dropped) = self.items.pop_back() {
+            if let Some((_, dropped)) = self.items.pop_back() {
                 evicted.push(dropped.id);
             }
         }
@@ -415,64 +417,59 @@ impl Notes {
 
     pub fn open(socket: &Path) -> Self {
         let dir = socket.with_added_extension("notes");
-        let mut loaded = Vec::new();
+        // Canvas notes are stateless and never restored across daemon restarts.
+        // Sweep any leftover ephemeral image directories from a previous daemon instance.
         if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
             && let Ok(entries) = fs::read_dir(&dir)
         {
             for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    continue;
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    remove_note_dir(&entry.path());
                 }
-                let name = entry.file_name();
-                if let Some(id) = name.to_str().and_then(|s| s.parse::<NoteId>().ok())
-                    && name == std::ffi::OsStr::new(&id.to_string())
-                    && let Ok(note) = Self::read_note(&dir, id)
-                {
-                    loaded.push((note.created_at, note));
-                }
-            }
-        }
-        // Newest first.
-        loaded.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-        let mut store = Store::default();
-        for (_, note) in loaded {
-            if store.items.len() < MAX_STORED_NOTES {
-                store.items.push_back(note);
-            } else {
-                remove_note_dir(&dir.join(note.id.to_string()));
             }
         }
         let (changed, _) = watch::channel(());
         Self {
             dir,
-            store: Mutex::new(store),
+            store: Mutex::new(Store::default()),
             changed,
         }
     }
 
-    fn read_note(dir: &Path, id: NoteId) -> io::Result<Note> {
-        let path = dir.join(id.to_string()).join("note.json");
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let note: Note = serde_json::from_reader(io::BufReader::new(file))?;
-        note.validate()?;
-        if note.id != id {
-            return Err(invalid("note id mismatch"));
-        }
-        Ok(note)
+    pub fn list(&self) -> Vec<Note> {
+        self.store
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(_, note)| note.clone())
+            .collect()
     }
 
-    pub fn list(&self) -> Vec<Note> {
-        self.store.lock().unwrap().items.iter().cloned().collect()
+    pub fn snapshot_with_seq(&self) -> (u64, Vec<Note>) {
+        let store = self.store.lock().unwrap();
+        (
+            store.seq,
+            store.items.iter().map(|(_, note)| note.clone()).collect(),
+        )
+    }
+
+    pub fn since(&self, after_seq: u64) -> (u64, Vec<Note>) {
+        let store = self.store.lock().unwrap();
+        let delta = store
+            .items
+            .iter()
+            .take_while(|(seq, _)| *seq > after_seq)
+            .map(|(_, note)| note.clone())
+            .collect();
+        (store.seq, delta)
     }
 
     pub fn delete(&self, id: NoteId) -> io::Result<()> {
         let removed = {
             let mut store = self.store.lock().unwrap();
             let before = store.items.len();
-            store.items.retain(|n| n.id != id);
+            store.items.retain(|(_, n)| n.id != id);
             store.items.len() != before
         };
         remove_note_dir(&self.dir.join(id.to_string()));
@@ -485,7 +482,7 @@ impl Notes {
     pub fn clear(&self) -> io::Result<()> {
         let ids: Vec<NoteId> = {
             let mut store = self.store.lock().unwrap();
-            store.items.drain(..).map(|n| n.id).collect()
+            store.items.drain(..).map(|(_, n)| n.id).collect()
         };
         for id in ids {
             remove_note_dir(&self.dir.join(id.to_string()));
@@ -537,10 +534,13 @@ impl Notes {
             return Err(invalid_input("total note images exceed 32 MiB limit"));
         }
 
-        crate::ensure_private_dir(&self.dir)?;
         let id = NoteId::new_v4();
         let entry_dir = self.dir.join(id.to_string());
-        crate::ensure_private_dir(&entry_dir)?;
+        let has_images = !images.is_empty();
+        if has_images {
+            crate::ensure_private_dir(&self.dir)?;
+            crate::ensure_private_dir(&entry_dir)?;
+        }
 
         // Acknowledge header before reading raw body and image streams.
         write_message(stream, &Response::Ack, RESPONSE_LIMIT)?;
@@ -601,24 +601,15 @@ impl Notes {
                 images: stored_images,
             };
             note.validate()?;
-
-            let json = serde_json::to_vec(&note)?;
-            let tmp_meta = entry_dir.join("note.json.tmp");
-            let mut meta_file = private_file(&tmp_meta)?;
-            meta_file.write_all(&json)?;
-            meta_file.sync_all()?;
-            drop(meta_file);
-            fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
-            if let Ok(d) = fs::File::open(&entry_dir) {
-                let _ = d.sync_all();
-            }
             Ok(note)
         })();
 
         let note = match outcome {
             Ok(note) => note,
             Err(err) => {
-                remove_note_dir(&entry_dir);
+                if has_images {
+                    remove_note_dir(&entry_dir);
+                }
                 return Err(err);
             }
         };
@@ -650,7 +641,8 @@ impl Notes {
                 let note = store
                     .items
                     .iter()
-                    .find(|n| n.id == note_id)
+                    .find(|(_, n)| n.id == note_id)
+                    .map(|(_, n)| n)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "note not found"))?;
                 let img = note
                     .images
@@ -734,37 +726,50 @@ mod tests {
     }
 
     #[test]
-    fn reopen_keeps_newest_cap_and_prunes_older_entries() {
+    fn reopen_sweeps_stale_dirs_and_since_returns_only_new_notes() {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
         let dir = socket.with_added_extension("notes");
-        let mut ids = Vec::new();
-        for i in 0..MAX_STORED_NOTES + 5 {
-            let id = NoteId::new_v4();
-            ids.push((i, id));
-            let note = Note {
-                id,
-                title: "test".into(),
-                body: i.to_string(),
-                session_id: None,
-                created_at: i as u64,
-                images: vec![],
-            };
-            let folder = dir.join(id.to_string());
-            fs::create_dir_all(&folder).unwrap();
-            fs::write(folder.join("note.json"), serde_json::to_vec(&note).unwrap()).unwrap();
-        }
+        let stale = dir.join(NoteId::new_v4().to_string());
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("leftover.blob"), b"old").unwrap();
+
         let notes = Notes::open(&socket);
-        let live = notes.list();
-        assert_eq!(live.len(), MAX_STORED_NOTES);
-        assert_eq!(live[0].body, (MAX_STORED_NOTES + 4).to_string());
-        for (_, old_id) in &ids[..5] {
-            assert!(!dir.join(old_id.to_string()).exists());
+        assert!(!stale.exists());
+        assert!(notes.list().is_empty());
+
+        let (seq0, init) = notes.snapshot_with_seq();
+        assert_eq!(seq0, 0);
+        assert!(init.is_empty());
+
+        {
+            let mut store = notes.store.lock().unwrap();
+            for i in 0..3u64 {
+                store.push_with_cap(
+                    Note {
+                        id: NoteId::new_v4(),
+                        title: format!("t-{i}"),
+                        body: format!("b-{i}"),
+                        session_id: None,
+                        created_at: i,
+                        images: vec![],
+                    },
+                    MAX_STORED_NOTES,
+                );
+            }
         }
-        let newest = live[0].id;
+        let (seq1, delta1) = notes.since(seq0);
+        assert_eq!(seq1, 3);
+        assert_eq!(delta1.len(), 3);
+        assert_eq!(delta1[0].body, "b-2");
+
+        let (seq2, delta2) = notes.since(seq1);
+        assert_eq!(seq2, 3);
+        assert!(delta2.is_empty());
+
+        let newest = delta1[0].id;
         notes.delete(newest).unwrap();
-        drop(notes);
-        assert_eq!(Notes::open(&socket).list().len(), MAX_STORED_NOTES - 1);
+        assert_eq!(notes.list().len(), 2);
     }
 
     #[test]
@@ -797,8 +802,8 @@ mod tests {
         }
         assert_eq!(store.items.len(), SCALED_CAP);
         assert_eq!(total_evicted, 9);
-        assert_eq!(store.items[0].body, "body-11");
-        assert_eq!(store.items[2].body, "body-9");
+        assert_eq!(store.items[0].1.body, "body-11");
+        assert_eq!(store.items[2].1.body, "body-9");
     }
 
     #[test]

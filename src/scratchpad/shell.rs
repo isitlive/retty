@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use rune::ClipboardContent;
 
 use super::{
-    CanvasLayout, DOCK_MIN_WIDTH, PendingSubmit, SUBMIT_DELAY_SECS, Scratchpad, is_text_like_path,
-    requires_file,
+    ArtifactViewMode, CanvasLayout, DOCK_MIN_WIDTH, PendingSubmit, SUBMIT_DELAY_SECS, Scratchpad,
+    is_text_like_path, requires_file,
 };
 use crate::app::{AppState, Panel};
 use crate::core::paste_guard::{PasteGuard, PasteSessionSnapshot, newline_can_submit};
@@ -486,6 +486,43 @@ impl AppState {
                 }
             }
         }
+        self.attach_scratchpad_files(session_id, files);
+    }
+
+    /// Always attaches dropped/picked files (including single `.md`/`.txt`/`.log` files) to the Composer.
+    pub fn drop_scratchpad_composer_files(&mut self, files: Vec<PathBuf>) {
+        self.scratchpad.drop_hover = false;
+        if !self.accepts_scratchpad_drop(&files) {
+            return;
+        }
+        let Some(session_id) = self.focused_id() else {
+            return;
+        };
+        self.attach_scratchpad_files(session_id, files);
+    }
+
+    /// Copies the active artifact's unified diff into the Composer so the user can add context.
+    pub fn insert_canvas_diff_to_draft(&mut self) {
+        let Some(id) = self.focused_id() else {
+            return;
+        };
+        let Some(diff) = self
+            .scratchpad
+            .canvas(id)
+            .active()
+            .and_then(|a| a.unified_diff())
+        else {
+            self.acknowledge(tr!("canvas.noChanges"));
+            return;
+        };
+        let block = format!("```diff\n{}```\n", diff.trim_end());
+        let canvas = self.scratchpad.canvas_mut(id);
+        super::editor::insert_text_at_cursor(&mut canvas.composer.edit, &block, true);
+        canvas.view_mode = ArtifactViewMode::Read;
+        self.focus_canvas_editor();
+    }
+
+    fn attach_scratchpad_files(&mut self, session_id: usize, files: Vec<PathBuf>) {
         #[cfg(unix)]
         {
             let target_host = self.config.active_page().machine_id.clone();

@@ -46,17 +46,13 @@ impl AppState {
             }
             let mut session_cwds = std::collections::BTreeMap::new();
             let mut session_resumes = std::collections::BTreeMap::new();
-            let page_ids_iter = view.tabs.iter().chain(
-                self.parked
-                    .iter()
-                    .filter(|&&id| self.session(id).is_some_and(|t| &t.page_id == page_id)),
-            );
+            let page_ids_iter = view.tabs.iter();
             for &id in page_ids_iter {
                 let Some(key) = daemon_id(Some(id)) else {
                     continue;
                 };
                 if let Some(session) = self.session(id) {
-                    let cwd = session.current_cwd().unwrap_or_else(|| session.cwd.clone());
+                    let cwd = session.cached_cwd();
                     if !cwd.as_os_str().is_empty() {
                         session_cwds.insert(key.clone(), cwd);
                     }
@@ -81,19 +77,9 @@ impl AppState {
                     sessions: view
                         .tabs
                         .iter()
-                        .chain(
-                            self.parked.iter().filter(|&&id| {
-                                self.session(id).is_some_and(|t| &t.page_id == page_id)
-                            }),
-                        )
                         .filter_map(|id| daemon_id(Some(*id)))
                         .collect(),
-                    parked: self
-                        .parked
-                        .iter()
-                        .filter(|&&id| self.session(id).is_some_and(|t| &t.page_id == page_id))
-                        .filter_map(|&id| daemon_id(Some(id)))
-                        .collect(),
+                    parked: Vec::new(),
                     active: daemon_id(view.active),
                     groups: view
                         .groups
@@ -252,10 +238,6 @@ impl AppState {
                         if !claimed.insert(daemon_id.clone()) {
                             continue;
                         }
-                        // Never start a hidden job when a parked PTY has disappeared.
-                        if runtime.parked.contains(daemon_id) {
-                            continue;
-                        }
                         // The daemon restarted (or the machine rebooted): rebuild the terminal
                         // from its last known directory (falling back to the page root) in the same place.
                         lost += 1;
@@ -290,14 +272,6 @@ impl AppState {
             let view = self.pages.entry(page_id.clone()).or_default();
             let lookup =
                 |key: &Option<String>| key.as_ref().and_then(|key| by_daemon_id.get(key)).copied();
-            for saved in &runtime.parked {
-                if let Some(&id) = by_daemon_id.get(saved)
-                    && view.tabs.contains(&id)
-                {
-                    view.tabs.retain(|&t| t != id);
-                    self.parked.push(id);
-                }
-            }
             view.active = lookup(&runtime.active)
                 .filter(|id| view.tabs.contains(id))
                 .or_else(|| view.tabs.first().copied());

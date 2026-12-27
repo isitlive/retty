@@ -10,7 +10,6 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
         SettingsTab::General => general(ui, state, form),
         SettingsTab::Servers => super::servers::view(ui, state),
         SettingsTab::Shortcuts => shortcuts(ui, form),
-        SettingsTab::Help => super::help::view(ui, state),
     }
 }
 
@@ -32,7 +31,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             form.allow_clipboard,
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
-                    f.allow_clipboard = !f.allow_clipboard
+                    f.allow_clipboard = !f.allow_clipboard;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -45,6 +45,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.copy_on_select = !f.copy_on_select;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -57,6 +58,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.confirm_paste = !f.confirm_paste;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -69,6 +71,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.auto_receive = !f.auto_receive;
+                    s.apply_settings_now();
                 }
             },
         )))
@@ -79,30 +82,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             tr!(ui, "settings.groupWindow"),
         ))
         .child(motion(ui, form))
-        .children(cfg!(unix).then_some(switch(
-            ui,
-            "setting-persist",
-            tr!(ui, "settings.persist"),
-            tr!(ui, "settings.persistHelp"),
-            form.persist,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.persist = !f.persist
-                }
-            },
-        )))
-        .child(switch(
-            ui,
-            "setting-auto-resume-sessions",
-            tr!(ui, "settings.autoResumeSessions"),
-            tr!(ui, "settings.autoResumeSessionsHelp"),
-            form.auto_resume_sessions,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.auto_resume_sessions = !f.auto_resume_sessions;
-                }
-            },
-        ))
         .child(switch(
             ui,
             "setting-tray",
@@ -112,6 +91,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.show_tray = !f.show_tray;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -124,6 +104,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.auto_check_updates = !f.auto_check_updates;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -143,6 +124,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.notify_hud = !f.notify_hud;
+                    s.apply_settings_now();
                 }
             },
         ))
@@ -155,25 +137,12 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.notify_sound = !f.notify_sound;
+                    s.apply_settings_now();
                 }
             },
         ))
         .child(notify_options_card(ui, form))
         .child(notify_push::card(ui, state, form))
-        .child(divider(ui))
-        .child(section_heading(
-            ui,
-            "settings-network-heading",
-            tr!(ui, "settings.groupNetwork"),
-        ))
-        .child(field(
-            ui,
-            tr!(ui, "settings.idle"),
-            1,
-            &form.fields[1],
-            false,
-            "15",
-        ))
 }
 
 fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
@@ -198,6 +167,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
                         action(f);
+                        s.apply_settings_now();
                     }
                 })
                 .child(
@@ -207,87 +177,45 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                         .nowrap(),
                 )
         };
-    let mut delays = row().gap(5.).center_y().flex_wrap();
-    for secs in [0u64, 3, 5, 10] {
-        let label = if secs == 0 {
-            tr!(ui, "settings.notifyDelayOff").to_owned()
-        } else {
-            tr!(ui, "settings.notifyDelaySecs", secs = secs)
-        };
-        delays = delays.child(pill(
-            format!("setting-notify-delay-{secs}"),
-            label,
-            form.notify_delay_secs == secs,
-            Box::new(move |f| f.notify_delay_secs = secs),
-        ));
-    }
     col()
         .key("settings-notify-options")
         .w_full()
         .px(12.)
         .py(10.)
-        .gap(9.)
+        .gap(5.)
         .radius(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
         .child(
-            col()
-                .w_full()
-                .gap(5.)
-                .child(
-                    text(tr!(ui, "settings.notifyScope"))
-                        .font(label_font(12., 600.))
-                        .color(ui.foreground),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .center_y()
-                        .flex_wrap()
-                        .child(pill(
-                            "setting-notify-scope-all".into(),
-                            tr!(ui, "settings.notifyScopeAll").into(),
-                            form.notify_scope == NotifyScope::All,
-                            Box::new(|f| f.notify_scope = NotifyScope::All),
-                        ))
-                        .child(pill(
-                            "setting-notify-scope-important".into(),
-                            tr!(ui, "settings.notifyScopeImportant").into(),
-                            form.notify_scope == NotifyScope::ImportantOnly,
-                            Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
-                        )),
-                )
-                .child(
-                    text(tr!(ui, "settings.notifyScopeHelp"))
-                        .font(label_font(11.2, 450.))
-                        .color(ui.muted)
-                        .w_full()
-                        .wrap_anywhere(),
-                ),
+            text(tr!(ui, "settings.notifyScope"))
+                .font(label_font(12., 600.))
+                .color(ui.foreground),
         )
-        .child(divider(ui))
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(5.)
-                .child(
-                    text(if form.notify_delay_secs == 0 {
-                        tr!(ui, "settings.notifyNow").to_owned()
-                    } else {
-                        tr!(ui, "settings.notifyAfter", secs = form.notify_delay_secs)
-                    })
-                    .font(label_font(12., 600.))
-                    .color(ui.foreground),
-                )
-                .child(delays)
-                .child(
-                    text(tr!(ui, "settings.notifyDelayHelp"))
-                        .font(label_font(11.2, 450.))
-                        .color(ui.muted)
-                        .w_full()
-                        .wrap_anywhere(),
-                ),
+                .gap(6.)
+                .center_y()
+                .flex_wrap()
+                .child(pill(
+                    "setting-notify-scope-all".into(),
+                    tr!(ui, "settings.notifyScopeAll").into(),
+                    form.notify_scope == NotifyScope::All,
+                    Box::new(|f| f.notify_scope = NotifyScope::All),
+                ))
+                .child(pill(
+                    "setting-notify-scope-important".into(),
+                    tr!(ui, "settings.notifyScopeImportant").into(),
+                    form.notify_scope == NotifyScope::ImportantOnly,
+                    Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
+                )),
+        )
+        .child(
+            text(tr!(ui, "settings.notifyScopeHelp"))
+                .font(label_font(11.2, 450.))
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
         )
 }
 
@@ -422,21 +350,6 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
         }
     }
 
-    #[cfg(unix)]
-    let daemon_line = {
-        let bundled = if crate::deploy::has_embedded_linux_payloads() {
-            tr!(ui, "daemon.remoteBundled")
-        } else {
-            tr!(ui, "daemon.remoteNotBundled")
-        };
-        Some(format!(
-            "Daemon {} · {bundled}",
-            retty_daemon::short_build_id(retty_daemon::build_id())
-        ))
-    };
-    #[cfg(not(unix))]
-    let daemon_line: Option<String> = None;
-
     row()
         .key("update-card")
         .w_full()
@@ -462,14 +375,7 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
                         .font(label_font(11.5, 500.))
                         .color(detail_color)
                         .wrap_anywhere(),
-                )
-                .children(daemon_line.map(|line| {
-                    text(line)
-                        .key("update-daemon-version")
-                        .font(label_font(10.5, 500.).mono())
-                        .color(ui.faint)
-                        .wrap_anywhere()
-                })),
+                ),
         )
         .child(actions)
 }
@@ -513,7 +419,8 @@ fn motion(ui: &Ui, form: &SettingsForm) -> El {
         form.reduce_motion,
         |s, _| {
             if let Panel::Settings(f) = &mut s.panel {
-                f.reduce_motion = !f.reduce_motion
+                f.reduce_motion = !f.reduce_motion;
+                s.apply_settings_now();
             }
         },
     )
@@ -554,12 +461,6 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             tr!(ui, "settings.shortcuts"),
             SettingsTab::Shortcuts,
             &KEYBOARD,
-        ),
-        (
-            "help-tab",
-            tr!(ui, "settings.help"),
-            SettingsTab::Help,
-            &CIRCLE_HELP,
         ),
     ] {
         let selected = tab == form.tab;
@@ -639,6 +540,7 @@ pub(super) fn reset(ui: &Ui) -> El {
                 f.appearance.fonts = Fonts::default();
                 f.fields[0] = TextEdit::new(crate::config::DEFAULT_FONT_SIZE.to_string());
                 f.error = None;
+                s.apply_settings_now();
             }
         })
         .child(text(label).font(label_font(12., 600.)).color(ui.muted))
@@ -699,6 +601,7 @@ fn swatches(ui: &Ui, form: &SettingsForm) -> El {
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
                         f.appearance.accent = accent;
+                        s.apply_settings_now();
                     }
                 })
                 .child(swatch),
@@ -795,6 +698,7 @@ fn font_picker(
             } else {
                 f.appearance.fonts.interface = chosen;
             }
+            s.apply_settings_now();
         }
     })
     .build(&kit, overlays)
@@ -1050,6 +954,7 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
                 _ => Language::System,
             };
             form.error = None;
+            s.apply_settings_now();
         }
     })
     .build(&kit(ui), overlays);
@@ -1072,6 +977,7 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
                         .to_string(),
                 );
                 f.error = None;
+                s.apply_settings_now();
             }
         })
         .size(27., 28.)
@@ -1133,6 +1039,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
         .on_press(move |s: &mut AppState| {
             if let Panel::Settings(f) = &mut s.panel {
                 f.appearance.theme = if system { Theme::Dark } else { Theme::System };
+                s.apply_settings_now();
             }
         })
         .child(
@@ -1242,7 +1149,8 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
                 .center()
                 .on_press(move |s: &mut AppState| {
                     if let Panel::Settings(f) = &mut s.panel {
-                        f.appearance.theme = theme
+                        f.appearance.theme = theme;
+                        s.apply_settings_now();
                     }
                 })
                 .child(

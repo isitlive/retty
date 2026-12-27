@@ -607,7 +607,11 @@ pub struct AppConfig {
     /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
     pub auto_resume_sessions: bool,
     /// User-customized application keyboard shortcuts (only non-default overrides are stored).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::shortcuts::deserialize_shortcuts"
+    )]
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
 }
 
@@ -688,6 +692,9 @@ impl AppConfig {
             }
             if machine.unified_routes && machine.routes.is_empty() {
                 machine.unified_routes = false;
+            }
+            if machine.network_share_mode != NetworkShareMode::Auto {
+                machine.network_share_mode = NetworkShareMode::Auto;
             }
         }
         let machines = &self.machines;

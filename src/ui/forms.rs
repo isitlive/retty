@@ -1,4 +1,3 @@
-mod help;
 mod notify_push;
 mod servers;
 mod settings;
@@ -212,7 +211,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 .on_edit(|s: &mut AppState| s.form_field(1))
                 .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
                 .on_submit(|s: &mut AppState, _: &mut Tx| {
-                    s.save_machine_form();
+                    s.save_and_connect_machine_form();
                 });
             body = body
                 .gap(10.)
@@ -284,17 +283,17 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
             if form.id.is_none() {
                 body = body
                     .child(divider(ui))
-                    .child(route_section(ui, state, form));
+                    .child(route_section(ui, state, form))
+                    .child(divider(ui))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(14.)
+                            .child(f(2, tr!(ui, "machine.sshHint")))
+                            .child(f(3, tr!(ui, "machine.sshHint"))),
+                    );
             }
             body = body
-                .child(divider(ui))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(14.)
-                        .child(f(2, tr!(ui, "machine.sshHint")))
-                        .child(f(3, tr!(ui, "machine.sshHint"))),
-                )
                 .child(f(4, tr!(ui, "machine.keyHint")))
                 .child(f(5, "~"));
         }
@@ -1007,49 +1006,12 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
 pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option<El> {
     let (title, content, save, error, delete) = match &state.panel {
         Panel::None => return None,
-        Panel::Split(draft) => return Some(super::split::view(ui, state, draft)),
         Panel::Overview { .. } | Panel::ConnectPicker { .. } => {
             return Some(super::switcher::view(ui, state));
         }
         Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
         Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
         Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),
-        Panel::RenameTerminal(form) => (
-            tr!(ui, "terminal.rename"),
-            col()
-                .w_full()
-                .gap(14.)
-                .child(hint(ui, tr!(ui, "terminal.renameHelp")))
-                .child(labeled_field(
-                    ui,
-                    tr!(ui, "form.name"),
-                    field_input(
-                        ui,
-                        tr!(ui, "form.name"),
-                        0,
-                        &form.edit,
-                        false,
-                        tr!(ui, "terminal.nameHint"),
-                    )
-                    .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form()),
-                ))
-                .child(labeled_field(
-                    ui,
-                    tr!(ui, "terminal.restartCmd"),
-                    field_input(
-                        ui,
-                        tr!(ui, "terminal.restartCmd"),
-                        1,
-                        &form.restart_cmd,
-                        false,
-                        tr!(ui, "terminal.restartCmdHint"),
-                    )
-                    .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form()),
-                )),
-            tr!(ui, "form.save").into(),
-            form.error.as_ref(),
-            false,
-        ),
         Panel::Machine(form) => {
             let local = form
                 .id
@@ -1078,20 +1040,13 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             form.error.as_ref(),
             state.config.pages.len() > 1,
         ),
-        Panel::Settings(form) => {
-            let dirty = form.is_dirty(&state.config);
-            (
-                tr!(ui, "settings.title"),
-                settings::view(ui, state, form, overlays),
-                if dirty {
-                    tr!(ui, "form.save").into()
-                } else {
-                    tr!(ui, "settings.done").into()
-                },
-                form.error.as_ref(),
-                false,
-            )
-        }
+        Panel::Settings(form) => (
+            tr!(ui, "settings.title"),
+            settings::view(ui, state, form, overlays),
+            tr!(ui, "settings.done").into(),
+            form.error.as_ref(),
+            false,
+        ),
         Panel::Import(form) => (
             tr!(ui, "machine.add"),
             import(ui, form),
@@ -1111,8 +1066,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ),
     };
     let mut actions = row().key("form-actions").w_full().gap(9.0).center_y();
-    let settings_dirty =
-        matches!(&state.panel, Panel::Settings(form) if form.is_dirty(&state.config));
+    let is_settings = matches!(&state.panel, Panel::Settings(_));
     let new_remote_machine = matches!(&state.panel, Panel::Machine(form) if form.id.is_none());
     let import_can_connect = matches!(
         &state.panel,
@@ -1145,51 +1099,58 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         );
     }
     actions = actions.child(el().grow(1.0));
-    if settings_dirty {
-        actions = actions.child(
-            row()
-                .key("settings-dirty-pill")
-                .inert()
-                .h(24.)
-                .px(8.)
-                .gap(5.)
-                .center_y()
-                .radius(6.)
-                .fill(ui.warning.alpha(0.14))
-                .border(1., ui.warning.alpha(0.32))
-                .child(dot(ui.warning))
-                .child(
-                    text(tr!(ui, "settings.unsaved"))
-                        .font(label_font(11., 600.))
-                        .color(ui.warning)
-                        .nowrap(),
-                ),
-        );
-    }
-    if import_can_connect {
+    if is_settings {
         actions = actions.child(text_button(
             ui,
-            "form-import-connect",
-            tr!(ui, "import.importAndConnect"),
-            false,
-            |s: &mut AppState, _: &mut Tx| s.import_and_connect_selected(),
+            "form-save",
+            save,
+            true,
+            |s: &mut AppState, _: &mut Tx| {
+                if s.apply_settings_now() {
+                    s.dismiss_panel();
+                }
+            },
         ));
-    }
-    actions = actions.child(text_button(
-        ui,
-        "form-cancel",
-        tr!(ui, "form.cancel"),
-        false,
-        |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
-    ));
-    if new_remote_machine {
+    } else if import_can_connect {
         actions = actions
+            .child(text_button(
+                ui,
+                "form-cancel",
+                tr!(ui, "form.cancel"),
+                false,
+                |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
+            ))
             .child(text_button(
                 ui,
                 "form-save",
                 save,
                 false,
-                |s: &mut AppState, _: &mut Tx| s.submit_form(),
+                |s: &mut AppState, _: &mut Tx| s.import_selected(),
+            ))
+            .child(text_button(
+                ui,
+                "form-import-connect",
+                tr!(ui, "import.importAndConnect"),
+                true,
+                |s: &mut AppState, _: &mut Tx| s.import_and_connect_selected(),
+            ));
+    } else if new_remote_machine {
+        actions = actions
+            .child(text_button(
+                ui,
+                "form-cancel",
+                tr!(ui, "form.cancel"),
+                false,
+                |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
+            ))
+            .child(text_button(
+                ui,
+                "form-save",
+                save,
+                false,
+                |s: &mut AppState, _: &mut Tx| {
+                    s.save_machine_form();
+                },
             ))
             .child(text_button(
                 ui,
@@ -1201,13 +1162,21 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 },
             ));
     } else {
-        actions = actions.child(text_button(
-            ui,
-            "form-save",
-            save,
-            true,
-            |s: &mut AppState, _: &mut Tx| s.submit_form(),
-        ));
+        actions = actions
+            .child(text_button(
+                ui,
+                "form-cancel",
+                tr!(ui, "form.cancel"),
+                false,
+                |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
+            ))
+            .child(text_button(
+                ui,
+                "form-save",
+                save,
+                true,
+                |s: &mut AppState, _: &mut Tx| s.submit_form(),
+            ));
     }
     let (icon, width, height) = match &state.panel {
         Panel::Settings(_) => (&SETTINGS, 700., 650.),
@@ -1216,7 +1185,6 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
         Panel::Page(_) => (&PAGE, 544., 596.),
-        Panel::RenameTerminal(_) => (&EDIT, 436., 326.),
         _ => (&SERVER, 548., 592.),
     };
     let mut wrap = col()

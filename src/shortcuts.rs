@@ -14,7 +14,6 @@ pub enum ShortcutAction {
     AddTerminal,
     CloseTerminal,
     NewPage,
-    OpenSplit,
     SplitRight,
     SplitDown,
     QuickSwitch,
@@ -34,11 +33,27 @@ pub enum ShortcutAction {
     NextAttention,
     OpenInbox,
     ToggleScratchpad,
-    ToggleScratchpadDock,
     ZoomIn,
     ZoomOut,
     ZoomReset,
     OpenSettings,
+}
+
+/// Deserializes shortcut overrides while silently ignoring removed legacy action keys.
+pub fn deserialize_shortcuts<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<ShortcutAction, KeyBinding>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, KeyBinding>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if let Ok(action) = serde_json::from_value::<ShortcutAction>(serde_json::Value::String(k)) {
+            out.insert(action, v);
+        }
+    }
+    Ok(out)
 }
 
 impl ShortcutAction {
@@ -50,7 +65,6 @@ impl ShortcutAction {
                 Self::AddTerminal,
                 Self::CloseTerminal,
                 Self::NewPage,
-                Self::OpenSplit,
                 Self::SplitRight,
                 Self::SplitDown,
                 Self::QuickSwitch,
@@ -70,7 +84,6 @@ impl ShortcutAction {
                 Self::NextAttention,
                 Self::OpenInbox,
                 Self::ToggleScratchpad,
-                Self::ToggleScratchpadDock,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -83,7 +96,6 @@ impl ShortcutAction {
                 Self::AddTerminal,
                 Self::CloseTerminal,
                 Self::NewPage,
-                Self::OpenSplit,
                 Self::SplitRight,
                 Self::SplitDown,
                 Self::QuickSwitch,
@@ -102,7 +114,6 @@ impl ShortcutAction {
                 Self::OpenNotifications,
                 Self::NextAttention,
                 Self::ToggleScratchpad,
-                Self::ToggleScratchpadDock,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -116,7 +127,6 @@ impl ShortcutAction {
             Self::AddTerminal => "add_terminal",
             Self::CloseTerminal => "close_terminal",
             Self::NewPage => "new_page",
-            Self::OpenSplit => "open_split",
             Self::SplitRight => "split_right",
             Self::SplitDown => "split_down",
             Self::QuickSwitch => "quick_switch",
@@ -136,7 +146,6 @@ impl ShortcutAction {
             Self::NextAttention => "next_attention",
             Self::OpenInbox => "open_inbox",
             Self::ToggleScratchpad => "toggle_scratchpad",
-            Self::ToggleScratchpadDock => "toggle_scratchpad_dock",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
@@ -149,7 +158,6 @@ impl ShortcutAction {
             Self::AddTerminal => tr!(@get messages, "terminal.add"),
             Self::CloseTerminal => tr!(@get messages, "terminal.close"),
             Self::NewPage => tr!(@get messages, "workspace.add"),
-            Self::OpenSplit => tr!(@get messages, "split.create"),
             Self::SplitRight => tr!(@get messages, "split.right"),
             Self::SplitDown => tr!(@get messages, "split.down"),
             Self::QuickSwitch => tr!(@get messages, "switch.title"),
@@ -169,7 +177,6 @@ impl ShortcutAction {
             Self::NextAttention => tr!(@get messages, "notify.nextAttention"),
             Self::OpenInbox => tr!(@get messages, "inbox.title"),
             Self::ToggleScratchpad => tr!(@get messages, "canvas.title"),
-            Self::ToggleScratchpadDock => tr!(@get messages, "scratchpad.dockToggleHelp"),
             Self::ZoomIn => tr!(@get messages, "settings.larger"),
             Self::ZoomOut => tr!(@get messages, "settings.smaller"),
             Self::ZoomReset => tr!(@get messages, "shortcuts.zoomReset"),
@@ -181,16 +188,14 @@ impl ShortcutAction {
     pub fn mac_default(self) -> KeyBinding {
         use ShortcutKey as K;
         let cmd = |key| KeyBinding::new(true, false, false, false, key);
-        let cmd_alt = |key| KeyBinding::new(true, false, true, false, key);
         let cmd_shift = |key| KeyBinding::new(true, false, false, true, key);
         let cmd_alt_shift = |key| KeyBinding::new(true, false, true, true, key);
         match self {
             Self::AddTerminal => cmd(K::Char('t')),
             Self::CloseTerminal => cmd(K::Char('w')),
             Self::NewPage => cmd(K::Char('n')),
-            Self::OpenSplit => cmd(K::Char('d')),
-            Self::SplitRight => cmd(K::Char('\\')),
-            Self::SplitDown => cmd_shift(K::Char('\\')),
+            Self::SplitRight => cmd(K::Char('d')),
+            Self::SplitDown => cmd_shift(K::Char('d')),
             Self::QuickSwitch => cmd(K::Char('k')),
             Self::ClearHistory => cmd_shift(K::Char('k')),
             Self::PrevTerminal => cmd(K::Char('[')),
@@ -208,7 +213,6 @@ impl ShortcutAction {
             Self::NextAttention => cmd_shift(K::Char('u')),
             Self::OpenInbox => cmd_shift(K::Char('i')),
             Self::ToggleScratchpad => cmd_shift(K::Char('e')),
-            Self::ToggleScratchpadDock => cmd_alt(K::Char('e')),
             Self::ZoomIn => cmd(K::Char('=')),
             Self::ZoomOut => cmd(K::Char('-')),
             Self::ZoomReset => cmd(K::Char('0')),
@@ -227,9 +231,8 @@ impl ShortcutAction {
             Self::AddTerminal => ctrl_shift(K::Char('t')),
             Self::CloseTerminal => ctrl_shift(K::Char('w')),
             Self::NewPage => ctrl_shift(K::Char('n')),
-            Self::OpenSplit => ctrl_shift(K::Char('d')),
-            Self::SplitRight => ctrl_shift(K::Char('\\')),
-            Self::SplitDown => ctrl_alt(K::Char('\\')),
+            Self::SplitRight => ctrl_shift(K::Char('d')),
+            Self::SplitDown => ctrl_alt(K::Char('d')),
             Self::QuickSwitch => ctrl_shift(K::Char('k')),
             Self::ClearHistory => ctrl_alt(K::Char('k')),
             Self::PrevTerminal => ctrl_shift(K::Char('[')),
@@ -247,7 +250,6 @@ impl ShortcutAction {
             Self::NextAttention => ctrl_shift(K::Char('u')),
             Self::OpenInbox => ctrl_shift(K::Char('i')),
             Self::ToggleScratchpad => ctrl_shift(K::Char('e')),
-            Self::ToggleScratchpadDock => ctrl_alt(K::Char('e')),
             Self::ZoomIn => ctrl_shift(K::Char('=')),
             Self::ZoomOut => ctrl_shift(K::Char('-')),
             Self::ZoomReset => ctrl_shift(K::Char('0')),

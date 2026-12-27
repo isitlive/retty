@@ -498,7 +498,7 @@ fn header_bar(
             ui,
             "canvas-new-draft",
             tr!(ui, "canvas.newDraft"),
-            &PLUS,
+            &EDIT,
             move |s, _| {
                 s.scratchpad.select_artifact(session_id, None);
                 s.focus_canvas_editor();
@@ -895,6 +895,29 @@ fn source_body(
         );
     }
     actions = actions
+        .children(modified.then(|| {
+            button(ui, row())
+                .key("canvas-diff-to-draft")
+                .role("button")
+                .label(tr!(ui, "canvas.diffToDraft"))
+                .help(tr!(ui, "canvas.diffToDraft"))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 1., ui.accent)
+                .h(26.)
+                .px(9.)
+                .center()
+                .radius(6.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .on_press(|s: &mut AppState| s.insert_canvas_diff_to_draft())
+                .child(
+                    text(tr!(ui, "canvas.diffToDraft"))
+                        .font(label_font(11., 580.))
+                        .color(ui.foreground)
+                        .nowrap(),
+                )
+        }))
         .child(
             button(ui, row())
                 .key("canvas-send-full")
@@ -1257,7 +1280,12 @@ fn composer_panel(
         .w_full()
         .gap(6.)
         .pb(10.)
-        .pt(if fill_space { 10. } else { 0. });
+        .pt(if fill_space { 10. } else { 0. })
+        .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
+        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+            s.drop_scratchpad_composer_files(files.to_vec())
+        });
     if !fill_space {
         panel = panel.child(
             row()

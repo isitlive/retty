@@ -12,13 +12,6 @@ use crate::manage::SettingsTab;
 pub const DOCS_URL: &str = "https://isitlive.github.io/retty/";
 
 impl AppState {
-    pub fn open_help_settings(&mut self) {
-        self.open_settings();
-        if let Panel::Settings(form) = &mut self.panel {
-            form.tab = SettingsTab::Help;
-        }
-    }
-
     pub fn open_shortcuts_settings(&mut self) {
         self.open_settings();
         if let Panel::Settings(form) = &mut self.panel {
@@ -56,7 +49,7 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
     vec![
         // App menu (macOS native app menu; omitted on non-macOS unless opted in)
         MenuItem::about(tr!(@get lang, "menu.about"), |s: &mut AppState, _| {
-            s.open_help_settings()
+            s.open_settings()
         })
         .id("app-about"),
         item(
@@ -81,6 +74,12 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
                 s.new_page(&machine);
             },
         ),
+        item(
+            tr!(@get lang, "sidebar.connectMachine"),
+            "shell-connect-machine",
+            Some(shell),
+            |s, _| s.open_connection_picker(),
+        ),
         MenuItem::separator().menu(shell),
         item(
             tr!(@get lang, "split.right"),
@@ -93,12 +92,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             "shell-split-down",
             Some(shell),
             |s, _| s.split_down(),
-        ),
-        item(
-            tr!(@get lang, "split.create"),
-            "shell-open-split",
-            Some(shell),
-            |s, _| s.open_split(),
         ),
         MenuItem::separator().menu(shell),
         item(
@@ -204,6 +197,12 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             Some(view),
             |s, _| s.open_inbox(),
         ),
+        item(
+            tr!(@get lang, "canvas.title"),
+            "view-canvas",
+            Some(view),
+            |s, _| s.toggle_scratchpad(),
+        ),
         MenuItem::separator().menu(view),
         item(
             tr!(@get lang, "settings.larger"),
@@ -224,14 +223,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             |s, _| s.zoom(0.0),
         ),
         // Help menu
-        item(
-            tr!(@get lang, "menu.iconGuide"),
-            "help-icons",
-            Some(help),
-            |s, _| {
-                s.open_help_settings();
-            },
-        ),
         item(
             tr!(@get lang, "settings.shortcuts"),
             "help-shortcuts",
@@ -271,19 +262,14 @@ mod tests {
                 );
             }
             assert!(ids.contains("app-about"));
-            assert!(ids.contains("help-icons"));
+            assert!(ids.contains("shell-connect-machine"));
+            assert!(ids.contains("view-canvas"));
             assert!(ids.contains("help-docs"));
             assert!(ids.contains("edit-copy-screen"));
             assert!(ids.contains("shell-new-terminal"));
         }
 
         let mut state = AppState::with_config(Default::default());
-        state.open_help_settings();
-        assert!(matches!(
-            &state.panel,
-            Panel::Settings(form) if form.tab == SettingsTab::Help
-        ));
-        state.close_panel();
         state.open_shortcuts_settings();
         assert!(matches!(
             &state.panel,

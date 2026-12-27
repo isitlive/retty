@@ -12,7 +12,6 @@ mod notifications;
 mod panes;
 mod scratchpad;
 mod sidebar;
-mod split;
 mod switcher;
 mod tabs;
 mod theme;

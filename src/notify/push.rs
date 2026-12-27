@@ -239,10 +239,6 @@ impl PushFormState {
         cfg.normalize();
         cfg
     }
-
-    pub fn is_dirty(&self, cfg: &NotifyPushConfig) -> bool {
-        self.to_config() != *cfg
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

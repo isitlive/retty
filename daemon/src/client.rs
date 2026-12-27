@@ -489,7 +489,10 @@ impl ShutdownHandle {
 pub struct FileSubscription(UnixStream);
 
 /// A connection used only for receiving stateless Canvas view updates, including the initial snapshot.
-pub struct NoteSubscription(UnixStream);
+pub struct NoteSubscription {
+    stream: UnixStream,
+    initial: Option<Vec<crate::Note>>,
+}
 
 fn note_list(response: Response) -> io::Result<Vec<crate::Note>> {
     let Response::Notes(items) = response else {
@@ -509,10 +512,13 @@ fn note_list(response: Response) -> io::Result<Vec<crate::Note>> {
 
 impl NoteSubscription {
     pub fn recv(&mut self) -> io::Result<Vec<crate::Note>> {
-        note_list(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
+        if let Some(initial) = self.initial.take() {
+            return Ok(initial);
+        }
+        note_list(check(read_message(&mut self.stream, RESPONSE_LIMIT)?)?)
     }
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
+        Ok(ShutdownHandle(self.stream.try_clone()?, Default::default()))
     }
 }
 
@@ -650,15 +656,50 @@ impl Client {
         let mut client = Self::connect(path)?;
         write_message(
             &mut client.stream,
-            &Request::Notes { watch: true },
+            &Request::Notes {
+                watch: true,
+                delta: false,
+            },
             REQUEST_LIMIT,
         )?;
         client.stream.set_read_timeout(None)?;
-        Ok(NoteSubscription(client.stream))
+        Ok(NoteSubscription {
+            stream: client.stream,
+            initial: None,
+        })
+    }
+
+    pub fn subscribe_notes_delta(path: &Path) -> io::Result<NoteSubscription> {
+        let mut client = Self::connect(path)?;
+        write_message(
+            &mut client.stream,
+            &Request::Notes {
+                watch: true,
+                delta: true,
+            },
+            REQUEST_LIMIT,
+        )?;
+        match read_message(&mut client.stream, RESPONSE_LIMIT)
+            .and_then(check)
+            .and_then(note_list)
+        {
+            Ok(initial) => {
+                client.stream.set_read_timeout(None)?;
+                Ok(NoteSubscription {
+                    stream: client.stream,
+                    initial: Some(initial),
+                })
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => Self::subscribe_notes(path),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn notes(&mut self) -> io::Result<Vec<crate::Note>> {
-        note_list(self.call(&Request::Notes { watch: false })?)
+        note_list(self.call(&Request::Notes {
+            watch: false,
+            delta: false,
+        })?)
     }
 
     pub fn delete_note(&mut self, id: crate::NoteId) -> io::Result<()> {

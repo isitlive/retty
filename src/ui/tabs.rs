@@ -198,7 +198,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .collect::<Vec<_>>()
         .join("\n");
     let close = if grouped {
-        tr!(ui, "split.keep")
+        tr!(ui, "split.ungroup")
     } else {
         tr!(ui, "terminal.close")
     };
@@ -262,7 +262,11 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 s.request_close(id)
             }
         })
-        .child(symbol(&CLOSE, 12.5, ui.muted));
+        .child(symbol(
+            if grouped { &SPLIT } else { &CLOSE },
+            12.5,
+            ui.muted,
+        ));
     let leading_slot = slot
         .child(leading.child(resting_icon))
         .child(close_button.absolute(0., 0.));
@@ -371,6 +375,41 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 .matched_motion(Spring::snappy(0.24, 0.04));
         }
         tab = tab.child(active_bg);
+    }
+    if let Some((renaming_id, field)) = &state.tab_renaming
+        && *renaming_id == id
+    {
+        return Some(
+            row()
+                .key(format!("terminal-tab-{id}"))
+                .role("tab")
+                .h(32.)
+                .min_w(112.)
+                .max_w(max_w)
+                .px(6.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.raised)
+                .child(
+                    text_input(field, field_font())
+                        .key(RENAME_FIELD)
+                        .label(tr!(ui, "terminal.rename"))
+                        .single_line()
+                        .grow(1.)
+                        .h(24.)
+                        .px(6.)
+                        .py(2.)
+                        .radius(5.)
+                        .fill(ui.field_bg)
+                        .border(1., ui.accent)
+                        .color(ui.foreground)
+                        .on_edit(|s: &mut AppState| s.tab_rename_field())
+                        .on_submit(|s: &mut AppState, _: &mut Tx| {
+                            s.commit_tab_rename();
+                        })
+                        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename()),
+                ),
+        );
     }
     let mut title = text(label.clone())
         .key(format!("tab-label-{id}"))
@@ -556,24 +595,6 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         .child(menu_item(
             ui,
             id,
-            "toggle-right".into(),
-            if grouped {
-                tr!(ui, "split.edit")
-            } else {
-                tr!(ui, "split.create")
-            },
-            &SPLIT,
-            |s, id, _| {
-                s.activate_terminal(id);
-                if s.scratchpad_open() {
-                    s.close_scratchpad();
-                }
-                s.open_split();
-            },
-        ))
-        .child(menu_item(
-            ui,
-            id,
             format!("rename-tab-{id}"),
             tr!(ui, "terminal.rename"),
             &EDIT,
@@ -751,15 +772,27 @@ pub(super) fn tab_bar(
         }
         if state.has_deferred_paste(session.id) {
             let id = session.id;
+            let insert_label = tr!(ui, "paste.insert");
             bar = bar.child(
-                glyph_button(
-                    ui,
-                    "insert-path",
-                    tr!(ui, "paste.insert"),
-                    &SEND,
-                    move |s, _| s.take_deferred_paste(id),
-                )
-                .size(24., 24.),
+                button(ui, row())
+                    .key("insert-path")
+                    .role("button")
+                    .label(insert_label)
+                    .help(insert_label)
+                    .h(24.)
+                    .px(8.)
+                    .gap(4.)
+                    .center_y()
+                    .radius(6.)
+                    .fill(ui.accent.alpha(0.14))
+                    .on_press(move |s: &mut AppState| s.take_deferred_paste(id))
+                    .child(symbol(&SEND, 11.5, ui.accent))
+                    .child(
+                        text(insert_label)
+                            .font(label_font(11., 600.))
+                            .color(ui.accent)
+                            .nowrap(),
+                    ),
             );
         }
     }
@@ -782,15 +815,6 @@ pub(super) fn tab_bar(
                 .child(symbol(&IMPORT, 13., ui.accent))
                 .child(text(label).font(label_font(11.5, 600.)).color(ui.accent)),
         );
-    }
-    if let Some(id) = state.last_parked() {
-        bar = bar.child(glyph_button(
-            ui,
-            "restore-tab",
-            tr!(ui, "terminal.restore"),
-            &RESTORE_TAB,
-            move |s, _| s.restore_tab(id),
-        ));
     }
     let avail_w = width - chrome.leading - chrome.trailing;
     let attention = state.attention_summary();

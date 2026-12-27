@@ -7,7 +7,6 @@ use std::time::Instant;
 use retty_net::{TrafficRates, TrafficSnapshot};
 
 use super::{AppState, DrawerTab};
-use crate::config::NetworkShareMode;
 use crate::config::{Machine, WorkPage};
 use crate::network_state::{
     CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ResolvedTerminalNetwork,
@@ -287,7 +286,7 @@ impl AppState {
                 .and_then(|s| config.page(&s.page_id))
                 .is_none_or(|p| p.machine_id != host)
         });
-        if !machine.share_network || machine.network_share_mode != NetworkShareMode::Auto {
+        if !machine.share_network {
             self.net_ui.invalidate_host(host);
         } else {
             #[cfg(unix)]

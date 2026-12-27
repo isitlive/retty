@@ -462,6 +462,8 @@ pub(crate) enum Request {
     /// Lists or live-watches stored Canvas views on this daemon.
     Notes {
         watch: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delta: bool,
     },
     /// Streams one bundled image blob belonging to a stored Canvas view after `Response::Ack`.
     FetchNoteImage {
@@ -873,6 +875,27 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&delta).unwrap(),
             serde_json::json!({"op": "observe", "id": id, "delta": true})
+        );
+
+        // Non-delta Notes watch omits "delta" for Protocol 19 compatibility.
+        let notes = Request::Notes {
+            watch: true,
+            delta: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&notes).unwrap(),
+            serde_json::json!({"op": "notes", "watch": true})
+        );
+        let old_notes: Request =
+            serde_json::from_value(serde_json::json!({"op": "notes", "watch": true})).unwrap();
+        assert_eq!(old_notes, notes);
+        let notes_delta = Request::Notes {
+            watch: true,
+            delta: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&notes_delta).unwrap(),
+            serde_json::json!({"op": "notes", "watch": true, "delta": true})
         );
     }
 

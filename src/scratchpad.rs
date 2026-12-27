@@ -791,7 +791,7 @@ impl Scratchpad {
                             return Ok(false);
                         }
                         drop(client);
-                        let mut sub = retty_daemon::Client::subscribe_notes(&socket)?;
+                        let mut sub = retty_daemon::Client::subscribe_notes_delta(&socket)?;
                         let sh = sub.shutdown_handle()?;
                         {
                             let mut slot = handle.lock().unwrap();

@@ -18,7 +18,6 @@ use wait_timeout::ChildExt;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMEOUT: Duration = Duration::from_secs(25);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/daemon_payloads.rs"));
@@ -219,11 +218,6 @@ pub(crate) fn has_payload_for(os: &str, arch: &str) -> bool {
     Platform::parse(os, arch)
         .and_then(|platform| platform.binary())
         .is_ok_and(|payload| payload.is_some())
-}
-
-/// Whether embedded Linux daemon payloads were compiled into this desktop binary.
-pub(crate) fn has_embedded_linux_payloads() -> bool {
-    !embedded::LINUX_X86_64.is_empty() || !embedded::LINUX_AARCH64.is_empty()
 }
 
 fn err(e: io::Error) -> String {
@@ -674,15 +668,6 @@ exec cat >/dev/null"#;
         run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
     }
 
-    /// Ask the existing control process for a round trip. A live child and a
-    /// remaining socket file do not prove that a suspended network path works.
-    /// This blocks for at most five seconds and is therefore worker-only.
-    fn probe(&self) -> Result<()> {
-        let mut cmd = self.command();
-        cmd.args(["-O", "check", "--", &self.destination]);
-        run(cmd, Stdio::null(), PROBE_TIMEOUT).map(|_| ())
-    }
-
     /// Reconcile the selected payload with the observed process. Verify uploaded
     /// bytes and the executable before atomic replacement, never a live PTY.
     fn install(
@@ -808,31 +793,41 @@ pub struct Connection {
     pub route_id: String,
     pub route_label: String,
     shared: Option<NetworkShare>,
-    share_proxy: Option<retty_net::MixedProxy>,
+    share_proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
 }
 
 impl Connection {
     pub fn connect(machine: &Machine, progress: impl Fn(&str)) -> Result<Self> {
-        Self::connect_with_route(machine, None, progress)
+        Self::connect_with_proxy(machine, None, progress)
+    }
+
+    pub fn connect_with_proxy(
+        machine: &Machine,
+        shared_proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
+        progress: impl Fn(&str),
+    ) -> Result<Self> {
+        Self::connect_with_route(machine, None, shared_proxy, progress)
     }
 
     /// Connects explicitly through one chosen route (no fallback), used by
     /// manual route switching and route-pinned connects.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn connect_route(
         machine: &Machine,
         route: &ResolvedRoute,
         progress: impl Fn(&str),
     ) -> Result<Self> {
-        Self::connect_with_route(machine, Some(route), progress)
+        Self::connect_with_route(machine, Some(route), None, progress)
     }
 
     fn connect_with_route(
         machine: &Machine,
         explicit: Option<&ResolvedRoute>,
+        shared_proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
         progress: impl Fn(&str),
     ) -> Result<Self> {
         if let Some(route) = explicit {
-            return Self::connect_single(machine, route, &progress);
+            return Self::connect_single(machine, route, shared_proxy, &progress);
         }
         let routes = machine.all_routes();
         if routes.len() <= 1 {
@@ -846,7 +841,7 @@ impl Connection {
                 proxy_jump: machine.proxy_jump.clone(),
                 relay: machine.relay.clone(),
             });
-            return Self::connect_single(machine, &route, &progress);
+            return Self::connect_single(machine, &route, shared_proxy, &progress);
         }
         progress(tr!("deploy.probeRoutes"));
         let probes = parallel_probe_routes(&routes);
@@ -856,7 +851,7 @@ impl Connection {
             let route = &routes[idx];
             let label = route.display_label(&crate::i18n::APP);
             progress(&tr!("deploy.probeRoute", route = label));
-            match Self::connect_single(machine, route, &progress) {
+            match Self::connect_single(machine, route, shared_proxy.clone(), &progress) {
                 Ok(conn) => return Ok(conn),
                 Err(error) if needs_login(&error) => return Err(error),
                 Err(error) => last_error = Some(error),
@@ -903,6 +898,7 @@ impl Connection {
     fn connect_single(
         machine: &Machine,
         route: &ResolvedRoute,
+        shared_proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
         progress: &impl Fn(&str),
     ) -> Result<Self> {
         let routed = machine.with_route(route);
@@ -944,7 +940,7 @@ impl Connection {
             DaemonLink::connect(local.clone())?
         };
         let mut connection = Self::from_parts(master, link, home, base, local, &platform, route)?;
-        connection.share(routed.network_share())?;
+        connection.share_with_proxy(routed.network_share(), shared_proxy)?;
         Ok(connection)
     }
 
@@ -1096,13 +1092,13 @@ impl Connection {
         matches!(self.master.child.try_wait(), Ok(None))
     }
 
-    /// Validate both the SSH master and a fresh daemon channel. Called only on
+    /// Validate a fresh daemon channel over the existing SSH master. Called only on
     /// connection/recovery workers; `alive` remains the cheap UI-thread check.
+    /// Skipping a separate `ssh -O check` avoids a redundant subprocess spawn per probe.
     pub fn probe(&mut self) -> Result<()> {
         if !self.alive() {
             return Err(tr!("host.interrupted").into());
         }
-        self.master.probe()?;
         self.link
             .client()?
             .hello()
@@ -1336,6 +1332,14 @@ mv -f "$tmp" ./net-helper
         self.shared.map(|s| s.remote_port)
     }
     pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
+        self.share_with_proxy(next, None)
+    }
+
+    pub fn share_with_proxy(
+        &mut self,
+        next: Option<NetworkShare>,
+        proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
+    ) -> Result<()> {
         self.check_network();
         if next.map(|s| s.remote_port) == self.shared.map(|s| s.remote_port) {
             return Ok(());
@@ -1346,9 +1350,13 @@ mv -f "$tmp" ./net-helper
         }
         if let Some(mut share) = next {
             if share.local_proxy_port.is_none() {
-                if self.share_proxy.is_none() {
-                    let p = retty_net::MixedProxy::start_system()
-                        .map_err(|e| tr!("deploy.share", error = e))?;
+                if let Some(p) = proxy {
+                    self.share_proxy = Some(p);
+                } else if self.share_proxy.is_none() {
+                    let p = std::sync::Arc::new(
+                        retty_net::MixedProxy::start_system()
+                            .map_err(|e| tr!("deploy.share", error = e))?,
+                    );
                     self.share_proxy = Some(p);
                 }
                 share.local_proxy_port = self.share_proxy.as_ref().map(|p| p.port());

@@ -1,6 +1,6 @@
 //! Grouping changes only the view. Parked terminals live outside the visible tab order.
 use super::*;
-use crate::split::{Axis, Choice, Divider, Draft, Group, Layout};
+use crate::split::{Axis, Divider, Group, Layout};
 
 impl PageView {
     pub fn group_of(&self, id: usize) -> Option<&Group<usize>> {
@@ -136,128 +136,6 @@ impl AppState {
         {
             self.activate_terminal(id);
         }
-    }
-
-    pub fn open_split(&mut self) {
-        let Some(view) = self.current_view().filter(|v| v.active.is_some()) else {
-            self.add_terminal();
-            return;
-        };
-        let group = view.active_group();
-        let draft = Draft {
-            options: view
-                .tabs
-                .iter()
-                .filter(|&&id| {
-                    view.group_of(id)
-                        .is_none_or(|g| Some(g.focus) == view.active)
-                })
-                .copied()
-                .map(Choice::Tab)
-                .collect(),
-            selected: group
-                .map_or(view.active.as_slice(), |g| &g.members[..])
-                .iter()
-                .copied()
-                .map(Choice::Tab)
-                .collect(),
-            layout: group.map_or(Layout::Grid, |g| g.layout),
-            editing: group.map(|g| g.focus),
-            error: None,
-        };
-        self.begin_panel();
-        self.focus_form = false;
-        self.panel = Panel::Split(Box::new(draft));
-    }
-
-    pub fn split_draft(&mut self) -> Option<&mut Draft> {
-        if let Panel::Split(draft) = &mut self.panel {
-            Some(draft)
-        } else {
-            None
-        }
-    }
-
-    pub fn apply_split(&mut self) {
-        let Panel::Split(draft) = &self.panel else {
-            return;
-        };
-        if draft.selected.len() < 2 {
-            return;
-        }
-        let Some(view) = self.current_view() else {
-            return;
-        };
-        let Some(focused) = view.active else { return };
-        let unavailable = |&choice: &Choice| match choice {
-            Choice::New(_) => false,
-            Choice::Tab(id) => {
-                !view.tabs.contains(&id)
-                    || view
-                        .group_of(id)
-                        .is_some_and(|g| Some(g.focus) != draft.editing)
-            }
-        };
-        if draft.editing != view.active_group().map(|g| g.focus)
-            || draft.selected.iter().any(unavailable)
-        {
-            self.open_split();
-            return;
-        }
-        let page = self.active_page_id();
-        // Only create the explicitly selected placeholders. If a later launch fails,
-        // keep earlier launches as normal tabs and replace their placeholders on retry.
-        while let Some(new) = self.split_draft().and_then(|d| {
-            d.selected
-                .iter()
-                .find(|v| matches!(v, Choice::New(_)))
-                .copied()
-        }) {
-            match self.spawn_terminal(&page, self.grid[0], StartDirectory::Current) {
-                Ok(id) => {
-                    self.pages.get_mut(&page).unwrap().tabs.push(id);
-                    let draft = self.split_draft().unwrap();
-                    for item in draft.options.iter_mut().chain(&mut draft.selected) {
-                        if *item == new {
-                            *item = Choice::Tab(id)
-                        }
-                    }
-                }
-                Err(error) => {
-                    self.split_draft().unwrap().error = Some(error);
-                    self.save();
-                    return;
-                }
-            }
-        }
-        let Panel::Split(draft) = &self.panel else {
-            return;
-        };
-        let members = draft
-            .selected
-            .iter()
-            .filter_map(|&choice| match choice {
-                Choice::Tab(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        let view = self.pages.get_mut(&page).unwrap();
-        let mut group = Group::new(members, focused, draft.layout);
-        if let Some(index) = view
-            .groups
-            .iter()
-            .position(|g| Some(g.focus) == draft.editing)
-        {
-            let old = view.groups.remove(index);
-            if old.layout == group.layout && old.members == group.members {
-                group.sizes = old.sizes
-            }
-        }
-        self.scratchpad.retain_delivery_target(Some(group.focus));
-        view.active = Some(group.focus);
-        view.groups.push(group);
-        self.close_panel();
-        self.save();
     }
 
     pub fn dissolve(&mut self, id: usize) {
@@ -435,7 +313,6 @@ impl AppState {
                 .then(|| view.tabs.iter().copied().find(|&t| t != id))
                 .flatten()
         }) else {
-            self.open_split();
             return;
         };
         let members = if right {
@@ -452,14 +329,7 @@ impl AppState {
 
     /// Used by deterministic screenshot scenes and session fixtures.
     pub fn open_right(&mut self) {
-        self.open_split();
-        if let Some(draft) = self.split_draft() {
-            draft.add();
-            self.apply_split();
-            if let Some(&last) = self.active_group().and_then(|g| g.members.last()) {
-                self.activate_terminal(last);
-            }
-        }
+        self.split_right();
     }
 
     pub fn resize_split(&mut self, divider: Divider, drag: &rune::Drag) {

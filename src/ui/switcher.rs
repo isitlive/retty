@@ -12,6 +12,8 @@ enum Target {
     Page(String),
     Session { page_id: String, session_id: usize },
     Machine(String),
+    SshAlias(Box<crate::config::Machine>),
+    RawSsh(String),
 }
 
 impl Target {
@@ -35,6 +37,10 @@ impl Target {
                 }
             }
             Self::Machine(id) => state.connect_machine(id),
+            Self::SshAlias(machine) => state.connect_omnibox_ssh_host((**machine).clone()),
+            Self::RawSsh(raw) => {
+                state.connect_omnibox_raw(raw);
+            }
             _ => {}
         }
     }
@@ -47,22 +53,62 @@ struct Choice {
 }
 
 fn connect_choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
-    state
-        .connection_options(query)
-        .map(|machine| {
-            let name = machine.display_name(ui.messages);
-            let address = machine.destination().unwrap_or_default();
-            Choice {
-                title: name.into(),
-                detail: if name == address {
-                    String::new()
-                } else {
-                    address
-                },
-                target: Target::Machine(machine.id.clone()),
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut seen_dests = std::collections::HashSet::new();
+    for machine in state.connection_options(query) {
+        let name = machine.display_name(ui.messages);
+        let address = machine.destination().unwrap_or_default();
+        if !address.is_empty() {
+            seen_dests.insert(address.to_lowercase());
+        }
+        out.push(Choice {
+            title: name.into(),
+            detail: if name == address {
+                String::new()
+            } else {
+                address
+            },
+            target: Target::Machine(machine.id.clone()),
+        });
+    }
+    let needle = query.to_lowercase();
+    for candidate in &state.ssh_candidates {
+        let addr = candidate.destination().unwrap_or_default();
+        let name = candidate.name.as_str();
+        if !addr.is_empty() && seen_dests.contains(&addr.to_lowercase()) {
+            continue;
+        }
+        if !needle.is_empty()
+            && !name.to_lowercase().contains(&needle)
+            && !addr.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        if !addr.is_empty() {
+            seen_dests.insert(addr.to_lowercase());
+        }
+        out.push(Choice {
+            title: name.to_owned(),
+            detail: if addr.is_empty() || addr == name {
+                "~/.ssh/config".to_owned()
+            } else {
+                format!("{addr} · ~/.ssh/config")
+            },
+            target: Target::SshAlias(Box::new(candidate.clone())),
+        });
+    }
+    if !query.is_empty()
+        && let Some(parsed) = crate::import::parse_address(query)
+        && let Some(dest) = parsed.destination()
+        && !seen_dests.contains(&dest.to_lowercase())
+    {
+        out.push(Choice {
+            title: tr!(ui, "switch.connectDirect", target = dest),
+            detail: String::new(),
+            target: Target::RawSsh(query.to_owned()),
+        });
+    }
+    out
 }
 
 fn option(ui: &Ui, state: &AppState, item: &Choice, index: usize, selected: bool) -> El {
@@ -135,63 +181,6 @@ fn connect_view(
     selected_for: &str,
 ) -> El {
     let available = ui.panel.width - 48.;
-    if state.config.machines.iter().all(|m| m.is_local()) {
-        let body = col()
-            .key("quick-switcher")
-            .w_full()
-            .h_full()
-            .px(18.)
-            .py(14.)
-            .gap(14.)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(9.)
-                    .child(symbol(&LINK, 17., ui.accent))
-                    .child(
-                        text(tr!(ui, "sidebar.connectMachine"))
-                            .font(label_font(15., 650.))
-                            .color(ui.foreground),
-                    )
-                    .child(el().grow(1.))
-                    .child(glyph_button(
-                        ui,
-                        "close-panel",
-                        tr!(ui, "form.close"),
-                        &CLOSE,
-                        |s, _| s.close_panel(),
-                    )),
-            )
-            .child(
-                text(tr!(ui, "switch.firstServer"))
-                    .font(field_font())
-                    .color(ui.muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(forms::server_actions(ui).focus_group())
-            .child(el().grow(1.))
-            .child(
-                row().w_full().child(
-                    text_button(
-                        ui,
-                        "manage-servers",
-                        tr!(ui, "switch.manage"),
-                        false,
-                        |s, _| s.open_servers_settings(),
-                    )
-                    .focusable(true),
-                ),
-            );
-        return dialog(
-            ui,
-            state,
-            body,
-            460_f32.min(available),
-            238_f32.min(ui.panel.height - 36.),
-        );
-    }
     let results = connect_choices(ui, state, query.text.trim());
     let count = results.len();
     let active = if selected_for == query.text {
@@ -298,9 +287,18 @@ fn connect_view(
             row()
                 .h(50.)
                 .px(12.)
+                .gap(8.)
                 .center_y()
                 .w_full()
                 .border_sides([1., 0., 0., 0.], ui.hairline)
+                .child(text_button(
+                    ui,
+                    "add-machine",
+                    tr!(ui, "switch.sshAddress"),
+                    false,
+                    |s, _| s.open_machine_form(None),
+                ))
+                .child(el().grow(1.))
                 .child(text_button(
                     ui,
                     "manage-servers",

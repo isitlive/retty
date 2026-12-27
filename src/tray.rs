@@ -150,7 +150,7 @@ impl AppState {
             "notifications" => self.open_notifications(),
             "inbox" => self.open_inbox(),
             "settings" => self.open_settings(),
-            "help" => self.open_help_settings(),
+            "help" => self.open_settings(),
             "tools" => self.select_drawer_tab(crate::app::DrawerTab::Connections),
             _ => {
                 if let Some(id) = action.strip_prefix("server:")
@@ -290,10 +290,7 @@ mod tests {
         assert_eq!(rt.state.form_field(0).text, "18");
         rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("help", tx));
-        assert!(matches!(
-            &rt.state.panel,
-            Panel::Settings(f) if f.tab == crate::manage::SettingsTab::Help
-        ));
+        assert!(matches!(rt.state.panel, Panel::Settings(_)));
         rt.state.close_panel();
         #[cfg(unix)]
         {

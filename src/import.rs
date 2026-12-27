@@ -80,6 +80,17 @@ impl ImportForm {
         });
     }
 
+    /// Best-effort read of `~/.ssh/config` aliases for the Connect Omnibox worker thread.
+    pub fn discover_ssh_hosts(base: PathBuf) -> Vec<Machine> {
+        let path = base.join("config");
+        let mut source = Source::default();
+        if source.read(&base, &path, 0).is_ok() {
+            source.hosts
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn poll(&mut self, config: &AppConfig) -> bool {
         let Some(job) = &self.pending else {
             return false;

@@ -683,7 +683,9 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             );
         }
 
-        if let Some(summary) = state.daemon_summary(&machine.id) {
+        if let Some(summary) = state.daemon_summary(&machine.id)
+            && (!summary.up_to_date || summary.upgrading)
+        {
             let mut tip = format!(
                 "{}\nDaemon: {}\nPID: {}",
                 summary.platform, summary.build, summary.pid
@@ -705,22 +707,12 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .child(
                     text(summary.short_build)
                         .font(label_font(11., 500.).mono())
-                        .color(if summary.up_to_date {
-                            ui.muted
-                        } else {
-                            ui.warning
-                        })
+                        .color(ui.warning)
                         .grow(1.)
                         .min_w(0.)
                         .truncate_fade(),
                 );
-            if summary.up_to_date {
-                daemon_row = daemon_row.child(
-                    text(tr!(ui, "daemon.current"))
-                        .font(label_font(10.5, 600.))
-                        .color(ui.online),
-                );
-            } else if summary.upgrading {
+            if summary.upgrading {
                 daemon_row = daemon_row.child(spinner(ui, 12., ui.accent)).child(
                     text(tr!(ui, "daemon.upgrading"))
                         .font(label_font(10.5, 550.))
@@ -809,7 +801,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 glyph_button(
                     ui,
                     "copy-link-stats",
-                    tr!(ui, "diagnosis.copy"),
+                    tr!(ui, "diagnosis.copyStats"),
                     &COPY,
                     move |state: &mut AppState, tx: &mut Tx| {
                         if let Some(stats) = state
@@ -1164,10 +1156,10 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             machine.share_network,
             move |s, _| s.toggle_share(&id),
         ));
-        if machine.share_network {
-            block = block.child(super::tools_network::helper_status_card(
-                ui, state, machine, online,
-            ));
+        if machine.share_network
+            && let Some(card) = super::tools_network::helper_status_card(ui, state, machine, online)
+        {
+            block = block.child(card);
         }
         block
     } else {

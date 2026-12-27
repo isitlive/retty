@@ -474,7 +474,30 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 return blocking(move || state.notes.serve_fetch_image(socket, note_id, &sha256))
                     .await;
             }
-            Ok(Request::Notes { watch: true }) => {
+            Ok(Request::Notes {
+                watch: true,
+                delta: true,
+            }) => {
+                let mut updates = state.notes.changed.subscribe();
+                let (mut last_seq, initial) = state.notes.snapshot_with_seq();
+                write_response(&mut writer, &Response::Notes(initial)).await?;
+                loop {
+                    tokio::select! {
+                        _ = reader.read_u8() => return Ok(()),
+                        _ = updates.changed() => {
+                            let (next_seq, delta) = state.notes.since(last_seq);
+                            last_seq = next_seq;
+                            if !delta.is_empty() {
+                                write_response(&mut writer, &Response::Notes(delta)).await?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Request::Notes {
+                watch: true,
+                delta: false,
+            }) => {
                 let mut updates = state.notes.changed.subscribe();
                 loop {
                     let list = Response::Notes(state.notes.list());
@@ -604,7 +627,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             },
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
-        Request::Notes { watch: false } => Response::Notes(state.notes.list()),
+        Request::Notes { watch: false, .. } => Response::Notes(state.notes.list()),
         Request::DeleteNote { id } => {
             let state = state.clone();
             blocking(move || state.notes.delete(id)).await?;
@@ -811,7 +834,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::MeshSend { .. }
         | Request::PostNote { .. }
         | Request::FetchNoteImage { .. }
-        | Request::Notes { watch: true }
+        | Request::Notes { watch: true, .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }

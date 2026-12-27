@@ -120,6 +120,7 @@ impl Host {
         &self,
         machine: &Machine,
         terminal: bool,
+        share_proxy: &Mutex<Option<Arc<retty_net::MixedProxy>>>,
         progress: impl Fn(&str),
         check: impl Fn() -> Result<(), &'static str>,
     ) -> Result<(crate::remote::DaemonLink, PathBuf), String> {
@@ -138,7 +139,10 @@ impl Host {
             *self.published.lock().unwrap() = None;
             *slot = None;
             check()?;
-            let connection = Connection::connect(&machine, &progress)?;
+            let proxy = machine
+                .network_share()
+                .and_then(|_| Hosts::ensure_share_proxy(share_proxy).ok());
+            let connection = Connection::connect_with_proxy(&machine, proxy, &progress)?;
             let risk = connection.logout_risk();
             self.logout_risk.store(risk, Ordering::Release);
             self.warn_logout.store(risk, Ordering::Release);
@@ -148,7 +152,10 @@ impl Host {
         }
         let conn = slot.as_mut().unwrap();
         if terminal {
-            let result = conn.share(machine.network_share());
+            let proxy = machine
+                .network_share()
+                .and_then(|_| Hosts::ensure_share_proxy(share_proxy).ok());
+            let result = conn.share_with_proxy(machine.network_share(), proxy);
             self.publish_share(conn);
             result?;
         }
@@ -477,35 +484,6 @@ impl Hosts {
         });
         true
     }
-
-    pub fn share(&self, machine: &Machine, waker: SharedWaker) {
-        let Some(source) = self.entries.get(&machine.id).cloned() else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let host = machine.id.clone();
-        let requested = source.share.lock().unwrap().next(machine.share_network);
-        let share = machine.network_share();
-        std::thread::spawn(move || {
-            let mut slot = source.connection.lock().unwrap();
-            if *source.share.lock().unwrap() != requested {
-                return;
-            }
-            if let Some(connection) = slot.as_mut() {
-                let error = connection.share(share).err();
-                source.publish_share(connection);
-                drop(slot);
-                let _ = tx.send(Update {
-                    host,
-                    source,
-                    id: 0,
-                    request: Weak::new(),
-                    event: Event::Share { requested, error },
-                });
-                wake(&waker);
-            }
-        });
-    }
 }
 
 struct Request {
@@ -525,14 +503,20 @@ struct Request {
 }
 
 impl Request {
-    fn open(&self, source: &Shared, progress: impl Fn(&str)) -> Result<Option<Opened>, String> {
+    fn open(
+        &self,
+        source: &Shared,
+        share_proxy: &Mutex<Option<Arc<retty_net::MixedProxy>>>,
+        progress: impl Fn(&str),
+    ) -> Result<Option<Opened>, String> {
         let check_pending = || {
             self.pending
                 .upgrade()
                 .map(|_| ())
                 .ok_or(tr!("host.cancelled"))
         };
-        let (link, home) = source.prepare(&self.machine, true, &progress, check_pending)?;
+        let (link, home) =
+            source.prepare(&self.machine, true, share_proxy, &progress, check_pending)?;
         let mut machine = self.machine.clone();
         machine.share_network = source.share.lock().unwrap().enabled;
         let mut client = link.client()?;
@@ -709,6 +693,7 @@ impl AppState {
             .or_insert_with(|| Host::new(request.machine.share_network))
             .clone();
         let tx = self.hosts.tx.clone();
+        let share_proxy = Arc::clone(&self.hosts.share_proxy);
         let result = std::thread::Builder::new()
             .name(format!("retty-connect-{id}"))
             .spawn(move || {
@@ -722,7 +707,9 @@ impl AppState {
                     });
                     wake(&request.waker);
                 };
-                match request.open(&source, |message| send(Event::Progress(message.into()))) {
+                match request.open(&source, &share_proxy, |message| {
+                    send(Event::Progress(message.into()))
+                }) {
                     Ok(Some(opened)) => send(Event::Ready(opened)),
                     Ok(None) => send(Event::Missing),
                     Err(error) => send(Event::Failed(error)),
@@ -755,9 +742,10 @@ impl AppState {
         }
         let tx = self.hosts.tx.clone();
         let waker = self.wake.clone();
+        let share_proxy = Arc::clone(&self.hosts.share_proxy);
         std::thread::spawn(move || {
             let result = source
-                .prepare(&machine, false, |_| {}, || Ok(()))
+                .prepare(&machine, false, &share_proxy, |_| {}, || Ok(()))
                 .map(|(link, _)| link.socket);
             let _ = tx.send(Update {
                 host: machine.id,
@@ -832,6 +820,7 @@ impl AppState {
         let route_label = target_route.display_label(&crate::i18n::APP);
         let tx = self.hosts.tx.clone();
         let waker = self.wake.clone();
+        let share_proxy = Arc::clone(&self.hosts.share_proxy);
         let host_id = host.to_owned();
         let _ = std::thread::Builder::new()
             .name(format!("retty-switch-{host_id}"))
@@ -938,7 +927,8 @@ impl AppState {
                             }
                             let mut share_machine = machine.clone();
                             share_machine.share_network = true;
-                            let _ = new_conn.share(share_machine.network_share());
+                            let proxy = Hosts::ensure_share_proxy(&share_proxy).ok();
+                            let _ = new_conn.share_with_proxy(share_machine.network_share(), proxy);
                         }
                         let risk = new_conn.logout_risk();
                         source.logout_risk.store(risk, Ordering::Release);
@@ -1213,6 +1203,7 @@ impl AppState {
             let queue = Arc::clone(&queue);
             let tx = self.hosts.tx.clone();
             let waker = self.wake.clone();
+            let share_proxy = Arc::clone(&self.hosts.share_proxy);
             let _ = std::thread::Builder::new()
                 .name(format!("retty-discover-{worker}"))
                 .spawn(move || {
@@ -1257,7 +1248,9 @@ impl AppState {
                                     Some(PublishedHost::from_connection(&connection));
                                 let share_enabled = source.share.lock().unwrap().enabled;
                                 if share_enabled && has_running {
-                                    let _ = connection.share(machine.network_share());
+                                    let proxy = Hosts::ensure_share_proxy(&share_proxy).ok();
+                                    let _ =
+                                        connection.share_with_proxy(machine.network_share(), proxy);
                                     source.publish_share(&connection);
                                 }
                                 let link = connection.link.clone();

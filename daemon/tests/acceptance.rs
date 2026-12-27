@@ -1809,6 +1809,32 @@ fn view_cli_pushes_markdown_code_images_and_rejects_symlinks() {
 }
 
 #[test]
+fn subscribe_notes_delta_pushes_only_new_notes() {
+    let daemon = Daemon::start();
+    let mut sub = Client::subscribe_notes_delta(&daemon.socket).unwrap();
+    assert!(sub.recv().unwrap().is_empty());
+
+    let n1 = Client::post_note(&daemon.socket, "First".into(), None, "body 1", &mut []).unwrap();
+    let d1 = sub.recv().unwrap();
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1[0].id, n1.id);
+
+    let n2 = Client::post_note(&daemon.socket, "Second".into(), None, "body 2", &mut []).unwrap();
+    let d2 = sub.recv().unwrap();
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].id, n2.id);
+
+    let mut client = daemon.client();
+    client.delete_note(n2.id).unwrap();
+    client.clear_notes().unwrap();
+
+    let n3 = Client::post_note(&daemon.socket, "Third".into(), None, "body 3", &mut []).unwrap();
+    let d3 = sub.recv().unwrap();
+    assert_eq!(d3.len(), 1);
+    assert_eq!(d3[0].id, n3.id);
+}
+
+#[test]
 fn protocol_18_binary_input_and_incremental_observe_through_holder() {
     let d = Daemon::start();
     let mut client = d.client();

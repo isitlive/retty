@@ -306,6 +306,7 @@ impl AppState {
             .as_deref()
     }
 
+    #[cfg(all(test, unix))]
     pub fn custom_tab_restart_cmd(&self, id: usize) -> Option<&str> {
         let session = self.session(id)?;
         self.pages
@@ -447,7 +448,6 @@ impl AppState {
         {
             return;
         }
-        let had_custom_title = self.custom_tab_title(id).is_some();
         let initial = self
             .custom_tab_title(id)
             .map(str::to_owned)
@@ -467,73 +467,50 @@ impl AppState {
                     .remove(&id)
                     .unwrap_or_else(|| session.shell_name.clone())
             });
-        let initial_restart_cmd = self
-            .custom_tab_restart_cmd(id)
-            .unwrap_or_default()
-            .to_owned();
         let mut edit = TextEdit::new(initial.clone());
         edit.anchor = 0;
         edit.focus = initial.len();
-        let mut restart_cmd = TextEdit::new(initial_restart_cmd.clone());
-        restart_cmd.anchor = initial_restart_cmd.len();
-        restart_cmd.focus = initial_restart_cmd.len();
+        self.renaming = None;
         self.focus_requested = false;
         self.focus_form = false;
-        self.panel = Panel::RenameTerminal(Box::new(TerminalRename {
-            terminal: id,
-            edit,
-            restart_cmd,
-            initial_title: initial,
-            had_custom_title,
-            initial_restart_cmd,
-            error: None,
-        }));
-        tx.focus("form-field-0", false);
+        self.tab_renaming = Some((id, edit));
+        tx.focus(crate::manage::RENAME_FIELD, false);
     }
 
-    pub fn save_terminal_rename(&mut self) -> bool {
-        let Panel::RenameTerminal(form) = &mut self.panel else {
-            return false;
-        };
-        let id = form.terminal;
-        let name = form.edit.text.trim().to_owned();
-        let validated_cmd = match crate::config::sanitize_resume_cmd(&form.restart_cmd.text) {
-            Ok(cmd) => cmd,
-            Err(_) => {
-                form.error = Some(tr!("terminal.restartCmdInvalid").into());
-                return false;
-            }
-        };
-        let restart_cmd_changed =
-            validated_cmd.as_deref().unwrap_or("") != form.initial_restart_cmd.as_str();
-        if name.is_empty() && !restart_cmd_changed && validated_cmd.is_none() {
-            form.error = Some(tr!("terminal.nameRequired").into());
-            return false;
+    pub fn tab_rename_field(&mut self) -> &mut TextEdit {
+        match &mut self.tab_renaming {
+            Some((_, field)) => field,
+            None => &mut self.scratch,
         }
-        let had_custom_title = form.had_custom_title;
-        let title_unchanged = name == form.initial_title;
+    }
+
+    pub fn commit_tab_rename(&mut self) -> bool {
+        let Some((id, field)) = self.tab_renaming.take() else {
+            return false;
+        };
+        let name = field.text.trim().to_owned();
         let targets = self.terminal_targets(id);
         if targets.is_empty() {
-            self.close_panel();
+            self.focus_requested = true;
             return false;
         }
         if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
             for target_id in targets {
                 let meta = view.tab_meta.entry(target_id).or_default();
-                if name.is_empty() {
-                    meta.title = None;
-                } else if had_custom_title || !title_unchanged || !restart_cmd_changed {
-                    meta.title = Some(name.clone());
-                }
-                meta.restart_cmd = validated_cmd.clone();
+                meta.title = (!name.is_empty()).then(|| name.clone());
                 if meta.is_default() {
                     view.tab_meta.remove(&target_id);
                 }
             }
         }
-        self.close_panel();
+        self.focus_requested = true;
         self.save();
         true
+    }
+
+    pub fn cancel_tab_rename(&mut self) {
+        self.tab_renaming = None;
+        self.focus_requested = true;
     }
 
     pub fn restore_terminal_title(&mut self, id: usize) {
@@ -576,7 +553,7 @@ impl AppState {
 
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
-        self.purge_session_state(id, false);
+        self.purge_session_state(id, true);
         let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
             return;
         };
@@ -602,7 +579,7 @@ impl AppState {
     pub fn ensure_terminal(&mut self) {
         #[cfg(unix)]
         self.resume_page();
-        if self.current_view().is_none_or(|v| v.tabs.is_empty()) && self.last_parked().is_none() {
+        if self.current_view().is_none_or(|v| v.tabs.is_empty()) {
             self.add_terminal();
         }
     }
@@ -616,6 +593,7 @@ impl AppState {
         self.close_panel();
         self.close_search();
         self.renaming = None;
+        self.tab_renaming = None;
         if self.config.active_page_id != page_id {
             self.scratchpad.retain_delivery_target(None);
             self.scratchpad.dock.editor_focused = false;
@@ -826,41 +804,104 @@ impl AppState {
         true
     }
 
-    pub(crate) fn keep_terminal(&mut self) {
-        if let Some(request) = self.closing.take() {
-            if request.valid(self)
-                && let Some(session) = self.session(request.id)
-                && session.alive()
-                && session.daemon_id().is_some()
-                && let Some(view) = self.pages.get_mut(&session.page_id.clone())
-            {
-                view.remove_terminal(request.id);
-                self.parked.push(request.id);
-                self.save();
+    pub fn open_connection_picker(&mut self) {
+        self.begin_panel();
+        self.focus_form = true;
+        self.panel = Panel::ConnectPicker {
+            query: Box::new(TextEdit::new("")),
+            selected_for: String::new(),
+            selected: 0,
+        };
+        if self.ssh_picker_rx.is_none() && self.ssh_candidates.is_empty() {
+            let config_override = std::env::var_os("RETTY_TEST_SSH_CONFIG");
+            if cfg!(test) && config_override.is_none() {
+                return;
             }
-            self.focus_requested = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let base = config_override
+                .map(std::path::PathBuf::from)
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(|| crate::config::home_dir().join(".ssh"));
+            let waker = self.wake.clone();
+            self.ssh_loading = true;
+            self.ssh_picker_rx = Some(rx);
+            std::thread::spawn(move || {
+                let hosts = crate::import::ImportForm::discover_ssh_hosts(base);
+                if tx.send(hosts).is_ok() {
+                    crate::terminal::wake(&waker);
+                }
+            });
         }
     }
 
-    pub(crate) fn last_parked(&self) -> Option<usize> {
-        self.parked.iter().rev().copied().find(|&id| {
-            self.session(id)
-                .is_some_and(|s| s.page_id == self.config.active_page_id)
-        })
-    }
-
-    pub(crate) fn restore_tab(&mut self, id: usize) {
-        if self.last_parked() != Some(id) {
+    /// Saves an `~/.ssh/config` alias (if not already present) and connects immediately.
+    pub fn connect_omnibox_ssh_host(&mut self, mut machine: crate::config::Machine) {
+        let dest = machine.destination();
+        if let Some(existing) = self
+            .config
+            .machines
+            .iter()
+            .find(|m| !m.is_local() && m.destination() == dest)
+            .map(|m| m.id.clone())
+        {
+            self.connect_machine(&existing);
             return;
         }
-        self.parked.retain(|&t| t != id);
-        self.pages
-            .entry(self.active_page_id())
-            .or_default()
-            .tabs
-            .push(id);
-        self.activate_terminal(id);
-        #[cfg(unix)]
-        self.resume_page();
+        machine.id = crate::config::unique_id("machine");
+        let id = machine.id.clone();
+        self.config.upsert_machine(machine);
+        self.save();
+        self.connect_machine(&id);
+    }
+
+    /// Parses a raw `user@host[:port]` or `ssh ...` query, saves if new, and connects immediately.
+    pub fn connect_omnibox_raw(&mut self, raw: &str) -> bool {
+        let Some(mut machine) = crate::import::parse_address(raw) else {
+            return false;
+        };
+        let dest = machine.destination();
+        if let Some(existing) = self
+            .config
+            .machines
+            .iter()
+            .find(|m| !m.is_local() && m.destination() == dest)
+            .map(|m| m.id.clone())
+        {
+            self.connect_machine(&existing);
+            return true;
+        }
+        if machine.name.trim().is_empty() {
+            machine.name = machine
+                .host
+                .clone()
+                .unwrap_or_else(|| raw.trim().to_owned());
+        }
+        machine.id = crate::config::unique_id("machine");
+        let id = machine.id.clone();
+        self.config.upsert_machine(machine);
+        self.save();
+        self.connect_machine(&id);
+        true
+    }
+
+    /// Sizes visible terminals to their panes and slows hidden ones.
+    pub(crate) fn fit_visible(&mut self) {
+        let visible = self
+            .pages
+            .get(&self.config.active_page_id)
+            .map_or(&[][..], |v| {
+                v.visible_ids(self.main_width, self.main_height)
+            });
+        let pane_rects = &self.pane_rects;
+        for session in &mut self.sessions {
+            let slot = visible.iter().position(|id| *id == session.id);
+            session.set_visible(slot.is_some());
+            if let Some(i) = slot
+                && pane_rects.get(i).is_some_and(Option::is_some)
+                && let Some(&(rows, cols)) = self.grid.get(i)
+            {
+                session.resize(rows, cols);
+            }
+        }
     }
 }

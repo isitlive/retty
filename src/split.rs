@@ -267,46 +267,6 @@ impl DragStart {
     }
 }
 
-/// A placeholder is only materialised after confirmation. Cancel never spawns a shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Choice {
-    Tab(usize),
-    New(usize),
-}
-
-pub struct Draft {
-    pub options: Vec<Choice>,
-    pub selected: Vec<Choice>,
-    pub layout: Layout,
-    pub editing: Option<usize>,
-    pub error: Option<String>,
-}
-impl Choice {
-    pub fn picker_key(self) -> String {
-        match self {
-            Self::Tab(id) => format!("pick-tab-{id}"),
-            Self::New(id) => format!("pick-new-{id}"),
-        }
-    }
-}
-
-impl Draft {
-    pub fn toggle(&mut self, choice: Choice) {
-        if let Some(index) = self.selected.iter().position(|v| *v == choice) {
-            self.selected.remove(index);
-        } else if self.options.contains(&choice) {
-            self.selected.push(choice);
-        }
-        self.error = None;
-    }
-    pub fn add(&mut self) {
-        let choice = Choice::New(self.options.len());
-        self.options.push(choice);
-        self.selected.push(choice);
-        self.error = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

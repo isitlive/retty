@@ -470,28 +470,14 @@ fn canvas_toolbar_is_reachable_without_stealing_tab_from_markdown_indentation() 
     assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "  ");
     rt.key(Key::Function(6).into());
     rt.frame(0.1);
-    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-bold"));
-    rt.key(Key::Tab.into());
-    rt.frame(0.1);
-    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-code"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("scratchpad-attach"));
     rt.key(Key::Function(6).into());
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(rt.state.scratchpad.canvas(id).composer.edit.focused);
     rt.key(Key::Function(6).into());
     rt.frame(0.1);
-    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-bold"));
-    rt.key(Key::Enter.into());
-    rt.frame(0.1);
-    assert!(
-        rt.state
-            .scratchpad
-            .canvas(id)
-            .composer
-            .edit
-            .text
-            .contains("**")
-    );
+    assert_eq!(focused_key(&rt).as_deref(), Some("scratchpad-attach"));
     rt.key(Key::Escape.into());
     rt.frame(0.1);
     assert!(!rt.state.scratchpad_dock_captures_input());

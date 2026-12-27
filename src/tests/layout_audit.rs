@@ -767,22 +767,13 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             );
             rt.state.tools_open = false;
 
-            // 4. Settings dialog (all tabs, including scrolled cards in Help & General).
-            let help_cards = [
-                "help-docs-card",
-                "help-host-lifecycle",
-                "help-workspace-icons",
-                "help-status-icons",
-                "help-network-icons",
-                "help-gestures-card",
-            ];
+            // 4. Settings dialog (all tabs).
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
                 manage::SettingsTab::General,
                 manage::SettingsTab::Shortcuts,
                 manage::SettingsTab::Servers,
-                manage::SettingsTab::Help,
             ] {
                 if let app::Panel::Settings(form) = &mut rt.state.panel {
                     form.tab = tab;
@@ -792,19 +783,8 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                     &format!("settings-{tab:?}(theme={theme:?},dark={dark})"),
                     (w, h),
                 );
-                if tab == manage::SettingsTab::General {
-                    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
-                    assert_clean_frame(
-                        &mut rt,
-                        &format!("settings-General-bottom(theme={theme:?},dark={dark})"),
-                        (w, h),
-                    );
-                } else if tab == manage::SettingsTab::Servers {
-                    for target in [
-                        "servers-topology-diagram",
-                        "servers-connected",
-                        "servers-saved",
-                    ] {
+                if tab == manage::SettingsTab::Servers {
+                    for target in ["servers-connected", "servers-saved"] {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
@@ -812,24 +792,11 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                             (w, h),
                         );
                     }
-                } else if tab == manage::SettingsTab::Help {
-                    for card in help_cards {
-                        rt.update(|_, tx| tx.scroll_into_view(card));
-                        assert_clean_frame(
-                            &mut rt,
-                            &format!("settings-Help-{card}(theme={theme:?},dark={dark})"),
-                            (w, h),
-                        );
-                    }
                 }
             }
             // Audit English labels on newly added/modified tabs as well.
             rt.state.config.appearance.language = crate::i18n::Language::English;
-            for tab in [
-                manage::SettingsTab::General,
-                manage::SettingsTab::Servers,
-                manage::SettingsTab::Help,
-            ] {
+            for tab in [manage::SettingsTab::General, manage::SettingsTab::Servers] {
                 if let app::Panel::Settings(form) = &mut rt.state.panel {
                     form.tab = tab;
                 }
@@ -838,32 +805,12 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                     &format!("settings-{tab:?}-en(theme={theme:?},dark={dark})"),
                     (w, h),
                 );
-                if tab == manage::SettingsTab::General {
-                    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
-                    assert_clean_frame(
-                        &mut rt,
-                        &format!("settings-General-en-bottom(theme={theme:?},dark={dark})"),
-                        (w, h),
-                    );
-                } else if tab == manage::SettingsTab::Servers {
-                    for target in [
-                        "servers-topology-diagram",
-                        "servers-connected",
-                        "servers-saved",
-                    ] {
+                if tab == manage::SettingsTab::Servers {
+                    for target in ["servers-connected", "servers-saved"] {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
                             &format!("settings-Servers-en-{target}(theme={theme:?},dark={dark})"),
-                            (w, h),
-                        );
-                    }
-                } else if tab == manage::SettingsTab::Help {
-                    for card in help_cards {
-                        rt.update(|_, tx| tx.scroll_into_view(card));
-                        assert_clean_frame(
-                            &mut rt,
-                            &format!("settings-Help-en-{card}(theme={theme:?},dark={dark})"),
                             (w, h),
                         );
                     }

@@ -434,8 +434,6 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                                         || k == "divider"
                                         || k == "sidebar"
                                         || k == "empty-new-terminal"
-                                        || k == "split-picker"
-                                        || k == "apply-split"
                                 })
                         })
                         .map(|el| {
@@ -526,10 +524,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                     rt.state.open_switcher();
                 }
                 8 => {
-                    rt.state.open_split();
-                    if rng.bool() {
-                        rt.state.apply_split();
-                    }
+                    rt.state.split_right();
                 }
                 9 => {
                     rt.state.dismiss_panel();

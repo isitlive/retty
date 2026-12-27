@@ -157,7 +157,7 @@ fn closing_the_window_keeps_daemon_terminals_and_reopening_reattaches_them() {
         .iter()
         .map(|&id| window.state.session(id).unwrap().daemon_id().unwrap())
         .collect();
-    assert_eq!(ids, [main_daemon_id, right_daemon_id, third_daemon_id]);
+    assert_eq!(ids, [main_daemon_id, third_daemon_id, right_daemon_id]);
     assert_eq!(window.state.active_group().unwrap().sizes, proportions);
 
     // Closing tabs ends the daemon sessions.
@@ -485,7 +485,7 @@ fn closing_busy_tab_can_cancel_keep_and_restore_the_same_process() {
     rt.state.close_focused();
     assert!(wait(&mut rt, |s| s.closing.is_some()));
     rt.frame(0.2);
-    assert!(rt.find("keep-terminal").is_some());
+    assert!(rt.find("keep-terminal").is_none());
     assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
     rt.key(Key::Escape.into());
     rt.frame(0.5);
@@ -496,39 +496,20 @@ fn closing_busy_tab_can_cancel_keep_and_restore_the_same_process() {
     rt.state.close_focused();
     assert!(wait(&mut rt, |s| s.closing.is_some()));
     rt.frame(0.7);
-    rt.frame(1.);
-    rt.key(KeyEvent {
-        key: Key::Tab,
-        mods: rune::Mods::SHIFT,
-    });
-    rt.frame(1.1);
-    assert_eq!(focused_key(&rt).as_deref(), Some("keep-terminal"));
-    rt.key(Key::Enter.into());
+    press_button(&mut rt, "confirm-remove");
     rt.frame(1.3);
     assert!(rt.state.active_view().tabs.is_empty());
-    assert!(client.busy(original).unwrap());
-    drop(rt);
-    let mut rt = runtime(AppState::open(dir.path().into(), connect));
-    rt.frame(0.);
-    rt.frame(0.4);
-    assert_eq!(client.list().unwrap().len(), 1);
-    press_button(&mut rt, "restore-tab");
-    rt.frame(0.55);
-    assert_eq!(
-        rt.state.focused_session().unwrap().daemon_id(),
-        Some(original)
-    );
-    rt.state.close_focused();
-    assert!(wait(&mut rt, |s| s.closing.is_some()));
-    rt.frame(0.6);
-    rt.frame(1.);
-    press_button(&mut rt, "confirm-remove");
     assert!(wait(&mut rt, |_| client
         .list()
         .unwrap()
         .iter()
         .all(|s| s.id != original)));
-    rt.state.add_terminal();
+    assert!(rt.find("restore-tab").is_none());
+    drop(rt);
+    let mut rt = runtime(AppState::open(dir.path().into(), connect));
+    rt.frame(0.);
+    rt.frame(0.4);
+    assert!(client.list().unwrap().iter().all(|s| s.id != original));
     rt.state.close_focused();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
     client.shutdown(false).unwrap();

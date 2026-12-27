@@ -193,8 +193,6 @@ pub struct AppState {
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
     pub pending_paste: Option<PendingPaste>,
-    pub pending_file_send: Option<PendingFileSend>,
-    pub(crate) parked: Vec<usize>,
     pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
     pub(crate) close_probe: Option<(crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
@@ -237,6 +235,14 @@ pub struct AppState {
     pub search: Option<Search>,
     /// A work page being renamed in the sidebar.
     pub renaming: Option<(String, TextEdit)>,
+    /// A terminal tab being renamed inline in the tab bar.
+    pub tab_renaming: Option<(usize, TextEdit)>,
+    /// Unsaved `~/.ssh/config` aliases loaded asynchronously for the Connect Omnibox.
+    pub(crate) ssh_candidates: Vec<crate::config::Machine>,
+    pub(crate) ssh_picker_rx: Option<std::sync::mpsc::Receiver<Vec<crate::config::Machine>>>,
+    pub(crate) ssh_loading: bool,
+    /// Dirty-gate key for `fit_visible()` in `poll()`.
+    last_fit_key: Option<(String, Vec<usize>, u32, u32, u32)>,
     /// Transient layer above the workspace.
     pub panel: Panel,
     /// Infinite pan/zoom camera for the Workspace Overview forest canvas.
@@ -275,17 +281,6 @@ pub struct AppState {
     pub updater: crate::update::Manager,
     pub(crate) net_ui: crate::network_state::AppNetworkState,
     last_tools_tick: f64,
-}
-
-pub struct PendingFileSend {
-    pub id: usize,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub machine_id: String,
-    pub machine_name: String,
-    pub remote: bool,
-    pub file_name: String,
-    pub path: String,
-    pub location: Option<String>,
 }
 
 #[cfg(unix)]
@@ -364,6 +359,8 @@ pub struct PendingPaste {
 pub struct Search {
     pub terminal: usize,
     pub edit: TextEdit,
+    /// Last query fed to live incremental search on edit.
+    pub(crate) last_live_query: String,
     /// Query the matches below were computed for.
     pub(crate) indexed: Option<String>,
     pub matches: Vec<usize>,
@@ -376,16 +373,6 @@ pub struct TabDrag {
     pub window_x: f32,
     pub dy: f32,
     pub reordered: bool,
-}
-
-pub struct TerminalRename {
-    pub terminal: usize,
-    pub edit: TextEdit,
-    pub restart_cmd: TextEdit,
-    pub initial_title: String,
-    pub had_custom_title: bool,
-    pub initial_restart_cmd: String,
-    pub error: Option<String>,
 }
 
 /// Active section inside the unified right-hand floating drawer.
@@ -401,7 +388,6 @@ pub enum DrawerTab {
 /// Mutually exclusive forms and popovers.
 pub enum Panel {
     None,
-    Split(Box<crate::split::Draft>),
     Overview {
         selected: Option<usize>,
         last_child: HashMap<usize, usize>,
@@ -419,7 +405,6 @@ pub enum Panel {
         y: f32,
     },
     TerminalMenu(usize),
-    RenameTerminal(Box<TerminalRename>),
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
     Settings(Box<crate::manage::SettingsForm>),
@@ -595,8 +580,6 @@ impl AppState {
             last_exit_check: -1.0,
             bell_flash: HashMap::new(),
             pending_paste: None,
-            pending_file_send: None,
-            parked: Vec::new(),
             closing: None,
             #[cfg(unix)]
             close_probe: None,
@@ -628,6 +611,11 @@ impl AppState {
             wheel_slot: None,
             search: None,
             renaming: None,
+            tab_renaming: None,
+            ssh_candidates: Vec::new(),
+            ssh_picker_rx: None,
+            ssh_loading: false,
+            last_fit_key: None,
             panel: Panel::None,
             overview_zoom: rune_kit_core::ZoomPan::new(),
             settings_parent: None,
@@ -1172,29 +1160,6 @@ impl AppState {
         self.grid[slot] = (rows, cols);
     }
 
-    /// Sizes the visible terminals to their panes (a no-op when they already fit) and lets
-    /// hidden ones sync at a lower rate.
-    pub(crate) fn fit_visible(&mut self) {
-        let visible = self
-            .pages
-            .get(&self.config.active_page_id)
-            .map_or(&[][..], |v| {
-                v.visible_ids(self.main_width, self.main_height)
-            });
-        for session in &mut self.sessions {
-            let slot = visible.iter().position(|id| *id == session.id);
-            session.set_visible(slot.is_some());
-            // A restored PTY already has a real size. Sending the placeholder
-            // grid before layout can pull history into view and shift images.
-            if let Some(i) = slot
-                && self.pane_rects.get(i).is_some_and(Option::is_some)
-                && let Some(&(rows, cols)) = self.grid.get(i)
-            {
-                session.resize(rows, cols);
-            }
-        }
-    }
-
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn acknowledge(&mut self, message: impl Into<String>) {
@@ -1223,11 +1188,11 @@ impl AppState {
             || self.closing.is_some()
             || self.scratchpad.closing_document().is_some()
             || self.pending_paste.is_some()
-            || self.pending_file_send.is_some()
             || !matches!(self.panel, Panel::None)
             || self.tools_open
             || self.search.is_some()
             || self.renaming.is_some()
+            || self.tab_renaming.is_some()
     }
 
     pub(crate) fn has_blocking_overlay(&self) -> bool {
@@ -1249,7 +1214,6 @@ impl AppState {
         self.tools_open = false;
         self.tools_machine = None;
         self.pending_paste = None;
-        self.pending_file_send = None;
         self.confirm_delete = None;
     }
 
@@ -1266,8 +1230,12 @@ impl AppState {
         if self.pending_paste.as_ref().is_some_and(|p| p.id == id) {
             self.pending_paste = None;
         }
-        if self.pending_file_send.as_ref().is_some_and(|s| s.id == id) {
-            self.pending_file_send = None;
+        if self
+            .tab_renaming
+            .as_ref()
+            .is_some_and(|(tid, _)| *tid == id)
+        {
+            self.tab_renaming = None;
         }
         if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
             self.cancel_ime();
@@ -1281,7 +1249,6 @@ impl AppState {
             self.signals_seen.remove(&id);
             self.auto_rebuilt_remote.remove(&id);
         }
-        self.parked.retain(|&tab| tab != id);
         self.selections.remove(&id);
         if self.selection_scroll.is_some_and(|s| s.id == id) {
             self.selection_scroll = None;
@@ -1441,6 +1408,7 @@ impl AppState {
         if let Panel::Import(form) = &mut self.panel {
             changed |= form.poll(&self.config);
         }
+        changed |= self.poll_settings_live();
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
             changed = true;
@@ -1657,12 +1625,29 @@ impl AppState {
             self.finish_paste(false);
             changed = true;
         }
+        if let Some(rx) = self.ssh_picker_rx.take() {
+            match rx.try_recv() {
+                Ok(candidates) => {
+                    self.ssh_candidates = candidates;
+                    self.ssh_loading = false;
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.ssh_picker_rx = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ssh_loading = false;
+                    changed = true;
+                }
+            }
+        }
         if self
-            .pending_file_send
+            .search
             .as_ref()
-            .is_some_and(|p| Some(p.id) != focused || self.session(p.id).is_none())
+            .is_some_and(|s| s.edit.text != s.last_live_query)
         {
-            self.finish_file_send(false);
+            if let Some(search) = self.search.as_mut() {
+                search.last_live_query = search.edit.text.clone();
+            }
+            self.search_changed();
             changed = true;
         }
         wake::set_delay(
@@ -1730,7 +1715,17 @@ impl AppState {
         }
         wake::set_deadline(tx, wake::TOAST, toast_wake);
         // Tabs switched or panes swapped without a layout change still need the right size.
-        self.fit_visible();
+        let fit_key = (
+            self.config.active_page_id.clone(),
+            self.visible_ids().to_vec(),
+            self.main_width.to_bits(),
+            self.main_height.to_bits(),
+            self.config.font_size.to_bits(),
+        );
+        if self.last_fit_key.as_ref() != Some(&fit_key) {
+            self.fit_visible();
+            self.last_fit_key = Some(fit_key);
+        }
         if std::mem::take(&mut self.focus_form) && !matches!(self.panel, Panel::None) {
             let index = match &self.panel {
                 Panel::Machine(form) if form.id.is_none() => 1,
@@ -1772,6 +1767,7 @@ impl AppState {
         if self.focus_requested {
             self.focus_requested = false;
             if self.renaming.is_none()
+                && self.tab_renaming.is_none()
                 && matches!(self.panel, Panel::None)
                 && self.search.is_none()
                 && !self.confirming_removal()

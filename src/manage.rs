@@ -18,20 +18,17 @@ pub enum SettingsTab {
     General,
     Servers,
     Shortcuts,
-    Help,
 }
 
 pub struct SettingsForm {
     pub tab: SettingsTab,
     return_to_inbox: bool,
-    pub fields: [TextEdit; 2],
+    pub fields: [TextEdit; 1],
     pub appearance: crate::appearance::Appearance,
-    pub persist: bool,
     pub reduce_motion: bool,
     pub show_tray: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
-    pub notify_delay_secs: u64,
     pub notify_scope: crate::core::notify::NotifyScope,
     pub notify_push: crate::notify::push::PushFormState,
     pub allow_clipboard: bool,
@@ -39,34 +36,11 @@ pub struct SettingsForm {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
-    pub auto_resume_sessions: bool,
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
     pub shortcut_error: Option<String>,
     pub error: Option<String>,
-}
-
-impl SettingsForm {
-    pub fn is_dirty(&self, config: &crate::config::AppConfig) -> bool {
-        self.appearance != config.appearance
-            || self.persist != config.persist_sessions
-            || self.reduce_motion != config.reduce_motion
-            || self.show_tray != config.show_tray
-            || self.notify_hud != config.notify_hud
-            || self.notify_sound != config.notify_sound
-            || self.notify_delay_secs != config.notify_delay_secs
-            || self.notify_scope != config.notify_scope
-            || self.notify_push.is_dirty(&config.notify_push)
-            || self.allow_clipboard != config.allow_clipboard
-            || self.copy_on_select != config.copy_on_select
-            || self.confirm_paste != config.confirm_paste
-            || self.auto_receive != config.auto_receive
-            || self.auto_check_updates != config.auto_check_updates
-            || self.auto_resume_sessions != config.auto_resume_sessions
-            || self.shortcuts != config.shortcuts
-            || self.fields[0].text != config.font_size.to_string()
-            || self.fields[1].text != config.forward_idle_minutes.to_string()
-    }
+    pub(crate) last_text_fields: [String; 3],
 }
 use crate::terminal::is_env_name;
 
@@ -288,11 +262,6 @@ impl AppState {
                 }
             }
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
-            Panel::RenameTerminal(form) => match index {
-                0 => &mut form.edit,
-                1 => &mut form.restart_cmd,
-                _ => &mut self.scratch,
-            },
             _ => &mut self.scratch,
         }
     }
@@ -479,16 +448,6 @@ impl AppState {
         };
     }
 
-    pub fn open_connection_picker(&mut self) {
-        self.begin_panel();
-        self.focus_form = self.config.machines.iter().any(|m| !m.is_local());
-        self.panel = Panel::ConnectPicker {
-            query: Box::new(edit("")),
-            selected_for: String::new(),
-            selected: 0,
-        };
-    }
-
     pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
         if !self.tools_open {
             self.begin_panel();
@@ -503,7 +462,6 @@ impl AppState {
             }
         }
         self.drawer_tab = tab;
-        self.save();
     }
 
     pub fn close_drawer(&mut self) {
@@ -518,7 +476,6 @@ impl AppState {
             self.inbox.clear_confirmations();
         }
         self.focus_requested = true;
-        self.save();
     }
 
     pub fn machine_tools(&mut self, id: &str) {
@@ -537,24 +494,16 @@ impl AppState {
             self.begin_panel();
             self.focus_form = false;
             self.panel = Panel::None;
-            if self.notify_center.unread_count() > 0 {
+            let narrow = self.window_width <= 600.0;
+            if narrow && self.notify_center.unread_count() > 0 {
                 self.drawer_tab = DrawerTab::Notifications;
             } else {
                 #[cfg(unix)]
-                {
-                    self.drawer_tab = if self.inbox.unread() + self.inbox.pending() > 0 {
-                        DrawerTab::Inbox
-                    } else {
-                        DrawerTab::Connections
-                    };
-                }
-                #[cfg(not(unix))]
-                {
-                    self.drawer_tab = DrawerTab::Connections;
+                if self.inbox.unread() + self.inbox.pending() > 0 {
+                    self.drawer_tab = DrawerTab::Inbox;
                 }
             }
             self.tools_open = true;
-            self.save();
         }
     }
 
@@ -587,19 +536,20 @@ impl AppState {
     }
 
     pub fn submit_form(&mut self) {
-        match self.panel {
+        match &self.panel {
             Panel::Settings(_) => {
-                self.save_settings();
+                if self.apply_settings_now() {
+                    self.dismiss_panel();
+                }
             }
             Panel::Page(_) => {
                 self.save_page_form();
             }
+            Panel::Machine(form) if form.id.is_none() => {
+                self.save_and_connect_machine_form();
+            }
             Panel::Machine(_) => {
                 self.save_machine_form();
-            }
-            Panel::Split(_) => self.apply_split(),
-            Panel::RenameTerminal(_) => {
-                self.save_terminal_rename();
             }
             Panel::Import(_) => self.import_selected(),
             Panel::None
@@ -642,16 +592,11 @@ impl AppState {
             },
             return_to_inbox,
             appearance: self.config.appearance.clone(),
-            fields: [
-                edit(self.config.font_size.to_string()),
-                edit(self.config.forward_idle_minutes.to_string()),
-            ],
-            persist: self.config.persist_sessions,
+            fields: [edit(self.config.font_size.to_string())],
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
             notify_hud: self.config.notify_hud,
             notify_sound: self.config.notify_sound,
-            notify_delay_secs: self.config.notify_delay_secs,
             notify_scope: self.config.notify_scope,
             notify_push: crate::notify::push::PushFormState::from_config(&self.config.notify_push),
             allow_clipboard: self.config.allow_clipboard,
@@ -659,11 +604,15 @@ impl AppState {
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
             auto_check_updates: self.config.auto_check_updates,
-            auto_resume_sessions: self.config.auto_resume_sessions,
             shortcuts: self.config.shortcuts.clone(),
             recording_shortcut: None,
             shortcut_error: None,
             error: None,
+            last_text_fields: [
+                self.config.font_size.to_string(),
+                self.config.notify_push.target.clone(),
+                self.config.notify_push.keywords.join(", "),
+            ],
         }));
     }
 
@@ -726,6 +675,7 @@ impl AppState {
         }
         form.recording_shortcut = None;
         form.shortcut_error = None;
+        self.apply_settings_now();
         true
     }
 
@@ -736,6 +686,7 @@ impl AppState {
                 form.recording_shortcut = None;
             }
             form.shortcut_error = None;
+            self.apply_settings_now();
         }
     }
 
@@ -744,6 +695,7 @@ impl AppState {
             form.shortcuts.clear();
             form.recording_shortcut = None;
             form.shortcut_error = None;
+            self.apply_settings_now();
         }
     }
 
@@ -773,87 +725,146 @@ impl AppState {
         }
     }
 
-    /// Server management can switch machines while preferences are still
-    /// being previewed. Preserve that draft until Done or Cancel.
+    /// Server management connects directly since settings apply live.
     pub fn connect_from_settings(&mut self, id: &str) {
-        let Panel::Settings(form) = &self.panel else {
-            return;
-        };
-        let dirty = form.is_dirty(&self.config);
-        let draft = std::mem::replace(&mut self.panel, Panel::None);
+        self.apply_settings_now();
         self.connect_machine(id);
-        if dirty {
-            self.panel = draft;
-            self.focus_requested = false;
-        }
     }
 
-    pub fn save_settings(&mut self) -> bool {
+    /// Immediately persists all valid Settings edits without requiring a Save button.
+    pub fn apply_settings_now(&mut self) -> bool {
         let Panel::Settings(form) = &mut self.panel else {
             return false;
         };
-        let Some(size) = form.fields[0]
+        let mut changed = false;
+        let mut valid = true;
+        form.error = None;
+
+        if self.config.appearance != form.appearance {
+            if self.config.appearance.language != form.appearance.language {
+                form.appearance.language.apply();
+            }
+            self.config.appearance.clone_from(&form.appearance);
+            changed = true;
+        }
+        match form.fields[0]
             .text
             .trim()
             .parse::<f32>()
             .ok()
             .filter(|v| (8.0..=32.0).contains(v))
-        else {
-            form.tab = SettingsTab::Appearance;
-            form.error =
-                Some(tr!(@get form.appearance.language.messages(), "settings.invalidSize").into());
-            return false;
-        };
-        let Some(lease) = form.fields[1]
-            .text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|v| (1..=1440).contains(v))
-        else {
-            form.tab = SettingsTab::General;
-            form.error =
-                Some(tr!(@get form.appearance.language.messages(), "settings.invalidIdle").into());
-            return false;
-        };
-        let restart = form.persist != self.config.persist_sessions;
-        if self.config.appearance.language != form.appearance.language {
-            form.appearance.language.apply();
+        {
+            Some(size) => {
+                if self.config.font_size != size {
+                    self.config.font_size = size;
+                    changed = true;
+                }
+            }
+            None => {
+                form.error = Some(
+                    tr!(@get form.appearance.language.messages(), "settings.invalidSize").into(),
+                );
+                valid = false;
+            }
         }
-        self.config.appearance.clone_from(&form.appearance);
-        self.config.font_size = size;
-        self.config.forward_idle_minutes = lease;
-        self.config.persist_sessions = form.persist;
-        self.config.reduce_motion = form.reduce_motion;
-        self.config.show_tray = form.show_tray;
-        self.config.notify_hud = form.notify_hud;
-        self.config.notify_sound = form.notify_sound;
-        self.config.notify_delay_secs = form.notify_delay_secs;
+        if self.config.reduce_motion != form.reduce_motion {
+            self.config.reduce_motion = form.reduce_motion;
+            changed = true;
+        }
+        if self.config.show_tray != form.show_tray {
+            self.config.show_tray = form.show_tray;
+            changed = true;
+        }
+        let mut notify_changed = false;
+        if self.config.notify_hud != form.notify_hud {
+            self.config.notify_hud = form.notify_hud;
+            changed = true;
+            notify_changed = true;
+        }
+        if self.config.notify_sound != form.notify_sound {
+            self.config.notify_sound = form.notify_sound;
+            changed = true;
+            notify_changed = true;
+        }
+        if self.config.notify_scope != form.notify_scope {
+            self.config.notify_scope = form.notify_scope;
+            changed = true;
+            notify_changed = true;
+        }
         let push_cfg = form.notify_push.to_config();
         if push_cfg.enabled
             && let Err(err) = push_cfg.validate_target()
         {
-            form.error = Some(err);
-            return false;
+            if form.error.is_none() {
+                form.error = Some(err);
+            }
+            valid = false;
+        } else if self.config.notify_push != push_cfg {
+            self.config.notify_push = push_cfg;
+            changed = true;
         }
-        self.config.notify_scope = form.notify_scope;
-        self.config.notify_push = push_cfg;
-        self.config.allow_clipboard = form.allow_clipboard;
-        self.config.copy_on_select = form.copy_on_select;
-        self.config.confirm_paste = form.confirm_paste;
-        self.config.auto_receive = form.auto_receive;
-        self.config.auto_check_updates = form.auto_check_updates;
-        self.config.auto_resume_sessions = form.auto_resume_sessions;
-        self.config.shortcuts = form.shortcuts.clone();
-        self.forwards
-            .set_idle_lease(std::time::Duration::from_secs(lease * 60));
-        self.sync_notify_policy();
-        self.dismiss_panel();
-        self.save();
-        if restart {
-            self.acknowledge(tr!("settings.restart"));
+        if self.config.allow_clipboard != form.allow_clipboard {
+            self.config.allow_clipboard = form.allow_clipboard;
+            changed = true;
         }
-        true
+        if self.config.copy_on_select != form.copy_on_select {
+            self.config.copy_on_select = form.copy_on_select;
+            changed = true;
+        }
+        if self.config.confirm_paste != form.confirm_paste {
+            self.config.confirm_paste = form.confirm_paste;
+            changed = true;
+        }
+        if self.config.auto_receive != form.auto_receive {
+            self.config.auto_receive = form.auto_receive;
+            changed = true;
+        }
+        if self.config.auto_check_updates != form.auto_check_updates {
+            self.config.auto_check_updates = form.auto_check_updates;
+            changed = true;
+        }
+        if self.config.shortcuts != form.shortcuts {
+            self.config.shortcuts = form.shortcuts.clone();
+            changed = true;
+        }
+        if notify_changed {
+            self.sync_notify_policy();
+        }
+        if changed {
+            self.save();
+        }
+        valid
+    }
+
+    #[cfg(test)]
+    pub fn save_settings(&mut self) -> bool {
+        let ok = self.apply_settings_now();
+        if ok {
+            self.dismiss_panel();
+        }
+        ok
+    }
+
+    pub(crate) fn poll_settings_live(&mut self) -> bool {
+        let changed = if let Panel::Settings(form) = &mut self.panel {
+            let cur = [
+                form.fields[0].text.clone(),
+                form.notify_push.target.text.clone(),
+                form.notify_push.keywords.text.clone(),
+            ];
+            if cur != form.last_text_fields {
+                form.last_text_fields = cur;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.apply_settings_now();
+        }
+        changed
     }
 
     fn begin_server_panel(&mut self) {
@@ -1051,10 +1062,7 @@ impl AppState {
         if raw_host.is_empty() {
             return None;
         }
-        let resolved_host =
-            crate::latency::resolve_ssh_hostname(raw_host).unwrap_or_else(|| raw_host.to_owned());
-        let server = retty_net::relay::normalize_server_addr(&resolved_host)
-            .or_else(|| retty_net::relay::normalize_server_addr(raw_host))?;
+        let server = retty_net::relay::normalize_server_addr(raw_host)?;
         let token = jump
             .relay_token
             .clone()
@@ -1911,16 +1919,12 @@ mod tests {
     }
 
     #[test]
-    fn server_action_does_not_commit_or_discard_a_settings_draft() {
+    fn server_action_applies_settings_immediately_and_connects() {
         let mut state = state();
         state.open_servers_settings();
-        let original = state.config.font_size;
         state.form_field(0).text = "26".into();
         state.connect_from_settings("local");
-        assert_eq!(state.form_field(0).text, "26");
-        assert_eq!(state.config.font_size, original);
-        state.dismiss_panel();
-        assert_eq!(state.config.font_size, original);
+        assert_eq!(state.config.font_size, 26.0);
         assert!(state.focused_session().unwrap().alive());
     }
 

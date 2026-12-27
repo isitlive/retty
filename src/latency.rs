@@ -261,13 +261,6 @@ impl Endpoint {
     }
 }
 
-/// Resolves the effective hostname/IP for an SSH host or `~/.ssh/config` alias
-/// using `ssh -G` so jump-server aliases (e.g. `forgets`) map to a real public
-/// address reachable by intranet agents.
-pub(crate) fn resolve_ssh_hostname(host: &str) -> Option<String> {
-    ssh_address(host, None).map(|(resolved, _)| resolved)
-}
-
 // Ask OpenSSH for effective HostName and Port (including aliases and
 // Includes). A direct connection would bypass ProxyJump/ProxyCommand.
 fn ssh_address(destination: &str, port: Option<u16>) -> Option<(String, u16)> {

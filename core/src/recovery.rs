@@ -158,6 +158,17 @@ impl RecoveryCore {
         self.active_probes.get(host).copied()
     }
 
+    /// True when no retries, probes, or scheduled health timers are active.
+    pub fn is_idle(&self) -> bool {
+        self.local_retries.is_empty()
+            && self.remote_retries.is_empty()
+            && self.local_in_flight.is_none()
+            && self.active_probes.is_empty()
+            && self.pending_probes.is_empty()
+            && self.next_health_ms.is_none()
+            && !self.check_all
+    }
+
     pub fn local_in_flight(&self) -> Option<usize> {
         self.local_in_flight
     }

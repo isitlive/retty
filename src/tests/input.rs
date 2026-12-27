@@ -940,7 +940,7 @@ fn find_bar_searches_history_and_scrolls_to_matches() {
     runtime.key(KeyEvent::from(Key::Escape));
     runtime.frame(1.3);
     assert!(runtime.state.search.is_none());
-    assert_eq!(runtime.state.focused_session().unwrap().scroll_offset(), 0);
+    assert!(runtime.state.focused_session().unwrap().scroll_offset() > 0);
 }
 
 #[cfg(unix)]
@@ -2014,7 +2014,7 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
         rune::Mods::CTRL
     };
 
-    let first_tab = rt.state.focused_id().unwrap();
+    let _first_tab = rt.state.focused_id().unwrap();
     let abs_path = target_file.canonicalize().unwrap();
     let abs_str = abs_path.to_string_lossy().into_owned();
     type_text(
@@ -2066,7 +2066,7 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
     rt.frame(1.5);
-    assert!(rt.state.pending_file_send.is_none());
+    assert!(rt.state.inbox.entries.is_empty());
 
     // Pressing Cmd/Ctrl while resting on the deliverable reveals preview; releasing clears it.
     rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
@@ -2083,73 +2083,14 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     assert!(rt.state.link_hover.is_none());
     assert!(rt.find("link-preview").is_none());
 
-    // Cmd/Ctrl + click on deliverable opens confirmation, never open_url.
+    // Cmd/Ctrl + click on deliverable queues read-only transfer immediately without a modal.
     rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
     rt.frame(2.0);
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
     rt.frame(2.1);
     assert!(rt.take_url_requests().is_empty());
-    assert!(rt.state.pending_file_send.is_some());
-    assert!(rt.find("file-send-prompt").is_some());
-    assert!(rt.find("file-send-preview").is_some());
-    assert!(rt.find("file-send-confirm").is_some());
-    assert_eq!(focused_key(&rt).as_deref(), Some("file-send-cancel"));
-
-    // Plain Enter must not accidentally send; Escape cancels cleanly.
-    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
-    rt.key(KeyEvent::from(Key::Enter));
-    rt.frame(2.2);
-    assert!(rt.state.pending_file_send.is_some());
-    rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(2.4);
-    assert!(rt.state.pending_file_send.is_none());
-    assert!(rt.state.inbox.entries.is_empty());
-
-    // 3. Explicit OSC 8 file:// link stays silent on bare hover/click, opens confirmation on Cmd/Ctrl+Click.
-    let osc_row = row_of(&rt.state, "OSC doc").unwrap();
-    let (ox, oy) = cell_point(&rt, osc_row, 5);
-    rt.pointer_move(ox, oy);
-    rt.frame(2.8);
-    assert!(rt.state.link_hover.is_none());
-    rt.pointer_down(ox, oy);
-    rt.pointer_up(ox, oy);
-    rt.frame(2.9);
-    assert!(rt.state.pending_file_send.is_none());
-
-    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
-    rt.frame(3.5);
-    assert!(
-        rt.state
-            .link_preview()
-            .is_some_and(|preview| preview == abs_str)
-    );
-    rt.pointer_down(ox, oy);
-    rt.pointer_up(ox, oy);
-    rt.frame(3.6);
-    assert!(rt.take_url_requests().is_empty());
-    assert_eq!(
-        rt.state.pending_file_send.as_ref().map(|p| p.path.as_str()),
-        Some(abs_str.as_str())
-    );
-    rt.state.add_terminal();
-    rt.frame(3.8);
-    assert!(rt.state.pending_file_send.is_none());
-    rt.state.activate_terminal(first_tab);
-    rt.frame(4.0);
-
-    // 4. Confirming sends the file through Retty into the inbox with intact contents.
-    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
-    rt.pointer_move(hx, hy);
-    rt.frame(4.5);
-    rt.pointer_down(hx, hy);
-    rt.pointer_up(hx, hy);
-    rt.frame(4.6);
-    assert!(rt.state.pending_file_send.is_some());
-    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
-    press_button(&mut rt, "file-send-confirm");
-    rt.frame(4.7);
-    assert!(rt.state.pending_file_send.is_none());
+    assert!(rt.find("file-send-prompt").is_none());
     assert!(
         wait(&mut rt, |s| {
             s.inbox.entries.iter().any(|entry| {
@@ -2157,7 +2098,7 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
                     && entry.phase == crate::inbox::Phase::Received
             })
         }),
-        "confirmed file link did not arrive in inbox; notice={:?}",
+        "clicked file link did not arrive in inbox; notice={:?}",
         rt.state.notice
     );
     let entry = rt

@@ -117,6 +117,39 @@ impl DirectShare {
     }
 }
 
+impl Hosts {
+    pub fn share(&self, machine: &Machine, waker: SharedWaker) {
+        let Some(source) = self.entries.get(&machine.id).cloned() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let host = machine.id.clone();
+        let requested = source.share.lock().unwrap().next(machine.share_network);
+        let share = machine.network_share();
+        let share_proxy = Arc::clone(&self.share_proxy);
+        std::thread::spawn(move || {
+            let mut slot = source.connection.lock().unwrap();
+            if *source.share.lock().unwrap() != requested {
+                return;
+            }
+            if let Some(connection) = slot.as_mut() {
+                let proxy = share.and_then(|_| Hosts::ensure_share_proxy(&share_proxy).ok());
+                let error = connection.share_with_proxy(share, proxy).err();
+                source.publish_share(connection);
+                drop(slot);
+                let _ = tx.send(Update {
+                    host,
+                    source,
+                    id: 0,
+                    request: Weak::new(),
+                    event: Event::Share { requested, error },
+                });
+                wake(&waker);
+            }
+        });
+    }
+}
+
 impl AppState {
     /// Reconcile on the UI thread, including after daemon reattachment. The
     /// worker sends one wake per acknowledgement and sleeps while forwarding.
