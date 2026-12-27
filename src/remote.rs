@@ -1,5 +1,6 @@
 //! Talks to the Retty daemon that keeps local terminals alive while no window is open.
 
+mod mux;
 pub(crate) mod pacing;
 
 use std::io;
@@ -23,12 +24,21 @@ type DaemonMailbox = FrameMailbox<MailboxItem, SessionStatus>;
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(1);
 const FOREGROUND_INTERVAL: Duration = Duration::from_millis(16);
 
+#[derive(Clone)]
+enum PacingSink {
+    Legacy(Arc<ShutdownHandle>),
+    Mux {
+        id: SessionId,
+        tx: mpsc::Sender<mux::MuxCmd>,
+    },
+}
+
 /// Shares one scheduler between input ACKs, visibility changes and delivered
 /// frames. The attachment handle serializes credit and interval writes.
 #[derive(Clone)]
 struct SharedPacing {
     state: Arc<Mutex<AdaptivePacer>>,
-    stream: Arc<ShutdownHandle>,
+    sink: PacingSink,
     started: Instant,
 }
 
@@ -36,7 +46,15 @@ impl SharedPacing {
     fn new(stream: ShutdownHandle, started: Instant) -> Self {
         Self {
             state: Arc::new(Mutex::new(AdaptivePacer::default())),
-            stream: Arc::new(stream),
+            sink: PacingSink::Legacy(Arc::new(stream)),
+            started,
+        }
+    }
+
+    fn new_mux(id: SessionId, tx: mpsc::Sender<mux::MuxCmd>, started: Instant) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AdaptivePacer::default())),
+            sink: PacingSink::Mux { id, tx },
             started,
         }
     }
@@ -47,8 +65,18 @@ impl SharedPacing {
 
     fn apply(&self, changed: Option<Duration>) {
         if let Some(interval) = changed {
-            // Protocol 1 has no live interval update and retains its old behavior.
-            let _ = self.stream.set_interval(interval);
+            match &self.sink {
+                // Protocol 1 has no live interval update and retains its old behavior.
+                PacingSink::Legacy(stream) => {
+                    let _ = stream.set_interval(interval);
+                }
+                PacingSink::Mux { id, tx } => {
+                    let _ = tx.send(mux::MuxCmd::Interval {
+                        id: *id,
+                        duration: interval,
+                    });
+                }
+            }
         }
     }
 
@@ -286,6 +314,32 @@ impl DaemonLink {
         let pacing_started = Instant::now();
         let id = info.id;
         let proto = self.info.as_ref().map_or(0, |i| i.protocol);
+        let lease: Box<dyn std::any::Any + Send> = if proto >= 20 {
+            match mux::open_mux_session(&self.socket, info, Arc::clone(&waker), Box::new(lease)) {
+                Ok(session) => return Ok(session),
+                Err((err, recovered))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData
+                            | io::ErrorKind::Unsupported
+                            | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    recovered
+                }
+                Err((error, _)) => {
+                    let stage = if error.kind() == io::ErrorKind::NotFound {
+                        ConnectionStage::SessionMissing
+                    } else {
+                        ConnectionStage::ChannelInterrupted
+                    };
+                    let diagnostic = ConnectionDiagnostic::from_io(stage, &error);
+                    return Err(tr!("daemon.attach", error = diagnostic.message()));
+                }
+            }
+        } else {
+            Box::new(lease)
+        };
         let p18 = proto >= 18;
         let mut attachment = if p18 {
             match Client::observe_delta(&self.socket, id) {
@@ -439,8 +493,7 @@ impl DaemonLink {
             palette: None,
             id,
             socket: self.socket.clone(),
-            commands,
-            detach,
+            transport: SessionTransport::Legacy { commands, detach },
             mailbox,
             pacing,
             viewport: None,
@@ -474,6 +527,17 @@ enum Command {
     Clear,
 }
 
+enum SessionTransport {
+    Legacy {
+        commands: mpsc::Sender<Command>,
+        detach: Option<ShutdownHandle>,
+    },
+    Mux {
+        tx: mpsc::Sender<mux::MuxCmd>,
+        sub_id: u64,
+    },
+}
+
 /// The GUI's handle on one daemon session.
 pub struct DaemonSession {
     /// Per-session logical history support (the field name is retained for `history`).
@@ -485,8 +549,7 @@ pub struct DaemonSession {
     pub socket: PathBuf,
     pub viewport: Option<crate::history::Viewport>,
     pub waker: crate::terminal::SharedWaker,
-    commands: mpsc::Sender<Command>,
-    detach: Option<ShutdownHandle>,
+    transport: SessionTransport,
     mailbox: Arc<DaemonMailbox>,
     pacing: Option<SharedPacing>,
 }
@@ -495,8 +558,18 @@ impl Drop for DaemonSession {
     /// Ends the frame subscription only; the shell keeps running in the daemon.
     fn drop(&mut self) {
         self.mailbox.close_with(None);
-        if let Some(handle) = &self.detach {
-            let _ = handle.shutdown();
+        match &self.transport {
+            SessionTransport::Legacy { detach, .. } => {
+                if let Some(handle) = detach {
+                    let _ = handle.shutdown();
+                }
+            }
+            SessionTransport::Mux { tx, sub_id } => {
+                let _ = tx.send(mux::MuxCmd::Unsubscribe {
+                    id: self.id,
+                    sub_id: *sub_id,
+                });
+            }
         }
     }
 }
@@ -529,7 +602,18 @@ impl DaemonSession {
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {
         if self.capabilities.palette && self.palette.as_deref() != Some(&colors) {
             self.palette = Some(Box::new(colors));
-            let _ = self.commands.send(Command::Palette(colors));
+            match &self.transport {
+                SessionTransport::Legacy { commands, .. } => {
+                    let _ = commands.send(Command::Palette(colors));
+                }
+                SessionTransport::Mux { tx, sub_id } => {
+                    let _ = tx.send(mux::MuxCmd::Palette {
+                        id: self.id,
+                        sub_id: *sub_id,
+                        colors,
+                    });
+                }
+            }
         }
     }
     pub fn id(&self) -> SessionId {
@@ -544,24 +628,71 @@ impl DaemonSession {
 
     /// Slows the frame stream down while the terminal isn't visible.
     pub fn set_visible(&self, visible: bool) {
+        if let Some(pacing) = &self.pacing {
+            pacing.set_visible(visible);
+            return;
+        }
         let interval = if visible {
             FOREGROUND_INTERVAL
         } else {
             BACKGROUND_INTERVAL
         };
-        let _ = self.commands.send(Command::Interval(interval));
+        match &self.transport {
+            SessionTransport::Legacy { commands, .. } => {
+                let _ = commands.send(Command::Interval(interval));
+            }
+            SessionTransport::Mux { tx, .. } => {
+                let _ = tx.send(mux::MuxCmd::Interval {
+                    id: self.id,
+                    duration: interval,
+                });
+            }
+        }
     }
 
     pub fn input(&self, bytes: Vec<u8>) {
-        let _ = self.commands.send(Command::Input(bytes));
+        match &self.transport {
+            SessionTransport::Legacy { commands, .. } => {
+                let _ = commands.send(Command::Input(bytes));
+            }
+            SessionTransport::Mux { tx, sub_id } => {
+                let _ = tx.send(mux::MuxCmd::Input {
+                    id: self.id,
+                    sub_id: *sub_id,
+                    bytes,
+                });
+            }
+        }
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
-        let _ = self.commands.send(Command::Resize(Size { rows, cols }));
+        let size = Size { rows, cols };
+        match &self.transport {
+            SessionTransport::Legacy { commands, .. } => {
+                let _ = commands.send(Command::Resize(size));
+            }
+            SessionTransport::Mux { tx, sub_id } => {
+                let _ = tx.send(mux::MuxCmd::Resize {
+                    id: self.id,
+                    sub_id: *sub_id,
+                    size,
+                });
+            }
+        }
     }
 
     pub fn close(&self) {
-        let _ = self.commands.send(Command::Close);
+        match &self.transport {
+            SessionTransport::Legacy { commands, .. } => {
+                let _ = commands.send(Command::Close);
+            }
+            SessionTransport::Mux { tx, sub_id } => {
+                let _ = tx.send(mux::MuxCmd::Close {
+                    id: self.id,
+                    sub_id: *sub_id,
+                });
+            }
+        }
     }
 
     pub fn scroll(&mut self, offset: usize) {
@@ -585,7 +716,17 @@ impl DaemonSession {
     }
 
     pub fn clear(&self) {
-        let _ = self.commands.send(Command::Clear);
+        match &self.transport {
+            SessionTransport::Legacy { commands, .. } => {
+                let _ = commands.send(Command::Clear);
+            }
+            SessionTransport::Mux { tx, sub_id } => {
+                let _ = tx.send(mux::MuxCmd::Clear {
+                    id: self.id,
+                    sub_id: *sub_id,
+                });
+            }
+        }
     }
 }
 
@@ -762,7 +903,7 @@ mod tests {
                                     &mut stream,
                                     &serde_json::json!({
                                         "hello": {
-                                            "protocol": retty_daemon::PROTOCOL_VERSION,
+                                            "protocol": 18,
                                             "build": build,
                                             "pid": std::process::id(),
                                             "sessions": 1

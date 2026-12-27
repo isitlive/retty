@@ -1,7 +1,9 @@
 //! Blocking client built on `std` only, so the GUI can call it from plain threads.
 use crate::protocol::{
-    DaemonInfo, Frame, INPUT_LIMIT, REQUEST_LIMIT, RESPONSE_LIMIT, Request, Response, SessionId,
-    SessionInfo, Size, encode_binary_input, read_message, write_message,
+    BINARY_VIEWPORT_FRAME, DaemonInfo, Frame, INPUT_LIMIT, MUX_ACK_FRAME, MUX_ENDED_FRAME,
+    REQUEST_LIMIT, RESPONSE_LIMIT, Request, Response, SessionId, SessionInfo, Size,
+    decode_binary_viewport_frame, decode_mux_ack, decode_mux_ended, encode_binary_input,
+    raw_frame_length, read_message, write_message,
 };
 use crate::session::CreateSpec;
 use std::io;
@@ -1021,5 +1023,148 @@ impl Pipeline {
         self.reader
             .join()
             .map_err(|_| io::Error::other("control reader failed"))?
+    }
+}
+
+/// Incoming event on a Protocol 20 multiplexed host connection.
+#[derive(Debug)]
+pub enum MuxEvent {
+    Frame(Box<Frame>),
+    Ack {
+        id: SessionId,
+        error: Option<io::Error>,
+    },
+    Ended {
+        id: SessionId,
+        error: io::Error,
+    },
+}
+
+/// Write half of a Protocol 20 multiplexed host connection.
+pub struct MuxWriter(UnixStream);
+
+/// Read half of a Protocol 20 multiplexed host connection.
+pub struct MuxReader {
+    stream: UnixStream,
+    pictures: std::collections::HashMap<SessionId, Vec<crate::graphics::Picture>>,
+}
+
+impl Client {
+    /// Opens a Protocol 20 multiplexed host connection (handed off directly to `pty-holder`
+    /// via `SCM_RIGHTS` when no legacy holder transition is active).
+    pub fn open_mux(path: &Path) -> io::Result<(MuxWriter, MuxReader)> {
+        let mut client = Self::connect(path)?;
+        client.ack(&Request::Mux)?;
+        client.stream.set_read_timeout(None)?;
+        client.stream.set_write_timeout(None)?;
+        let reader_stream = client.stream.try_clone()?;
+        Ok((
+            MuxWriter(client.stream),
+            MuxReader {
+                stream: reader_stream,
+                pictures: std::collections::HashMap::new(),
+            },
+        ))
+    }
+}
+
+impl MuxWriter {
+    pub fn subscribe(&mut self, id: SessionId, interval_ms: Option<u64>) -> io::Result<()> {
+        write_message(
+            &mut self.0,
+            &Request::MuxSubscribe { id, interval_ms },
+            REQUEST_LIMIT,
+        )
+    }
+
+    pub fn unsubscribe(&mut self, id: SessionId) -> io::Result<()> {
+        write_message(&mut self.0, &Request::MuxUnsubscribe { id }, REQUEST_LIMIT)
+    }
+
+    pub fn credit(&mut self, id: SessionId) -> io::Result<()> {
+        write_message(&mut self.0, &Request::MuxCredit { id }, REQUEST_LIMIT)
+    }
+
+    pub fn set_interval(&mut self, id: SessionId, interval: Duration) -> io::Result<()> {
+        write_message(
+            &mut self.0,
+            &Request::MuxInterval {
+                id,
+                ms: interval_ms(interval),
+            },
+            REQUEST_LIMIT,
+        )
+    }
+
+    pub fn input(&mut self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        bytes.chunks(INPUT_LIMIT).try_for_each(|chunk| {
+            let frame = encode_binary_input(id, chunk)?;
+            self.0.write_all(&frame)
+        })
+    }
+
+    pub fn resize(&mut self, id: SessionId, size: Size) -> io::Result<()> {
+        write_message(&mut self.0, &Request::Resize { id, size }, REQUEST_LIMIT)
+    }
+
+    pub fn set_palette(&mut self, id: SessionId, colors: crate::queries::Colors) -> io::Result<()> {
+        write_message(&mut self.0, &Request::Palette { id, colors }, REQUEST_LIMIT)
+    }
+
+    pub fn clear_history(&mut self, id: SessionId) -> io::Result<()> {
+        write_message(&mut self.0, &Request::ClearHistory { id }, REQUEST_LIMIT)
+    }
+
+    pub fn close(&mut self, id: SessionId) -> io::Result<()> {
+        write_message(&mut self.0, &Request::Close { id }, REQUEST_LIMIT)
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Both)
+    }
+
+    pub fn shutdown_write(&self) -> io::Result<()> {
+        self.0.shutdown(Shutdown::Write)
+    }
+}
+
+impl MuxReader {
+    pub fn recv(&mut self) -> io::Result<MuxEvent> {
+        use std::io::Read;
+        let mut header = [0u8; 5];
+        self.stream.read_exact(&mut header)?;
+        let (tag, len) = raw_frame_length(header, RESPONSE_LIMIT)?;
+        let mut body = vec![0u8; len];
+        self.stream.read_exact(&mut body)?;
+        match tag {
+            BINARY_VIEWPORT_FRAME => {
+                let mut frame = decode_binary_viewport_frame(&body)?;
+                frame.session.size.validate()?;
+                if frame.history_rows > 4000 || frame.offset > frame.history_rows {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid history offset",
+                    ));
+                }
+                let prev = self.pictures.entry(frame.session.id).or_default();
+                crate::graphics::hydrate(&mut frame.pictures, prev)?;
+                prev.clone_from(&frame.pictures);
+                Ok(MuxEvent::Frame(Box::new(frame)))
+            }
+            MUX_ACK_FRAME => {
+                let (id, error) = decode_mux_ack(&body)?;
+                Ok(MuxEvent::Ack { id, error })
+            }
+            MUX_ENDED_FRAME => {
+                let (id, error) = decode_mux_ended(&body)?;
+                self.pictures.remove(&id);
+                Ok(MuxEvent::Ended { id, error })
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected mux frame tag",
+            )),
+        }
     }
 }

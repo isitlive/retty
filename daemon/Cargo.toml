@@ -15,7 +15,7 @@ base64 = "0.22"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 uuid = { workspace = true, features = ["serde"] }
-nix = { workspace = true, features = ["fs", "user", "signal", "process", "socket", "term"] }
+nix = { workspace = true, features = ["fs", "user", "signal", "process", "socket", "term", "uio"] }
 portable-pty = { workspace = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "signal", "sync", "time", "macros", "io-util"] }
 retty-vt = { path = "../vt" }

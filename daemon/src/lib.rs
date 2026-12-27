@@ -1,6 +1,6 @@
 //! Local session daemon for Retty: owns PTYs and terminal state so shells outlive the GUI.
 //! The client is blocking; run its calls and frame reads off the UI thread.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg(unix)]
 
 #[macro_use]
@@ -10,6 +10,7 @@ mod cli;
 mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
 mod events;
+mod fd_pass;
 mod flow_control;
 pub mod graphics;
 mod holder;
@@ -34,7 +35,8 @@ pub use notes::{
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{
-    AttachOptions, Attachment, Client, FileSubscription, NoteSubscription, ShutdownHandle,
+    AttachOptions, Attachment, Client, FileSubscription, MuxEvent, MuxReader, MuxWriter,
+    NoteSubscription, ShutdownHandle,
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{

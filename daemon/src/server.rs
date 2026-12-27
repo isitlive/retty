@@ -302,10 +302,45 @@ fn clamp_interval(ms: Option<u64>) -> Duration {
     )
 }
 
-async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
+async fn handle(mut stream: UnixStream, state: State) -> io::Result<()> {
+    if state.private {
+        let Some((header, handed)) =
+            crate::fd_pass::recv_first_header_or_handoff(&mut stream).await?
+        else {
+            return Ok(());
+        };
+        if header[0] == crate::fd_pass::HANDOFF_FRAME
+            && let Some(client_std) = handed
+        {
+            let (_, body_len) = protocol::raw_frame_length(header, REQUEST_LIMIT)?;
+            let mut initial_raw = vec![0; body_len];
+            stream.read_exact(&mut initial_raw).await?;
+            stream.write_all(&[1u8]).await?;
+            drop(stream);
+            client_std.set_nonblocking(true)?;
+            let client_stream = UnixStream::from_std(client_std)?;
+            return handle_with_first(client_stream, state, Some(initial_raw)).await;
+        }
+        let (_, body_len) = protocol::raw_frame_length(header, REQUEST_LIMIT)?;
+        let mut first_raw = vec![0; 5 + body_len];
+        first_raw[..5].copy_from_slice(&header);
+        stream.read_exact(&mut first_raw[5..]).await?;
+        return handle_with_first(stream, state, Some(first_raw)).await;
+    }
+    handle_with_first(stream, state, None).await
+}
+
+async fn handle_with_first(
+    stream: UnixStream,
+    state: State,
+    mut first_raw: Option<Vec<u8>>,
+) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut pipe = None;
-    while let Some(raw) = read_raw_frame(&mut reader, REQUEST_LIMIT).await? {
+    while let Some(raw) = match first_raw.take() {
+        Some(raw) => Some(raw),
+        None => read_raw_frame(&mut reader, REQUEST_LIMIT).await?,
+    } {
         if raw[0] == protocol::BINARY_INPUT_FRAME {
             let (id, bytes) = match protocol::decode_binary_input_body(&raw[5..]) {
                 Ok(parsed) => parsed,
@@ -432,9 +467,42 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     }
                 }
             }
+            Ok(Request::Mux) if state.holder.is_some() => {
+                let pool = state.holder.as_ref().unwrap();
+                if !pool.has_previous() && pool.current.protocol >= 20 {
+                    let holder_path = pool.current.path.clone();
+                    let client_std = reader
+                        .reunite(writer)
+                        .map_err(io::Error::other)?
+                        .into_std()?;
+                    blocking(move || crate::fd_pass::send_handoff(&holder_path, &raw, &client_std))
+                        .await?;
+                    return Ok(());
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "mux unavailable during holder transition",
+                ))
+            }
+            Ok(Request::Mux) => {
+                write_response(&mut writer, &Response::Ack).await?;
+                return serve_mux(state, reader, writer).await;
+            }
             Ok(mut req) if state.holder.is_some() && crate::holder::terminal(&req) => {
                 let pool = state.holder.as_ref().unwrap();
                 let h = pool.owner(&req);
+                if matches!(req, Request::Attach { .. } | Request::Observe { .. })
+                    && h.protocol >= 20
+                {
+                    let holder_path = h.path.clone();
+                    let client_std = reader
+                        .reunite(writer)
+                        .map_err(io::Error::other)?
+                        .into_std()?;
+                    blocking(move || crate::fd_pass::send_handoff(&holder_path, &raw, &client_std))
+                        .await?;
+                    return Ok(());
+                }
                 if h.protocol < 9 {
                     match &mut req {
                         Request::Palette { .. } => {
@@ -950,6 +1018,11 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::FetchNoteImage { .. }
         | Request::CachePut { .. }
         | Request::DialTcp { .. }
+        | Request::Mux
+        | Request::MuxSubscribe { .. }
+        | Request::MuxUnsubscribe { .. }
+        | Request::MuxCredit { .. }
+        | Request::MuxInterval { .. }
         | Request::Notes { watch: true, .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
@@ -1180,6 +1253,279 @@ async fn send_frames(
                     }
                 }
                 control = interval.changed() => if control.is_err() { return Ok(()) },
+            }
+        }
+    }
+}
+
+struct MuxSub {
+    interval_tx: watch::Sender<Duration>,
+    credits: Arc<tokio::sync::Semaphore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn serve_mux(
+    state: State,
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+) -> io::Result<()> {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let writer_task = tokio::spawn(async move {
+        while let Some(buf) = out_rx.recv().await {
+            if writer.write_all(&buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+    let mut subs: HashMap<SessionId, MuxSub> = HashMap::new();
+    while let Some(raw) = read_raw_frame(&mut reader, REQUEST_LIMIT).await? {
+        if raw[0] == protocol::BINARY_INPUT_FRAME {
+            let Ok((id, bytes)) = protocol::decode_binary_input_body(&raw[5..]) else {
+                continue;
+            };
+            let res = match find(&state, id) {
+                Ok(session) => {
+                    let payload = bytes.to_vec();
+                    blocking(move || session.input(&payload)).await
+                }
+                Err(err) => Err(err),
+            };
+            if out_tx
+                .send(protocol::encode_mux_ack(id, res.as_ref().err()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        let Ok(req) = protocol::decode::<Request>(&raw[5..]) else {
+            break;
+        };
+        match req {
+            Request::MuxSubscribe { id, interval_ms } => {
+                if let Some(old) = subs.remove(&id) {
+                    old.task.abort();
+                }
+                match find(&state, id) {
+                    Ok(session) => {
+                        let (interval_tx, interval_rx) =
+                            watch::channel(clamp_interval(interval_ms));
+                        let credits = Arc::new(tokio::sync::Semaphore::new(2));
+                        let tx = out_tx.clone();
+                        let task = tokio::spawn(send_mux_frames(
+                            session,
+                            id,
+                            interval_rx,
+                            Arc::clone(&credits),
+                            tx,
+                        ));
+                        subs.insert(
+                            id,
+                            MuxSub {
+                                interval_tx,
+                                credits,
+                                task,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = out_tx
+                            .send(protocol::encode_mux_ended(
+                                id,
+                                err.kind().into(),
+                                &err.to_string(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+            Request::MuxUnsubscribe { id } => {
+                if let Some(old) = subs.remove(&id) {
+                    old.task.abort();
+                }
+            }
+            Request::MuxCredit { id } => {
+                if let Some(sub) = subs.get(&id)
+                    && sub.credits.available_permits() < 2
+                {
+                    sub.credits.add_permits(1);
+                }
+            }
+            Request::MuxInterval { id, ms } => {
+                if let Some(sub) = subs.get(&id) {
+                    sub.interval_tx.send_replace(clamp_interval(Some(ms)));
+                }
+            }
+            Request::Resize { id, size } => {
+                let res = find(&state, id).and_then(|s| s.resize(size));
+                let _ = out_tx
+                    .send(protocol::encode_mux_ack(id, res.as_ref().err()))
+                    .await;
+            }
+            Request::Palette { id, colors } => {
+                let res = find(&state, id).map(|s| s.set_palette(colors));
+                let _ = out_tx
+                    .send(protocol::encode_mux_ack(id, res.as_ref().err()))
+                    .await;
+            }
+            Request::ClearHistory { id } => {
+                let res = find(&state, id).map(|s| s.clear_history());
+                let _ = out_tx
+                    .send(protocol::encode_mux_ack(id, res.as_ref().err()))
+                    .await;
+            }
+            Request::Close { id } => {
+                let res = match state.sessions.lock().unwrap().remove(&id) {
+                    Some(session) => {
+                        session.close();
+                        Ok(())
+                    }
+                    None => Err(not_found(id)),
+                };
+                if let Some(old) = subs.remove(&id) {
+                    old.task.abort();
+                }
+                let _ = out_tx
+                    .send(protocol::encode_mux_ack(id, res.as_ref().err()))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+    for (_, sub) in subs {
+        sub.task.abort();
+    }
+    drop(out_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn send_mux_frames(
+    session: Arc<Session>,
+    id: SessionId,
+    mut interval: watch::Receiver<Duration>,
+    credits: Arc<tokio::sync::Semaphore>,
+    out_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    let mut visible = Vec::new();
+    let mut grid_state = retty_vt::GridWireState::default();
+    let mut sent_clipboard_seq = 0u64;
+    let mut changes = session.subscribe();
+    let mut input_rx = session.subscribe_input();
+    let refreshed = Arc::clone(&session);
+    if blocking(move || {
+        refreshed.refresh_cwd();
+        Ok(())
+    })
+    .await
+    .is_err()
+    {
+        return;
+    }
+    loop {
+        let Ok(permit) = credits.acquire().await else {
+            return;
+        };
+        permit.forget();
+        if !interactive_echo(&interval, &session)
+            && session.sync_deadline().is_none()
+            && session.output_burst_saturated()
+        {
+            let coalesce_until = Instant::now() + Duration::from_millis(2);
+            while !session.is_closed()
+                && !interactive_echo(&interval, &session)
+                && session.sync_deadline().is_none()
+                && session.output_burst_saturated()
+                && Instant::now() < coalesce_until
+            {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    input = input_rx.changed() => if input.is_ok() && interactive_echo(&interval, &session) { break },
+                    _ = sleep_until(coalesce_until) => break,
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        session.refresh_cwd_throttled(Duration::from_millis(500));
+        let mut frame = loop {
+            changes.mark_unchanged();
+            if session.is_closed() {
+                let _ = out_tx
+                    .send(protocol::encode_mux_ended(
+                        id,
+                        protocol::ErrorCode::NotFound,
+                        "session closed",
+                    ))
+                    .await;
+                return;
+            }
+            match session.ready_frame_grid(0, std::time::Instant::now(), &mut grid_state) {
+                Ok(frame) => break frame,
+                Err(until) => {
+                    tokio::select! {
+                        _ = sleep_until(until.into()) => {},
+                        changed = changes.changed() => if changed.is_err() { return },
+                    }
+                }
+            }
+        };
+        for image in &mut frame.pictures {
+            if visible.contains(&image.serial) {
+                image.bitmap = None;
+            }
+        }
+        visible.clear();
+        visible.extend(frame.pictures.iter().map(|p| p.serial));
+        if frame.incremental {
+            if let Some((seq, _)) = &frame.clipboard {
+                if *seq == sent_clipboard_seq {
+                    frame.clipboard = None;
+                } else {
+                    sent_clipboard_seq = *seq;
+                }
+            }
+        } else {
+            sent_clipboard_seq = frame.clipboard.as_ref().map_or(0, |(seq, _)| *seq);
+        }
+        let exited = frame.session.status != Status::Running;
+        let sent = Instant::now();
+        let Ok(encoded) = protocol::encode_binary_viewport_frame(&frame) else {
+            return;
+        };
+        if out_tx.send(encoded).await.is_err() {
+            return;
+        }
+        if exited {
+            let _ = out_tx
+                .send(protocol::encode_mux_ended(
+                    id,
+                    protocol::ErrorCode::NotConnected,
+                    "session exited",
+                ))
+                .await;
+            return;
+        }
+        loop {
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return } else { break },
+                control = interval.changed() => if control.is_err() { return },
+            }
+        }
+        if interactive_echo(&interval, &session) {
+            continue;
+        }
+        loop {
+            let wait = *interval.borrow_and_update();
+            tokio::select! {
+                _ = sleep_until(sent + wait) => break,
+                input = input_rx.changed() => {
+                    if input.is_ok() && interactive_echo(&interval, &session) {
+                        break;
+                    }
+                }
+                control = interval.changed() => if control.is_err() { return },
             }
         }
     }

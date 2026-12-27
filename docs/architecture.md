@@ -209,7 +209,7 @@ Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`re
 | **2. Daemon 命令与存储契约** | [`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | 画布文档、待发文件的完整性与数据隔离 | `cargo test --locked -p retty-daemon --test contracts` |
 | **3. Shell、架构纯度与叠加模态（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 单写者与零厂商硬编码、损坏 `config.json` 保护、叠加模态零 PTY 泄漏、真实 daemon OSC/Canvas/升级代际、`ddmin` UI 操作缩减 | `cargo test --locked -p retty --bin retty tests::contracts::`、`tests::monkey::` |
 | **4. 棘轮门禁（秒级）** | [`scripts/file-lines-ratchet.py`](../scripts/file-lines-ratchet.py) | 大文件行数棘轮 | `python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .` |
-| **5. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 19/图形解析 `cargo-fuzz` + 真实尺度测试、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
+| **5. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 20/图形解析 `cargo-fuzz` + 真实尺度测试、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

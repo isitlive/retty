@@ -2264,3 +2264,144 @@ fn probe_helper_and_reconfigure_network_succeed_over_daemon_socket() {
         .reconfigure_network(retty_daemon::RequestedNetMode::Off, None, 2)
         .unwrap();
 }
+
+#[test]
+fn protocol_20_mux_streams_binary_grid_for_multiple_sessions_and_isolates_close() {
+    use retty_daemon::MuxEvent;
+    use std::num::NonZeroU16;
+
+    let d = Daemon::start();
+    let mut client = d.client();
+    let s1 = client.create(spec(d._dir.path())).unwrap().id;
+    let s2 = client.create(spec(d._dir.path())).unwrap().id;
+
+    let (mut wx, mut rx) = Client::open_mux(&d.socket).unwrap();
+    wx.subscribe(s1, None).unwrap();
+    wx.subscribe(s2, None).unwrap();
+
+    let mut m1 = retty_vt::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+    );
+    let mut m2 = retty_vt::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+    );
+    let mut got1 = false;
+    let mut got2 = false;
+    let deadline = Instant::now() + TIMEOUT;
+    wx.input(s1, b"printf '\\033[32mMUX_ONE_\\344\\270\\255\\033[m\\n'\r")
+        .unwrap();
+    wx.input(s2, b"printf '\\033[34mMUX_TWO_OK\\033[m\\n'\r")
+        .unwrap();
+
+    while !(got1 && got2) && Instant::now() < deadline {
+        match rx.recv().unwrap() {
+            MuxEvent::Frame(f) => {
+                assert!(
+                    f.vt.is_empty() && !f.grid_patch.is_empty(),
+                    "mux must emit binary grid_patch without VT text"
+                );
+                let fid = f.session.id;
+                let _ = wx.credit(fid);
+                if fid == s1 {
+                    m1.screen_mut().apply_viewport_patch(&f.grid_patch).unwrap();
+                    if m1.screen().contents().contains("MUX_ONE_中") {
+                        got1 = true;
+                    }
+                } else if fid == s2 {
+                    m2.screen_mut().apply_viewport_patch(&f.grid_patch).unwrap();
+                    if m2.screen().contents().contains("MUX_TWO_OK") {
+                        got2 = true;
+                    }
+                }
+            }
+            MuxEvent::Ack { error, .. } => assert!(error.is_none()),
+            MuxEvent::Ended { id, error } => panic!("unexpected ended for {id}: {error}"),
+        }
+    }
+    assert!(got1 && got2, "did not receive both mux streams");
+
+    // Closing s1 via a separate client emits MuxEvent::Ended ONLY for s1; s2 stays live.
+    client.close(s1).unwrap();
+    wx.input(s2, b"echo STILL_ALIVE_2\r").unwrap();
+    let mut s1_ended = false;
+    let mut s2_alive = false;
+    let deadline = Instant::now() + TIMEOUT;
+    while !(s1_ended && s2_alive) && Instant::now() < deadline {
+        match rx.recv().unwrap() {
+            MuxEvent::Ended { id, .. } if id == s1 => s1_ended = true,
+            MuxEvent::Ended { id, error } => panic!("sibling {id} ended unexpectedly: {error}"),
+            MuxEvent::Frame(f) if f.session.id == s2 => {
+                let _ = wx.credit(s2);
+                m2.screen_mut().apply_viewport_patch(&f.grid_patch).unwrap();
+                if m2.screen().contents().contains("STILL_ALIVE_2") {
+                    s2_alive = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(s1_ended && s2_alive);
+}
+
+#[test]
+fn protocol_20_scm_rights_handoff_survives_public_daemon_retire() {
+    use retty_daemon::MuxEvent;
+    use std::num::NonZeroU16;
+
+    let mut d = Daemon::start();
+    let mut client = d.client();
+    let id = client.create(spec(d._dir.path())).unwrap().id;
+    let (mut wx, mut rx) = Client::open_mux(&d.socket).unwrap();
+    wx.subscribe(id, None).unwrap();
+
+    let mut mirror = retty_vt::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+    );
+    // Drain initial full frame so we know the handoff completed cleanly.
+    loop {
+        if let MuxEvent::Frame(f) = rx.recv().unwrap() {
+            let _ = wx.credit(id);
+            mirror
+                .screen_mut()
+                .apply_viewport_patch(&f.grid_patch)
+                .unwrap();
+            break;
+        }
+    }
+
+    // Retire the public daemon core; the handed-off Mux FD talks straight to pty-holder.
+    client.retire().unwrap();
+    d.wait_exit();
+    assert!(!d.socket.exists());
+
+    wx.input(id, b"echo DIRECT_AFTER_RETIRE\r").unwrap();
+    let mut saw = false;
+    let deadline = Instant::now() + TIMEOUT;
+    while !saw && Instant::now() < deadline {
+        match rx.recv().unwrap() {
+            MuxEvent::Frame(f) => {
+                let _ = wx.credit(id);
+                mirror
+                    .screen_mut()
+                    .apply_viewport_patch(&f.grid_patch)
+                    .unwrap();
+                if mirror.screen().contents().contains("DIRECT_AFTER_RETIRE") {
+                    saw = true;
+                }
+            }
+            MuxEvent::Ack { error, .. } => assert!(error.is_none()),
+            MuxEvent::Ended { error, .. } => panic!("handed-off stream died on retire: {error}"),
+        }
+    }
+    assert!(saw);
+    drop(rx);
+    drop(wx);
+    let d2 = Daemon::start_in(d.into_dir());
+    d2.client().shutdown(true).unwrap();
+}

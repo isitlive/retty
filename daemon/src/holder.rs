@@ -346,6 +346,7 @@ pub(crate) fn terminal(request: &Request) -> bool {
             | Request::ReconfigureNetwork { .. }
             | Request::Attach { .. }
             | Request::Observe { .. }
+            | Request::Mux
     )
 }
 

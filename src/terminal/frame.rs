@@ -37,7 +37,9 @@ impl TerminalSession {
             if let Some(d) = self.daemon() {
                 d.invalidate_viewport();
             }
-            b.remaining = b.remaining.saturating_sub(frame.vt.len());
+            b.remaining = b
+                .remaining
+                .saturating_sub(frame.vt.len().max(frame.grid_patch.len()));
             self.apply_frame(frame);
             return;
         }
@@ -86,7 +88,36 @@ impl TerminalSession {
         let prev_cwd = self.parser.callbacks().cwd.clone();
         let prev_title_rev = self.parser.callbacks().title_revision;
         let prev_clipboard = self.parser.callbacks().clipboard.clone();
-        if frame.incremental
+        if !frame.grid_patch.is_empty() {
+            if frame.incremental && self.live_diverged {
+                if let Backend::Daemon(d) = &mut self.backend
+                    && d.viewport_pending_offset() != Some(0)
+                {
+                    d.scroll(0);
+                }
+                return;
+            }
+            match self
+                .parser
+                .screen_mut()
+                .apply_viewport_patch(&frame.grid_patch)
+            {
+                Ok(inc) => {
+                    if !inc {
+                        self.live_diverged = frame.offset > 0;
+                    }
+                }
+                Err(_) => {
+                    self.live_diverged = true;
+                    if let Backend::Daemon(d) = &mut self.backend
+                        && d.viewport_pending_offset() != Some(0)
+                    {
+                        d.scroll(0);
+                    }
+                    return;
+                }
+            }
+        } else if frame.incremental
             && !self.live_diverged
             && frame.offset == 0
             && self.parser.screen().size() == (rows, cols)

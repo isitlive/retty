@@ -316,6 +316,7 @@ mod tests {
             title: String::new(),
             application_cursor: false,
             bracketed_paste: false,
+            grid_patch: Vec::new(),
             vt: format!("offset-{offset}"),
             incremental: false,
             links: vec![],

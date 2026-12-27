@@ -5,6 +5,7 @@
 mod callbacks;
 mod cell;
 mod format;
+mod grid_wire;
 mod parser;
 mod perform;
 mod screen;
@@ -12,6 +13,7 @@ mod screen;
 pub use callbacks::Callbacks;
 pub use cell::{Cell, Color};
 pub use format::IncrementalState;
+pub use grid_wire::GridWireState;
 pub use parser::Parser;
 pub use screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
 

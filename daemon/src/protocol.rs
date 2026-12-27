@@ -10,11 +10,17 @@ pub type TextRange = ((usize, u16), (usize, u16));
 const VERSION: u8 = 1;
 /// Binary framing version byte for raw PTY input: `[0x82, len_be_u32, id(16), raw_bytes...]`.
 pub(crate) const BINARY_INPUT_FRAME: u8 = 0x82;
+/// Binary framing version byte for `ViewportGrid` frames: `[0x83, total_len, meta_len, meta_json, grid_patch]`.
+pub(crate) const BINARY_VIEWPORT_FRAME: u8 = 0x83;
+/// Binary framing version byte for mux control/input ACK: `[0x84, 20, id(16), err_code_u32]`.
+pub(crate) const MUX_ACK_FRAME: u8 = 0x84;
+/// Binary framing version byte for mux session termination: `[0x85, len, id(16), err_code_u8, msg_utf8]`.
+pub(crate) const MUX_ENDED_FRAME: u8 = 0x85;
 
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        19
+        20
     };
 }
 
@@ -262,6 +268,9 @@ pub struct Frame {
     /// True when `vt` is a row-level incremental diff from the previous frame on this stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
+    /// Protocol 20 binary dirty-row `ViewportGrid` payload (carried outside JSON in `0x83` frames).
+    #[serde(skip)]
+    pub grid_patch: Vec<u8>,
     /// OSC 8 destinations omitted by formatted VT text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::hyperlinks::Hyperlink>,
@@ -291,6 +300,13 @@ impl Frame {
         let size = self.session.size.validate()?;
         let (rows, cols) = (size.rows.try_into().unwrap(), size.cols.try_into().unwrap());
         let mut parser = retty_vt::Parser::new(rows, cols, 0);
+        if !self.grid_patch.is_empty() {
+            parser
+                .screen_mut()
+                .apply_viewport_patch(&self.grid_patch)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(parser.into_screen());
+        }
         if self.alternate_screen {
             parser.process(b"\x1b[?1049h");
         }
@@ -502,6 +518,27 @@ pub(crate) enum Request {
         host: String,
         port: u16,
     },
+    /// Protocol 20: switches this connection into a multiplexed framed host stream.
+    Mux,
+    /// Protocol 20: subscribes `id` on an active `Mux` connection.
+    MuxSubscribe {
+        id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+    },
+    /// Protocol 20: unsubscribes `id` on an active `Mux` connection without closing the PTY.
+    MuxUnsubscribe {
+        id: SessionId,
+    },
+    /// Protocol 20: returns one frame credit for `id` on an active `Mux` connection.
+    MuxCredit {
+        id: SessionId,
+    },
+    /// Protocol 20: updates minimum frame interval for `id` on an active `Mux` connection.
+    MuxInterval {
+        id: SessionId,
+        ms: u64,
+    },
 }
 
 /// Host-side probe summary returned by `Request::ProbeHelper`.
@@ -550,6 +587,38 @@ impl From<io::ErrorKind> for ErrorCode {
             io::ErrorKind::TimedOut => Self::TimedOut,
             io::ErrorKind::NotConnected => Self::NotConnected,
             io::ErrorKind::Unsupported => Self::Unsupported,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl ErrorCode {
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::NotFound => 1,
+            Self::InvalidInput => 2,
+            Self::InvalidData => 3,
+            Self::BrokenPipe => 4,
+            Self::Busy => 5,
+            Self::PermissionDenied => 6,
+            Self::TimedOut => 7,
+            Self::NotConnected => 8,
+            Self::Unsupported => 9,
+            Self::Other => 10,
+        }
+    }
+
+    pub(crate) fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::NotFound,
+            2 => Self::InvalidInput,
+            3 => Self::InvalidData,
+            4 => Self::BrokenPipe,
+            5 => Self::Busy,
+            6 => Self::PermissionDenied,
+            7 => Self::TimedOut,
+            8 => Self::NotConnected,
+            9 => Self::Unsupported,
             _ => Self::Other,
         }
     }
@@ -642,6 +711,92 @@ pub(crate) fn decode_binary_input_body(body: &[u8]) -> io::Result<(SessionId, &[
     Ok((SessionId::from_bytes(id_bytes), &body[16..]))
 }
 
+pub(crate) fn encode_binary_viewport_frame(frame: &Frame) -> io::Result<Vec<u8>> {
+    let meta = serde_json::to_vec(frame)?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| invalid("viewport metadata overflow"))?;
+    let total_len = 4usize
+        .checked_add(meta.len())
+        .and_then(|n| n.checked_add(frame.grid_patch.len()))
+        .ok_or_else(|| invalid("viewport frame overflow"))?;
+    if total_len > RESPONSE_LIMIT {
+        return Err(invalid("oversized viewport frame"));
+    }
+    let mut buf = Vec::with_capacity(5 + total_len);
+    buf.push(BINARY_VIEWPORT_FRAME);
+    buf.extend_from_slice(&(total_len as u32).to_be_bytes());
+    buf.extend_from_slice(&meta_len.to_be_bytes());
+    buf.extend_from_slice(&meta);
+    buf.extend_from_slice(&frame.grid_patch);
+    Ok(buf)
+}
+
+pub(crate) fn decode_binary_viewport_frame(body: &[u8]) -> io::Result<Frame> {
+    if body.len() < 4 || body.len() > RESPONSE_LIMIT {
+        return Err(invalid("invalid binary viewport frame length"));
+    }
+    let meta_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let patch_start = 4usize
+        .checked_add(meta_len)
+        .filter(|&end| end <= body.len())
+        .ok_or_else(|| invalid("truncated binary viewport metadata"))?;
+    let mut frame: Frame = decode(&body[4..patch_start])?;
+    frame.grid_patch = body[patch_start..].to_vec();
+    Ok(frame)
+}
+
+pub(crate) fn encode_mux_ack(id: SessionId, error: Option<&io::Error>) -> Vec<u8> {
+    let code = error.map_or(0u32, |e| u32::from(ErrorCode::from(e.kind()).as_u8()));
+    let mut buf = Vec::with_capacity(25);
+    buf.push(MUX_ACK_FRAME);
+    buf.extend_from_slice(&20u32.to_be_bytes());
+    buf.extend_from_slice(id.as_bytes());
+    buf.extend_from_slice(&code.to_be_bytes());
+    buf
+}
+
+pub(crate) fn decode_mux_ack(body: &[u8]) -> io::Result<(SessionId, Option<io::Error>)> {
+    if body.len() != 20 {
+        return Err(invalid("invalid mux ack frame length"));
+    }
+    let id = SessionId::from_bytes(body[..16].try_into().unwrap());
+    let code = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+    let err = if code == 0 {
+        None
+    } else {
+        let kind: io::ErrorKind = ErrorCode::from_u8(code as u8).into();
+        Some(io::Error::new(kind, "mux request failed"))
+    };
+    Ok((id, err))
+}
+
+pub(crate) fn encode_mux_ended(id: SessionId, code: ErrorCode, message: &str) -> Vec<u8> {
+    let mut end = message.len().min(4096);
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let msg = &message.as_bytes()[..end];
+    let body_len = 17 + msg.len();
+    let mut buf = Vec::with_capacity(5 + body_len);
+    buf.push(MUX_ENDED_FRAME);
+    buf.extend_from_slice(&(body_len as u32).to_be_bytes());
+    buf.extend_from_slice(id.as_bytes());
+    buf.push(code.as_u8());
+    buf.extend_from_slice(msg);
+    buf
+}
+
+pub(crate) fn decode_mux_ended(body: &[u8]) -> io::Result<(SessionId, io::Error)> {
+    if body.len() < 17 || body.len() > 4096 + 17 {
+        return Err(invalid("invalid mux ended frame length"));
+    }
+    let id = SessionId::from_bytes(body[..16].try_into().unwrap());
+    let kind: io::ErrorKind = ErrorCode::from_u8(body[16]).into();
+    let msg = std::str::from_utf8(&body[17..])
+        .map_err(|_| invalid("invalid mux ended utf-8"))?
+        .to_owned();
+    Ok((id, io::Error::new(kind, msg)))
+}
+
 pub(crate) fn raw_frame_length(header: [u8; 5], json_limit: usize) -> io::Result<(u8, usize)> {
     let [version, a, b, c, d] = header;
     let len = u32::from_be_bytes([a, b, c, d]) as usize;
@@ -655,6 +810,30 @@ pub(crate) fn raw_frame_length(header: [u8; 5], json_limit: usize) -> io::Result
         BINARY_INPUT_FRAME => {
             if !(16..=16 + INPUT_LIMIT).contains(&len) {
                 return Err(invalid("invalid binary input frame length"));
+            }
+            Ok((version, len))
+        }
+        BINARY_VIEWPORT_FRAME => {
+            if !(4..=RESPONSE_LIMIT).contains(&len) {
+                return Err(invalid("invalid binary viewport frame length"));
+            }
+            Ok((version, len))
+        }
+        MUX_ACK_FRAME => {
+            if len != 20 {
+                return Err(invalid("invalid mux ack frame length"));
+            }
+            Ok((version, len))
+        }
+        MUX_ENDED_FRAME => {
+            if !(17..=4096 + 17).contains(&len) {
+                return Err(invalid("invalid mux ended frame length"));
+            }
+            Ok((version, len))
+        }
+        crate::fd_pass::HANDOFF_FRAME => {
+            if !(1..=REQUEST_LIMIT).contains(&len) {
+                return Err(invalid("invalid handoff frame length"));
             }
             Ok((version, len))
         }
@@ -698,17 +877,43 @@ pub(crate) fn write_message(
     writer.write_all(&encode(message, limit)?)
 }
 
-/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 18 frames.
+/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 20 frames.
 pub fn fuzz_wire_frame(data: &[u8]) {
-    if data.first() == Some(&BINARY_INPUT_FRAME) && data.len() >= 5 {
-        if let Ok(header) = data[..5].try_into()
-            && let Ok((_, len)) = raw_frame_length(header, REQUEST_LIMIT)
-            && data.len() >= 5 + len
-        {
-            let _ = decode_binary_input_body(&data[5..5 + len]);
+    if let Some(&tag) = data.first()
+        && data.len() >= 5
+        && let Ok(header) = data[..5].try_into()
+        && let Ok((_, len)) = raw_frame_length(header, RESPONSE_LIMIT)
+        && data.len() >= 5 + len
+    {
+        let body = &data[5..5 + len];
+        match tag {
+            BINARY_INPUT_FRAME => {
+                let _ = decode_binary_input_body(body);
+                return;
+            }
+            BINARY_VIEWPORT_FRAME => {
+                if let Ok(frame) = decode_binary_viewport_frame(body) {
+                    let _ = frame.screen();
+                }
+                return;
+            }
+            MUX_ACK_FRAME => {
+                let _ = decode_mux_ack(body);
+                return;
+            }
+            MUX_ENDED_FRAME => {
+                let _ = decode_mux_ended(body);
+                return;
+            }
+            _ => {}
         }
-        return;
     }
+    let mut parser = retty_vt::Parser::new(
+        std::num::NonZeroU16::new(4).unwrap(),
+        std::num::NonZeroU16::new(10).unwrap(),
+        0,
+    );
+    let _ = parser.screen_mut().apply_viewport_patch(data);
     let mut cursor = io::Cursor::new(data);
     let _ = read_message::<Request>(&mut cursor, REQUEST_LIMIT);
     let mut cursor = io::Cursor::new(data);

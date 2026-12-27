@@ -1082,7 +1082,16 @@ fn loopback_ssh_lost_core_rejoins_original_shell_and_never_replays_init() {
     let mut client = retty_daemon::Client::connect(&socket).unwrap();
     let original = client.list().unwrap()[0].clone();
     client.retire().unwrap();
-    assert!(wait(&mut rt, |s| !s.focused_session().unwrap().alive()));
+    assert!(wait(&mut rt, |_| !socket.exists()));
+    // Protocol 20 SCM_RIGHTS handoff keeps the live Mux session running directly on pty-holder.
+    assert!(rt.state.focused_session().unwrap().alive());
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("echo direct_$RUN_ID\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "direct_73")));
+    rt.state.network_changed();
+    assert!(wait(&mut rt, |_| retty_daemon::Client::connect(&socket).is_ok()));
     assert!(
         wait(&mut rt, |s| s.focused_session().unwrap().alive()),
         "{:?}",

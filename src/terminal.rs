@@ -2051,6 +2051,7 @@ mod tests {
             title: "new".into(),
             application_cursor: false,
             bracketed_paste: false,
+            grid_patch: Vec::new(),
             vt: String::new(),
             incremental: false,
             links: vec![],

@@ -746,6 +746,67 @@ impl Session {
         Ok(Self::build_frame(&mut term, offset, Some(inc)))
     }
 
+    pub(crate) fn ready_frame_grid(
+        &self,
+        offset: usize,
+        now: Instant,
+        grid: &mut retty_vt::GridWireState,
+    ) -> Result<Frame, Instant> {
+        let mut term = self.term();
+        let replies = &mut term.parser.callbacks_mut().replies;
+        replies.expire_at(now);
+        if let Some(until) = replies.deadline()
+            && term.info.status == Status::Running
+        {
+            return Err(until);
+        }
+        let session = term.info();
+        let parser = &mut term.parser;
+        let history_rows = parser.screen().scrollback_len();
+        parser.screen_mut().set_scrollback(offset);
+        let events = parser.callbacks();
+        let frozen = events
+            .replies
+            .frozen()
+            .filter(|_| offset == 0 && session.status == Status::Running);
+        let screen = frozen.unwrap_or_else(|| parser.screen());
+        let (grid_patch, incremental) = if offset == 0 && frozen.is_none() {
+            screen.encode_viewport_patch(Some(grid))
+        } else {
+            grid.reset();
+            screen.encode_viewport_patch(None)
+        };
+        let frame = Frame {
+            session,
+            offset: screen.scrollback(),
+            history_rows,
+            alternate_screen: screen.alternate_screen(),
+            title: events.title.clone(),
+            application_cursor: screen.application_cursor(),
+            bracketed_paste: screen.bracketed_paste(),
+            vt: String::new(),
+            incremental,
+            grid_patch,
+            pictures: if frozen.is_some() {
+                Vec::new()
+            } else {
+                events.graphics.visible(screen)
+            },
+            links: if frozen.is_some() {
+                Vec::new()
+            } else {
+                events.links.visible(screen)
+            },
+            cwd: events.cwd.clone(),
+            clipboard: events.clipboard.clone(),
+            bell: events.bell,
+            program: events.program.current(),
+            shell: events.shell.state(),
+        };
+        parser.screen_mut().set_scrollback(0);
+        Ok(frame)
+    }
+
     fn build_frame(
         term: &mut Term,
         offset: usize,
@@ -781,6 +842,7 @@ impl Session {
             bracketed_paste: screen.bracketed_paste(),
             vt,
             incremental,
+            grid_patch: Vec::new(),
             pictures: if frozen.is_some() {
                 Vec::new()
             } else {
