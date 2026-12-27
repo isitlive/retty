@@ -131,6 +131,20 @@ fn remove_copy(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn peer_alive(stream: &UnixStream) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::socket::{MsgFlags, recv};
+    let mut byte = [0u8; 1];
+    match recv(
+        stream.as_raw_fd(),
+        &mut byte,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    ) {
+        Ok(0) | Err(Errno::ECONNRESET | Errno::ENOTCONN | Errno::EBADF) => false,
+        Ok(_) | Err(_) => true,
+    }
+}
+
 impl Outbox {
     pub(crate) fn disabled() -> Self {
         Self {
@@ -221,7 +235,7 @@ impl Outbox {
 
     pub fn shutdown(&self, force: bool) -> io::Result<()> {
         let mut queue = self.queue.lock().unwrap();
-        if !force && !queue.streams.is_empty() {
+        if !force && (!queue.uploading.is_empty() || queue.streams.values().any(peer_alive)) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "file transfer in progress",
@@ -406,6 +420,22 @@ mod tests {
         assert!(outbox.queue.lock().unwrap().uploading.is_empty());
         assert!(outbox.list().is_empty());
         assert!(outbox.register(&client).is_err());
+    }
+
+    #[test]
+    fn shutdown_allows_closing_after_fetch_peer_disconnects_before_worker_unwinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(&dir.path().join("daemon.sock"));
+        let (server, client) = UnixStream::pair().unwrap();
+        let _active = outbox.register(&server).unwrap();
+        assert_eq!(
+            outbox.shutdown(false).unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        assert!(outbox.shutdown(false).is_ok());
+        assert!(outbox.register(&server).is_err());
     }
 
     #[test]

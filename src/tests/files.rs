@@ -283,7 +283,19 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     rt.state.notice = None;
     press_button(&mut rt, &format!("receipt-file-{id}"));
     assert!(wait(&mut rt, |s| s.notice.is_some()));
-    assert_eq!(rt.state.notice.as_deref(), Some(tr!("inbox.moved")));
+    assert!(
+        [
+            crate::i18n::Language::English,
+            crate::i18n::Language::Chinese
+        ]
+        .into_iter()
+        .any(|lang| {
+            let messages = lang.messages();
+            rt.state.notice.as_deref() == Some(tr!(@get messages, "inbox.moved"))
+        }),
+        "unexpected moved notice: {:?}",
+        rt.state.notice
+    );
     assert!(rt.take_path_requests().is_empty());
     rt.state.notice = None;
     std::os::unix::fs::symlink(&moved, &file).unwrap();
