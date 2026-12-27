@@ -97,19 +97,7 @@ impl retty_vt::Callbacks for Events {
 
 /// Standard alphabet; padding optional; ignores ASCII whitespace; `None` on invalid bytes.
 pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    use base64::Engine;
-    let cleaned: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let stripped = cleaned
-        .strip_suffix(b"==")
-        .or_else(|| cleaned.strip_suffix(b"="))
-        .unwrap_or(&cleaned);
-    base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(stripped)
-        .ok()
+    retty_vt::decode_base64(input)
 }
 
 #[cfg(test)]

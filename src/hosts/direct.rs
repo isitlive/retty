@@ -126,6 +126,8 @@ impl Hosts {
         let host = machine.id.clone();
         let requested = source.share.lock().unwrap().next(machine.share_network);
         let share = machine.network_share();
+        let share_enabled = machine.share_network;
+        let share_mode = machine.network_share_mode;
         let share_proxy = Arc::clone(&self.share_proxy);
         std::thread::spawn(move || {
             let mut slot = source.connection.lock().unwrap();
@@ -136,6 +138,15 @@ impl Hosts {
                 let proxy = share.and_then(|_| Hosts::ensure_share_proxy(&share_proxy).ok());
                 let error = connection.share_with_proxy(share, proxy).err();
                 source.publish_share(connection);
+                if error.is_none() {
+                    net_helper::spawn_reconfigure_network(
+                        connection.socket(),
+                        share_enabled,
+                        share_mode,
+                        connection.shared_port(),
+                        source.share_generation.load(Ordering::Acquire),
+                    );
+                }
                 drop(slot);
                 let _ = tx.send(Update {
                     host,

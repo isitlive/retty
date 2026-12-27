@@ -304,14 +304,21 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
     body
 }
 
-fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: bool) -> El {
+fn route_input(
+    ui: &Ui,
+    row: usize,
+    field: crate::manage::RouteField,
+    edit: &TextEdit,
+    placeholder: &str,
+    mono: bool,
+) -> El {
     let font = if mono {
         field_font().mono()
     } else {
         field_font()
     };
     text_input(edit, font)
-        .key(format!("form-field-{index}"))
+        .key(format!("route-field-{row}-{field:?}"))
         .single_line()
         .h(34.)
         .px(9.)
@@ -323,7 +330,7 @@ fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: 
         .border(1., ui.border)
         .color(ui.foreground)
         .placeholder(placeholder, ui.muted)
-        .on_edit(move |s: &mut AppState| s.form_field(index))
+        .on_edit(move |s: &mut AppState| s.route_field(row, field))
         .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
         .on_submit(|s: &mut AppState, _: &mut Tx| {
             s.save_machine_form();
@@ -332,7 +339,7 @@ fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: 
 
 fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
     use crate::config::RoutePolicy;
-    use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
+    use crate::manage::RouteField;
 
     let jump_candidates = state.jump_candidates(form.id.as_deref());
     let mut section = col().key("machine-routes").w_full().gap(10.);
@@ -440,7 +447,6 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
         let count = form.routes.len();
         let can_remove = form.id.is_none() || count > 1;
         for (i, draft) in form.routes.iter().enumerate() {
-            let base = ROUTE_FIELD_BASE + i * ROUTE_FIELD_STRIDE;
             let mut controls = row().center_y().gap(3.);
             if draft.is_relay {
                 controls = controls.child(
@@ -522,7 +528,8 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .center_y()
                                 .child(el().grow(1.).min_w(0.).child(route_input(
                                     ui,
-                                    base,
+                                    i,
+                                    RouteField::Label,
                                     &draft.label,
                                     tr!(ui, "machine.routeLabelHint"),
                                     false,
@@ -594,7 +601,8 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                     top = top
                         .child(el().grow(1.).min_w(0.).child(route_input(
                             ui,
-                            base,
+                            i,
+                            RouteField::Label,
                             &draft.label,
                             tr!(ui, "machine.routeLabelHint"),
                             false,
@@ -609,14 +617,16 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .center_y()
                                 .child(el().grow(1.).min_w(0.).child(route_input(
                                     ui,
-                                    base + 1,
+                                    i,
+                                    RouteField::HostOrServer,
                                     &draft.relay_server,
                                     tr!(ui, "machine.relayServerHint"),
                                     true,
                                 )))
                                 .child(el().w(136.).child(route_input(
                                     ui,
-                                    base + 2,
+                                    i,
+                                    RouteField::PortOrNode,
                                     &draft.relay_node,
                                     tr!(ui, "machine.relayNodeHint"),
                                     true,
@@ -629,7 +639,8 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .center_y()
                                 .child(el().grow(1.).min_w(0.).child(route_input(
                                     ui,
-                                    base + 3,
+                                    i,
+                                    RouteField::JumpOrToken,
                                     &draft.relay_token,
                                     tr!(ui, "machine.relayTokenHint"),
                                     true,
@@ -655,7 +666,8 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                             .center_y()
                             .child(el().grow(1.).min_w(0.).child(route_input(
                                 ui,
-                                base,
+                                i,
+                                RouteField::Label,
                                 &draft.label,
                                 tr!(ui, "machine.routeLabelHint"),
                                 false,
@@ -669,14 +681,16 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                             .center_y()
                             .child(el().grow(1.).min_w(0.).child(route_input(
                                 ui,
-                                base + 1,
+                                i,
+                                RouteField::HostOrServer,
                                 &draft.host,
                                 tr!(ui, "machine.routeHostHint"),
                                 true,
                             )))
                             .child(el().w(78.).child(route_input(
                                 ui,
-                                base + 2,
+                                i,
+                                RouteField::PortOrNode,
                                 &draft.port,
                                 tr!(ui, "machine.routePort"),
                                 true,
@@ -684,7 +698,8 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                     )
                     .child(route_input(
                         ui,
-                        base + 3,
+                        i,
+                        RouteField::JumpOrToken,
                         &draft.proxy_jump,
                         tr!(ui, "machine.routeProxyJumpHint"),
                         true,

@@ -970,7 +970,11 @@ impl AppState {
             if !machine.remote_daemon {
                 return Err(tr!("links.fileNeedsDaemon").to_owned());
             }
-            let target = crate::upload::Target::new(machine, self.hosts.control(&machine.id))?;
+            let target = crate::upload::Target::with_socket(
+                machine,
+                self.hosts.control(&machine.id),
+                self.hosts.socket(&machine.id),
+            )?;
             Box::new(move || target.queue_remote_file(&path).map(|_| ()))
         } else {
             let Some(identity) = self.local_daemon_identity() else {

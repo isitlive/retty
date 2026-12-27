@@ -21,7 +21,9 @@ use std::thread;
 
 use crate::bpf_maps::{BpfBackend, CgroupCfg, RETTY_CG_FLAG_BLOCK_IPV6, TakeOrigDst};
 use crate::protocol::{
-    HelperRequest, HelperResponse, MAX_RPC_LINE_BYTES, build_id, valid_session_id,
+    BINARY_LOOKUP_MAGIC, BINARY_LOOKUP_REQ_LEN, BINARY_STATUS_ERROR, BINARY_STATUS_FORBIDDEN,
+    BINARY_STATUS_NOT_FOUND, HelperRequest, HelperResponse, MAX_RPC_LINE_BYTES, build_id,
+    decode_binary_lookup_req, encode_binary_lookup_err, encode_binary_lookup_ok, valid_session_id,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +68,56 @@ fn process_real_uid(pid: u32) -> io::Result<u32> {
         io::ErrorKind::NotFound,
         format!("cannot determine Uid for pid {pid}"),
     ))
+}
+
+/// Collects live descendant PIDs of `root_pid` owned by `owner_uid` (or any UID when `owner_uid == 0`).
+/// Capped at 2048 PIDs to stay bounded under fork-heavy workloads.
+fn collect_descendants(root_pid: u32, owner_uid: u32) -> Vec<u32> {
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == root_pid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, after)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        // Fields after `)`: state, ppid, ...
+        let mut fields = after.split_whitespace();
+        let _state = fields.next();
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        children_by_ppid.entry(ppid).or_default().push(pid);
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root_pid];
+    while let Some(cur) = stack.pop() {
+        let Some(kids) = children_by_ppid.get(&cur) else {
+            continue;
+        };
+        for &kid in kids {
+            if out.len() >= 2048 {
+                return out;
+            }
+            if owner_uid == 0 || process_real_uid(kid).is_ok_and(|u| u == owner_uid) {
+                out.push(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    out
 }
 
 struct SessionEntry {
@@ -131,10 +183,11 @@ impl HelperServer {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let srv = Arc::clone(&self);
+                    let stop_flag = Arc::clone(&stop);
                     let _ = thread::Builder::new()
                         .name("retty-net-helper-rpc".into())
                         .spawn(move || {
-                            let _ = srv.handle_client(stream);
+                            let _ = srv.handle_client(stream, &stop_flag);
                         });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -148,21 +201,31 @@ impl HelperServer {
         Ok(())
     }
 
-    fn handle_client(&self, mut stream: UnixStream) -> io::Result<()> {
+    fn handle_client(&self, mut stream: UnixStream, stop: &AtomicBool) -> io::Result<()> {
         let _ = stream.set_nonblocking(false);
         let timeout = Some(std::time::Duration::from_secs(2));
         let _ = stream.set_read_timeout(timeout);
         let _ = stream.set_write_timeout(timeout);
         let cred = peer_cred(&stream)?;
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
-        let n = reader
-            .by_ref()
-            .take(MAX_RPC_LINE_BYTES as u64)
-            .read_line(&mut line)?;
-        if n == 0 {
-            return Ok(());
+        let mut first = [0u8; 1];
+        match stream.read_exact(&mut first) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
         }
+        if first[0] == BINARY_LOOKUP_MAGIC {
+            return self.serve_binary_lookups(stream, cred, first[0], stop);
+        }
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut tail = Vec::new();
+        reader
+            .by_ref()
+            .take(MAX_RPC_LINE_BYTES.saturating_sub(1) as u64)
+            .read_until(b'\n', &mut tail)?;
+        let mut raw = Vec::with_capacity(1 + tail.len());
+        raw.push(first[0]);
+        raw.extend_from_slice(&tail);
+        let line = String::from_utf8_lossy(&raw);
         let response = match serde_json::from_str::<HelperRequest>(line.trim()) {
             Ok(req) => self.dispatch(cred, req),
             Err(err) => HelperResponse::Error {
@@ -176,6 +239,77 @@ impl HelperServer {
         stream.flush()
     }
 
+    fn serve_binary_lookups(
+        &self,
+        mut stream: UnixStream,
+        cred: PeerCred,
+        first_byte: u8,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let mut req_buf = [0u8; BINARY_LOOKUP_REQ_LEN];
+        req_buf[0] = first_byte;
+        stream.read_exact(&mut req_buf[1..])?;
+        loop {
+            let reply = match decode_binary_lookup_req(req_buf) {
+                Some((client_port, family)) => {
+                    match self.lookup_orig_dst(cred, client_port, family) {
+                        Ok(TakeOrigDst::Allowed(addr, cgroup_id)) => {
+                            encode_binary_lookup_ok(addr, cgroup_id)
+                        }
+                        Ok(TakeOrigDst::Forbidden) => {
+                            encode_binary_lookup_err(BINARY_STATUS_FORBIDDEN)
+                        }
+                        Ok(TakeOrigDst::NotFound) => {
+                            encode_binary_lookup_err(BINARY_STATUS_NOT_FOUND)
+                        }
+                        Err(_) => encode_binary_lookup_err(BINARY_STATUS_ERROR),
+                    }
+                }
+                None => encode_binary_lookup_err(BINARY_STATUS_ERROR),
+            };
+            stream.write_all(&reply)?;
+            stream.flush()?;
+
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                match stream.read_exact(&mut req_buf) {
+                    Ok(()) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    fn lookup_orig_dst(
+        &self,
+        cred: PeerCred,
+        client_port: u16,
+        family: Option<u8>,
+    ) -> io::Result<TakeOrigDst> {
+        let sessions = &self.sessions;
+        self.backend
+            .take_orig_dst_if(family, client_port, &mut |cgroup_id| {
+                cred.uid == 0
+                    || sessions.lock().is_ok_and(|map| {
+                        !map.iter().any(|((owner_uid, _), entry)| {
+                            entry.cgroup_id == cgroup_id && *owner_uid != cred.uid
+                        })
+                    })
+            })
+    }
+
     fn dispatch(&self, cred: PeerCred, req: HelperRequest) -> HelperResponse {
         match req {
             HelperRequest::Ping => HelperResponse::Pong {
@@ -183,6 +317,7 @@ impl HelperServer {
                 build: build_id().to_owned(),
                 ebpf_ready: self.backend.is_ready(),
                 ipv6_ready: self.backend.is_ipv6_ready(),
+                binary_lookup: true,
                 cgroup_root: self.cgroup_root.display().to_string(),
             },
             HelperRequest::AttachSession {
@@ -207,35 +342,22 @@ impl HelperServer {
             HelperRequest::LookupOrigDst {
                 client_port,
                 family,
-            } => {
-                let sessions = &self.sessions;
-                let res = self
-                    .backend
-                    .take_orig_dst_if(family, client_port, &mut |cgroup_id| {
-                        cred.uid == 0
-                            || sessions.lock().is_ok_and(|map| {
-                                !map.iter().any(|((owner_uid, _), entry)| {
-                                    entry.cgroup_id == cgroup_id && *owner_uid != cred.uid
-                                })
-                            })
-                    });
-                match res {
-                    Ok(TakeOrigDst::Allowed(addr, cgroup_id)) => HelperResponse::OrigDst {
-                        ip: addr.ip().to_string(),
-                        port: addr.port(),
-                        cgroup_id,
-                    },
-                    Ok(TakeOrigDst::Forbidden) => HelperResponse::Error {
-                        message: "orig_dst belongs to another uid".into(),
-                    },
-                    Ok(TakeOrigDst::NotFound) => HelperResponse::Error {
-                        message: format!("no original destination for port {client_port}"),
-                    },
-                    Err(err) => HelperResponse::Error {
-                        message: err.to_string(),
-                    },
-                }
-            }
+            } => match self.lookup_orig_dst(cred, client_port, family) {
+                Ok(TakeOrigDst::Allowed(addr, cgroup_id)) => HelperResponse::OrigDst {
+                    ip: addr.ip().to_string(),
+                    port: addr.port(),
+                    cgroup_id,
+                },
+                Ok(TakeOrigDst::Forbidden) => HelperResponse::Error {
+                    message: "orig_dst belongs to another uid".into(),
+                },
+                Ok(TakeOrigDst::NotFound) => HelperResponse::Error {
+                    message: format!("no original destination for port {client_port}"),
+                },
+                Err(err) => HelperResponse::Error {
+                    message: err.to_string(),
+                },
+            },
         }
     }
 
@@ -310,14 +432,18 @@ impl HelperServer {
             };
         }
 
-        if self.write_cgroup_procs
-            && let Err(err) = fs::write(dir.join("cgroup.procs"), format!("{pid}\n"))
-        {
-            let _ = self.backend.delete_cgroup(cgroup_id);
-            let _ = fs::remove_dir(&dir);
-            return HelperResponse::Error {
-                message: format!("attach pid {pid} to {}: {err}", dir.display()),
-            };
+        if self.write_cgroup_procs {
+            if let Err(err) = fs::write(dir.join("cgroup.procs"), format!("{pid}\n")) {
+                let _ = self.backend.delete_cgroup(cgroup_id);
+                let _ = fs::remove_dir(&dir);
+                return HelperResponse::Error {
+                    message: format!("attach pid {pid} to {}: {err}", dir.display()),
+                };
+            }
+            // Best-effort hot-attach live descendant processes (for already-running shells).
+            for child_pid in collect_descendants(pid, cred.uid) {
+                let _ = fs::write(dir.join("cgroup.procs"), format!("{child_pid}\n"));
+            }
         }
 
         self.sessions.lock().unwrap().insert(
@@ -346,6 +472,18 @@ impl HelperServer {
             .remove(&(cred.uid, session_id))
         {
             let _ = self.backend.delete_cgroup(entry.cgroup_id);
+            if self.write_cgroup_procs {
+                let detached = self.cgroup_root.join("detached");
+                let _ = fs::create_dir_all(&detached);
+                if let Ok(procs) = fs::read_to_string(entry.cgroup_dir.join("cgroup.procs")) {
+                    for line in procs.lines() {
+                        let pid = line.trim();
+                        if !pid.is_empty() {
+                            let _ = fs::write(detached.join("cgroup.procs"), format!("{pid}\n"));
+                        }
+                    }
+                }
+            }
             let _ = fs::remove_dir(&entry.cgroup_dir);
         }
         HelperResponse::Detached
@@ -438,6 +576,7 @@ mod tests {
                 build: build_id().to_owned(),
                 ebpf_ready: true,
                 ipv6_ready: true,
+                binary_lookup: true,
                 cgroup_root: cg_root.display().to_string(),
             }
         );
@@ -629,5 +768,80 @@ mod tests {
                 cgroup_id: 888,
             }
         );
+    }
+
+    #[test]
+    fn persistent_binary_lookup_handles_multiple_requests_and_uid_isolation() {
+        use crate::protocol::{
+            BINARY_LOOKUP_RESP_LEN, decode_binary_lookup_resp, encode_binary_lookup_req,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bin-helper.sock");
+        let cg_root = dir.path().join("retty.slice");
+        let backend = Arc::new(MockBpfBackend::default());
+        let my_uid = unsafe { libc::geteuid() };
+        backend.insert_orig_dst(41001, "198.18.0.11:443".parse().unwrap(), 11);
+        backend.insert_orig_dst(41001, "[2001:2:0:7e77::11]:8443".parse().unwrap(), 12);
+        backend.insert_orig_dst(41002, "198.18.0.12:80".parse().unwrap(), 99);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Arc::new(HelperServer::new(
+            sock.clone(),
+            cg_root,
+            false,
+            Arc::clone(&backend) as _,
+        ));
+        if my_uid != 0 {
+            server.sessions.lock().unwrap().insert(
+                (my_uid.wrapping_add(1), "foreign".into()),
+                SessionEntry {
+                    cgroup_id: 99,
+                    cgroup_dir: dir.path().join("foreign"),
+                },
+            );
+        }
+        let run_srv = Arc::clone(&server);
+        let run_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = run_srv.run(run_stop);
+        });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut roundtrip = |port: u16, fam: Option<u8>| {
+            stream
+                .write_all(&encode_binary_lookup_req(port, fam))
+                .unwrap();
+            stream.flush().unwrap();
+            let mut resp = [0u8; BINARY_LOOKUP_RESP_LEN];
+            stream.read_exact(&mut resp).unwrap();
+            decode_binary_lookup_resp(resp)
+        };
+
+        assert_eq!(
+            roundtrip(41001, Some(4)).unwrap(),
+            ("198.18.0.11:443".parse().unwrap(), 11)
+        );
+        assert_eq!(
+            roundtrip(41001, Some(6)).unwrap(),
+            ("[2001:2:0:7e77::11]:8443".parse().unwrap(), 12)
+        );
+        assert_eq!(roundtrip(41001, Some(4)), Err(BINARY_STATUS_NOT_FOUND));
+        if my_uid != 0 {
+            assert_eq!(roundtrip(41002, Some(4)), Err(BINARY_STATUS_FORBIDDEN));
+        }
+
+        drop(stream);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

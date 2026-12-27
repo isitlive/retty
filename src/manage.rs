@@ -140,8 +140,13 @@ fn edit(text: impl Into<String>) -> TextEdit {
     edit
 }
 
-pub const ROUTE_FIELD_BASE: usize = 100;
-pub const ROUTE_FIELD_STRIDE: usize = 4;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteField {
+    Label,
+    HostOrServer,
+    PortOrNode,
+    JumpOrToken,
+}
 
 /// Editable connection channel row inside [`MachineForm`] (direct/ProxyJump SSH or jump-server relay).
 pub struct RouteDraft {
@@ -231,37 +236,30 @@ impl AppState {
             }
             Panel::Import(form) => &mut form.input,
             Panel::ConnectPicker { query, .. } => query,
-            Panel::Machine(form) => {
-                if index < form.fields.len() {
-                    &mut form.fields[index]
-                } else if index >= ROUTE_FIELD_BASE {
-                    let offset = index - ROUTE_FIELD_BASE;
-                    let row = offset / ROUTE_FIELD_STRIDE;
-                    let col = offset % ROUTE_FIELD_STRIDE;
-                    if let Some(route) = form.routes.get_mut(row) {
-                        if route.is_relay {
-                            match col {
-                                0 => &mut route.label,
-                                1 => &mut route.relay_server,
-                                2 => &mut route.relay_node,
-                                _ => &mut route.relay_token,
-                            }
-                        } else {
-                            match col {
-                                0 => &mut route.label,
-                                1 => &mut route.host,
-                                2 => &mut route.port,
-                                _ => &mut route.proxy_jump,
-                            }
-                        }
-                    } else {
-                        &mut self.scratch
-                    }
-                } else {
-                    &mut self.scratch
-                }
-            }
+            Panel::Machine(form) => form.fields.get_mut(index).unwrap_or(&mut self.scratch),
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
+            _ => &mut self.scratch,
+        }
+    }
+
+    /// The typed text field for a connection route row in the machine form.
+    pub fn route_field(&mut self, row: usize, field: RouteField) -> &mut TextEdit {
+        match &mut self.panel {
+            Panel::Machine(form) => match form.routes.get_mut(row) {
+                Some(route) if route.is_relay => match field {
+                    RouteField::Label => &mut route.label,
+                    RouteField::HostOrServer => &mut route.relay_server,
+                    RouteField::PortOrNode => &mut route.relay_node,
+                    RouteField::JumpOrToken => &mut route.relay_token,
+                },
+                Some(route) => match field {
+                    RouteField::Label => &mut route.label,
+                    RouteField::HostOrServer => &mut route.host,
+                    RouteField::PortOrNode => &mut route.port,
+                    RouteField::JumpOrToken => &mut route.proxy_jump,
+                },
+                None => &mut self.scratch,
+            },
             _ => &mut self.scratch,
         }
     }

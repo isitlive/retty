@@ -142,6 +142,106 @@ pub(crate) fn receive(
     store(&root()?, name, inbox, io::stdin().lock(), from, sha256)
 }
 
+/// Streams a file directly over `daemon.sock` into `~/.retty/{cache|inbox}/<uuid>/<name>`.
+/// After `Response::Ack`, reads exact `bytes` followed by a 32-byte raw SHA-256 digest.
+pub(crate) fn serve_put(
+    mut stream: std::os::unix::net::UnixStream,
+    name: String,
+    bytes: u64,
+    inbox: bool,
+) -> io::Result<()> {
+    use crate::protocol::{RESPONSE_LIMIT, Response, write_message};
+    use std::io::Write;
+    use std::time::Duration;
+
+    stream.set_nonblocking(false)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    if let Err(err) = Transfer::check_name(&name).and_then(|()| {
+        if bytes > MAX_FILE_SIZE {
+            Err(invalid("file exceeds 4 GiB"))
+        } else {
+            Ok(())
+        }
+    }) {
+        return write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT);
+    }
+
+    let base = match root() {
+        Ok(base) => base,
+        Err(err) => return write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
+    };
+    let path = match stage_in(&base) {
+        Ok(path) => path,
+        Err(err) => return write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
+    };
+    let staging = path.parent().unwrap().to_path_buf();
+
+    let result = (|| -> io::Result<PathBuf> {
+        write_message(&mut stream, &Response::Ack, RESPONSE_LIMIT)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated cache upload stream",
+                ));
+            }
+            file.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        let mut expected_digest = [0u8; 32];
+        stream.read_exact(&mut expected_digest)?;
+        let actual_digest = hash.finalize();
+        if actual_digest.as_slice() != expected_digest {
+            return Err(invalid("upload SHA-256 mismatch"));
+        }
+        file.sync_all()?;
+        drop(file);
+        let dir = base.join(if inbox { "inbox" } else { "cache" });
+        crate::ensure_private_dir(&dir)?;
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        if !inbox {
+            let used = scan(&dir, true, SystemTime::now())?
+                .iter()
+                .fold(0u64, |n, f| n.saturating_add(f.bytes));
+            if used.saturating_add(bytes) > CACHE_LIMIT {
+                return Err(invalid("Retty cache is full"));
+            }
+        }
+        let dest = dir.join(TransferId::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&dest)?;
+        let target = dest.join(&name);
+        if let Err(e) = fs::rename(&path, &target) {
+            let _ = fs::remove_dir(dest);
+            return Err(e);
+        }
+        Ok(target)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    let _ = fs::remove_dir(&staging);
+
+    match result {
+        Ok(target) => write_message(&mut stream, &Response::CachePath(target), RESPONSE_LIMIT),
+        Err(err) => write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
+    }
+}
+
 fn store(
     base: &Path,
     name: &str,

@@ -815,6 +815,105 @@ impl Client {
         }
         Ok(bytes)
     }
+
+    pub fn probe_helper(
+        &mut self,
+        staged_path: Option<std::path::PathBuf>,
+    ) -> io::Result<crate::protocol::HelperProbeInfo> {
+        match self.call(&Request::ProbeHelper { staged_path })? {
+            Response::HelperProbe(info) => Ok(info),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn reconfigure_network(
+        &mut self,
+        mode: crate::protocol::RequestedNetMode,
+        upstream: Option<String>,
+        generation: u64,
+    ) -> io::Result<()> {
+        self.ack(&Request::ReconfigureNetwork {
+            mode,
+            upstream,
+            generation,
+        })
+    }
+
+    /// Opens a bidirectional TCP tunnel to `host:port` through the daemon host.
+    pub fn dial_tcp(path: &Path, host: &str, port: u16) -> io::Result<UnixStream> {
+        let mut client = Self::connect(path)?;
+        let timeout = Some(Duration::from_secs(10));
+        client.stream.set_read_timeout(timeout)?;
+        client.stream.set_write_timeout(timeout)?;
+        client.ack(&Request::DialTcp {
+            host: host.to_owned(),
+            port,
+        })?;
+        client.stream.set_read_timeout(None)?;
+        client.stream.set_write_timeout(None)?;
+        Ok(client.stream)
+    }
+
+    /// Streams a file directly over `daemon.sock` into `~/.retty/{cache|inbox}/<uuid>/<name>`
+    /// with a trailing 32-byte raw SHA-256 verification digest.
+    pub fn put_cache<R: std::io::Read>(
+        path: &Path,
+        name: &str,
+        bytes: u64,
+        inbox: bool,
+        reader: &mut R,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        crate::Transfer::check_name(name)?;
+        if bytes > crate::MAX_FILE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file exceeds 4 GiB",
+            ));
+        }
+        let mut client = Self::connect(path)?;
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(60)))?;
+        client.ack(&Request::CachePut {
+            name: name.to_owned(),
+            bytes,
+            inbox,
+        })?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let want = (remaining as usize).min(buf.len());
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "source truncated during cache upload",
+                ));
+            }
+            client.stream.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        let digest = hash.finalize();
+        client.stream.write_all(digest.as_slice())?;
+        client.stream.flush()?;
+        match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
+            Response::CachePath(target) => Ok(target),
+            other => Err(unexpected(other)),
+        }
+    }
 }
 
 /// One ordered control stream, up to four requests awaiting ACK. The writer

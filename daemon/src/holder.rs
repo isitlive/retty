@@ -343,6 +343,7 @@ pub(crate) fn terminal(request: &Request) -> bool {
             | Request::Close { .. }
             | Request::Signal { .. }
             | Request::Inspect { .. }
+            | Request::ReconfigureNetwork { .. }
             | Request::Attach { .. }
             | Request::Observe { .. }
     )

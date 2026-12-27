@@ -39,7 +39,11 @@ impl AppState {
                 self.warn(tr!("paste.cacheNeedsDaemon"));
                 return;
             }
-            match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
+            match crate::upload::Target::with_socket(
+                machine,
+                self.hosts.control(&machine.id),
+                self.hosts.socket(&machine.id),
+            ) {
                 Ok(target) => Some(target),
                 Err(error) => {
                     self.warn(error);

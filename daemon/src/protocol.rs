@@ -476,6 +476,51 @@ pub(crate) enum Request {
     },
     /// Removes all stored Canvas views from this daemon.
     ClearNotes,
+    /// Probes local `retty-net-helper` state directly inside the daemon (avoids an extra SSH shell).
+    ProbeHelper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged_path: Option<PathBuf>,
+    },
+    /// Dynamically attaches, re-targets, or detaches live PTY sessions on the shared network stack.
+    ReconfigureNetwork {
+        mode: RequestedNetMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream: Option<String>,
+        #[serde(default)]
+        generation: u64,
+    },
+    /// Streams a file directly into `~/.retty/{cache|inbox}/<uuid>/<name>` over `daemon.sock`.
+    /// After `Response::Ack`, the caller streams exact `bytes` followed by a 32-byte raw SHA-256 digest.
+    CachePut {
+        name: String,
+        bytes: u64,
+        #[serde(default)]
+        inbox: bool,
+    },
+    /// Opens a bidirectional TCP stream to `host:port` from the daemon host after `Response::Ack`.
+    DialTcp {
+        host: String,
+        port: u16,
+    },
+}
+
+/// Host-side probe summary returned by `Request::ProbeHelper`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HelperProbeInfo {
+    pub socket_path: String,
+    pub helper_running: bool,
+    pub ebpf_ready: bool,
+    pub ipv6_ready: bool,
+    pub installed: bool,
+    pub is_root: bool,
+    pub staged_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_build: Option<String>,
+    pub expected_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,6 +589,8 @@ pub(crate) enum Response {
     MeshSent(crate::MeshSendResult),
     Note(crate::Note),
     Notes(Vec<crate::Note>),
+    HelperProbe(HelperProbeInfo),
+    CachePath(PathBuf),
     Ack,
     Error { code: ErrorCode, message: String },
 }
@@ -897,6 +944,31 @@ mod tests {
             serde_json::to_value(&notes_delta).unwrap(),
             serde_json::json!({"op": "notes", "watch": true, "delta": true})
         );
+
+        let wave2_reqs = [
+            Request::ProbeHelper {
+                staged_path: Some(PathBuf::from("/tmp/net-helper")),
+            },
+            Request::ReconfigureNetwork {
+                mode: RequestedNetMode::Auto,
+                upstream: Some("127.0.0.1:21000".into()),
+                generation: 3,
+            },
+            Request::CachePut {
+                name: "report.pdf".into(),
+                bytes: 128,
+                inbox: true,
+            },
+            Request::DialTcp {
+                host: "127.0.0.1".into(),
+                port: 8080,
+            },
+        ];
+        for req in wave2_reqs {
+            let wire = encode(&req, REQUEST_LIMIT).unwrap();
+            let decoded: Request = read_message(&mut &wire[..], REQUEST_LIMIT).unwrap();
+            assert_eq!(decoded, req);
+        }
     }
 
     #[test]

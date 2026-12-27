@@ -64,6 +64,7 @@ impl AppState {
             .display_name(self.appearance().language.messages())
             .to_owned();
         let control = self.hosts.control(host);
+        let socket = self.hosts.socket(host);
         tx.open_files(
             rune::FileDialogOptions {
                 title: tr!("upload.choose", name = name),
@@ -82,6 +83,7 @@ impl AppState {
                 };
                 if state.config.machine(&machine.id) != Some(&machine)
                     || state.hosts.control(&machine.id) != control
+                    || state.hosts.socket(&machine.id) != socket
                 {
                     state.warn(tr!("upload.disconnected"));
                     return;
@@ -89,7 +91,7 @@ impl AppState {
                 let target = if machine.is_local() {
                     None
                 } else {
-                    match Target::new(&machine, control) {
+                    match Target::with_socket(&machine, control, socket) {
                         Ok(target) => Some(target),
                         Err(e) => {
                             state.warn(e);

@@ -1119,6 +1119,10 @@ impl Connection {
         self.master.control()
     }
 
+    pub fn socket(&self) -> PathBuf {
+        self.local_socket.clone()
+    }
+
     pub fn share_traffic_counters(&self) -> Option<std::sync::Arc<retty_net::TrafficCounters>> {
         self.share_proxy.as_ref().map(|p| p.counters())
     }

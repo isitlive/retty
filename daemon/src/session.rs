@@ -7,7 +7,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -106,7 +106,7 @@ pub(crate) struct Session {
     pid: u32,
     term: Mutex<Term>,
     writer: Mutex<Box<dyn Write + Send>>,
-    reply: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+    reply: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     #[cfg(target_os = "linux")]
     shell_image: Option<PathBuf>,
@@ -141,15 +141,191 @@ fn nonzero(size: Size) -> (std::num::NonZeroU16, std::num::NonZeroU16) {
     (size.rows.try_into().unwrap(), size.cols.try_into().unwrap())
 }
 
+struct ReaperEntry {
+    pid: u32,
+    session: Weak<Session>,
+    child: Box<dyn Child + Send + Sync>,
+    output_done: bool,
+    exited: Option<(Status, Instant)>,
+}
+
+#[derive(Default)]
+struct ReaperState {
+    entries: Vec<ReaperEntry>,
+    epoch: u64,
+}
+
+struct Reaper {
+    state: Mutex<ReaperState>,
+    wake: Condvar,
+}
+
+static SIGCHLD_WIRED: AtomicBool = AtomicBool::new(false);
+static REAPER: OnceLock<Reaper> = OnceLock::new();
+
+fn reaper() -> &'static Reaper {
+    REAPER.get_or_init(|| {
+        let r = Reaper {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("retty-pty-reaper".into())
+            .spawn(reaper_loop);
+        r
+    })
+}
+
+pub(crate) fn mark_sigchld_wired() {
+    SIGCHLD_WIRED.store(true, Ordering::Release);
+}
+
+pub(crate) fn notify_sigchld() {
+    if let Some(r) = REAPER.get() {
+        let mut state = lock(&r.state);
+        state.epoch = state.epoch.wrapping_add(1);
+        r.wake.notify_all();
+    }
+}
+
+fn reaper_register(pid: u32, session: Weak<Session>, child: Box<dyn Child + Send + Sync>) {
+    let r = reaper();
+    let mut state = lock(&r.state);
+    state.entries.push(ReaperEntry {
+        pid,
+        session,
+        child,
+        output_done: false,
+        exited: None,
+    });
+    state.epoch = state.epoch.wrapping_add(1);
+    r.wake.notify_all();
+}
+
+fn reaper_output_done(pid: u32) {
+    if let Some(r) = REAPER.get() {
+        let mut state = lock(&r.state);
+        for entry in &mut state.entries {
+            if entry.pid == pid {
+                entry.output_done = true;
+            }
+        }
+        state.epoch = state.epoch.wrapping_add(1);
+        r.wake.notify_all();
+    }
+}
+
+fn reaper_loop() {
+    let r = reaper();
+    let mut seen_gen = 0u64;
+    loop {
+        let mut ready: Vec<(Weak<Session>, Status)> = Vec::new();
+        {
+            let mut state = lock(&r.state);
+            loop {
+                if state.entries.is_empty() {
+                    let guard = r.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    seen_gen = state.epoch;
+                    continue;
+                }
+                let now = Instant::now();
+                let mut earliest_deadline: Option<Instant> = None;
+                let mut i = 0;
+                while i < state.entries.len() {
+                    let entry = &mut state.entries[i];
+                    if entry.exited.is_none() {
+                        match entry.child.try_wait() {
+                            Ok(Some(status)) => {
+                                let mapped = Status::Exited {
+                                    code: status.exit_code(),
+                                    signal: status.signal().map(str::to_owned),
+                                };
+                                if let Some(s) = entry.session.upgrade() {
+                                    s.reaped.store(true, Ordering::SeqCst);
+                                    s.exited.store(true, Ordering::SeqCst);
+                                    let _ = lock(&s.network).take();
+                                }
+                                entry.exited = Some((mapped, now + Duration::from_millis(500)));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let mapped = Status::Failed(error.to_string());
+                                if let Some(s) = entry.session.upgrade() {
+                                    s.reaped.store(true, Ordering::SeqCst);
+                                    s.exited.store(true, Ordering::SeqCst);
+                                    let _ = lock(&s.network).take();
+                                }
+                                entry.exited = Some((mapped, now + Duration::from_millis(500)));
+                            }
+                        }
+                    }
+                    if let Some((_, deadline)) = &entry.exited {
+                        if entry.output_done || now >= *deadline {
+                            let removed = state.entries.swap_remove(i);
+                            if let Some((status, _)) = removed.exited {
+                                ready.push((removed.session, status));
+                            }
+                            continue;
+                        }
+                        earliest_deadline =
+                            Some(earliest_deadline.map_or(*deadline, |d| d.min(*deadline)));
+                    }
+                    i += 1;
+                }
+                if !ready.is_empty() {
+                    seen_gen = state.epoch;
+                    break;
+                }
+                if state.entries.is_empty() {
+                    continue;
+                }
+                let fallback = if SIGCHLD_WIRED.load(Ordering::Acquire) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(50)
+                };
+                let wait_dur = earliest_deadline
+                    .map(|d| d.saturating_duration_since(Instant::now()).min(fallback))
+                    .unwrap_or(fallback);
+                let (guard, _) = r
+                    .wake
+                    .wait_timeout_while(state, wait_dur, |st| st.epoch == seen_gen)
+                    .unwrap_or_else(|e| e.into_inner());
+                seen_gen = guard.epoch;
+                break;
+            }
+        }
+        for (weak, status) in ready {
+            if let Some(session) = weak.upgrade() {
+                session.update(|term| term.info.status = status);
+            }
+        }
+    }
+}
+
 impl Session {
     #[cfg(test)]
     fn spawn(spec: CreateSpec) -> io::Result<Arc<Self>> {
         Self::spawn_with_colors(spec, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with_colors(
         spec: CreateSpec,
         colors: Option<crate::queries::Colors>,
+    ) -> io::Result<Arc<Self>> {
+        Self::spawn_with_colors_and_net(
+            spec,
+            colors,
+            Arc::new(crate::net_driver::SharedNetRuntime::new()),
+        )
+    }
+
+    pub(crate) fn spawn_with_colors_and_net(
+        spec: CreateSpec,
+        colors: Option<crate::queries::Colors>,
+        net_runtime: Arc<crate::net_driver::SharedNetRuntime>,
     ) -> io::Result<Arc<Self>> {
         let mut events = Events::default();
         events.replies.colors = colors;
@@ -184,7 +360,11 @@ impl Session {
             .map_err(io::Error::other)?;
         crate::locale::enable_pty_utf8(&*pair.master);
         let id = SessionId::new_v4();
-        let net_prep = crate::net_driver::PreparedSessionNetwork::prepare(id, &spec.env);
+        let net_prep = crate::net_driver::PreparedSessionNetwork::prepare_with_runtime(
+            id,
+            &spec.env,
+            &net_runtime,
+        );
         let mut command = CommandBuilder::new(&shell);
         command.args(&spec.args);
         command.cwd(&cwd);
@@ -259,15 +439,11 @@ impl Session {
             network: Mutex::new(active_network),
             changed: watch::Sender::new(()),
         });
-        let (done_tx, done_rx) = mpsc::channel();
         let output = Arc::clone(&session);
         std::thread::Builder::new()
             .name(format!("retty-pty-read-{pid}"))
-            .spawn(move || output.read_output(reader, done_tx))?;
-        let waiter = Arc::clone(&session);
-        std::thread::Builder::new()
-            .name(format!("retty-pty-wait-{pid}"))
-            .spawn(move || waiter.wait_child(child, done_rx))?;
+            .spawn(move || output.read_output(reader))?;
+        reaper_register(pid, Arc::downgrade(&session), child);
         Ok(session)
     }
 
@@ -280,7 +456,7 @@ impl Session {
         // block the reader or a daemon request.
         let mut reply = lock(&self.reply);
         let sender = reply.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
             let session = Arc::downgrade(self);
             let _ = std::thread::Builder::new()
                 .name("retty-tty-replies".into())
@@ -297,7 +473,7 @@ impl Session {
         let _ = sender.try_send(bytes);
     }
 
-    fn read_output(self: &Arc<Self>, mut reader: Box<dyn Read + Send>, done: mpsc::Sender<()>) {
+    fn read_output(self: &Arc<Self>, mut reader: Box<dyn Read + Send>) {
         let mut buf = vec![0; 64 * 1024];
         // EOF or EIO once every holder of the slave side is gone.
         while let Ok(n @ 1..) = reader.read(&mut buf) {
@@ -319,23 +495,80 @@ impl Session {
             self.last_read_bytes.store(n, Ordering::Release);
             self.changed.send_replace(());
         }
-        let _ = done.send(());
+        reaper_output_done(self.pid);
     }
 
-    fn wait_child(&self, mut child: Box<dyn Child + Send + Sync>, output_done: mpsc::Receiver<()>) {
-        let status = match child.wait() {
-            Ok(status) => Status::Exited {
-                code: status.exit_code(),
-                signal: status.signal().map(str::to_owned),
-            },
-            Err(error) => Status::Failed(error.to_string()),
+    pub(crate) fn reconfigure_network(
+        &self,
+        runtime: &Arc<crate::net_driver::SharedNetRuntime>,
+        mode: crate::protocol::RequestedNetMode,
+        upstream: Option<std::net::SocketAddr>,
+        generation: u64,
+    ) {
+        use crate::protocol::{
+            ActualNetDriver, RequestedNetMode, SessionNetCapability, SessionNetHealth,
+            SessionNetworkInfo,
         };
-        self.reaped.store(true, Ordering::SeqCst);
-        self.exited.store(true, Ordering::SeqCst);
-        let _ = lock(&self.network).take();
-        // Let the reader drain what the shell wrote last, unless a background job keeps the PTY open.
-        let _ = output_done.recv_timeout(Duration::from_millis(500));
-        self.update(|term| term.info.status = status);
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
+        match (mode, upstream) {
+            (RequestedNetMode::Off, _) | (_, None) => {
+                if lock(&self.network).take().is_some() {
+                    self.update(|term| {
+                        term.info.network = Some(SessionNetworkInfo {
+                            requested: RequestedNetMode::Off,
+                            actual_driver: ActualNetDriver::None,
+                            health: SessionNetHealth::NotShared,
+                            capability: SessionNetCapability::None,
+                            reason: None,
+                            upstream_port: None,
+                            upstream_generation: 0,
+                            cgroup_id: None,
+                        });
+                    });
+                }
+            }
+            (RequestedNetMode::Auto, Some(addr)) => {
+                let id = self.term().info.id;
+                let (active, info) = runtime.attach_session(id, self.pid, addr, generation);
+                if active.is_some() {
+                    *lock(&self.network) = active;
+                    self.update(|term| term.info.network = Some(info));
+                } else if lock(&self.network).take().is_some() {
+                    self.update(|term| {
+                        term.info.network = Some(SessionNetworkInfo {
+                            requested: RequestedNetMode::Auto,
+                            actual_driver: ActualNetDriver::None,
+                            health: SessionNetHealth::Degraded,
+                            capability: SessionNetCapability::None,
+                            reason: info.reason,
+                            upstream_port: Some(addr.port()),
+                            upstream_generation: generation,
+                            cgroup_id: None,
+                        });
+                    });
+                }
+            }
+            (RequestedNetMode::EnvOnly | RequestedNetMode::Tun, Some(addr)) => {
+                if lock(&self.network).take().is_some() {
+                    self.update(|term| {
+                        term.info.network = Some(SessionNetworkInfo {
+                            requested: mode,
+                            actual_driver: ActualNetDriver::None,
+                            health: SessionNetHealth::Degraded,
+                            capability: SessionNetCapability::None,
+                            reason: Some(
+                                "detached from eBPF; open a new terminal to apply env proxy".into(),
+                            ),
+                            upstream_port: Some(addr.port()),
+                            upstream_generation: generation,
+                            cgroup_id: None,
+                        });
+                    });
+                }
+            }
+        }
     }
 
     /// Locks the terminal for reading; [`Session::update`] lets such callers go first.

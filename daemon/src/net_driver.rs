@@ -13,11 +13,11 @@
 //!   env vars with zero session startup failures and records the exact degraded reason
 //!   in [`SessionNetworkInfo`].
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use retty_net::fake_dns::DEFAULT_FAKE_DNS_CAPACITY;
@@ -34,8 +34,9 @@ use crate::protocol::{
 mod helper_protocol;
 
 use helper_protocol::{
+    BINARY_LOOKUP_RESP_LEN, BINARY_STATUS_FORBIDDEN, BINARY_STATUS_NOT_FOUND,
     DEFAULT_HELPER_SOCKET as HELPER_SOCKET_DEFAULT, FAMILY_IPV4, FAMILY_IPV6, HelperRequest,
-    HelperResponse,
+    HelperResponse, decode_binary_lookup_resp, encode_binary_lookup_req,
 };
 
 pub const DEFAULT_HELPER_SOCKET: &str = HELPER_SOCKET_DEFAULT;
@@ -63,6 +64,7 @@ pub struct NetworkHelperProbe {
     pub socket_path: String,
     pub helper_ready: bool,
     pub ipv6_ready: bool,
+    pub binary_lookup: bool,
     pub running_version: Option<String>,
     pub running_build: Option<String>,
     pub expected_build: String,
@@ -104,6 +106,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             socket_path,
             helper_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
@@ -117,6 +120,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             build,
             ebpf_ready,
             ipv6_ready,
+            binary_lookup,
             ..
         }) => {
             let build = (!build.is_empty()).then_some(build);
@@ -136,6 +140,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
                 socket_path,
                 helper_ready,
                 ipv6_ready: helper_ready && ipv6_ready,
+                binary_lookup: helper_ready && binary_lookup,
                 running_version: Some(version),
                 running_build: build,
                 expected_build: expected,
@@ -147,6 +152,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             socket_path,
             helper_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
@@ -157,6 +163,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             socket_path,
             helper_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
@@ -167,6 +174,7 @@ pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> Net
             socket_path,
             helper_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
@@ -182,10 +190,72 @@ pub fn probe_helper() -> NetworkHelperProbe {
 
 struct HelperOrigDstResolver {
     socket: PathBuf,
+    use_binary: bool,
+    conn: Mutex<Option<UnixStream>>,
 }
 
 impl HelperOrigDstResolver {
+    fn new(socket: PathBuf, use_binary: bool) -> Self {
+        Self {
+            socket,
+            use_binary,
+            conn: Mutex::new(None),
+        }
+    }
+
+    fn lookup_binary_once(&self, client_port: u16, family: Option<u8>) -> io::Result<SocketAddr> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let stream = UnixStream::connect(&self.socket)?;
+            let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+            *guard = Some(stream);
+        }
+        let stream = guard.as_mut().unwrap();
+        let req = encode_binary_lookup_req(client_port, family);
+        let mut resp = [0u8; BINARY_LOOKUP_RESP_LEN];
+        let io_res = (|| -> io::Result<()> {
+            stream.write_all(&req)?;
+            stream.flush()?;
+            stream.read_exact(&mut resp)
+        })();
+        if let Err(err) = io_res {
+            *guard = None;
+            return Err(err);
+        }
+        match decode_binary_lookup_resp(resp) {
+            Ok((addr, _)) => Ok(addr),
+            Err(BINARY_STATUS_FORBIDDEN) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "orig_dst belongs to another uid",
+            )),
+            Err(BINARY_STATUS_NOT_FOUND) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no original destination for port {client_port}"),
+            )),
+            Err(code) => Err(io::Error::other(format!(
+                "helper binary lookup error {code}"
+            ))),
+        }
+    }
+
     fn lookup(&self, client_port: u16, family: Option<u8>) -> io::Result<SocketAddr> {
+        if self.use_binary {
+            return match self.lookup_binary_once(client_port, family) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    self.lookup_binary_once(client_port, family)
+                }
+                other => other,
+            };
+        }
         match rpc_call(
             &self.socket,
             &HelperRequest::LookupOrigDst {
@@ -225,14 +295,176 @@ impl OrigDstResolver for HelperOrigDstResolver {
     }
 }
 
+struct SharedStack {
+    pool: Arc<Mutex<FakeDnsPool>>,
+    dns: FakeDnsServer,
+    bridge: TransparentBridge,
+    running_build: Option<String>,
+    expected_build: String,
+    ipv6_ready: bool,
+    binary_lookup: bool,
+    ipv6_degrade_reason: Option<String>,
+}
+
+/// Daemon-wide shared Fake-DNS + TransparentBridge stack with hot-swappable upstream.
+pub(crate) struct SharedNetRuntime {
+    socket: PathBuf,
+    stack: Mutex<Option<Arc<SharedStack>>>,
+}
+
+impl Default for SharedNetRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedNetRuntime {
+    pub(crate) fn new() -> Self {
+        Self::with_socket(helper_socket_path())
+    }
+
+    pub(crate) fn with_socket(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            stack: Mutex::new(None),
+        }
+    }
+
+    fn ensure_stack(&self, upstream: SocketAddr) -> Result<Arc<SharedStack>, String> {
+        let probe = probe_helper_at(&self.socket);
+        if !probe.helper_ready {
+            return Err(probe
+                .reason
+                .unwrap_or_else(|| "retty-net-helper unavailable".into()));
+        }
+        let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref()
+            && existing.expected_build == probe.expected_build
+            && existing.running_build == probe.running_build
+            && existing.ipv6_ready == probe.ipv6_ready
+            && existing.binary_lookup == probe.binary_lookup
+        {
+            existing.bridge.set_upstream(Some(upstream));
+            return Ok(Arc::clone(existing));
+        }
+        let pool = Arc::new(Mutex::new(FakeDnsPool::with_capacity_and_ipv6(
+            DEFAULT_FAKE_DNS_CAPACITY,
+            probe.ipv6_ready,
+        )));
+        let dns = if probe.ipv6_ready {
+            FakeDnsServer::start_dual_stack(Arc::clone(&pool))
+        } else {
+            FakeDnsServer::start(Arc::clone(&pool))
+        }
+        .map_err(|err| format!("fake DNS start failed: {err}"))?;
+        let resolver = Arc::new(HelperOrigDstResolver::new(
+            self.socket.clone(),
+            probe.binary_lookup,
+        ));
+        let bridge = TransparentBridge::start_dynamic(
+            Arc::new(RwLock::new(Some(upstream))),
+            Arc::clone(&pool),
+            resolver,
+            probe.ipv6_ready,
+        )
+        .map_err(|err| format!("transparent bridge start failed: {err}"))?;
+        let ipv6_listeners_ready =
+            probe.ipv6_ready && dns.port6().is_some() && bridge.port6().is_some();
+        if !ipv6_listeners_ready {
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_ipv6_enabled(false);
+        }
+        let ipv6_degrade_reason = if !probe.ipv6_ready {
+            Some("IPv6 eBPF hooks unavailable on host; IPv4-only eBPF active".into())
+        } else if !ipv6_listeners_ready {
+            Some("IPv6 loopback [::1] unavailable; IPv4-only eBPF active".into())
+        } else {
+            None
+        };
+        let created = Arc::new(SharedStack {
+            pool,
+            dns,
+            bridge,
+            running_build: probe.running_build,
+            expected_build: probe.expected_build,
+            ipv6_ready: ipv6_listeners_ready,
+            binary_lookup: probe.binary_lookup,
+            ipv6_degrade_reason,
+        });
+        *guard = Some(Arc::clone(&created));
+        Ok(created)
+    }
+
+    pub(crate) fn clear_upstream(&self) {
+        if let Some(existing) = self
+            .stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            existing.bridge.set_upstream(None);
+        }
+    }
+
+    pub(crate) fn attach_session(
+        &self,
+        session_id: SessionId,
+        pid: u32,
+        upstream: SocketAddr,
+        generation: u64,
+    ) -> (Option<ActiveSessionNetwork>, SessionNetworkInfo) {
+        let stack = match self.ensure_stack(upstream) {
+            Ok(stack) => stack,
+            Err(reason) => {
+                return (
+                    None,
+                    SessionNetworkInfo {
+                        requested: RequestedNetMode::Auto,
+                        actual_driver: ActualNetDriver::Env,
+                        health: SessionNetHealth::Degraded,
+                        capability: SessionNetCapability::DualStack,
+                        reason: Some(reason),
+                        upstream_port: Some(upstream.port()),
+                        upstream_generation: generation,
+                        cgroup_id: None,
+                    },
+                );
+            }
+        };
+        let pending = PendingEbpf {
+            session_id: session_id.to_string(),
+            socket: self.socket.clone(),
+            stack,
+        };
+        let prepared = PreparedSessionNetwork {
+            driver: "ebpf",
+            reason: pending.stack.ipv6_degrade_reason.clone(),
+            strip_proxy_env: true,
+            network: SessionNetworkInfo {
+                requested: RequestedNetMode::Auto,
+                actual_driver: ActualNetDriver::Ebpf,
+                health: SessionNetHealth::Working,
+                capability: if pending.stack.ipv6_ready {
+                    SessionNetCapability::DualStack
+                } else {
+                    SessionNetCapability::Ipv4Only
+                },
+                reason: pending.stack.ipv6_degrade_reason.clone(),
+                upstream_port: Some(upstream.port()),
+                upstream_generation: generation,
+                cgroup_id: None,
+            },
+            pending: Some(pending),
+        };
+        prepared.activate_for_pid(pid)
+    }
+}
+
 struct PendingEbpf {
     session_id: String,
     socket: PathBuf,
-    bridge: TransparentBridge,
-    dns: FakeDnsServer,
-    pool: Arc<Mutex<FakeDnsPool>>,
-    ipv6_ready: bool,
-    ipv6_degrade_reason: Option<String>,
+    stack: Arc<SharedStack>,
 }
 
 /// Prepared network configuration computed before spawning a PTY child.
@@ -244,12 +476,11 @@ pub struct PreparedSessionNetwork {
     pending: Option<PendingEbpf>,
 }
 
-/// Live per-session transparent bridge + cgroup attachment; cleans up on Drop.
+/// Live per-session cgroup attachment sharing the daemon-wide bridge + DNS stack.
 pub struct ActiveSessionNetwork {
     session_id: String,
     socket: PathBuf,
-    _bridge: TransparentBridge,
-    _dns: FakeDnsServer,
+    _stack: Arc<SharedStack>,
 }
 
 impl Drop for ActiveSessionNetwork {
@@ -292,6 +523,15 @@ impl PreparedSessionNetwork {
         session_id: SessionId,
         env: &[(String, String)],
         socket: &Path,
+    ) -> Self {
+        let runtime = SharedNetRuntime::with_socket(socket.to_path_buf());
+        Self::prepare_with_runtime(session_id, env, &runtime)
+    }
+
+    pub(crate) fn prepare_with_runtime(
+        session_id: SessionId,
+        env: &[(String, String)],
+        runtime: &SharedNetRuntime,
     ) -> Self {
         let get = |name: &str| {
             env.iter()
@@ -405,71 +645,19 @@ impl PreparedSessionNetwork {
                         upstream_generation,
                     );
                 }
-                let probe = probe_helper_at(socket);
-                if !probe.helper_ready {
-                    return Self::degraded_env(
-                        RequestedNetMode::Auto,
-                        probe
-                            .reason
-                            .unwrap_or_else(|| "retty-net-helper unavailable".into()),
-                        upstream_port,
-                        upstream_generation,
-                    );
-                }
-                let pool = Arc::new(Mutex::new(FakeDnsPool::with_capacity_and_ipv6(
-                    DEFAULT_FAKE_DNS_CAPACITY,
-                    probe.ipv6_ready,
-                )));
-                let dns = if probe.ipv6_ready {
-                    FakeDnsServer::start_dual_stack(Arc::clone(&pool))
-                } else {
-                    FakeDnsServer::start(Arc::clone(&pool))
-                };
-                let dns = match dns {
-                    Ok(server) => server,
-                    Err(err) => {
+                let stack = match runtime.ensure_stack(upstream_addr) {
+                    Ok(stack) => stack,
+                    Err(reason) => {
                         return Self::degraded_env(
                             RequestedNetMode::Auto,
-                            format!("fake DNS start failed: {err}"),
+                            reason,
                             upstream_port,
                             upstream_generation,
                         );
                     }
                 };
-                let resolver = Arc::new(HelperOrigDstResolver {
-                    socket: socket.to_path_buf(),
-                });
-                let bridge = if probe.ipv6_ready {
-                    TransparentBridge::start_dual_stack(upstream_addr, Arc::clone(&pool), resolver)
-                } else {
-                    TransparentBridge::start(upstream_addr, Arc::clone(&pool), resolver)
-                };
-                let bridge = match bridge {
-                    Ok(bridge) => bridge,
-                    Err(err) => {
-                        return Self::degraded_env(
-                            RequestedNetMode::Auto,
-                            format!("transparent bridge start failed: {err}"),
-                            upstream_port,
-                            upstream_generation,
-                        );
-                    }
-                };
-                let ipv6_listeners_ready =
-                    probe.ipv6_ready && dns.port6().is_some() && bridge.port6().is_some();
-                if !ipv6_listeners_ready {
-                    pool.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_ipv6_enabled(false);
-                }
-                let ipv6_degrade_reason = if !probe.ipv6_ready {
-                    Some("IPv6 eBPF hooks unavailable on host; IPv4-only eBPF active".into())
-                } else if !ipv6_listeners_ready {
-                    Some("IPv6 loopback [::1] unavailable; IPv4-only eBPF active".into())
-                } else {
-                    None
-                };
-                let capability = if ipv6_listeners_ready {
+                let ipv6_degrade_reason = stack.ipv6_degrade_reason.clone();
+                let capability = if stack.ipv6_ready {
                     SessionNetCapability::DualStack
                 } else {
                     SessionNetCapability::Ipv4Only
@@ -483,19 +671,15 @@ impl PreparedSessionNetwork {
                         actual_driver: ActualNetDriver::Ebpf,
                         health: SessionNetHealth::Working,
                         capability,
-                        reason: ipv6_degrade_reason.clone(),
+                        reason: ipv6_degrade_reason,
                         upstream_port,
                         upstream_generation,
                         cgroup_id: None,
                     },
                     pending: Some(PendingEbpf {
                         session_id: session_id.to_string(),
-                        socket: socket.to_path_buf(),
-                        bridge,
-                        dns,
-                        pool,
-                        ipv6_ready: ipv6_listeners_ready,
-                        ipv6_degrade_reason,
+                        socket: runtime.socket.clone(),
+                        stack,
                     }),
                 }
             }
@@ -538,15 +722,23 @@ impl PreparedSessionNetwork {
         let Some(pending) = self.pending.take() else {
             return (None, self.network);
         };
-        let bridge6_port = pending.ipv6_ready.then(|| pending.bridge.port6()).flatten();
-        let dns6_port = pending.ipv6_ready.then(|| pending.dns.port6()).flatten();
+        let bridge6_port = pending
+            .stack
+            .ipv6_ready
+            .then(|| pending.stack.bridge.port6())
+            .flatten();
+        let dns6_port = pending
+            .stack
+            .ipv6_ready
+            .then(|| pending.stack.dns.port6())
+            .flatten();
         let resp = rpc_call(
             &pending.socket,
             &HelperRequest::AttachSession {
                 session_id: pending.session_id.clone(),
                 pid,
-                bridge_port: pending.bridge.port(),
-                dns_port: pending.dns.port(),
+                bridge_port: pending.stack.bridge.port(),
+                dns_port: pending.stack.dns.port(),
                 bridge6_port: bridge6_port.unwrap_or(0),
                 dns6_port: dns6_port.unwrap_or(0),
                 // Always fail closed on external IPv6 when IPv6 hooks/bridge aren't active
@@ -559,9 +751,10 @@ impl PreparedSessionNetwork {
                 cgroup_id,
                 ipv6_active,
             }) => {
-                let dual_stack = ipv6_active && pending.ipv6_ready;
+                let dual_stack = ipv6_active && pending.stack.ipv6_ready;
                 if !dual_stack {
                     pending
+                        .stack
                         .pool
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -575,7 +768,7 @@ impl PreparedSessionNetwork {
                     self.network.reason = None;
                 } else {
                     self.network.capability = SessionNetCapability::Ipv4Only;
-                    self.network.reason = pending.ipv6_degrade_reason.or_else(|| {
+                    self.network.reason = pending.stack.ipv6_degrade_reason.clone().or_else(|| {
                         Some("IPv6 transparent hooks inactive; IPv4-only eBPF active".into())
                     });
                 }
@@ -583,8 +776,7 @@ impl PreparedSessionNetwork {
                     Some(ActiveSessionNetwork {
                         session_id: pending.session_id,
                         socket: pending.socket,
-                        _bridge: pending.bridge,
-                        _dns: pending.dns,
+                        _stack: pending.stack,
                     }),
                     self.network,
                 )
@@ -1001,5 +1193,95 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = helper_handle.join();
         let _ = echo_handle.join();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_net_runtime_reuses_single_stack_across_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("shared-helper.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_ports: Arc<Mutex<Vec<(u16, u16)>>> = Arc::default();
+        let srv_stop = Arc::clone(&stop);
+        let srv_ports = Arc::clone(&seen_ports);
+        let handle = thread::spawn(move || {
+            let mut next_cg = 1u64;
+            while !srv_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                        let reply = match v["op"].as_str().unwrap() {
+                            "ping" => serde_json::json!({
+                                "status": "pong",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "build": expected_helper_build_id(),
+                                "ebpf_ready": true,
+                                "ipv6_ready": false,
+                                "binary_lookup": true,
+                                "cgroup_root": "/sys/fs/cgroup/retty.slice"
+                            }),
+                            "attach_session" => {
+                                srv_ports.lock().unwrap().push((
+                                    v["bridge_port"].as_u64().unwrap() as u16,
+                                    v["dns_port"].as_u64().unwrap() as u16,
+                                ));
+                                let cg = next_cg;
+                                next_cg += 1;
+                                serde_json::json!({
+                                    "status": "attached",
+                                    "cgroup_id": cg,
+                                    "ipv6_active": false
+                                })
+                            }
+                            _ => serde_json::json!({"status": "detached"}),
+                        };
+                        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let proxy = MixedProxy::start_direct().unwrap();
+        let upstream = SocketAddr::from(([127, 0, 0, 1], proxy.port()));
+        let runtime = SharedNetRuntime::with_socket(sock_path);
+        let (a1, info1) =
+            runtime.attach_session(SessionId::new_v4(), std::process::id(), upstream, 1);
+        let (a2, info2) =
+            runtime.attach_session(SessionId::new_v4(), std::process::id(), upstream, 2);
+        assert!(a1.is_some() && a2.is_some());
+        assert_eq!(info1.actual_driver, ActualNetDriver::Ebpf);
+        assert_eq!(info2.actual_driver, ActualNetDriver::Ebpf);
+        let ports = seen_ports.lock().unwrap().clone();
+        assert_eq!(ports.len(), 2);
+        assert_eq!(
+            ports[0], ports[1],
+            "both sessions must reuse one shared stack"
+        );
+        runtime.clear_upstream();
+        assert_eq!(
+            runtime
+                .stack
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bridge
+                .upstream(),
+            None
+        );
+        drop(a1);
+        drop(a2);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

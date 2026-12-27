@@ -81,3 +81,58 @@ pub fn osc7_path(value: &[u8]) -> Option<std::path::PathBuf> {
             .map(std::path::PathBuf::from)
     }
 }
+
+/// Decodes standard base64 (optional padding, ignores ASCII whitespace).
+#[must_use]
+pub fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u32> {
+        Some(match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let stripped = cleaned
+        .strip_suffix(b"==")
+        .or_else(|| cleaned.strip_suffix(b"="))
+        .unwrap_or(&cleaned);
+    if stripped.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(stripped.len() * 3 / 4);
+    for chunk in stripped.chunks(4) {
+        let mut acc = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            acc |= val(b)? << (18 - 6 * i);
+        }
+        let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
+        out.extend_from_slice(&bytes[..chunk.len().saturating_sub(1)]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::decode_base64;
+
+    #[test]
+    fn decodes_standard_and_unpadded_base64_and_rejects_invalid() {
+        assert_eq!(decode_base64(b"aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(decode_base64(b"aGk=").unwrap(), b"hi");
+        assert_eq!(decode_base64(b"aGk=\n").unwrap(), b"hi");
+        assert_eq!(decode_base64(b"aGk").unwrap(), b"hi");
+        assert_eq!(decode_base64(b"").unwrap(), b"");
+        assert_eq!(decode_base64(b"aGVs\r\n bG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64(b"5Lit5paH").unwrap(), "中文".as_bytes());
+        assert!(decode_base64(b"a*b=").is_none());
+        assert!(decode_base64(b"a").is_none());
+    }
+}

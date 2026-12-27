@@ -359,7 +359,10 @@ impl retty_vt::Callbacks for Tracker {
     }
 
     fn copy_to_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8], data: &[u8]) {
-        if let Some(text) = base64_decode(data).and_then(|bytes| String::from_utf8(bytes).ok()) {
+        if let Some(text) = retty_vt::decode_base64(data)
+            .filter(|b| !b.is_empty())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
             let seq = self.clipboard.as_ref().map_or(1, |(seq, _)| seq + 1);
             self.clipboard = Some((seq, text));
         }
@@ -372,34 +375,6 @@ impl retty_vt::Callbacks for Tracker {
     fn audible_bell(&mut self, _: &mut retty_vt::Screen) {
         self.bell += 1;
     }
-}
-
-fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
-    let value = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let data: Vec<u8> = data
-        .iter()
-        .copied()
-        .filter(|c| *c != b'=' && !c.is_ascii_whitespace())
-        .collect();
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
-    for chunk in data.chunks(4) {
-        let mut acc = 0u32;
-        for (i, c) in chunk.iter().enumerate() {
-            acc |= value(*c)? << (18 - 6 * i);
-        }
-        let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
-        out.extend_from_slice(&bytes[..chunk.len().saturating_sub(1)]);
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 fn parser(rows: u16, cols: u16, scrollback: usize) -> retty_vt::Parser<Tracker> {
@@ -2423,7 +2398,10 @@ mod tests {
         assert_eq!(tracker.cwd.as_deref(), Some(Path::new("/tmp/a b")));
         assert_eq!(tracker.clipboard, Some((1, "hello".to_owned())));
         assert_eq!(tracker.bell, 1);
-        assert_eq!(base64_decode(b"5Lit5paH"), Some("中文".as_bytes().to_vec()));
+        assert_eq!(
+            retty_vt::decode_base64(b"5Lit5paH"),
+            Some("中文".as_bytes().to_vec())
+        );
 
         parser.process(b"\x1b]9;4;4\x1b\\");
         assert_eq!(parser.callbacks().bell, 1, "OSC 9;4 is state, not a bell");

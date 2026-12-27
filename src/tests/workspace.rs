@@ -985,7 +985,7 @@ fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
 #[test]
 fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     use crate::config::{Machine, RoutePolicy, WorkPage};
-    use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
+    use crate::manage::RouteField;
 
     let mut cfg = local_config();
     let mut machine = Machine::ssh("GPU", "10.0.0.10");
@@ -1027,7 +1027,7 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     assert!(rt.find("route-remove-0").is_none());
 
     // Name the original first channel ("内网") and add two peer channels ("Tailscale", "公网" with ProxyJump).
-    rt.state.form_field(ROUTE_FIELD_BASE).text = "内网".into();
+    rt.state.route_field(0, RouteField::Label).text = "内网".into();
     press_button(&mut rt, "add-route");
     rt.frame(0.3);
     press_button(&mut rt, "add-route");
@@ -1038,24 +1038,12 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     press_button(&mut rt, "route-policy-fastest");
     rt.frame(0.45);
 
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE)
-        .text = "Tailscale".into();
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE + 1)
-        .text = "100.88.1.5".into();
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE + 2)
-        .text = "2222".into();
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE)
-        .text = "公网跳板".into();
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE + 1)
-        .text = "ops@203.0.113.9".into();
-    rt.state
-        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE + 3)
-        .text = "bastion.example.com".into();
+    rt.state.route_field(1, RouteField::Label).text = "Tailscale".into();
+    rt.state.route_field(1, RouteField::HostOrServer).text = "100.88.1.5".into();
+    rt.state.route_field(1, RouteField::PortOrNode).text = "2222".into();
+    rt.state.route_field(2, RouteField::Label).text = "公网跳板".into();
+    rt.state.route_field(2, RouteField::HostOrServer).text = "ops@203.0.113.9".into();
+    rt.state.route_field(2, RouteField::JumpOrToken).text = "bastion.example.com".into();
 
     // Move channel 2 ("公网跳板") all the way above channel 0 ("内网"): no primary hierarchy!
     let (px, py) = rt.find("panel").unwrap();
@@ -1090,13 +1078,13 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     // Reopening the machine form surfaces the per-channel user@host and proxy_jump cleanly.
     rt.state.open_machine_form(Some(&host_id));
     rt.frame(0.7);
-    assert_eq!(rt.state.form_field(ROUTE_FIELD_BASE).text, "公网跳板");
+    assert_eq!(rt.state.route_field(0, RouteField::Label).text, "公网跳板");
     assert_eq!(
-        rt.state.form_field(ROUTE_FIELD_BASE + 1).text,
+        rt.state.route_field(0, RouteField::HostOrServer).text,
         "ops@203.0.113.9"
     );
     assert_eq!(
-        rt.state.form_field(ROUTE_FIELD_BASE + 3).text,
+        rt.state.route_field(0, RouteField::JumpOrToken).text,
         "bastion.example.com"
     );
     rt.state.dismiss_panel();
@@ -1127,7 +1115,7 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
 fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     use crate::config::{Machine, WorkPage};
     use crate::latency::{Endpoint, Reading};
-    use crate::manage::ROUTE_FIELD_BASE;
+    use crate::manage::RouteField;
     use retty_net::relay::{AgentConfig, RelayAgent, RelayServer, generate_token};
 
     let token = generate_token();
@@ -1167,11 +1155,10 @@ fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(px, py));
     rt.frame(0.35);
 
-    let relay_base = ROUTE_FIELD_BASE + manage::ROUTE_FIELD_STRIDE;
-    rt.state.form_field(relay_base).text = "镜面中继".into();
-    rt.state.form_field(relay_base + 1).text = relay_addr.clone();
-    rt.state.form_field(relay_base + 2).text = "office-gpu".into();
-    rt.state.form_field(relay_base + 3).text = token.clone();
+    rt.state.route_field(1, RouteField::Label).text = "镜面中继".into();
+    rt.state.route_field(1, RouteField::HostOrServer).text = relay_addr.clone();
+    rt.state.route_field(1, RouteField::PortOrNode).text = "office-gpu".into();
+    rt.state.route_field(1, RouteField::JumpOrToken).text = token.clone();
     rt.frame(0.4);
 
     // Clicking copy-relay-cmd-1 copies the one-line intranet agent command.
@@ -1239,9 +1226,7 @@ fn jump_relay_route_picks_existing_machine_and_shares_token() {
     // Automatically picked `forgets` as the Jump Server (channel 1) while still nameable.
     assert!(rt.find("route-jump-1").is_some());
     assert!(rt.find("gen-relay-token-1").is_none());
-    rt.state
-        .form_field(manage::ROUTE_FIELD_BASE + manage::ROUTE_FIELD_STRIDE)
-        .text = "公司跳板".into();
+    rt.state.route_field(1, manage::RouteField::Label).text = "公司跳板".into();
 
     // Saving persists both equal channels and stores the shared token on the jump machine.
     assert!(rt.state.save_machine_form());

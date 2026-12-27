@@ -292,6 +292,8 @@ impl AppState {
             #[cfg(unix)]
             self.probe_net_helper(host);
         }
+        #[cfg(unix)]
+        self.reconfigure_host_network(host);
     }
 
     /// Low-frequency (~1 Hz) sampling of data-plane traffic counters while the

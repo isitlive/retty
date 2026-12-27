@@ -4,6 +4,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const DEFAULT_HELPER_SOCKET: &str = "/run/retty-net-helper/helper.sock";
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup/retty.slice";
@@ -58,6 +59,8 @@ pub enum HelperResponse {
         ebpf_ready: bool,
         #[serde(default)]
         ipv6_ready: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary_lookup: bool,
         cgroup_root: String,
     },
     Attached {
@@ -89,6 +92,85 @@ pub fn normalize_family(family: Option<u8>) -> Option<u8> {
         Some(FAMILY_IPV4 | AF_INET_LEGACY) => Some(FAMILY_IPV4),
         Some(FAMILY_IPV6 | AF_INET6_LEGACY) => Some(FAMILY_IPV6),
         _ => None,
+    }
+}
+
+pub const BINARY_LOOKUP_MAGIC: u8 = 0xB1;
+pub const BINARY_LOOKUP_REQ_LEN: usize = 4;
+pub const BINARY_LOOKUP_RESP_LEN: usize = 29;
+
+pub const BINARY_STATUS_OK_V4: u8 = 0;
+pub const BINARY_STATUS_OK_V6: u8 = 1;
+pub const BINARY_STATUS_NOT_FOUND: u8 = 2;
+pub const BINARY_STATUS_FORBIDDEN: u8 = 3;
+pub const BINARY_STATUS_ERROR: u8 = 4;
+
+#[allow(dead_code)]
+pub fn encode_binary_lookup_req(
+    client_port: u16,
+    family: Option<u8>,
+) -> [u8; BINARY_LOOKUP_REQ_LEN] {
+    let fam = normalize_family(family).unwrap_or(0);
+    let [hi, lo] = client_port.to_be_bytes();
+    [BINARY_LOOKUP_MAGIC, fam, hi, lo]
+}
+
+pub fn decode_binary_lookup_req(buf: [u8; BINARY_LOOKUP_REQ_LEN]) -> Option<(u16, Option<u8>)> {
+    if buf[0] != BINARY_LOOKUP_MAGIC {
+        return None;
+    }
+    let family = match buf[1] {
+        0 => None,
+        f => Some(normalize_family(Some(f))?),
+    };
+    Some((u16::from_be_bytes([buf[2], buf[3]]), family))
+}
+
+pub fn encode_binary_lookup_ok(addr: SocketAddr, cgroup_id: u64) -> [u8; BINARY_LOOKUP_RESP_LEN] {
+    let mut out = [0u8; BINARY_LOOKUP_RESP_LEN];
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            out[0] = BINARY_STATUS_OK_V4;
+            out[1..5].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out[0] = BINARY_STATUS_OK_V6;
+            out[1..17].copy_from_slice(&v6.octets());
+        }
+    }
+    out[17..19].copy_from_slice(&addr.port().to_be_bytes());
+    out[19..27].copy_from_slice(&cgroup_id.to_be_bytes());
+    out
+}
+
+pub fn encode_binary_lookup_err(status: u8) -> [u8; BINARY_LOOKUP_RESP_LEN] {
+    let mut out = [0u8; BINARY_LOOKUP_RESP_LEN];
+    out[0] = status;
+    out
+}
+
+#[allow(dead_code)]
+pub fn decode_binary_lookup_resp(
+    buf: [u8; BINARY_LOOKUP_RESP_LEN],
+) -> Result<(SocketAddr, u64), u8> {
+    let port = u16::from_be_bytes([buf[17], buf[18]]);
+    let cgroup_id = u64::from_be_bytes(buf[19..27].try_into().unwrap());
+    match buf[0] {
+        BINARY_STATUS_OK_V4 => {
+            let octets: [u8; 4] = buf[1..5].try_into().unwrap();
+            Ok((
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port),
+                cgroup_id,
+            ))
+        }
+        BINARY_STATUS_OK_V6 => {
+            let octets: [u8; 16] = buf[1..17].try_into().unwrap();
+            Ok((
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port),
+                cgroup_id,
+            ))
+        }
+        status => Err(status),
     }
 }
 

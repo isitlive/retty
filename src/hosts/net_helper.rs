@@ -18,6 +18,108 @@ use crate::config::NetworkShareMode;
 use crate::deploy::{RemoteHelperProbe, expected_helper_build_id};
 use crate::network_state::{HelperDeployStatus, HelperVersionRelation, compare_helper_builds};
 
+pub(super) struct Network(pub(super) Weak<Host>);
+
+impl retty_net::Connector for Network {
+    fn connect(&self, host: &str, port: u16) -> std::io::Result<retty_net::RemoteStream> {
+        let offline = || std::io::Error::from(std::io::ErrorKind::NotConnected);
+        let machine = self.0.upgrade().ok_or_else(offline)?;
+        let socket = machine
+            .published
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.socket.clone()));
+        if let Some(sock) = socket {
+            match retty_daemon::Client::dial_tcp(&sock, host, port) {
+                Ok(stream) => return retty_net::RemoteStream::from_unix(stream),
+                Err(err) if err.kind() != std::io::ErrorKind::InvalidData => return Err(err),
+                Err(_) => {} // Older daemon without DialTcp: fall back to ssh -W.
+            }
+        }
+        let mut guard = machine.connection.lock().map_err(|_| offline())?;
+        let connection = guard.as_mut().ok_or_else(offline)?;
+        if !connection.alive() {
+            return Err(offline());
+        }
+        connection.forward_stream(host, port)
+    }
+}
+
+impl Hosts {
+    pub fn socket(&self, host: &str) -> Option<PathBuf> {
+        self.published(host, |p| Some(p.socket.clone()))
+    }
+}
+
+pub(super) fn spawn_reconfigure_network(
+    socket: PathBuf,
+    share_network: bool,
+    mode: NetworkShareMode,
+    port: Option<u16>,
+    generation: u64,
+) {
+    let (req_mode, upstream) = if !share_network {
+        (retty_daemon::RequestedNetMode::Off, None)
+    } else {
+        let req_mode = match mode {
+            NetworkShareMode::Auto => retty_daemon::RequestedNetMode::Auto,
+            NetworkShareMode::Env => retty_daemon::RequestedNetMode::EnvOnly,
+            NetworkShareMode::Tun => retty_daemon::RequestedNetMode::Tun,
+        };
+        (req_mode, port.map(|p| format!("127.0.0.1:{p}")))
+    };
+    let _ = std::thread::Builder::new()
+        .name("retty-net-reconfig".into())
+        .spawn(move || {
+            if let Ok(mut client) = retty_daemon::Client::connect(&socket) {
+                let _ = client.reconfigure_network(req_mode, upstream, generation);
+            }
+        });
+}
+
+fn probe_via_daemon_or_ssh(
+    source: &Shared,
+    staged_override: Option<&Path>,
+) -> Result<RemoteHelperProbe, String> {
+    let published = source.published.lock().ok().and_then(|g| {
+        g.as_ref()
+            .map(|p| (p.socket.clone(), p.remote_helper_path.clone()))
+    });
+    if let Some((socket, default_staged)) = published {
+        let staged = staged_override
+            .map(Path::to_path_buf)
+            .unwrap_or(default_staged);
+        if let Ok(mut client) = retty_daemon::Client::connect(&socket) {
+            match client.probe_helper(Some(staged)) {
+                Ok(info) => {
+                    return Ok(RemoteHelperProbe {
+                        helper_running: info.helper_running,
+                        ebpf_ready: info.ebpf_ready,
+                        ipv6_ready: info.ipv6_ready,
+                        installed: info.installed,
+                        installed_mode: None,
+                        is_root: info.is_root,
+                        staged_exists: info.staged_exists,
+                        running_version: info.running_version,
+                        running_build: info.running_build,
+                        reason: info.reason,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+    let slot = source
+        .connection
+        .lock()
+        .map_err(|_| tr!("host.interrupted").to_owned())?;
+    let conn = slot
+        .as_ref()
+        .ok_or_else(|| tr!("session.disconnected").to_owned())?;
+    conn.probe_remote_helper(staged_override)
+}
+
 pub(super) enum HelperEvent {
     Probed {
         operation_id: u64,
@@ -170,16 +272,7 @@ impl AppState {
         let _ = std::thread::Builder::new()
             .name(format!("retty-helper-probe-{host_id}"))
             .spawn(move || {
-                let result = (|| {
-                    let slot = source
-                        .connection
-                        .lock()
-                        .map_err(|_| tr!("host.interrupted").to_owned())?;
-                    let conn = slot
-                        .as_ref()
-                        .ok_or_else(|| tr!("session.disconnected").to_owned())?;
-                    conn.probe_remote_helper(None)
-                })();
+                let result = probe_via_daemon_or_ssh(&source, None);
                 let _ = tx.send(Update {
                     host: host_id,
                     source,
@@ -274,6 +367,27 @@ impl AppState {
                 });
                 wake(&waker);
             });
+    }
+
+    pub(crate) fn reconfigure_host_network(&self, host: &str) {
+        let Some(machine) = self.config.machine(host) else {
+            return;
+        };
+        if machine.is_local() || !machine.remote_daemon {
+            return;
+        }
+        let Some(socket) = self.hosts.socket(host) else {
+            return;
+        };
+        let port = self.hosts.shared_port(host);
+        let generation = self.hosts.share_generation(host);
+        spawn_reconfigure_network(
+            socket,
+            machine.share_network,
+            machine.network_share_mode,
+            port,
+            generation,
+        );
     }
 
     pub(super) fn handle_helper_event(&mut self, host: &str, source: &Shared, event: HelperEvent) {
@@ -372,6 +486,7 @@ impl AppState {
                             }
                             entry.status = status;
                             self.acknowledge(tr!("netHelper.installedReady"));
+                            self.reconfigure_host_network(host);
                         } else {
                             entry.status = status;
                         }
@@ -497,16 +612,7 @@ impl AppState {
             let _ = std::thread::Builder::new()
                 .name(format!("retty-helper-verify-{host_id}"))
                 .spawn(move || {
-                    let result = (|| {
-                        let slot = source
-                            .connection
-                            .lock()
-                            .map_err(|_| tr!("host.interrupted").to_owned())?;
-                        let conn = slot
-                            .as_ref()
-                            .ok_or_else(|| tr!("session.disconnected").to_owned())?;
-                        conn.probe_remote_helper(Some(&staged_path))
-                    })();
+                    let result = probe_via_daemon_or_ssh(&source, Some(&staged_path));
                     let _ = tx.send(Update {
                         host: host_id,
                         source,

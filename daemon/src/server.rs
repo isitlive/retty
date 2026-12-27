@@ -29,6 +29,7 @@ struct Shared {
     outbox: crate::transfer::Outbox,
     notes: crate::notes::Notes,
     relay: crate::relay_host::RelayHost,
+    net_runtime: Arc<crate::net_driver::SharedNetRuntime>,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     /// Signalled after a `shutdown` request was acknowledged.
@@ -55,6 +56,8 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut child_sig = signal(SignalKind::child())?;
+    crate::session::mark_sigchld_wired();
     let listener = bind(path).await?;
     let holder = if split {
         let socket = path.to_owned();
@@ -108,6 +111,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         } else {
             crate::relay_host::RelayHost::open(path)
         },
+        net_runtime: Arc::new(crate::net_driver::SharedNetRuntime::new()),
         socket: abs_public,
         sessions: Mutex::default(),
         shutdown: Notify::new(),
@@ -147,6 +151,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
                 }
                 pool.forget(&path);
             }
+            _ = child_sig.recv() => crate::session::notify_sigchld(),
             _ = hangup.recv() => {}
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
@@ -370,6 +375,62 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 }
                 sessions.sort_by_key(|s| s.pid);
                 Ok(Response::Sessions(sessions))
+            }
+            Ok(req @ Request::ReconfigureNetwork { .. }) if state.holder.is_some() => {
+                for h in state.holder.as_ref().unwrap().all() {
+                    if let Ok(mut stream) = UnixStream::connect(&h.path).await {
+                        let _ = crate::holder::request(&mut stream, &req).await;
+                    }
+                }
+                Ok(Response::Ack)
+            }
+            Ok(Request::CachePut { name, bytes, inbox }) => {
+                if state.private {
+                    Err(protocol::invalid("invalid holder request"))
+                } else {
+                    let socket = reader
+                        .reunite(writer)
+                        .map_err(io::Error::other)?
+                        .into_std()?;
+                    return blocking(move || crate::cache::serve_put(socket, name, bytes, inbox))
+                        .await;
+                }
+            }
+            Ok(Request::DialTcp { host, port }) => {
+                if state.private {
+                    Err(protocol::invalid("invalid holder request"))
+                } else {
+                    let clean = host.trim_start_matches('[').trim_end_matches(']');
+                    if port == 0
+                        || clean.is_empty()
+                        || clean.len() > 255
+                        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid dial_tcp target",
+                        ))
+                    } else {
+                        let connected = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            tokio::net::TcpStream::connect((clean, port)),
+                        )
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+                        .and_then(|res| res);
+                        match connected {
+                            Ok(mut tcp) => {
+                                let _ = tcp.set_nodelay(true);
+                                write_response(&mut writer, &Response::Ack).await?;
+                                let mut socket =
+                                    reader.reunite(writer).map_err(io::Error::other)?;
+                                let _ = tokio::io::copy_bidirectional(&mut socket, &mut tcp).await;
+                                return Ok(());
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                }
             }
             Ok(mut req) if state.holder.is_some() && crate::holder::terminal(&req) => {
                 let pool = state.holder.as_ref().unwrap();
@@ -638,6 +699,57 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             blocking(move || state.notes.clear()).await?;
             Response::Ack
         }
+        Request::ProbeHelper { staged_path } => {
+            let info = blocking(move || {
+                let probe = crate::net_driver::probe_helper();
+                let is_exec = |p: &Path| {
+                    use std::os::unix::fs::PermissionsExt;
+                    p.is_file()
+                        && p.metadata()
+                            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                };
+                let staged_exists = staged_path.as_deref().is_some_and(is_exec);
+                let installed = is_exec(Path::new("/usr/local/bin/retty-net-helper"));
+                Ok(crate::protocol::HelperProbeInfo {
+                    socket_path: probe.socket_path,
+                    helper_running: probe.running_version.is_some() || probe.helper_ready,
+                    ebpf_ready: probe.helper_ready,
+                    ipv6_ready: probe.ipv6_ready,
+                    installed,
+                    is_root: nix::unistd::Uid::effective().is_root(),
+                    staged_exists,
+                    running_version: probe.running_version,
+                    running_build: probe.running_build,
+                    expected_build: probe.expected_build,
+                    reason: probe.reason,
+                })
+            })
+            .await?;
+            Response::HelperProbe(info)
+        }
+        Request::ReconfigureNetwork {
+            mode,
+            upstream,
+            generation,
+        } => {
+            let parsed_upstream = upstream
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .filter(|a| a.ip().is_loopback());
+            if mode != crate::protocol::RequestedNetMode::Auto || parsed_upstream.is_none() {
+                state.net_runtime.clear_upstream();
+            }
+            let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
+            let runtime = Arc::clone(&state.net_runtime);
+            blocking(move || {
+                for session in sessions {
+                    session.reconfigure_network(&runtime, mode, parsed_upstream, generation);
+                }
+                Ok(())
+            })
+            .await?;
+            Response::Ack
+        }
         Request::Received { id, sha256 } => {
             let state = state.clone();
             blocking(move || state.outbox.received(id, &sha256)).await?;
@@ -754,8 +866,9 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                     }
                 }
             }
+            let net_runtime = Arc::clone(&state.net_runtime);
             let session = blocking(move || {
-                Session::spawn_with_colors(
+                Session::spawn_with_colors_and_net(
                     CreateSpec {
                         cwd,
                         size,
@@ -764,6 +877,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                         env,
                     },
                     colors,
+                    net_runtime,
                 )
             })
             .await?;
@@ -834,6 +948,8 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::MeshSend { .. }
         | Request::PostNote { .. }
         | Request::FetchNoteImage { .. }
+        | Request::CachePut { .. }
+        | Request::DialTcp { .. }
         | Request::Notes { watch: true, .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")

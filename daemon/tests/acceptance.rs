@@ -2164,3 +2164,103 @@ fn protocol_18_public_daemon_downgrades_observe_delta_and_binary_input_for_proto
     stop.store(true, Ordering::Release);
     server_thread.join().unwrap();
 }
+
+#[test]
+fn dial_tcp_streams_and_reports_refused_immediately() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let daemon = Daemon::start();
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = echo.accept().unwrap();
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).unwrap();
+        stream.write_all(&buf[..n]).unwrap();
+    });
+
+    let mut tunnel = Client::dial_tcp(&daemon.socket, "127.0.0.1", echo_port).unwrap();
+    tunnel.write_all(b"wave2-dial-tcp").unwrap();
+    tunnel.flush().unwrap();
+    let mut got = [0u8; 32];
+    let n = tunnel.read(&mut got).unwrap();
+    assert_eq!(&got[..n], b"wave2-dial-tcp");
+    drop(tunnel);
+    srv.join().unwrap();
+
+    // Closed loopback port fails immediately without hanging.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let err = Client::dial_tcp(&daemon.socket, "127.0.0.1", closed_port).unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn cache_put_streams_verifies_sha256_and_supports_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let daemon = Daemon::start();
+    let payload: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
+    let cancel = AtomicBool::new(false);
+
+    let cached = Client::put_cache(
+        &daemon.socket,
+        "artifact.bin",
+        payload.len() as u64,
+        false,
+        &mut io::Cursor::new(&payload),
+        &cancel,
+    )
+    .unwrap();
+    assert!(cached.to_string_lossy().contains("/.retty/cache/"));
+    assert_eq!(std::fs::read(&cached).unwrap(), payload);
+    let _ = std::fs::remove_dir_all(cached.parent().unwrap());
+
+    let delivered = Client::put_cache(
+        &daemon.socket,
+        "inbox-item.txt",
+        payload.len() as u64,
+        true,
+        &mut io::Cursor::new(&payload),
+        &cancel,
+    )
+    .unwrap();
+    assert!(delivered.to_string_lossy().contains("/.retty/inbox/"));
+    assert_eq!(std::fs::read(&delivered).unwrap(), payload);
+    let _ = std::fs::remove_dir_all(delivered.parent().unwrap());
+
+    cancel.store(true, Ordering::Release);
+    let err = Client::put_cache(
+        &daemon.socket,
+        "cancelled.bin",
+        payload.len() as u64,
+        false,
+        &mut io::Cursor::new(&payload),
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn probe_helper_and_reconfigure_network_succeed_over_daemon_socket() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let probe = client.probe_helper(None).unwrap();
+    assert!(!probe.expected_build.is_empty());
+    assert!(!probe.staged_exists);
+
+    let _sess = client.create(spec(daemon._dir.path())).unwrap();
+    client
+        .reconfigure_network(
+            retty_daemon::RequestedNetMode::Auto,
+            Some("127.0.0.1:21000".into()),
+            1,
+        )
+        .unwrap();
+    client
+        .reconfigure_network(retty_daemon::RequestedNetMode::Off, None, 2)
+        .unwrap();
+}

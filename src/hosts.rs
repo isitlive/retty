@@ -35,6 +35,8 @@ impl ShareRequest {
 #[derive(Clone)]
 struct PublishedHost {
     control: PathBuf,
+    socket: PathBuf,
+    remote_helper_path: PathBuf,
     description: String,
     home: PathBuf,
     route_id: String,
@@ -51,6 +53,8 @@ impl PublishedHost {
         let info = connection.link.info.as_ref();
         Self {
             control: connection.control(),
+            socket: connection.socket(),
+            remote_helper_path: connection.remote_helper_path(),
             description: connection.description.clone(),
             home: connection.home.clone(),
             route_id: connection.route_id.clone(),
@@ -158,6 +162,13 @@ impl Host {
             let result = conn.share_with_proxy(machine.network_share(), proxy);
             self.publish_share(conn);
             result?;
+            net_helper::spawn_reconfigure_network(
+                conn.socket(),
+                machine.share_network,
+                machine.network_share_mode,
+                conn.shared_port(),
+                self.share_generation.load(Ordering::Acquire),
+            );
         }
         let link = conn.link.clone();
         let home = conn.home.clone();
@@ -292,21 +303,6 @@ impl Default for Hosts {
     }
 }
 
-struct Network(Weak<Host>);
-
-impl retty_net::Connector for Network {
-    fn connect(&self, host: &str, port: u16) -> std::io::Result<retty_net::RemoteStream> {
-        let offline = || std::io::Error::from(std::io::ErrorKind::NotConnected);
-        let machine = self.0.upgrade().ok_or_else(offline)?;
-        let mut guard = machine.connection.lock().map_err(|_| offline())?;
-        let connection = guard.as_mut().ok_or_else(offline)?;
-        if !connection.alive() {
-            return Err(offline());
-        }
-        connection.forward_stream(host, port)
-    }
-}
-
 impl Hosts {
     pub(super) fn ensure_share_proxy(
         slot: &Mutex<Option<Arc<retty_net::MixedProxy>>>,
@@ -321,9 +317,9 @@ impl Hosts {
     }
 
     pub fn network(&self, host: &str) -> Option<Arc<dyn retty_net::Connector>> {
-        self.entries
-            .get(host)
-            .map(|h| Arc::new(Network(Arc::downgrade(h))) as Arc<dyn retty_net::Connector>)
+        self.entries.get(host).map(|h| {
+            Arc::new(net_helper::Network(Arc::downgrade(h))) as Arc<dyn retty_net::Connector>
+        })
     }
 
     pub fn logout_risk(&self, host: &str) -> bool {

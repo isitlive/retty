@@ -19,7 +19,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -246,7 +246,7 @@ fn bind_v6_tcp_loopback() -> io::Result<TcpListener> {
 fn spawn_bridge_listener(
     name: &str,
     listener: TcpListener,
-    upstream_socks: SocketAddr,
+    upstream: Arc<RwLock<Option<SocketAddr>>>,
     dns_pool: Arc<Mutex<FakeDnsPool>>,
     resolver: Arc<dyn OrigDstResolver>,
     counters: Arc<TrafficCounters>,
@@ -260,14 +260,14 @@ fn spawn_bridge_listener(
             let Ok(client) = incoming else {
                 continue;
             };
+            let upstream = Arc::clone(&upstream);
             let pool = Arc::clone(&dns_pool);
             let res = Arc::clone(&resolver);
             let stats = Arc::clone(&counters);
             let _ = thread::Builder::new()
                 .name("retty-bridge-conn".into())
                 .spawn(move || {
-                    if let Err(err) =
-                        handle_client(client, upstream_socks, &pool, res.as_ref(), &stats)
+                    if let Err(err) = handle_client(client, &upstream, &pool, res.as_ref(), &stats)
                     {
                         stats.record_io_failure(&err);
                     }
@@ -280,6 +280,7 @@ fn spawn_bridge_listener(
 pub struct TransparentBridge {
     addr: SocketAddr,
     addr6: Option<SocketAddr>,
+    upstream: Arc<RwLock<Option<SocketAddr>>>,
     counters: Arc<TrafficCounters>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -294,7 +295,12 @@ impl TransparentBridge {
         dns_pool: Arc<Mutex<FakeDnsPool>>,
         resolver: Arc<dyn OrigDstResolver>,
     ) -> io::Result<Self> {
-        Self::start_inner(upstream_socks, dns_pool, resolver, false)
+        Self::start_dynamic(
+            Arc::new(RwLock::new(Some(upstream_socks))),
+            dns_pool,
+            resolver,
+            false,
+        )
     }
 
     /// Starts `127.0.0.1:0` and opportunistically `[::1]:0` for dual-stack eBPF
@@ -305,11 +311,18 @@ impl TransparentBridge {
         dns_pool: Arc<Mutex<FakeDnsPool>>,
         resolver: Arc<dyn OrigDstResolver>,
     ) -> io::Result<Self> {
-        Self::start_inner(upstream_socks, dns_pool, resolver, true)
+        Self::start_dynamic(
+            Arc::new(RwLock::new(Some(upstream_socks))),
+            dns_pool,
+            resolver,
+            true,
+        )
     }
 
-    fn start_inner(
-        upstream_socks: SocketAddr,
+    /// Starts a bridge whose upstream SOCKS5 address can be hot-swapped or cleared
+    /// (`None` fails closed) without restarting listeners or detaching sessions.
+    pub fn start_dynamic(
+        upstream: Arc<RwLock<Option<SocketAddr>>>,
         dns_pool: Arc<Mutex<FakeDnsPool>>,
         resolver: Arc<dyn OrigDstResolver>,
         try_ipv6: bool,
@@ -322,7 +335,7 @@ impl TransparentBridge {
         let handle = spawn_bridge_listener(
             "retty-transparent-bridge",
             listener,
-            upstream_socks,
+            Arc::clone(&upstream),
             Arc::clone(&dns_pool),
             Arc::clone(&resolver),
             Arc::clone(&counters),
@@ -338,7 +351,7 @@ impl TransparentBridge {
                         spawn_bridge_listener(
                             "retty-transparent-bridge6",
                             listener6,
-                            upstream_socks,
+                            Arc::clone(&upstream),
                             dns_pool,
                             resolver,
                             Arc::clone(&counters),
@@ -358,11 +371,20 @@ impl TransparentBridge {
         Ok(Self {
             addr,
             addr6,
+            upstream,
             counters,
             stop,
             handle: Some(handle),
             handle6,
         })
+    }
+
+    pub fn set_upstream(&self, upstream: Option<SocketAddr>) {
+        *self.upstream.write().unwrap_or_else(|e| e.into_inner()) = upstream;
+    }
+
+    pub fn upstream(&self) -> Option<SocketAddr> {
+        *self.upstream.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -408,7 +430,7 @@ impl Drop for TransparentBridge {
 
 fn handle_client(
     client: TcpStream,
-    upstream_socks: SocketAddr,
+    upstream: &RwLock<Option<SocketAddr>>,
     dns_pool: &Mutex<FakeDnsPool>,
     resolver: &dyn OrigDstResolver,
     counters: &Arc<TrafficCounters>,
@@ -421,6 +443,12 @@ fn handle_client(
             "transparent bridge accepts loopback peers only",
         ));
     }
+    let Some(upstream_socks) = *upstream.read().unwrap_or_else(|e| e.into_inner()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "transparent bridge upstream disabled",
+        ));
+    };
     let _active = counters.enter_conn();
     let orig_dst = resolver.resolve_peer(peer)?;
     let target = resolve_socks_target(orig_dst, upstream_socks, dns_pool)?;
@@ -666,5 +694,65 @@ mod tests {
         assert_eq!(snap.active_conns, 0);
 
         let _ = echo4_thread.join();
+    }
+
+    #[test]
+    fn dynamic_upstream_hot_swaps_and_fails_closed_when_cleared() {
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        let echo_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = echo.accept() {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = s.read(&mut buf) {
+                        let _ = s.write_all(&buf[..n]);
+                    }
+                }
+            }
+        });
+
+        let proxy1 = MixedProxy::start_direct().unwrap();
+        let proxy2 = MixedProxy::start_direct().unwrap();
+        let pool = Arc::new(Mutex::new(FakeDnsPool::with_capacity(8)));
+        let (fake4, _) = pool.lock().unwrap().allocate_pair("localhost").unwrap();
+        let resolver = Arc::new(DualStackMapResolver::new());
+        let slot = Arc::new(RwLock::new(Some(SocketAddr::from((
+            [127, 0, 0, 1],
+            proxy1.port(),
+        )))));
+        let bridge = TransparentBridge::start_dynamic(
+            slot,
+            Arc::clone(&pool),
+            Arc::clone(&resolver) as _,
+            false,
+        )
+        .unwrap();
+
+        let dial = |payload: &[u8]| -> io::Result<Vec<u8>> {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            let port = sock.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+            resolver.insert(false, port, SocketAddr::from((fake4, echo_port)));
+            sock.connect(&bridge.local_addr().into())?;
+            let mut stream: TcpStream = sock.into();
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(payload)?;
+            let mut buf = [0u8; 32];
+            let n = stream.read(&mut buf)?;
+            Ok(buf[..n].to_vec())
+        };
+
+        assert_eq!(dial(b"p1").unwrap(), b"p1");
+        bridge.set_upstream(None);
+        assert_eq!(bridge.upstream(), None);
+        let closed = dial(b"blocked");
+        assert!(closed.is_err() || closed.as_ref().is_ok_and(Vec::is_empty));
+        let p2_addr = SocketAddr::from(([127, 0, 0, 1], proxy2.port()));
+        bridge.set_upstream(Some(p2_addr));
+        assert_eq!(bridge.upstream(), Some(p2_addr));
+        assert_eq!(dial(b"p2").unwrap(), b"p2");
+
+        let _ = echo_thread.join();
     }
 }

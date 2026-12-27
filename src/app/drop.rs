@@ -30,7 +30,12 @@ impl AppState {
             .page(&session.page_id)
             .and_then(|page| self.config.machine(&page.machine_id))
             .is_some_and(|machine| {
-                crate::upload::Target::new(machine, self.hosts.control(&machine.id)).is_ok()
+                crate::upload::Target::with_socket(
+                    machine,
+                    self.hosts.control(&machine.id),
+                    self.hosts.socket(&machine.id),
+                )
+                .is_ok()
             })
     }
 

@@ -116,6 +116,18 @@ impl RemoteStream {
         ))
     }
 
+    /// Wraps a connected Unix domain stream (used for daemon `DialTcp` tunneling).
+    #[cfg(unix)]
+    pub fn from_unix(stream: std::os::unix::net::UnixStream) -> io::Result<Self> {
+        let reader = stream.try_clone()?;
+        let writer = UnixWriteHalf(stream.try_clone()?);
+        Ok(Self::new(
+            Box::new(reader),
+            Box::new(writer),
+            Arc::new(UnixControl(stream)),
+        ))
+    }
+
     /// Wraps a child process whose stdin and stdout carry the stream (as
     /// with `ssh -W`). stdin and stdout must be piped; a piped stderr is
     /// captured (last 8 KiB) and reported by [`StreamControl::failure`] when
@@ -186,6 +198,36 @@ impl Drop for TcpWriteHalf {
 struct TcpControl(TcpStream);
 
 impl StreamControl for TcpControl {
+    fn abort(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(unix)]
+struct UnixWriteHalf(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Write for UnixWriteHalf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixWriteHalf {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Write);
+    }
+}
+
+#[cfg(unix)]
+struct UnixControl(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl StreamControl for UnixControl {
     fn abort(&self) {
         let _ = self.0.shutdown(Shutdown::Both);
     }

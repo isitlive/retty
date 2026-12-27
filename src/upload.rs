@@ -28,6 +28,7 @@ const SSH_OPTIONS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
+    Daemon,
     Rsync,
     Scp,
     Stream,
@@ -55,6 +56,7 @@ impl Cancellation {
 #[derive(Clone)]
 pub struct Target {
     control: PathBuf,
+    socket: Option<PathBuf>,
     cli: String,
 }
 
@@ -96,8 +98,41 @@ fn response(raw: &str) -> Result<String> {
     Ok(path)
 }
 
+fn validate_published_path(path: &str, name: &str, inbox: bool) -> Result<String> {
+    if !Path::new(path).is_absolute()
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return Err(tr!("upload.badResponse").into());
+    }
+    let kind = if inbox { "inbox" } else { "cache" };
+    let parent = Path::new(path).parent().ok_or(tr!("upload.badResponse"))?;
+    let id = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<TransferId>().ok());
+    if !path.ends_with(&format!("/{name}"))
+        || id.is_none()
+        || !parent
+            .parent()
+            .is_some_and(|dir| dir.ends_with(format!(".retty/{kind}")))
+    {
+        return Err(tr!("upload.badResponse").into());
+    }
+    Ok(path.to_owned())
+}
+
 impl Target {
+    #[cfg(test)]
     pub fn new(machine: &Machine, control: Option<PathBuf>) -> Result<Self> {
+        Self::with_socket(machine, control, None)
+    }
+
+    pub fn with_socket(
+        machine: &Machine,
+        control: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    ) -> Result<Self> {
         if machine.is_local() || !machine.remote_daemon {
             return Err(tr!("paste.cacheNeedsDaemon").into());
         }
@@ -107,7 +142,11 @@ impl Target {
         let cli = crate::deploy::test_install_dir(machine).map_or(cli, |path| {
             shell_quote(&path.join("bin/retty").to_string_lossy())
         });
-        Ok(Self { control, cli })
+        Ok(Self {
+            control,
+            socket,
+            cli,
+        })
     }
 
     fn command_cancellable(
@@ -154,21 +193,7 @@ impl Target {
         )?;
         cancel.check()?;
         let path = response(&result)?;
-        let kind = if inbox { "inbox" } else { "cache" };
-        let parent = Path::new(&path).parent().ok_or(tr!("upload.badResponse"))?;
-        let id = parent
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<TransferId>().ok());
-        if !path.ends_with(&format!("/{name}"))
-            || id.is_none()
-            || !parent
-                .parent()
-                .is_some_and(|dir| dir.ends_with(format!(".retty/{kind}")))
-        {
-            return Err(tr!("upload.badResponse").into());
-        }
-        Ok(path)
+        validate_published_path(&path, name, inbox)
     }
 
     /// PNG data already lives in memory. Give ssh a bounded, anonymous file as
@@ -190,6 +215,26 @@ impl Target {
         cancel: &Cancellation,
     ) -> Result<String> {
         cancel.check()?;
+        Transfer::check_name(name).map_err(io_error)?;
+        if let Some(socket) = &self.socket {
+            match retty_daemon::Client::put_cache(
+                socket,
+                name,
+                bytes.len() as u64,
+                false,
+                &mut io::Cursor::new(bytes),
+                &cancel.0,
+            ) {
+                Ok(remote_path) => {
+                    return validate_published_path(&remote_path.to_string_lossy(), name, false);
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
+                Err(err) => {
+                    cancel.check()?;
+                    return Err(err.to_string());
+                }
+            }
+        }
         let mut file = tempfile::tempfile().map_err(io_error)?;
         file.write_all(bytes).map_err(io_error)?;
         file.rewind().map_err(io_error)?;
@@ -238,7 +283,7 @@ impl Target {
                     .arg("--");
                 command
             }
-            Method::Stream => unreachable!(),
+            Method::Stream | Method::Daemon => unreachable!(),
         };
         cmd.arg(source).arg(format!("localhost:{destination}"));
         crate::deploy::run_cancellable(cmd, Stdio::null(), TRANSFER_TIMEOUT, &cancel.0).map(|_| ())
@@ -285,6 +330,42 @@ impl Target {
         inbox: bool,
         cancel: &Cancellation,
     ) -> Result<(String, Method)> {
+        if let Some(socket) = &self.socket {
+            cancel.check()?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or(tr!("upload.invalidFile"))?;
+            Transfer::check_name(name).map_err(io_error)?;
+            let mut source = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(path)
+                .map_err(io_error)?;
+            let meta = source.metadata().map_err(io_error)?;
+            if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
+                return Err(tr!("upload.invalidFile").into());
+            }
+            match retty_daemon::Client::put_cache(
+                socket,
+                name,
+                meta.len(),
+                inbox,
+                &mut source,
+                &cancel.0,
+            ) {
+                Ok(remote_path) => {
+                    let validated =
+                        validate_published_path(&remote_path.to_string_lossy(), name, inbox)?;
+                    return Ok((validated, Method::Daemon));
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
+                Err(err) => {
+                    cancel.check()?;
+                    return Err(err.to_string());
+                }
+            }
+        }
         self.send_with_cancellable(path, inbox, &[Method::Rsync, Method::Scp], cancel)
     }
 
