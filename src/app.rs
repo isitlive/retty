@@ -1256,13 +1256,17 @@ impl AppState {
 
     /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
     pub(crate) fn terminal_active(&self) -> bool {
-        self.window_focused && self.pane_unobscured() && !self.scratchpad_open()
+        self.window_focused
+            && self.pane_unobscured()
+            && !self.scratchpad_open()
+            && !self.scratchpad_dock_captures_input()
     }
 
     pub(crate) fn pane_unobscured(&self) -> bool {
         matches!(self.panel, Panel::None)
             && self.search.is_none()
             && self.closing.is_none()
+            && self.scratchpad.closing_document().is_none()
             && !self.tools_open
             && self.pending_paste.is_none()
             && self.pending_file_send.is_none()
@@ -1719,15 +1723,38 @@ impl AppState {
             }
             changed = true;
         }
+        if (self.scratchpad_open() || self.scratchpad_dock_visible())
+            && let Some(id) = self.focused_id()
+        {
+            let canvas = self.scratchpad.canvas_mut(id);
+            if (std::mem::take(&mut canvas.reveal_active) || self.focus_requested)
+                && let Some(art) = canvas.active_artifact
+            {
+                tx.scroll_center_unless_visible_in_instant(
+                    "canvas-tabs",
+                    format!("canvas-pill-{art}"),
+                );
+            }
+        }
         if self.focus_requested {
             self.focus_requested = false;
             if self.renaming.is_none()
                 && matches!(self.panel, Panel::None)
                 && self.search.is_none()
+                && !self.confirming_removal()
                 && !self.tools_open
             {
-                if self.scratchpad_open() {
-                    tx.focus_in("scratchpad-editor", "input", false);
+                if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
+                    let source = self.focused_id().is_some_and(|id| {
+                        self.scratchpad.canvas(id).view_mode
+                            == crate::scratchpad::ArtifactViewMode::Source
+                    });
+                    let field = if source {
+                        "canvas-source-editor"
+                    } else {
+                        "scratchpad-composer"
+                    };
+                    tx.focus_in(field, "input", false);
                 } else {
                     tx.focus(pane_name(self.focused_slot()), false);
                 }

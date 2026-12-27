@@ -2767,3 +2767,52 @@ fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root()
     let t3 = rt.state.focused_id().unwrap();
     assert_eq!(rt.state.session(t3).unwrap().cwd, subdir);
 }
+
+#[test]
+fn first_connection_offers_setup_without_opening_an_empty_search_or_starting_a_session() {
+    let mut rt = runtime(state_with_terminal());
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    let current = rt.state.focused_id();
+    press_button(&mut rt, "connect-machine");
+    rt.frame(0.4);
+    assert!(rt.find("quick-query").is_none());
+    for name in ["add-machine", "import-machines", "manage-servers"] {
+        assert!(rt.find(name).is_some(), "{name}");
+    }
+    press_button(&mut rt, "add-machine");
+    rt.frame(0.4);
+    assert!(matches!(rt.state.panel, app::Panel::Machine(_)));
+    assert_eq!(rt.state.focused_id(), current);
+    assert_eq!(rt.state.sessions.len(), 1);
+}
+
+#[test]
+fn narrow_overview_lists_terminals_within_the_visible_width_and_preserves_navigation() {
+    let mut state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let active = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.4);
+    rt.frame(0.4);
+    let ([left, top, width, height], _) = rt.presented("quick-list").unwrap();
+    assert!(rt.find("overview-list").is_some());
+    for id in [first, active] {
+        let ([x, y, w, h], _) = rt
+            .presented(&format!("overview-terminal-title-{id}"))
+            .unwrap();
+        assert!(
+            x >= left && w > 140. && x + w <= left + width && y >= top && y + h <= top + height,
+            "{x} {y} {w} {h}"
+        );
+    }
+    rt.key(Key::Up.into());
+    rt.frame(0.2);
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(first));
+}

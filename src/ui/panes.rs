@@ -1,20 +1,17 @@
 use super::*;
 
-pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
+pub(super) fn search_bar(ui: &Ui, state: &AppState, main_width: f32) -> Option<El> {
     let search = state.search.as_ref()?;
+    let compact = main_width < 348.;
     let counter = match (search.current, search.matches.len()) {
+        (_, 0) if compact && search.indexed.is_some() => "0/0".to_owned(),
+        (_, 0) if compact => "↵".to_owned(),
         (_, 0) if search.indexed.is_some() => tr!(ui, "search.none").to_owned(),
         (Some(i), n) => format!("{}/{n}", i + 1),
+        (None, n) if compact && n > 0 => n.to_string(),
         (None, n) if n > 0 => tr!(ui, "search.matches", n = n),
         _ => tr!(ui, "search.enter").to_owned(),
     };
-    let main_width = (ui.panel.width
-        - if state.sidebar_open {
-            sidebar_width(ui.panel.width)
-        } else {
-            0.
-        })
-    .max(0.);
     let width = (main_width - 32.)
         .clamp(210., 400.)
         .min((main_width - 10.).max(1.));
@@ -22,11 +19,11 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
         .key("search-bar")
         .absolute((main_width - width - 16.).max(5.), 10.)
         .size(width, 42.)
-        .pl(12.)
+        .pl(if compact { 6. } else { 12. })
         .pr(5.)
         .center_y()
-        .gap(5.)
-        .child(symbol(&FIND, 16., ui.muted))
+        .gap(if compact { 2. } else { 5. })
+        .children((!compact).then(|| symbol(&FIND, 16., ui.muted)))
         .child(
             text_input(&search.edit, field_font())
                 .key(SEARCH_FIELD)
@@ -43,7 +40,14 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
                 .border(1.0, ui.border)
                 .color(ui.foreground)
                 .caret_style(caret_style(ui))
-                .placeholder(tr!(ui, "search.hint"), ui.faint)
+                .placeholder(
+                    if compact {
+                        tr!(ui, "search.short")
+                    } else {
+                        tr!(ui, "search.hint")
+                    },
+                    ui.muted,
+                )
                 .on_edit(|s: &mut AppState| -> &mut TextEdit {
                     match &mut s.search {
                         Some(search) => &mut search.edit,
@@ -53,7 +57,14 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
                 .on_submit(|s: &mut AppState, _: &mut Tx| s.search_step(true))
                 .on_escape(|s: &mut AppState, _: &mut Tx| s.close_search()),
         )
-        .child(text(counter).font(type_::MONO_CAPTION).color(ui.faint))
+        .child(
+            text(counter)
+                .help(tr!(ui, "search.enter"))
+                .font(type_::MONO_CAPTION)
+                .color(ui.muted)
+                .max_w(if compact { 52. } else { 100. })
+                .truncate_fade(),
+        )
         .child(glyph_button(
             ui,
             "search-older",
@@ -292,6 +303,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             if s.ime_owns_pointer(id, tx) {
                 return;
             }
+            s.scratchpad.dock.editor_focused = false;
             s.focus_slot(slot);
             tx.focus(crate::app::pane_name(slot), false);
             s.open_command_menu(id, press.x, press.y);
@@ -587,7 +599,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                         format!("close-exited-{slot}"),
                         tr!(ui, "terminal.dismiss"),
                         &CLOSE,
-                        move |s, _| s.close_terminal(id),
+                        move |s, _| s.request_close(id),
                     )
                     .size(24., 24.),
                 );

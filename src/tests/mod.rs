@@ -67,7 +67,7 @@ fn local_config() -> AppConfig {
     config
 }
 
-fn state_with_terminal() -> AppState {
+pub(crate) fn state_with_terminal() -> AppState {
     let mut state = AppState::with_config(local_config());
     state.add_terminal();
     assert!(state.notice.is_none(), "{:?}", state.notice);

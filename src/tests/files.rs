@@ -506,3 +506,48 @@ fn inbox_bulk_clear_works_for_received_and_sent_views() {
     assert_eq!(rt.state.inbox.sent.len(), 1);
     assert_eq!(rt.state.inbox.sent[0].id, sending_id);
 }
+
+#[test]
+fn filtered_inbox_marks_only_the_displayed_scope_before_an_explicit_global_action() {
+    use crate::inbox::{Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_path_buf();
+    for (index, host) in ["camera", "build", "laptop"].into_iter().enumerate() {
+        state.inbox.entries.push(Entry {
+            phase: Phase::Received,
+            unread: true,
+            record: Record {
+                host: host.into(),
+                machine: host.into(),
+                file: Transfer {
+                    id: TransferId::new_v4(),
+                    name: format!("{index}.log"),
+                    bytes: 7,
+                    sha256: "1".repeat(64),
+                    created_at: 1,
+                },
+                received_at: Some(1),
+            },
+        });
+    }
+    let mut rt = runtime(state);
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    rt.update(|s, _| {
+        s.open_inbox();
+        s.inbox.search_open = true;
+        s.inbox.query = rune::TextEdit::new("build");
+    });
+    rt.frame(0.6);
+    rt.frame(0.4);
+    assert_eq!(rt.state.inbox.matching().count(), 1);
+    press_button(&mut rt, "inbox-read");
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.unread(), 2);
+    assert!(rt.state.inbox.matching().all(|e| !e.unread));
+    press_button(&mut rt, "inbox-read-all");
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.unread(), 0);
+}

@@ -92,6 +92,7 @@ impl AppState {
         };
         if activate {
             self.cancel_ime();
+            self.scratchpad.retain_delivery_target(Some(id));
             self.scratchpad.clear_ui_transient();
             self.scratchpad.dock.editor_focused = false;
             self.mouse_report = None;
@@ -252,6 +253,7 @@ impl AppState {
                 group.sizes = old.sizes
             }
         }
+        self.scratchpad.retain_delivery_target(Some(group.focus));
         view.active = Some(group.focus);
         view.groups.push(group);
         self.close_panel();
@@ -283,6 +285,7 @@ impl AppState {
             view.groups[index].remove(id);
             if view.active == Some(id) {
                 view.active = Some(view.groups[index].focus);
+                self.scratchpad.retain_delivery_target(view.active);
             }
         }
         self.close_panel();
@@ -364,6 +367,7 @@ impl AppState {
         {
             group.zoomed = !group.zoomed;
             view.focus(id);
+            self.scratchpad.retain_delivery_target(Some(id));
             self.cancel_ime();
             self.focus_requested = true;
             self.save();
@@ -441,6 +445,7 @@ impl AppState {
         };
         view.groups.push(Group::new(members, id, Layout::Grid));
         view.active = Some(id);
+        self.scratchpad.retain_delivery_target(Some(id));
         self.focus_requested = true;
         self.save();
     }

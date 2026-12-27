@@ -168,7 +168,7 @@ impl ShortcutAction {
             Self::OpenNotifications => tr!(@get messages, "notify.title"),
             Self::NextAttention => tr!(@get messages, "notify.nextAttention"),
             Self::OpenInbox => tr!(@get messages, "inbox.title"),
-            Self::ToggleScratchpad => tr!(@get messages, "scratchpad.title"),
+            Self::ToggleScratchpad => tr!(@get messages, "canvas.title"),
             Self::ToggleScratchpadDock => tr!(@get messages, "scratchpad.dockToggleHelp"),
             Self::ZoomIn => tr!(@get messages, "settings.larger"),
             Self::ZoomOut => tr!(@get messages, "settings.smaller"),

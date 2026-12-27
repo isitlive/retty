@@ -124,6 +124,8 @@ impl DeleteTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CloseRequest {
     pub(crate) id: usize,
+    instance: u64,
+    status: crate::terminal::SessionStatus,
     input_version: u64,
     page_id: String,
     focused: Option<usize>,
@@ -131,9 +133,14 @@ pub(crate) struct CloseRequest {
 
 impl CloseRequest {
     pub(crate) fn new(state: &AppState, id: usize) -> Option<Self> {
-        let session = state.session(id).filter(|session| session.alive())?;
+        let session = state.session(id)?;
+        if !session.alive() && !state.scratchpad.canvas(id).has_unsent_edits() {
+            return None;
+        }
         Some(Self {
             id,
+            instance: session.instance(),
+            status: session.status().clone(),
             input_version: session.input_version(),
             page_id: state.config.active_page_id.clone(),
             focused: state.focused_id(),
@@ -147,7 +154,9 @@ impl CloseRequest {
                 .current_view()
                 .is_some_and(|view| view.tabs.contains(&self.id))
             && state.session(self.id).is_some_and(|session| {
-                session.alive() && session.input_version() == self.input_version
+                session.instance() == self.instance
+                    && session.status() == &self.status
+                    && session.input_version() == self.input_version
             })
     }
 }
@@ -333,7 +342,9 @@ impl AppState {
         if self.inbox_open() && self.inbox.confirming() {
             return true;
         }
-        self.confirm_delete.is_some() || self.closing.is_some()
+        self.confirm_delete.is_some()
+            || self.closing.is_some()
+            || self.scratchpad.closing_document().is_some()
     }
 
     /// The page under the menu may be different from the active page.
@@ -351,6 +362,10 @@ impl AppState {
     }
 
     pub(crate) fn confirm_removal(&mut self) {
+        if self.scratchpad.finish_document_close(true) {
+            self.focus_canvas_editor();
+            return;
+        }
         if let Some(request) = self.closing.take() {
             if request.valid(self) {
                 self.close_terminal(request.id);
@@ -387,6 +402,10 @@ impl AppState {
 
     /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
     pub fn back(&mut self) {
+        if self.scratchpad.finish_document_close(false) {
+            self.focus_canvas_editor();
+            return;
+        }
         if self.closing.take().is_some() {
             self.focus_requested = true;
             return;
@@ -477,6 +496,7 @@ impl AppState {
 
     pub fn open_connection_picker(&mut self) {
         self.begin_panel();
+        self.focus_form = self.config.machines.iter().any(|m| !m.is_local());
         self.panel = Panel::Switcher {
             mode: SwitchMode::Connect,
             query: Box::new(edit("")),
@@ -1857,6 +1877,7 @@ impl AppState {
                 view.tab_meta.insert(new_id, meta);
             }
         }
+        self.scratchpad.replace_session(id, new_id);
         if let Some(resume) = self.pending_resumes.remove(&id) {
             self.pending_resumes.insert(new_id, resume);
         }

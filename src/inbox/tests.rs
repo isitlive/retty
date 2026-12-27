@@ -20,6 +20,36 @@ impl Inbox {
     }
 }
 
+#[test]
+fn receipt_translates_the_system_local_label_without_renaming_a_sender() {
+    use crate::i18n::Language;
+    let mut record = Record {
+        file: Transfer {
+            id: TransferId::new_v4(),
+            bytes: 1,
+            name: "hello.md".into(),
+            sha256: "a".repeat(64),
+            created_at: 0,
+        },
+        host: "local".into(),
+        machine: "本机".into(),
+        received_at: Some(1),
+    };
+    assert_eq!(
+        record.sender_name(Language::English.messages()),
+        "Local machine"
+    );
+    assert_eq!(record.machine, "本机");
+    record.host = "remote".into();
+    assert_eq!(record.sender_name(Language::English.messages()), "本机");
+    record.host = "local".into();
+    record.machine = "Office Mac".into();
+    assert_eq!(
+        record.sender_name(Language::Chinese.messages()),
+        "Office Mac"
+    );
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
     root: PathBuf,

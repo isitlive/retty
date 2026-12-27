@@ -82,6 +82,13 @@ pub(crate) fn signal_badge_for(
     state: &AppState,
     ids: impl Iterator<Item = usize>,
 ) -> Option<SignalBadge> {
+    signal_target(state, ids).map(|(badge, _)| badge)
+}
+
+fn signal_target(
+    state: &AppState,
+    ids: impl Iterator<Item = usize>,
+) -> Option<(SignalBadge, usize)> {
     ids.filter_map(|id| {
         let mut best: Option<SignalBadge> = None;
         #[cfg(unix)]
@@ -111,9 +118,9 @@ pub(crate) fn signal_badge_for(
         if state.tab_has_network_anomaly(id) {
             best = best.max(Some(SignalBadge::Network));
         }
-        best
+        best.map(|badge| (badge, id))
     })
-    .max()
+    .max_by_key(|(badge, _)| *badge)
 }
 
 fn signal_visuals(
@@ -138,16 +145,18 @@ pub(super) fn signal(
     key: String,
 ) -> Option<El> {
     let status = signal_badge_for(state, ids)?;
+    Some(signal_icon(ui, status, key))
+}
+
+fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
     if status == SignalBadge::Working {
-        return Some(
-            spinner(ui, 13., ui.accent)
-                .key(key)
-                .label(tr!(ui, "program.working"))
-                .help(tr!(ui, "program.working")),
-        );
+        return spinner(ui, 13., ui.accent)
+            .key(key)
+            .label(tr!(ui, "program.working"))
+            .help(tr!(ui, "program.working"));
     }
     let (icon, color, label) = signal_visuals(ui, status);
-    Some(symbol(icon, 13., color).key(key).label(label).help(label))
+    symbol(icon, 13., color).key(key).label(label).help(label)
 }
 
 pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
@@ -199,69 +208,74 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         tr!(ui, "terminal.close")
     };
     let program_icon = program_icon(&label, grouped);
-    let leading_child = if let Some(indicator) = signal(
-        ui,
-        state,
-        members.iter().copied(),
-        format!("tab-signal-{id}"),
-    ) {
-        indicator
-    } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        let mut bell = dot(ui.accent).key(format!("tab-bell-{id}"));
-        if !ui.reduce_motion {
-            bell = bell.cycle(BREATHE_CYCLE);
-        }
-        bell
-    } else if !session.alive()
+    let signal = signal_target(state, members.iter().copied());
+    let bell = members
+        .iter()
+        .copied()
+        .find(|&member| state.tab_has_bell(member));
+    let ended = !session.alive()
         && !matches!(
             session.status(),
             crate::terminal::SessionStatus::Connecting(_)
-        )
-    {
-        dot(ui.warning).key(format!("tab-status-{id}"))
+        );
+    let indicator = if let Some((status, member)) = signal {
+        Some((signal_icon(ui, status, format!("tab-signal-{id}")), member))
+    } else if let Some(member) = bell {
+        let mut dot = dot(ui.accent).key(format!("tab-bell-{id}"));
+        if !ui.reduce_motion {
+            dot = dot.cycle(BREATHE_CYCLE);
+        }
+        Some((dot, member))
+    } else if ended {
+        Some((dot(ui.warning).key(format!("tab-status-{id}")), id))
     } else {
-        symbol(
-            program_icon,
-            14.5,
-            if grouped {
-                ui.accent
-            } else if active {
-                ui.body
-            } else {
-                ui.faint
-            },
-        )
+        None
     };
+    let slot = row().size(24., 24.).shrink_by(0.).center();
     let leading = row()
         .key(format!("tab-leading-{id}"))
-        .inert()
-        .size(20., 20.)
-        .center()
-        .group_opacity(1., 0.)
-        .child(leading_child);
-    let close_button = button(ui, row())
-        .key(format!("close-tab-{id}"))
-        .role("button")
-        .label(close)
-        .help(close)
-        .size(20., 20.)
-        .center()
-        .radius(5.)
-        .group_opacity(0., 1.)
-        .on_press(move |s: &mut AppState| {
-            if grouped {
-                s.dissolve(id)
-            } else {
-                s.request_close(id)
-            }
-        })
-        .child(symbol(&CLOSE, 12.5, ui.muted));
-    let leading_slot = row()
-        .size(20., 20.)
-        .shrink_by(0.)
-        .center()
-        .child(leading)
-        .child(close_button.absolute(0., 0.));
+        .size(24., 24.)
+        .center();
+    // Signals are actionable destinations. Keep close/dissolve in the context
+    // menu while a signal occupies this slot, including on pointer hover.
+    let leading_slot = if let Some((indicator, target)) = indicator {
+        slot.child(
+            leading
+                .on_press(move |s: &mut AppState| s.activate_terminal(target))
+                .child(indicator),
+        )
+    } else {
+        let color = if grouped {
+            ui.accent
+        } else if active {
+            ui.body
+        } else {
+            ui.faint
+        };
+        let leading =
+            leading
+                .inert()
+                .group_opacity(1., 0.)
+                .child(symbol(program_icon, 14.5, color));
+        let close_button = button(ui, row())
+            .key(format!("close-tab-{id}"))
+            .role("button")
+            .label(close)
+            .help(close)
+            .size(24., 24.)
+            .center()
+            .radius(5.)
+            .group_opacity(0., 1.)
+            .on_press(move |s: &mut AppState| {
+                if grouped {
+                    s.dissolve(id)
+                } else {
+                    s.request_close(id)
+                }
+            })
+            .child(symbol(&CLOSE, 12.5, ui.muted));
+        slot.child(leading).child(close_button.absolute(0., 0.))
+    };
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
@@ -453,7 +467,10 @@ fn menu_item(
         .key(key)
         .role("menuitem")
         .label(title)
-        .h(34.)
+        .focusable(true)
+        .focus_ring(1., -1., ui.accent)
+        .shrink_by(0.)
+        .h(if ui.panel.height < 436. { 27. } else { 34. })
         .px(9.)
         .w_full()
         .radius(6.)
@@ -488,10 +505,21 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     let mut menu = col()
         .key("tab-context-menu")
         .role("menu")
+        .focus_group()
+        .focus_group_axis(rune::FocusGroupAxis::Vertical)
+        .focus_group_wrap(true)
+        .on_focus_group_move(|_: &mut AppState, item, tx| {
+            if let Some(key) = item.key {
+                tx.scroll_into_view(key);
+            }
+        })
+        .max_h((ui.panel.height - TITLEBAR_HEIGHT - 12.).max(44.))
+        .scroll(rune::ScrollSpec::default())
+        .scroll_fade(rune::ScrollFade::feather(8.))
         .w(224.)
         .px(5.)
         .py(5.)
-        .gap(2.)
+        .gap(if ui.panel.height < 436. { 1. } else { 2. })
         .anchored_fit(
             format!("terminal-tab-{id}"),
             rune::Side::Bottom,
@@ -812,7 +840,7 @@ pub(super) fn tab_bar(
     }
     if state
         .focused_id()
-        .is_some_and(|id| state.session(id).is_some_and(|s| s.alive()))
+        .is_some_and(|id| state.canvas_available(id))
     {
         bar = bar.child(canvas_toggle_button(ui, state));
     }

@@ -516,9 +516,17 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
         (1280.0_f32, 800.0_f32, 2.0_f32),
     ];
 
-    for dark in [true, false] {
+    use crate::appearance::Theme;
+    for (theme, dark) in [
+        (Theme::Dark, true),
+        (Theme::Light, false),
+        (Theme::Forest, true),
+        (Theme::System, false),
+        (Theme::System, true),
+    ] {
         for (w, h, scale) in viewports {
             let mut cfg = local_config();
+            cfg.appearance.theme = theme;
             cfg.reduce_motion = true;
             let mut gpu = config::Machine::ssh(
                 "超长服务器名称-gpu-cluster-production-01",
@@ -656,28 +664,40 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             rt.state.sidebar_open = true;
             assert_clean_frame(
                 &mut rt,
-                &format!("workspace-sidebar-open(dark={dark})"),
+                &format!("workspace-sidebar-open(theme={theme:?},dark={dark})"),
                 (w, h),
             );
 
             rt.state.sidebar_open = false;
             assert_clean_frame(
                 &mut rt,
-                &format!("workspace-sidebar-closed(dark={dark})"),
+                &format!("workspace-sidebar-closed(theme={theme:?},dark={dark})"),
                 (w, h),
             );
 
             // 2. Split panes + search bar.
             rt.state.open_right();
-            assert_clean_frame(&mut rt, &format!("split-panes(dark={dark})"), (w, h));
+            assert_clean_frame(
+                &mut rt,
+                &format!("split-panes(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
             rt.update(|s, tx| s.open_search(tx));
-            assert_clean_frame(&mut rt, &format!("search-bar(dark={dark})"), (w, h));
+            assert_clean_frame(
+                &mut rt,
+                &format!("search-bar(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
             rt.state.close_search();
 
             // 3. Tools / Connections drawer.
             rt.state.tools_open = true;
             rt.state.drawer_tab = app::DrawerTab::Connections;
-            assert_clean_frame(&mut rt, &format!("tools-connections(dark={dark})"), (w, h));
+            assert_clean_frame(
+                &mut rt,
+                &format!("tools-connections(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
             rt.state.tools_open = false;
 
             // 4. Settings dialog (all tabs, including scrolled cards in Help & General).
@@ -700,12 +720,16 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 if let app::Panel::Settings(form) = &mut rt.state.panel {
                     form.tab = tab;
                 }
-                assert_clean_frame(&mut rt, &format!("settings-{tab:?}(dark={dark})"), (w, h));
+                assert_clean_frame(
+                    &mut rt,
+                    &format!("settings-{tab:?}(theme={theme:?},dark={dark})"),
+                    (w, h),
+                );
                 if tab == manage::SettingsTab::General {
                     rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
                     assert_clean_frame(
                         &mut rt,
-                        &format!("settings-General-bottom(dark={dark})"),
+                        &format!("settings-General-bottom(theme={theme:?},dark={dark})"),
                         (w, h),
                     );
                 } else if tab == manage::SettingsTab::Servers {
@@ -717,7 +741,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Servers-{target}(dark={dark})"),
+                            &format!("settings-Servers-{target}(theme={theme:?},dark={dark})"),
                             (w, h),
                         );
                     }
@@ -726,7 +750,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(card));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Help-{card}(dark={dark})"),
+                            &format!("settings-Help-{card}(theme={theme:?},dark={dark})"),
                             (w, h),
                         );
                     }
@@ -744,14 +768,14 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 }
                 assert_clean_frame(
                     &mut rt,
-                    &format!("settings-{tab:?}-en(dark={dark})"),
+                    &format!("settings-{tab:?}-en(theme={theme:?},dark={dark})"),
                     (w, h),
                 );
                 if tab == manage::SettingsTab::General {
                     rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
                     assert_clean_frame(
                         &mut rt,
-                        &format!("settings-General-en-bottom(dark={dark})"),
+                        &format!("settings-General-en-bottom(theme={theme:?},dark={dark})"),
                         (w, h),
                     );
                 } else if tab == manage::SettingsTab::Servers {
@@ -763,7 +787,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Servers-en-{target}(dark={dark})"),
+                            &format!("settings-Servers-en-{target}(theme={theme:?},dark={dark})"),
                             (w, h),
                         );
                     }
@@ -772,7 +796,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(card));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Help-en-{card}(dark={dark})"),
+                            &format!("settings-Help-en-{card}(theme={theme:?},dark={dark})"),
                             (w, h),
                         );
                     }
@@ -783,23 +807,39 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
 
             // 5. Machine form & Import form & Switcher & Command Palette.
             rt.state.open_machine_form(None);
-            assert_clean_frame(&mut rt, &format!("machine-form(dark={dark})"), (w, h));
+            assert_clean_frame(
+                &mut rt,
+                &format!("machine-form(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
             rt.state.close_panel();
 
             if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == "import") {
                 init(&mut rt.state);
-                assert_clean_frame(&mut rt, &format!("import-form(dark={dark})"), (w, h));
+                assert_clean_frame(
+                    &mut rt,
+                    &format!("import-form(theme={theme:?},dark={dark})"),
+                    (w, h),
+                );
                 rt.state.close_panel();
             }
 
             rt.state.open_switcher();
-            assert_clean_frame(&mut rt, &format!("switcher(dark={dark})"), (w, h));
+            assert_clean_frame(
+                &mut rt,
+                &format!("switcher(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
             rt.state.close_panel();
 
             #[cfg(unix)]
             {
                 rt.state.open_inbox();
-                assert_clean_frame(&mut rt, &format!("inbox(dark={dark})"), (w, h));
+                assert_clean_frame(
+                    &mut rt,
+                    &format!("inbox(theme={theme:?},dark={dark})"),
+                    (w, h),
+                );
                 rt.state.close_panel();
             }
         }
@@ -820,9 +860,17 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
         | Canary | 1580.2 | 上游 Rune 自动同步校验 |\n\n\
         ```mermaid\nflowchart LR\n  A[上游 Rune 提交] --> B[无头布局审计]\n  B --> C[自动合并或 Bisect 告警]\n```\n";
 
-    for dark in [true, false] {
+    use crate::appearance::Theme;
+    for (theme, dark) in [
+        (Theme::Dark, true),
+        (Theme::Light, false),
+        (Theme::Forest, true),
+        (Theme::System, false),
+        (Theme::System, true),
+    ] {
         for (w, h) in [(820.0_f32, 560.0_f32), (1280.0_f32, 800.0_f32)] {
             let mut cfg = local_config();
+            cfg.appearance.theme = theme;
             cfg.reduce_motion = true;
             let mut state = AppState::with_config(cfg);
             state.add_terminal();
@@ -860,7 +908,7 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
                     });
                     assert_clean_frame(
                         &mut rt,
-                        &format!("canvas-{layout:?}-{mode:?}(dark={dark})"),
+                        &format!("canvas-{layout:?}-{mode:?}(theme={theme:?},dark={dark})"),
                         (w, h),
                     );
                 }

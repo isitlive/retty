@@ -17,6 +17,7 @@ pub(crate) struct DockState {
     /// rather than the live Terminal PTY on the left.
     pub editor_focused: bool,
     pub container_width: f32,
+    pub tab_strip_width: f32,
     drag_start: Option<(usize, f32)>,
 }
 
@@ -35,6 +36,13 @@ impl DockState {
             .copied()
             .unwrap_or(DEFAULT_DOCK_RATIO)
             .clamp(MIN_DOCK_RATIO, MAX_DOCK_RATIO)
+    }
+
+    pub(super) fn replace_session(&mut self, old: usize, new: usize) {
+        if let Some(ratio) = self.ratios.remove(&old) {
+            self.ratios.insert(new, ratio);
+        }
+        self.remove_session(old);
     }
 
     pub fn remove_session(&mut self, id: usize) {

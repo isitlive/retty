@@ -8,11 +8,13 @@
 
 pub mod diff;
 pub(crate) mod dock;
+mod documents;
 pub mod editor;
 pub mod lightbox;
 mod shell;
 mod svg;
 
+use crate::core::paste_guard::{PasteGuard, newline_can_submit};
 use crate::terminal::{SharedWaker, wake};
 use dock::{summarize_text, truncate_chars};
 use rune::{Image, ImageCache, TextEdit};
@@ -117,9 +119,7 @@ impl CanvasArtifact {
     }
 
     pub fn reset(&mut self) {
-        let focused = self.source.focused;
-        self.source = TextEdit::new(&self.original);
-        self.source.focused = focused;
+        self.source.replace_text_recorded(&self.original);
     }
 
     pub fn unified_diff(&self) -> Option<String> {
@@ -159,8 +159,14 @@ impl Composer {
         }
     }
 
-    pub fn effective_as_file(&self) -> bool {
-        self.as_file || self.edit.text.len() > LONG_DRAFT_BYTES
+    #[cfg(unix)]
+    fn revision(&self) -> DraftRevision {
+        DraftRevision {
+            editor: self.edit.model_id(),
+            revision: self.edit.content_revision(),
+            as_file: self.as_file,
+            attachments: self.attachments.iter().map(|a| a.id).collect(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -219,6 +225,9 @@ impl Composer {
 pub struct SessionCanvas {
     pub layout: CanvasLayout,
     pub artifacts: Vec<CanvasArtifact>,
+    waiting: VecDeque<CanvasArtifact>,
+    pub(crate) reveal_active: bool,
+    pub(crate) document_menu: bool,
     /// `None` means blank compose mode.
     pub active_artifact: Option<u64>,
     pub view_mode: ArtifactViewMode,
@@ -262,33 +271,50 @@ pub struct InjectionPayload {
     pub wire_text: String,
 }
 
+/// The UI preview and the final send path must use the same policy.
+pub(crate) fn requires_file(text: &str, bracketed: bool) -> bool {
+    text.len() > LONG_DRAFT_BYTES || newline_can_submit(text, bracketed)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingSubmit {
-    pub terminal: usize,
-    pub session_instance: u64,
-    pub input_version: u64,
+    pub guard: PasteGuard,
     pub due_at: f64,
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
-pub(crate) struct StageRequest {
-    pub terminal: usize,
-    pub session_instance: u64,
-    pub input_version: u64,
-    pub wire_text: String,
-    pub auto_submit: bool,
-    pub clear_composer: bool,
+#[derive(Debug, PartialEq, Eq)]
+struct DraftRevision {
+    editor: u64,
+    revision: u64,
+    as_file: bool,
+    attachments: Vec<u64>,
+}
+
+#[cfg(unix)]
+struct ActiveStage {
+    guard: PasteGuard,
+    cancel: crate::upload::Cancellation,
+    draft: Option<DraftRevision>,
+    auto_submit: bool,
+}
+
+#[cfg(unix)]
+impl ActiveStage {
+    fn new(guard: PasteGuard, draft: Option<&Composer>, auto_submit: bool) -> Self {
+        Self {
+            guard,
+            draft: draft.map(Composer::revision),
+            auto_submit,
+            cancel: Default::default(),
+        }
+    }
 }
 
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct StagedInjection {
-    pub terminal: usize,
-    pub session_instance: u64,
-    pub input_version: u64,
-    pub auto_submit: bool,
-    pub clear_composer: bool,
+    pub guard: PasteGuard,
     pub result: Result<String, String>,
 }
 
@@ -372,12 +398,16 @@ pub struct Scratchpad {
     canvases: HashMap<usize, SessionCanvas>,
     default_canvas: SessionCanvas,
     pub(crate) dock: dock::DockState,
+    pending_close: Option<documents::CloseDocument>,
     pub drop_hover: bool,
     pub zoom_target: Option<ZoomTarget>,
     pub lightbox: lightbox::LightboxState,
     next_artifact_id: u64,
     next_attachment_id: u64,
-    pending_submits: Vec<PendingSubmit>,
+    next_delivery: u64,
+    pending_submit: Option<PendingSubmit>,
+    #[cfg(unix)]
+    staging: Option<ActiveStage>,
     #[cfg(unix)]
     watchers: HashMap<String, NoteWatcher>,
     #[cfg(unix)]
@@ -410,12 +440,16 @@ impl Scratchpad {
             canvases: HashMap::new(),
             default_canvas: SessionCanvas::default(),
             dock: dock::DockState::default(),
+            pending_close: None,
             drop_hover: false,
             zoom_target: None,
             lightbox: lightbox::LightboxState::new(),
             next_artifact_id: 1,
             next_attachment_id: 1,
-            pending_submits: Vec::new(),
+            next_delivery: 0,
+            pending_submit: None,
+            #[cfg(unix)]
+            staging: None,
             #[cfg(unix)]
             watchers: HashMap::new(),
             #[cfg(unix)]
@@ -465,7 +499,9 @@ impl Scratchpad {
     pub fn set_layout(&mut self, session_id: usize, layout: CanvasLayout) {
         let canvas = self.canvas_mut(session_id);
         canvas.layout = layout;
+        canvas.document_menu = false;
         if layout != CanvasLayout::Closed {
+            canvas.reveal_active = true;
             canvas.unread = 0;
         }
         self.dock
@@ -491,17 +527,43 @@ impl Scratchpad {
     pub fn mark_read(&mut self, session_id: usize) {
         if let Some(canvas) = self.canvases.get_mut(&session_id) {
             canvas.unread = 0;
+            canvas.reveal_active = true;
         }
     }
 
     pub(crate) fn clear_ui_transient(&mut self) {
+        for canvas in self.canvases.values_mut() {
+            canvas.document_menu = false;
+        }
         self.zoom_target = None;
         self.drop_hover = false;
+        self.pending_close = None;
+    }
+
+    fn invalidate_session(&mut self, id: usize) {
+        if self.pending_close.is_some_and(|c| c.session == id) {
+            self.pending_close = None;
+        }
+        self.cancel_delivery(id);
+    }
+
+    /// A restart replaces the PTY in the same tab. Keep the documents and
+    /// undo history, but never move a pending delivery to a different PTY.
+    pub(crate) fn replace_session(&mut self, old: usize, new: usize) {
+        self.invalidate_session(old);
+        self.dock.replace_session(old, new);
+        if let Some(mut canvas) = self.canvases.remove(&old) {
+            canvas.document_menu = false;
+            canvas.reveal_active = true;
+            self.dock
+                .set_open(new, canvas.layout == CanvasLayout::Docked);
+            self.canvases.insert(new, canvas);
+        }
     }
 
     pub fn remove_session(&mut self, session_id: usize) {
         self.dock.remove_session(session_id);
-        self.pending_submits.retain(|p| p.terminal != session_id);
+        self.invalidate_session(session_id);
         if let Some(mut canvas) = self.canvases.remove(&session_id) {
             canvas.composer.clear();
         }
@@ -511,38 +573,59 @@ impl Scratchpad {
         self.canvas(session_id).can_shortcut_inject()
     }
 
-    pub fn effective_as_file(&self, session_id: usize) -> bool {
-        self.canvas(session_id).composer.effective_as_file()
+    pub fn auto_as_file(&self, session_id: usize, bracketed: bool) -> bool {
+        let composer = &self.canvas(session_id).composer;
+        if composer.edit.text.len() > LONG_DRAFT_BYTES || composer.attachments.is_empty() {
+            return requires_file(&composer.edit.text, bracketed);
+        }
+        self.build_injection_payload(session_id)
+            .is_ok_and(|payload| requires_file(&payload.wire_text, bracketed))
     }
 
-    #[cfg(all(test, unix))]
-    pub fn has_pending_submits(&self) -> bool {
-        !self.pending_submits.is_empty()
+    pub fn is_staging(&self, id: usize) -> bool {
+        #[cfg(unix)]
+        return self
+            .staging
+            .as_ref()
+            .is_some_and(|stage| stage.guard.terminal == id);
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    pub fn cancel_delivery(&mut self, id: usize) {
+        if self.pending_submit.is_some_and(|p| p.guard.terminal == id) {
+            self.pending_submit = None;
+        }
+        #[cfg(unix)]
+        if self.is_staging(id)
+            && let Some(stage) = self.staging.take()
+        {
+            stage.cancel.cancel();
+        }
+    }
+
+    /// Invalidate at the transition, even if a subsequent action switches back
+    /// to the original terminal before the worker or submit timer runs.
+    pub(crate) fn retain_delivery_target(&mut self, focused: Option<usize>) {
+        if self
+            .pending_submit
+            .is_some_and(|p| Some(p.guard.terminal) != focused)
+        {
+            self.pending_submit = None;
+        }
+        #[cfg(unix)]
+        if let Some(stage) = &self.staging
+            && Some(stage.guard.terminal) != focused
+        {
+            self.cancel_delivery(stage.guard.terminal);
+        }
     }
 
     pub fn next_submit_due(&self) -> Option<f64> {
-        self.pending_submits
-            .iter()
-            .map(|p| p.due_at)
-            .min_by(f64::total_cmp)
-    }
-
-    pub(crate) fn schedule_submit(&mut self, submit: PendingSubmit) {
-        self.pending_submits.push(submit);
-    }
-
-    pub(crate) fn take_due_submits(&mut self, now: f64) -> Vec<PendingSubmit> {
-        let mut due = Vec::new();
-        let mut keep = Vec::new();
-        for p in self.pending_submits.drain(..) {
-            if now >= p.due_at {
-                due.push(p);
-            } else {
-                keep.push(p);
-            }
-        }
-        self.pending_submits = keep;
-        due
+        self.pending_submit.map(|submit| submit.due_at)
     }
 
     /// Pushes an artifact onto `session_id`'s Canvas ring buffer and selects it in `Read` mode.
@@ -553,7 +636,7 @@ impl Scratchpad {
         body: String,
         base_dir: Option<PathBuf>,
         open_dock: bool,
-    ) -> u64 {
+    ) -> Option<u64> {
         let id = self.next_artifact_id;
         self.next_artifact_id += 1;
         let display_title = if title.trim().is_empty() {
@@ -578,14 +661,9 @@ impl Scratchpad {
             #[cfg(unix)]
             images: Vec::new(),
         };
-        let canvas = self.canvas_mut(session_id);
-        canvas.artifacts.push(artifact);
-        if canvas.artifacts.len() > MAX_ARTIFACTS {
-            let overflow = canvas.artifacts.len() - MAX_ARTIFACTS;
-            canvas.artifacts.drain(..overflow);
+        if !self.canvas_mut(session_id).insert_document(artifact, false) {
+            return None;
         }
-        canvas.active_artifact = Some(id);
-        canvas.view_mode = ArtifactViewMode::Read;
         self.prefetch_artifact_images(session_id, id);
         if open_dock {
             let next = if self.layout(session_id) == CanvasLayout::Full {
@@ -595,7 +673,7 @@ impl Scratchpad {
             };
             self.set_layout(session_id, next);
         }
-        id
+        Some(id)
     }
 
     pub fn select_artifact(&mut self, session_id: usize, artifact_id: Option<u64>) {
@@ -606,6 +684,9 @@ impl Scratchpad {
         }
         let canvas = self.canvas_mut(session_id);
         canvas.active_artifact = artifact_id;
+        canvas.document_menu = false;
+        canvas.unread = 0;
+        canvas.reveal_active = true;
         canvas.view_mode = ArtifactViewMode::Read;
         self.zoom_target = None;
         if let Some(id) = artifact_id {
@@ -613,26 +694,10 @@ impl Scratchpad {
         }
     }
 
-    pub fn close_artifact(&mut self, session_id: usize, artifact_id: u64) {
-        let canvas = self.canvas_mut(session_id);
-        let Some(pos) = canvas.artifacts.iter().position(|a| a.id == artifact_id) else {
-            return;
-        };
-        canvas.artifacts.remove(pos);
-        if canvas.active_artifact == Some(artifact_id) {
-            canvas.active_artifact = if canvas.artifacts.is_empty() {
-                None
-            } else {
-                let next_idx = pos.min(canvas.artifacts.len() - 1);
-                Some(canvas.artifacts[next_idx].id)
-            };
-            canvas.view_mode = ArtifactViewMode::Read;
-        }
-        self.zoom_target = None;
-    }
-
     pub fn set_view_mode(&mut self, session_id: usize, mode: ArtifactViewMode) {
-        self.canvas_mut(session_id).view_mode = mode;
+        let canvas = self.canvas_mut(session_id);
+        canvas.view_mode = mode;
+        canvas.reveal_active = true;
         self.zoom_target = None;
     }
 
@@ -662,9 +727,7 @@ impl Scratchpad {
         if let Some(artifact) = self.canvas_mut(session_id).active_mut()
             && let Some(updated) = toggle_task_checkbox(&artifact.source.text, offset, checked)
         {
-            let focused = artifact.source.focused;
-            artifact.source = TextEdit::new(&updated);
-            artifact.source.focused = focused;
+            artifact.source.replace_text_recorded(&updated);
         }
     }
 
@@ -681,7 +744,8 @@ impl Scratchpad {
         }
         let body = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let base_dir = path.parent().map(Path::to_path_buf);
-        Ok(self.push_artifact(session_id, title.to_owned(), body, base_dir, open_dock))
+        self.push_artifact(session_id, title.to_owned(), body, base_dir, open_dock)
+            .ok_or_else(|| tr!("canvas.capacity").to_string())
     }
 
     /// Starts watching stateless `retty view` notes on a local or remote daemon.
@@ -856,15 +920,9 @@ impl Scratchpad {
                     images: note.images,
                 };
                 let canvas = self.canvas_mut(session_id);
-                canvas.artifacts.push(artifact);
-                if canvas.artifacts.len() > MAX_ARTIFACTS {
-                    let overflow = canvas.artifacts.len() - MAX_ARTIFACTS;
-                    canvas.artifacts.drain(..overflow);
-                }
-                canvas.active_artifact = Some(art_id);
-                canvas.view_mode = ArtifactViewMode::Read;
-                if is_focused {
-                    let next = if self.layout(session_id) == CanvasLayout::Full {
+                let selected = canvas.insert_document(artifact, true);
+                if is_focused && selected {
+                    let next = if canvas.layout == CanvasLayout::Full {
                         CanvasLayout::Full
                     } else {
                         CanvasLayout::Docked
@@ -1231,30 +1289,29 @@ impl Scratchpad {
     }
 
     #[cfg(unix)]
-    pub(crate) fn spawn_remote_stage(
-        &self,
-        req: StageRequest,
+    fn spawn_remote_stage(
+        &mut self,
+        guard: PasteGuard,
+        wire_text: String,
+        auto_submit: bool,
+        clear_composer: bool,
         target: crate::upload::Target,
     ) -> std::io::Result<()> {
         let tx = self.tx.clone();
         let waker = self.wake.clone();
+        let draft = clear_composer.then(|| &self.canvas(guard.terminal).composer);
+        let stage = ActiveStage::new(guard, draft, auto_submit);
+        let cancel = stage.cancel.clone();
         std::thread::Builder::new()
             .name("retty-canvas-stage".into())
             .spawn(move || {
-                let cancel = crate::upload::Cancellation::default();
                 let result = target
-                    .stage_bytes_cancellable(req.wire_text.as_bytes(), "canvas.md", &cancel)
+                    .stage_bytes_cancellable(wire_text.as_bytes(), "canvas.md", &cancel)
                     .map(|p| quote_path_for_shell(&p));
-                let _ = tx.send(Event::StagedDraftDone(StagedInjection {
-                    terminal: req.terminal,
-                    session_instance: req.session_instance,
-                    input_version: req.input_version,
-                    auto_submit: req.auto_submit,
-                    clear_composer: req.clear_composer,
-                    result,
-                }));
+                let _ = tx.send(Event::StagedDraftDone(StagedInjection { guard, result }));
                 wake(&waker);
             })?;
+        self.staging = Some(stage);
         Ok(())
     }
 
@@ -1426,6 +1483,8 @@ mod tests {
             sp.build_injection_payload(1).unwrap().wire_text,
             "Review this patch carefully.\n\n/tmp/loss.png"
         );
+        assert!(sp.auto_as_file(1, false));
+        assert!(!sp.auto_as_file(1, true));
         sp.insert_attachment_into_composer(1, 1);
         assert_eq!(
             sp.build_injection_payload(1).unwrap().wire_text,

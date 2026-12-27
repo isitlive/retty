@@ -31,6 +31,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// Receipts retain the machine name recorded at the time of transfer.
+    /// Only translate the default local label, never a remote user's alias.
+    pub fn sender_name(&self, messages: &rune_i18n::I18n) -> &str {
+        if self.host == "local" {
+            crate::i18n::default_label(&self.machine, messages, "machine.local")
+        } else {
+            &self.machine
+        }
+    }
+
     fn dir(&self, root: &Path) -> PathBuf {
         root.join(self.file.id.to_string())
     }
@@ -435,7 +445,11 @@ impl Inbox {
                 Filter::Sent | Filter::Servers => false,
             }) && (query.is_empty()
                 || entry.record.file.name.to_lowercase().contains(&query)
-                || entry.record.machine.to_lowercase().contains(&query)
+                || entry
+                    .record
+                    .sender_name(&crate::i18n::APP)
+                    .to_lowercase()
+                    .contains(&query)
                 || (check_id && entry.record.file.id.to_string().starts_with(&query)))
         })
     }
@@ -995,11 +1009,16 @@ impl Inbox {
         }
     }
 
-    pub fn mark_all_read(&mut self) {
+    /// Apply the exact set counted by the button. Newly arrived receipts and
+    /// items outside a search must remain unread.
+    pub fn mark_read_batch(&mut self, displayed: &[TransferId]) {
+        let targets: HashSet<_> = displayed.iter().copied().collect();
         let mut ids = Vec::new();
-        for e in &mut self.entries {
-            if std::mem::take(&mut e.unread) {
-                ids.push(e.record.file.id);
+        for entry in &mut self.entries {
+            let id = entry.record.file.id;
+            if entry.unread && targets.contains(&id) {
+                entry.unread = false;
+                ids.push(id);
             }
         }
         if !ids.is_empty() {

@@ -237,13 +237,15 @@ def read_flags_reply(timeout, initial=b""):
             data.extend(chunk)
 
 
-def probe_scratchpad(home):
-    """Bind from the actual PTY. No keystroke can reach it before explicit delivery."""
-    cli = os.environ["RETTY_CLI"]
-    binding = json.loads(subprocess.check_output(
-        [cli, "register", "--ensure", "--name", "Key probe", "--json"], timeout=5))
-    assert binding["session_id"] == os.environ["RETTY_SESSION_ID"]
-    (home / "registered").touch()
+def probe_canvas(home):
+    """Verify the current managed context and observe actual bytes in each PTY."""
+    if os.environ["RETTY_KEYS_MODE"] == "managed":
+        context = json.loads(subprocess.check_output(
+            [os.environ["RETTY_CLI"], "context", "--json"], timeout=5))
+        assert context["session_id"] == os.environ["RETTY_SESSION_ID"]
+        assert context["in_retty"] and context["daemon_connected"]
+        assert context["protocol"] == context["daemon_protocol"]
+    (home / "canvas-ready").touch()
     deadline = time.monotonic() + 10
     while not (home / "draft-written").exists():
         if time.monotonic() > deadline:
@@ -251,7 +253,7 @@ def probe_scratchpad(home):
         time.sleep(0.02)
     assert not select.select([0], [], [], 0.25)[0], "draft keystrokes leaked into the PTY"
     (home / "draft-isolated").touch()
-    # Ctrl+Enter auto-submits (text + delayed CR) while keeping the Scratchpad open.
+    # Ctrl+Enter auto-submits (text + delayed CR) while keeping Canvas open.
     submitted = read_some(READ_TIMEOUT)
     while select.select([0], [], [], 0.25)[0]:
         submitted += read_some(READ_TIMEOUT)
@@ -264,14 +266,25 @@ def probe_scratchpad(home):
         time.sleep(0.02)
     assert not select.select([0], [], [], 0.25)[0], "second draft keystrokes leaked into the PTY"
     (home / "insert-isolated").touch()
-    # Ctrl+Shift+Enter inserts without Enter and returns focus to the terminal.
+    # Ctrl+Shift+Enter inserts without Enter and keeps focus in Canvas.
     received = read_some(READ_TIMEOUT)
     while select.select([0], [], [], 0.25)[0]:
         received += read_some(READ_TIMEOUT)
     assert received == b"draft43", f"unexpected insertion or automatic submit: {received!r}"
-    subprocess.run([cli, "agents", "--delete", binding["id"]], stdout=subprocess.DEVNULL,
-                   check=True, timeout=5)
     (home / "draft-inserted").touch()
+
+    # A single Escape returns to the terminal. Clear the inserted text before
+    # a fresh fill to avoid triggering the pending-input safeguard.
+    assert read_some(READ_TIMEOUT) == b"\x15", "Escape did not restore terminal focus"
+    (home / "prompt-ready").touch()
+    raw = read_some(READ_TIMEOUT)
+    while select.select([0], [], [], 0.25)[0]:
+        raw += read_some(READ_TIMEOUT)
+    assert b"\n" not in raw and b"\r" not in raw, f"multiline fill ran a command: {raw!r}"
+    path = Path(os.fsdecode(raw))
+    assert path.name == "canvas.md" and path.is_relative_to(home), raw
+    assert path.read_bytes() == b"one\ntwo\n"
+    (home / "path-inserted").touch()
 
 
 def child():
@@ -303,8 +316,7 @@ def child():
             })
             results["cases"].append(entry)
         atomic_json(home / "results.json", results)
-        if os.environ.get("RETTY_KEYS_SCRATCHPAD") == "1":
-            probe_scratchpad(home)
+        probe_canvas(home)
         # Keep the probe alive until the parent has collected and checked it.
         time.sleep(30)
     except Exception:
@@ -374,8 +386,8 @@ def run(mode, harness, build, timeout):
         probe.chmod(0o700)
         cfg_dir = tmp / "cfg"
         cfg_dir.mkdir(parents=True, exist_ok=True)
-        # Keep auto-open disabled so this test explicitly exercises Ctrl+Shift+E opening the Scratchpad.
-        (cfg_dir / "config.json").write_text(json.dumps({"auto_open_scratchpad": False}))
+        # The Canvas guard must remain active even if ordinary paste confirmation is off.
+        (cfg_dir / "config.json").write_text(json.dumps({"confirm_paste": False}))
         socket_path = tmp / "retty/daemon.sock"
         env = dict(
             os.environ,
@@ -385,7 +397,7 @@ def run(mode, harness, build, timeout):
             XDG_SESSION_TYPE="x11",
             SHELL=str(probe),
             RETTY_KEYS_PROBE_CHILD="1",
-            RETTY_KEYS_SCRATCHPAD="1" if mode == "managed" else "0",
+            RETTY_KEYS_MODE=mode,
         )
         for name in (
             "RETTY_CLI", "RETTY_NO_DAEMON", "WAYLAND_DISPLAY", "RETTY_SOCKET",
@@ -425,22 +437,35 @@ def run(mode, harness, build, timeout):
             )
             check_results(mode, results)
             print(f"PASS {mode}: Kitty keyboard stack and exact raw key bytes", flush=True)
-            if mode == "managed":
-                wait_path(tmp / "registered", "register in managed terminal")
-                time.sleep(0.5)  # Let the desktop process the registry event.
-                ui.keys("Control_L", "Shift_L", "e")
-                time.sleep(0.3)
-                ui.type_text("draft42")
-                (tmp / "draft-written").touch()
-                wait_path(tmp / "draft-isolated", "scratchpad owns keyboard input")
-                ui.keys("Control_L", "Return")
-                wait_path(tmp / "draft-submitted", "draft auto-submitted with Enter while staying open")
-                ui.type_text("draft43")
-                (tmp / "insert-written").touch()
-                wait_path(tmp / "insert-isolated", "scratchpad stays open and owns keyboard input")
-                ui.keys("Control_L", "Shift_L", "Return")
-                wait_path(tmp / "draft-inserted", "draft inserted once without Enter")
-                print("PASS managed scratchpad focus, auto-submit, insertion and scoped revocation", flush=True)
+            wait_path(tmp / "canvas-ready", "terminal context")
+            ui.keys("Control_L", "Shift_L", "e")
+            time.sleep(0.3)
+            ui.type_text("draft42")
+            (tmp / "draft-written").touch()
+            wait_path(tmp / "draft-isolated", "Canvas owns keyboard input")
+            ui.keys("Control_L", "Return")
+            wait_path(tmp / "draft-submitted", "draft auto-submitted with Enter while staying open")
+            ui.type_text("draft43")
+            (tmp / "insert-written").touch()
+            wait_path(tmp / "insert-isolated", "Canvas stays open and owns keyboard input")
+            ui.keys("Control_L", "Shift_L", "Return")
+            wait_path(tmp / "draft-inserted", "draft inserted once without Enter")
+            ui.keys("Escape")
+            time.sleep(0.2)
+            ui.keys("Control_L", "u")
+            wait_path(tmp / "prompt-ready", "terminal focus restored")
+            # The entire empty input area accepts focus, even well below line one.
+            ui.x.XMoveResizeWindow(ui.display, ui.window(), 0, 0, 1280, 800)
+            ui.x.XSync(ui.display, 0)
+            time.sleep(0.3)
+            ui.click(965, 420)
+            ui.type_text("one")
+            ui.keys("Return")
+            ui.type_text("two")
+            ui.keys("Return")
+            ui.keys("Control_L", "Shift_L", "Return")
+            wait_path(tmp / "path-inserted", "safe multiline path and byte-for-byte file")
+            print(f"PASS {mode} Canvas focus, submission, fill and multiline guard", flush=True)
         finally:
             failed = sys.exc_info()[0] is not None
             if ui is not None:

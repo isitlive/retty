@@ -81,3 +81,47 @@ impl Ui {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::Accent;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn input_hints_and_primary_actions_meet_the_text_contrast_floor() {
+        let mut state = AppState::with_config(AppConfig::default());
+        let panel = PanelLayout {
+            chrome: Default::default(),
+            width: 1024.,
+            height: 640.,
+            short: false,
+        };
+        for theme in [Theme::System, Theme::Dark, Theme::Light, Theme::Forest] {
+            state.config.appearance.theme = theme;
+            for dark in [true, false] {
+                for accent in Accent::ALL {
+                    state.config.appearance.accent = accent;
+                    let ui = Ui::new(&state, dark, panel);
+                    let kit = crate::ui::ui_kit(&ui);
+                    for (ink, bg) in [
+                        (ui.muted, ui.field_bg),
+                        (kit.field_placeholder_color(), ui.field_bg),
+                        (ui.accent_text, ui.accent),
+                        (ui.body, ui.panel_bg),
+                    ] {
+                        let a = ink.luminance();
+                        let b = bg.luminance();
+                        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                        assert!(
+                            ratio >= 4.5,
+                            "{theme:?} {accent:?} {} / {} {ratio}",
+                            ink.hex(),
+                            bg.hex()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -642,6 +642,10 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .single_line()
             .shrink_by(0.)
     };
+    let overview_shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch);
+    // Preserve the action name when a shortcut (including a custom chord) is long.
+    let show_hint = sidebar_width(ui.panel.width) >= 226. && overview_shortcut.chars().count() <= 9;
+    let overview = tr!(ui, "switch.title");
     let mut bar = col()
         .key("sidebar")
         .w(sidebar_width(ui.panel.width))
@@ -687,14 +691,14 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
         .child(
             action(
                 "quick-switch",
-                tr!(ui, "switch.title"),
+                tr!(ui, "switch.short"),
                 &GRID,
                 AppState::open_switcher,
             )
+            .label(overview)
+            .help(format!("{overview}  {overview_shortcut}"))
             .mt(9.)
-            .child(hint(
-                state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch),
-            )),
+            .children(show_hint.then(|| hint(overview_shortcut))),
         )
         .child(el().w_full().h(1.).mt(16.).fill(ui.foreground.alpha(0.09)))
         .child(machine_list(ui, state))

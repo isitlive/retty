@@ -1093,79 +1093,65 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         .w_full()
         .pb(12.)
         .gap(12.)
-        .child(
-            row()
-                .gap(9.)
-                .center_y()
-                .w_full()
-                .child(text_button(
-                    ui,
-                    "add-machine",
-                    tr!(ui, "machine.add"),
-                    true,
-                    |s, _| s.open_machine_form(None),
-                ))
-                .child(text_button(
-                    ui,
-                    "import-machines",
-                    tr!(ui, "import.title"),
-                    false,
-                    |s, _| s.open_import(),
-                )),
-        )
-        .child(
-            row()
-                .key("servers-topology-metrics")
-                .w_full()
-                .gap(8.)
-                .flex_wrap()
-                .child(metric_tile(
-                    ui,
-                    "servers-metric-configured",
-                    tr!(ui, "servers.metricConfigured"),
-                    configured_count,
-                    ui.foreground,
-                ))
-                .child(metric_tile(
-                    ui,
-                    "servers-metric-online",
-                    tr!(ui, "servers.metricOnline"),
-                    online_count,
-                    if online_count > 0 {
-                        ui.online
-                    } else {
-                        ui.muted
-                    },
-                ))
-                .child(metric_tile(
-                    ui,
-                    "servers-metric-routes",
-                    tr!(ui, "servers.metricRoutes"),
-                    total_routes,
-                    ui.accent,
-                ))
-                .child(metric_tile(
-                    ui,
-                    "servers-metric-indirect",
-                    tr!(ui, "servers.metricIndirect"),
-                    indirect_routes,
-                    if indirect_routes > 0 {
-                        ui.warning
-                    } else {
-                        ui.muted
-                    },
-                )),
-        )
-        .child(topology_card(
-            ui,
-            state,
-            local,
-            &remotes,
-            &children_map,
-            &roots,
-            &relay_hosts,
-        ))
-        .child(super::divider(ui));
+        .child(super::server_actions(ui));
+    if remotes.is_empty() {
+        content = content.child(super::hint(ui, tr!(ui, "switch.firstServer")));
+    } else {
+        content = content
+            .child(
+                row()
+                    .key("servers-topology-metrics")
+                    .w_full()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(metric_tile(
+                        ui,
+                        "servers-metric-configured",
+                        tr!(ui, "servers.metricConfigured"),
+                        configured_count,
+                        ui.foreground,
+                    ))
+                    .child(metric_tile(
+                        ui,
+                        "servers-metric-online",
+                        tr!(ui, "servers.metricOnline"),
+                        online_count,
+                        if online_count > 0 {
+                            ui.online
+                        } else {
+                            ui.muted
+                        },
+                    ))
+                    .child(metric_tile(
+                        ui,
+                        "servers-metric-routes",
+                        tr!(ui, "servers.metricRoutes"),
+                        total_routes,
+                        ui.accent,
+                    ))
+                    .child(metric_tile(
+                        ui,
+                        "servers-metric-indirect",
+                        tr!(ui, "servers.metricIndirect"),
+                        indirect_routes,
+                        if indirect_routes > 0 {
+                            ui.warning
+                        } else {
+                            ui.muted
+                        },
+                    )),
+            )
+            .child(topology_card(
+                ui,
+                state,
+                local,
+                &remotes,
+                &children_map,
+                &roots,
+                &relay_hosts,
+            ))
+            .child(super::divider(ui));
+    }
 
     let mut active = col().key("servers-connected").w_full().gap(8.);
     let mut saved = col().key("servers-saved").w_full().gap(8.);

@@ -174,7 +174,11 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     if entry.unread {
         title = title.child(dot(ui.accent))
     }
-    let meta = format!("{} · {}", entry.record.machine, size(file.bytes));
+    let meta = format!(
+        "{} · {}",
+        entry.record.sender_name(ui.messages),
+        size(file.bytes)
+    );
     details = details.child(title).child(
         text(meta.clone())
             .w_full()
@@ -456,7 +460,7 @@ fn search(ui: &Ui, state: &AppState) -> El {
                 .py(5.)
                 .color(ui.foreground)
                 .caret_style(caret_style(ui))
-                .placeholder(tr!(ui, "inbox.searchHint"), ui.faint)
+                .placeholder(tr!(ui, "inbox.searchHint"), ui.muted)
                 .help(tr!(ui, "inbox.searchEnter"))
                 .on_submit(|s: &mut AppState, _: &mut Tx| {
                     let id = s
@@ -672,6 +676,36 @@ fn day_title(ui: &Ui, day: Option<NaiveDate>, today: NaiveDate) -> El {
         .child(text(name).font(label_font(11., 650.)).color(ui.muted))
 }
 
+fn read_button(ui: &Ui, key: &'static str, ids: Vec<TransferId>, results: bool) -> El {
+    let title = if results {
+        tr!(ui, "inbox.readResults", count = ids.len())
+    } else {
+        tr!(ui, "inbox.readAll", count = ids.len())
+    };
+    let enabled = !ids.is_empty();
+    button(ui, row())
+        .key(key)
+        .role("button")
+        .label(title.clone())
+        .focusable(true)
+        .disabled(!enabled)
+        .opacity(if enabled { 1. } else { 0.6 })
+        .h(32.)
+        .px(8.)
+        .gap(5.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.accent.alpha(if key == "inbox-read" { 0.14 } else { 0. }))
+        .on_press(move |s: &mut AppState| s.inbox.mark_read_batch(&ids))
+        .children((key == "inbox-read").then(|| symbol(&READ_ALL, 15., ui.accent)))
+        .child(
+            text(title)
+                .font(label_font(12., 600.))
+                .color(ui.body)
+                .nowrap(),
+        )
+}
+
 fn list(ui: &Ui, state: &AppState) -> El {
     let inbox = &state.inbox;
     let mut list = col()
@@ -825,7 +859,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             text_input(&inbox.fetch_path, field_font().mono())
                                 .key("inbox-fetch-input")
                                 .label(tr!(ui, "inbox.fetch"))
-                                .placeholder(tr!(ui, "inbox.fetchHint"), ui.faint)
+                                .placeholder(tr!(ui, "inbox.fetchHint"), ui.muted)
                                 .single_line()
                                 .min_w(0.)
                                 .grow(1.)
@@ -946,25 +980,33 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             );
         }
         if inbox.unread() > 0 && inbox.filter != Filter::Sent {
-            footer = footer.child(
-                button(ui, row())
-                    .key("inbox-read")
-                    .role("button")
-                    .label(tr!(ui, "inbox.readAll"))
-                    .h(34.)
-                    .px(10.)
-                    .gap(7.)
-                    .center_y()
-                    .radius(8.)
-                    .fill(ui.accent.alpha(0.14))
-                    .on_press(|s: &mut AppState| s.inbox.mark_all_read())
-                    .child(symbol(&READ_ALL, 16., ui.accent))
-                    .child(
-                        text(tr!(ui, "inbox.readAll"))
-                            .font(label_font(12., 650.))
-                            .color(ui.accent),
-                    ),
-            );
+            let all: Vec<_> = inbox
+                .entries
+                .iter()
+                .filter(|e| e.unread)
+                .map(|e| e.record.file.id)
+                .collect();
+            if !inbox.query.text.trim().is_empty() || inbox.filter == Filter::Pending {
+                let results = inbox
+                    .matching()
+                    .filter(|e| e.unread)
+                    .map(|e| e.record.file.id)
+                    .collect();
+                body = body.child(
+                    row()
+                        .key("inbox-read-scope")
+                        .w_full()
+                        .px(14.)
+                        .py(3.)
+                        .center_y()
+                        .border_sides([1., 0., 0., 0.], ui.hairline)
+                        .child(read_button(ui, "inbox-read-all", all, false))
+                        .child(el().grow(1.))
+                        .child(read_button(ui, "inbox-read", results, true)),
+                );
+            } else {
+                footer = footer.child(read_button(ui, "inbox-read", all, false));
+            }
         }
         body = body.child(footer);
     }

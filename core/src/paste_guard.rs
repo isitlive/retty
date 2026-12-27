@@ -25,6 +25,26 @@ pub struct PasteSessionSnapshot {
     pub input_version: u64,
 }
 
+/// An unbracketed paste encodes every line break as an Enter key, including
+/// the final one. Check the assembled payload, not a count of nonempty lines.
+pub fn newline_can_submit(text: &str, bracketed: bool) -> bool {
+    !bracketed && text.contains(['\r', '\n'])
+}
+
+impl PasteGuard {
+    /// Canvas delivery, unlike ordinary deferred clipboard paste, is bound
+    /// to the original focused terminal through the delayed Enter.
+    pub fn allows_canvas_input(self, current: Option<PasteSessionSnapshot>) -> bool {
+        current.is_some_and(|s| {
+            s.alive
+                && s.visible
+                && self.terminal == s.terminal
+                && self.session_instance == s.session_instance
+                && self.input_version == s.input_version
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveUpload {
     guard: PasteGuard,
@@ -366,6 +386,39 @@ mod tests {
             session_instance: instance,
             input_version,
         }
+    }
+
+    #[test]
+    fn canvas_paste_requires_the_unchanged_foreground_target() {
+        let guard = PasteGuard {
+            terminal: 5,
+            session_instance: 7,
+            input_version: 8,
+            job_id: 10,
+        };
+        let current = snap(5, 7, 8);
+        assert!(guard.allows_canvas_input(Some(current)));
+        for stale in [
+            None,
+            Some(snap(6, 7, 8)),
+            Some(snap(5, 9, 8)),
+            Some(snap(5, 7, 9)),
+            Some(PasteSessionSnapshot {
+                alive: false,
+                ..current
+            }),
+            Some(PasteSessionSnapshot {
+                visible: false,
+                ..current
+            }),
+        ] {
+            assert!(!guard.allows_canvas_input(stale));
+        }
+        for text in ["a\nb", "a\rb", "a\r\nb", "a\n", "\r", "a\n\n/tmp/image"] {
+            assert!(newline_can_submit(text, false));
+            assert!(!newline_can_submit(text, true));
+        }
+        assert!(!newline_can_submit("no newline", false));
     }
 
     #[test]

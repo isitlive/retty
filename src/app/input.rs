@@ -22,7 +22,8 @@ impl AppState {
         };
         OverlaySnapshot {
             closing: self.closing.is_some(),
-            confirm_delete: self.confirm_delete.is_some(),
+            confirm_delete: self.confirm_delete.is_some()
+                || self.scratchpad.closing_document().is_some(),
             pending_paste: self.pending_paste.is_some(),
             pending_file_send: self.pending_file_send.is_some(),
             panel,
@@ -404,7 +405,7 @@ impl AppState {
                 return false;
             }
             match &event.key {
-                Key::Enter => self.close_terminal(id),
+                Key::Enter => self.request_close(id),
                 Key::Text(text) if text.eq_ignore_ascii_case("r") => self.restart_terminal(id),
                 _ => return false,
             }
@@ -432,8 +433,10 @@ impl AppState {
             return;
         };
         if self.config.confirm_paste
-            && text.contains(['\r', '\n'])
-            && !session.screen().bracketed_paste()
+            && crate::core::paste_guard::newline_can_submit(
+                text,
+                session.screen().bracketed_paste(),
+            )
         {
             let input_version = session.input_version();
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -798,6 +801,7 @@ impl AppState {
                 &[
                     ShortcutAction::ToggleScratchpad,
                     ShortcutAction::ToggleScratchpadDock,
+                    ShortcutAction::Find,
                     ShortcutAction::AddTerminal,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::ToggleTools,
@@ -818,6 +822,7 @@ impl AppState {
                     ShortcutAction::ToggleScratchpadDock => {
                         self.toggle_scratchpad_dock();
                     }
+                    ShortcutAction::Find if self.scratchpad_dock_visible() => self.open_search(tx),
                     ShortcutAction::AddTerminal => self.add_terminal(),
                     ShortcutAction::ToggleTools => self.toggle_tools(),
                     ShortcutAction::ToggleSidebar => {

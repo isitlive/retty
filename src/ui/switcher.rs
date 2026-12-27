@@ -136,6 +136,63 @@ fn connect_view(
     selected_for: &str,
 ) -> El {
     let available = ui.panel.width - 48.;
+    if state.config.machines.iter().all(|m| m.is_local()) {
+        let body = col()
+            .key("quick-switcher")
+            .w_full()
+            .h_full()
+            .px(18.)
+            .py(14.)
+            .gap(14.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(9.)
+                    .child(symbol(&LINK, 17., ui.accent))
+                    .child(
+                        text(tr!(ui, "sidebar.connectMachine"))
+                            .font(label_font(15., 650.))
+                            .color(ui.foreground),
+                    )
+                    .child(el().grow(1.))
+                    .child(glyph_button(
+                        ui,
+                        "close-panel",
+                        tr!(ui, "form.close"),
+                        &CLOSE,
+                        |s, _| s.close_panel(),
+                    )),
+            )
+            .child(
+                text(tr!(ui, "switch.firstServer"))
+                    .font(field_font())
+                    .color(ui.muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            )
+            .child(forms::server_actions(ui).focus_group())
+            .child(el().grow(1.))
+            .child(
+                row().w_full().child(
+                    text_button(
+                        ui,
+                        "manage-servers",
+                        tr!(ui, "switch.manage"),
+                        false,
+                        |s, _| s.open_servers_settings(),
+                    )
+                    .focusable(true),
+                ),
+            );
+        return dialog(
+            ui,
+            state,
+            body,
+            460_f32.min(available),
+            238_f32.min(ui.panel.height - 36.),
+        );
+    }
     let results = connect_choices(ui, state, query.text.trim());
     let count = results.len();
     let active = if selected_for == query.text {
@@ -179,7 +236,7 @@ fn connect_view(
     let field = text_input(query, label_font(14., 500.))
         .key("quick-query")
         .label(title)
-        .placeholder(tr!(ui, "switch.machines"), ui.faint)
+        .placeholder(tr!(ui, "switch.machines"), ui.muted)
         .single_line()
         .min_w(0.)
         .grow(1.)
@@ -272,12 +329,13 @@ fn overview_view(ui: &Ui, state: &AppState, selected: usize, selected_for: &str)
     let strip_h = if count > 0 { 36. } else { 0. };
     let viewport_w = ui.panel.width;
     let viewport_h = (ui.panel.height - header_h - strip_h).max(0.);
-    let mut scroller = col()
-        .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .scroll_xy()
-        .key("quick-list");
+    let narrow = viewport_w < tree::TREE_MIN_WIDTH;
+    let scroll = col().w_full().min_h(0.).grow(1.).key("quick-list");
+    let mut scroller = if narrow {
+        scroll.scroll(rune::ScrollSpec::default())
+    } else {
+        scroll.scroll_xy()
+    };
     if count == 0 {
         scroller = scroller.child(
             row()
@@ -325,6 +383,8 @@ fn overview_view(ui: &Ui, state: &AppState, selected: usize, selected_for: &str)
             }
             let m = moves[active];
             let next = match e.key {
+                Key::Down if narrow => (active + 1).min(count - 1),
+                Key::Up if narrow => active.saturating_sub(1),
                 Key::Down => m.next.unwrap_or_else(|| (active + 1).min(count - 1)),
                 Key::Up => m.prev.unwrap_or_else(|| active.saturating_sub(1)),
                 Key::Left => m.parent.unwrap_or(active),

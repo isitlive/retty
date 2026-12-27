@@ -929,7 +929,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                         text_input(&state.net_ui.forward_remote, field_font().mono())
                             .key("tools-forward-remote")
                             .label(tr!(ui, "tools.forwardRemote"))
-                            .placeholder(tr!(ui, "tools.forwardRemoteHint"), ui.faint)
+                            .placeholder(tr!(ui, "tools.forwardRemoteHint"), ui.muted)
                             .single_line()
                             .w_full()
                             .h(32.)
@@ -968,7 +968,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                                 text_input(&state.net_ui.forward_local, field_font().mono())
                                     .key("tools-forward-local")
                                     .label(tr!(ui, "tools.forwardLocal"))
-                                    .placeholder(tr!(ui, "tools.forwardLocalHint"), ui.faint)
+                                    .placeholder(tr!(ui, "tools.forwardLocalHint"), ui.muted)
                                     .single_line()
                                     .w_full()
                                     .h(32.)
@@ -1352,19 +1352,26 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
         inbox_count,
         "drawer-inbox-count",
     ));
+    // Reserve space for counts and the search button. Size each segment
+    // from its label so a short name can give room to a longer neighbor.
+    let icons = tabs.len() < 3
+        || tabs
+            .iter()
+            .all(|(_, _, label, ..)| label.chars().count() < 6);
     for (key, icon, label, choice, badge, badge_key) in tabs {
         let selected = state.drawer_tab == choice;
         let mut tab = button(ui, row())
             .key(key)
             .role("tab")
             .label(label)
+            .help(label)
             .checked(selected)
+            .focusable(true)
             .h(28.)
-            .flex_basis(0.)
             .grow(1.)
             .min_w(0.)
-            .px(6.)
-            .gap(5.)
+            .px(4.)
+            .gap(4.)
             .center()
             .radius(7.)
             .fill(if selected && ui.reduce_motion {
@@ -1387,19 +1394,20 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
                     .matched_motion(Spring::snappy(0.22, 0.04)),
             );
         }
-        tab = tab
-            .child(symbol(
+        if icons {
+            tab = tab.child(symbol(
                 icon,
                 14.,
                 if selected { ui.accent } else { ui.muted },
-            ))
-            .child(
-                text(label)
-                    .key(format!("{key}-label"))
-                    .font(label_font(12., if selected { 650. } else { 550. }))
-                    .color(if selected { ui.foreground } else { ui.muted })
-                    .truncate_fade(),
-            );
+            ));
+        }
+        tab = tab.child(
+            text(label)
+                .key(format!("{key}-label"))
+                .font(label_font(12., if selected { 650. } else { 550. }))
+                .color(if selected { ui.foreground } else { ui.muted })
+                .truncate_fade(),
+        );
         if badge > 0 {
             tab = tab.child(
                 row()
@@ -1412,9 +1420,13 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
                     .radius(5.5)
                     .fill(ui.accent.alpha(0.18))
                     .child(
-                        text(badge.to_string())
-                            .font(label_font(10.5, 700.))
-                            .color(ui.accent),
+                        text(if badge > 99 {
+                            "99+".to_owned()
+                        } else {
+                            badge.to_string()
+                        })
+                        .font(label_font(10.5, 700.))
+                        .color(ui.accent),
                     ),
             );
         }

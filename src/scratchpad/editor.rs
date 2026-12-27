@@ -60,29 +60,9 @@ pub fn apply_markdown_action(edit: &mut TextEdit, action: MarkdownAction) {
 
 fn toggle_inline_wrap(edit: &mut TextEdit, left: &str, right: &str) {
     let (start, end) = edit.range();
-    if start == end {
-        // Check if caret sits right between empty markers `**|**` -> collapse them.
-        if start >= left.len()
-            && end + right.len() <= edit.text.len()
-            && edit.text[start - left.len()..start] == *left
-            && edit.text[end..end + right.len()] == *right
-        {
-            edit.set_selection(start - left.len(), end + right.len());
-            edit.insert_user("");
-            return;
-        }
-        let combined = format!("{left}{right}");
-        edit.insert_user(&combined);
-        edit.set_caret(start + left.len());
-        return;
-    }
-
-    // If selection is immediately surrounded by markers outside, unwrap them.
-    if start >= left.len()
-        && end + right.len() <= edit.text.len()
-        && edit.text[start - left.len()..start] == *left
-        && edit.text[end..end + right.len()] == *right
-    {
+    // The selection is on UTF-8 boundaries. A marker's byte length need
+    // not place us on another one when the adjacent character is Unicode.
+    if edit.text[..start].ends_with(left) && edit.text[end..].starts_with(right) {
         let inner = edit.text[start..end].to_owned();
         let new_start = start - left.len();
         edit.set_selection(new_start, end + right.len());
@@ -166,7 +146,7 @@ fn toggle_line_prefix(edit: &mut TextEdit, prefix: &str) {
     let (line_start, line_end) = expanded_line_bounds(&edit.text, start, end);
     let slice = &edit.text[line_start..line_end];
     let lines: Vec<&str> = slice.split('\n').collect();
-    let all_have_prefix = !lines.is_empty()
+    let all_have_prefix = lines.iter().any(|line| !line.is_empty())
         && lines
             .iter()
             .all(|line| line.is_empty() || line.starts_with(prefix));
@@ -327,15 +307,14 @@ pub fn continue_list_on_enter(edit: &mut TextEdit) -> bool {
             .take_while(|b| b.is_ascii_digit())
             .count();
         if digits > 0
-            && after_indent.len() >= digits + 2
-            && &after_indent[digits..digits + 2] == ". "
+            && let Some(tail) = after_indent[digits..].strip_prefix(". ")
             && let Ok(num) = after_indent[..digits].parse::<u64>()
+            && let Some(next) = num.checked_add(1)
         {
-            let tail = &after_indent[digits + 2..];
             if tail.trim().is_empty() && rest_of_line.trim().is_empty() {
                 Some((indent_len + digits + 2, String::new()))
             } else {
-                Some((indent_len + digits + 2, format!("{indent}{}. ", num + 1)))
+                Some((indent_len + digits + 2, format!("{indent}{next}. ")))
             }
         } else {
             None
@@ -474,6 +453,51 @@ mod tests {
         assert_eq!(empty.range(), (2, 2));
         apply_markdown_action(&mut empty, MarkdownAction::Bold);
         assert_eq!(empty.text, "");
+    }
+
+    #[test]
+    fn inline_markers_respect_unicode_on_both_sides_of_the_selection() {
+        let mut edit = TextEdit::new("你🙂中");
+        let start = "你".len();
+        edit.set_caret(start);
+        apply_markdown_action(&mut edit, MarkdownAction::Bold);
+        assert_eq!(edit.text, "你****🙂中");
+        assert_eq!(edit.range(), (start + 2, start + 2));
+        apply_markdown_action(&mut edit, MarkdownAction::Bold);
+        assert_eq!(edit.text, "你🙂中");
+        assert_eq!(edit.range(), (start, start));
+
+        edit.set_selection(start, "你🙂".len());
+        apply_markdown_action(&mut edit, MarkdownAction::InlineCode);
+        assert_eq!(edit.text, "你`🙂`中");
+        apply_markdown_action(&mut edit, MarkdownAction::InlineCode);
+        assert_eq!(edit.text, "你🙂中");
+        assert_eq!(edit.selected(), "🙂");
+        let mut edit = TextEdit::new("**中文");
+        edit.set_caret(2);
+        apply_markdown_action(&mut edit, MarkdownAction::Bold);
+        assert_eq!(edit.text, "******中文");
+    }
+
+    #[test]
+    fn plain_text_starting_with_a_number_does_not_continue_a_list() {
+        for line in ["2026年", "1.你好", "3🙂", "18446744073709551615. text"] {
+            let mut edit = TextEdit::new(line);
+            edit.set_caret(line.len());
+            assert!(!continue_list_on_enter(&mut edit), "{line}");
+            assert_eq!(edit.text, line);
+        }
+    }
+
+    #[test]
+    fn list_button_inserts_a_marker_on_a_blank_line() {
+        let mut edit = TextEdit::new("清单\n");
+        edit.set_caret(edit.text.len());
+        apply_markdown_action(&mut edit, MarkdownAction::BulletList);
+        assert_eq!(edit.text, "清单\n- ");
+        assert_eq!(edit.range(), (edit.text.len(), edit.text.len()));
+        apply_markdown_action(&mut edit, MarkdownAction::BulletList);
+        assert_eq!(edit.text, "清单\n");
     }
 
     #[test]

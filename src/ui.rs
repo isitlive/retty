@@ -421,6 +421,7 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     kit.c.layer_03 = ui.raised;
     kit.c.text_base = ui.foreground;
     kit.c.text_muted = ui.muted;
+    kit.c.text_faint = ui.muted;
     kit.c.border_base = ui.foreground.alpha(0.11);
     kit.c.border_strong = ui.foreground.alpha(0.18);
     kit
@@ -531,6 +532,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     state.system_reduced_motion.set(system_reduced_motion);
     theme.reduce_motion |= system_reduced_motion;
     cx.reduced_motion(theme.reduce_motion);
+    cx.help_look(rune::HelpLook::system(theme.dark).on_focus(true));
     let ui = &theme;
     let sidebar_visible = state.sidebar_open;
     let bar_width = width
@@ -563,12 +565,16 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let main = if dock_visible && let Some(focused_id) = state.focused_id() {
         let ratio = state.scratchpad.dock.ratio(focused_id);
-        let dock_width = (bar_width * ratio).max(280.);
+        // The divider takes one layout pixel. Use the same clamped widths
+        // for the two panes and their absolute-positioned overlays.
+        let available = (bar_width - 1.).max(0.);
+        let dock_width = (available * ratio).clamp(280., (available - 260.).max(280.));
+        let terminal_width = available - dock_width;
         let docked_pad = scratchpad::docked_view(ui, state, dock_width, &mut overlays);
         let left_terminal = col()
             .key("main")
             .flex_basis(0.)
-            .grow(1.0 - ratio)
+            .grow(1.)
             .min_w(260.)
             .min_h(0.)
             .h_full()
@@ -576,7 +582,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .fill(c(ui.terminal.background))
             .child(panes)
             .children(link_preview(ui, state))
-            .children(search_bar(ui, state));
+            .children(search_bar(ui, state, terminal_width));
         let divider = el()
             .key("scratchpad-dock-divider")
             .w(9.)
@@ -594,9 +600,8 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             })
             .child(el().w(1.).h_full().fill(ui.border));
         let right_dock = col()
-            .flex_basis(0.)
-            .grow(ratio)
-            .min_w(280.)
+            .w(dock_width)
+            .shrink_by(0.)
             .min_h(0.)
             .h_full()
             .motion(Spring::NONE)
@@ -623,7 +628,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .fill(c(ui.terminal.background))
             .child(panes)
             .children(link_preview(ui, state))
-            .children(search_bar(ui, state))
+            .children(search_bar(ui, state, bar_width))
             .children(tab_scratchpad)
     };
     let workspace = col()

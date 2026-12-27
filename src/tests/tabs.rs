@@ -492,7 +492,27 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
         },
     );
 
+    rstate
+        .scratchpad
+        .push_artifact(10, "report.md".into(), "before".into(), None, true);
+    rstate
+        .scratchpad
+        .active_source_mut(10)
+        .unwrap()
+        .replace_text_recorded("after");
     let rebuilt = rstate.rebuild_missing_remote_terminal(10, true).unwrap();
+    assert!(rstate.scratchpad.canvas(10).artifacts.is_empty());
+    assert_eq!(
+        rstate
+            .scratchpad
+            .canvas(rebuilt)
+            .active()
+            .unwrap()
+            .source
+            .text,
+        "after"
+    );
+    assert!(!rstate.scratchpad.canvas(11).has_unsent_edits());
     assert_ne!(rebuilt, 10);
     let rview = rstate.pages.get(&rpage_id).unwrap();
     assert_eq!(rview.tabs, vec![rebuilt, 11]);
@@ -686,4 +706,70 @@ fn issue_55_agent_freeze_modal_corrupt_guard_and_one_click_thaw_ui() {
         crate::core::freeze::FreezePhase::Frozen
     );
     assert!(cfg_dir.path().join("freeze.json").exists());
+}
+
+#[test]
+fn clicking_a_waiting_signal_opens_its_terminal_without_a_close_target() {
+    let mut s = state_with_terminal();
+    let id = s.focused_id().unwrap();
+    s.add_terminal();
+    let mut rt = runtime(s);
+    rt.frame(0.);
+    rt.state
+        .session(id)
+        .unwrap()
+        .send("printf '\\033]7501;state=blocked:kind=question\\007'\r");
+    assert!(wait(&mut rt, |s| s
+        .session(id)
+        .unwrap()
+        .program_signal()
+        .is_some()));
+    rt.frame(0.6);
+    let key = format!("tab-signal-{id}");
+    let (x, y) = rt.find(&key).unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.3);
+    assert!(rt.find(&format!("close-tab-{id}")).is_none());
+    press_button(&mut rt, &key);
+    rt.frame(0.3);
+    assert_eq!(rt.state.focused_id(), Some(id));
+    assert!(rt.state.closing.is_none());
+    assert!(rt.state.session(id).unwrap().alive());
+    secondary_click(&mut rt, &format!("terminal-tab-{id}"));
+    assert!(rt.find(&format!("close-menu-tab-{id}")).is_some());
+}
+
+#[test]
+fn tab_menu_at_minimum_size_keeps_the_last_action_reachable_by_keyboard() {
+    let mut rt = runtime(state_with_terminal());
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    secondary_click(&mut rt, &format!("terminal-tab-{id}"));
+    press_button(&mut rt, &format!("rename-tab-{id}"));
+    rt.frame(0.4);
+    type_text(&mut rt, "label");
+    rt.key(Key::Enter.into());
+    rt.frame(0.4);
+    secondary_click(&mut rt, &format!("terminal-tab-{id}"));
+    rt.frame(0.4);
+    let close = format!("close-menu-tab-{id}");
+    let restore = format!("auto-title-tab-{id}");
+    for key in [&restore, &close] {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap();
+        assert!(
+            x >= 0. && y >= 0. && x + w <= 521. && y + h <= 361.,
+            "{key} {x} {y} {w} {h}"
+        );
+    }
+    rt.key(Key::End.into());
+    rt.frame(0.2);
+    assert_eq!(focused_key(&rt).as_deref(), Some(close.as_str()));
+    rt.key(Key::Up.into());
+    rt.frame(0.2);
+    assert_eq!(focused_key(&rt).as_deref(), Some(restore.as_str()));
+    rt.key(Key::Enter.into());
+    rt.frame(0.3);
+    assert!(rt.state.custom_tab_title(id).is_none());
+    assert!(rt.state.session(id).unwrap().alive());
 }

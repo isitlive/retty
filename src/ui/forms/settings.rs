@@ -19,26 +19,11 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .w_full()
         .pb(12.)
         .gap(9.)
-        .child(field(
+        .child(section_heading(
             ui,
-            tr!(ui, "settings.idle"),
-            1,
-            &form.fields[1],
-            false,
-            "15",
+            "settings-input-heading",
+            tr!(ui, "settings.groupInput"),
         ))
-        .children(cfg!(unix).then_some(switch(
-            ui,
-            "setting-persist",
-            tr!(ui, "settings.persist"),
-            tr!(ui, "settings.persistHelp"),
-            form.persist,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.persist = !f.persist
-                }
-            },
-        )))
         .child(switch(
             ui,
             "setting-clipboard",
@@ -87,7 +72,49 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         )))
+        .child(divider(ui))
+        .child(section_heading(
+            ui,
+            "settings-window-heading",
+            tr!(ui, "settings.groupWindow"),
+        ))
         .child(motion(ui, form))
+        .children(cfg!(unix).then_some(switch(
+            ui,
+            "setting-persist",
+            tr!(ui, "settings.persist"),
+            tr!(ui, "settings.persistHelp"),
+            form.persist,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.persist = !f.persist
+                }
+            },
+        )))
+        .children(cfg!(unix).then_some(switch(
+            ui,
+            "setting-auto-rebuild-remote",
+            tr!(ui, "settings.autoRebuildRemote"),
+            tr!(ui, "settings.autoRebuildRemoteHelp"),
+            form.auto_rebuild_missing_remote,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_rebuild_missing_remote = !f.auto_rebuild_missing_remote;
+                }
+            },
+        )))
+        .child(switch(
+            ui,
+            "setting-auto-resume-sessions",
+            tr!(ui, "settings.autoResumeSessions"),
+            tr!(ui, "settings.autoResumeSessionsHelp"),
+            form.auto_resume_sessions,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_resume_sessions = !f.auto_resume_sessions;
+                }
+            },
+        ))
         .child(switch(
             ui,
             "setting-tray",
@@ -113,6 +140,12 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(update_card(ui, state))
+        .child(divider(ui))
+        .child(section_heading(
+            ui,
+            "settings-notifications-heading",
+            tr!(ui, "settings.groupAlerts"),
+        ))
         .child(switch(
             ui,
             "setting-notify-hud",
@@ -139,6 +172,20 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(notify_options_card(ui, form))
         .child(notify_push::card(ui, state, form))
+        .child(divider(ui))
+        .child(section_heading(
+            ui,
+            "settings-network-heading",
+            tr!(ui, "settings.groupNetwork"),
+        ))
+        .child(field(
+            ui,
+            tr!(ui, "settings.idle"),
+            1,
+            &form.fields[1],
+            false,
+            "15",
+        ))
         .child(switch(
             ui,
             "setting-show-network-badge",
@@ -148,30 +195,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.show_network_badge = !f.show_network_badge;
-                }
-            },
-        ))
-        .children(cfg!(unix).then_some(switch(
-            ui,
-            "setting-auto-rebuild-remote",
-            tr!(ui, "settings.autoRebuildRemote"),
-            tr!(ui, "settings.autoRebuildRemoteHelp"),
-            form.auto_rebuild_missing_remote,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.auto_rebuild_missing_remote = !f.auto_rebuild_missing_remote;
-                }
-            },
-        )))
-        .child(switch(
-            ui,
-            "setting-auto-resume-sessions",
-            tr!(ui, "settings.autoResumeSessions"),
-            tr!(ui, "settings.autoResumeSessionsHelp"),
-            form.auto_resume_sessions,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.auto_resume_sessions = !f.auto_resume_sessions;
                 }
             },
         ))
@@ -274,9 +297,13 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 .w_full()
                 .gap(5.)
                 .child(
-                    text(tr!(ui, "settings.notifyDelay"))
-                        .font(label_font(12., 600.))
-                        .color(ui.foreground),
+                    text(if form.notify_delay_secs == 0 {
+                        tr!(ui, "settings.notifyNow").to_owned()
+                    } else {
+                        tr!(ui, "settings.notifyAfter", secs = form.notify_delay_secs)
+                    })
+                    .font(label_font(12., 600.))
+                    .color(ui.foreground),
                 )
                 .child(delays)
                 .child(

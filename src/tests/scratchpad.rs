@@ -174,6 +174,56 @@ fn canvas_selection_and_file_drop_behavior() {
 
 #[cfg(unix)]
 #[test]
+fn exited_shell_keeps_canvas_accessible_and_requires_confirmation_to_discard() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad
+            .canvas_mut(id)
+            .composer
+            .replace_text("unfinished");
+        s.session(id).unwrap().send(b"exit 0\r");
+    });
+    assert!(wait(&mut rt, |s| !s.session(id).unwrap().alive()));
+    rt.frame(0.2);
+    assert!(rt.find("canvas-unavailable").is_some());
+    assert!(rt.find("scratchpad-composer").is_some());
+    press_button(&mut rt, "canvas-close");
+    rt.frame(0.2);
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert!(rt.find("confirmation").is_some());
+    assert!(rt.find("keep-terminal").is_none());
+    press_button(&mut rt, "confirm-cancel");
+    rt.frame(0.2);
+    press_button(&mut rt, "toggle-canvas");
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.scratchpad.canvas(id).composer.edit.text,
+        "unfinished"
+    );
+    let before = rt.state.session(id).unwrap().input_version();
+    rt.update(|s, _| s.inject_scratchpad());
+    assert_eq!(rt.state.session(id).unwrap().input_version(), before);
+    assert_eq!(
+        rt.state.scratchpad.canvas(id).composer.edit.text,
+        "unfinished"
+    );
+    press_button(&mut rt, "canvas-close");
+    rt.frame(0.2);
+    press_button(&mut rt, "close-exited-0");
+    rt.frame(0.2);
+    assert!(rt.find("confirmation").is_some());
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.2);
+    assert!(rt.state.session(id).is_none());
+    assert!(!rt.state.scratchpad.canvas(id).has_unsent_edits());
+}
+
+#[cfg(unix)]
+#[test]
 fn composer_send_stays_docked_and_stale_submit_is_cancelled() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
@@ -356,4 +406,233 @@ fn docked_canvas_never_oscillates_at_mid_width_or_narrow_viewport() {
         assert!(!rt.state.scratchpad_dock_visible());
         assert!(rt.find("tab-scratchpad-layer").is_some());
     }
+}
+
+#[test]
+fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    let before = rt.state.session(id).unwrap().input_version();
+    press_button(&mut rt, "toggle-canvas");
+    rt.frame(0.2);
+    type_text(&mut rt, "abc");
+    rt.ime(rune::Ime::Preedit("zhong".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit("中".into()));
+    rt.frame(0.1);
+    assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "abc中");
+    rt.key(Key::Escape.into());
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_dock_visible());
+    assert!(!rt.state.scratchpad_dock_captures_input());
+    let ([x, y, w, h], _) = rt.presented("tab-scratchpad-dock").unwrap();
+    rt.pointer_down(x + w * 0.5, y + h * 0.65);
+    rt.pointer_up(x + w * 0.5, y + h * 0.65);
+    rt.frame(0.1);
+    type_text(&mut rt, "d");
+    rt.frame(0.1);
+    assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "abc中d");
+    rt.key(Key::Escape.into());
+    rt.frame(0.1);
+    rt.set_viewport((914., 600.), 1.);
+    for _ in 0..3 {
+        rt.frame(0.1);
+    }
+    assert!(rt.state.scratchpad_open());
+    press_button(&mut rt, "canvas-toggle-full");
+    assert_eq!(rt.state.scratchpad.layout(id), CanvasLayout::Docked);
+    type_text(&mut rt, "e");
+    rt.frame(0.1);
+    rt.set_viewport((915., 600.), 1.);
+    for _ in 0..3 {
+        rt.frame(0.1);
+    }
+    assert!(rt.state.scratchpad_dock_visible());
+    type_text(&mut rt, "f");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.canvas(id).composer.edit.text,
+        "abc中def"
+    );
+    assert_eq!(rt.state.session(id).unwrap().input_version(), before);
+}
+
+#[test]
+fn canvas_toolbar_is_reachable_without_stealing_tab_from_markdown_indentation() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    let before = rt.state.session(id).unwrap().input_version();
+    press_button(&mut rt, "toggle-canvas");
+    rt.frame(0.2);
+    rt.key(Key::Tab.into());
+    rt.frame(0.1);
+    assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "  ");
+    rt.key(Key::Function(6).into());
+    rt.frame(0.1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-bold"));
+    rt.key(Key::Tab.into());
+    rt.frame(0.1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-code"));
+    rt.key(Key::Function(6).into());
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad.canvas(id).composer.edit.focused);
+    rt.key(Key::Function(6).into());
+    rt.frame(0.1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("canvas-fmt-bold"));
+    rt.key(Key::Enter.into());
+    rt.frame(0.1);
+    assert!(
+        rt.state
+            .scratchpad
+            .canvas(id)
+            .composer
+            .edit
+            .text
+            .contains("**")
+    );
+    rt.key(Key::Escape.into());
+    rt.frame(0.1);
+    assert!(!rt.state.scratchpad_dock_captures_input());
+    assert_eq!(rt.state.session(id).unwrap().input_version(), before);
+}
+
+#[test]
+fn terminal_find_stays_inside_the_left_pane_at_both_canvas_divider_limits() {
+    let mut rt = runtime(state_with_terminal());
+    rt.set_viewport((915., 580.), 1.);
+    rt.frame(0.);
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.3);
+    let id = rt.state.focused_id().unwrap();
+    for distance in [-260., 410.] {
+        let (x, y) = rt.find("scratchpad-dock-divider").unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + distance, y);
+        rt.pointer_up(x + distance, y);
+        rt.frame(0.3);
+        rt.key(Key::Command('f').into());
+        rt.frame(0.3);
+        rt.frame(0.3);
+        let ([left, _, width, _], _) = rt.presented("main").unwrap();
+        if distance < 0. {
+            assert!(width < 348., "expected compact search, width={width}");
+        } else {
+            assert!(width > 348., "expected regular search, width={width}");
+        }
+        for key in [
+            "search-bar",
+            interact::SEARCH_FIELD,
+            "search-older",
+            "search-newer",
+            "search-close",
+        ] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap();
+            assert!(
+                x >= left && x + w <= left + width + 0.5 && w >= 20.,
+                "{key}: [{x}, {w}] vs [{left}, {width}]"
+            );
+        }
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some(interact::SEARCH_FIELD),
+            "distance {distance}"
+        );
+        type_text(&mut rt, "terminal");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.search.as_ref().unwrap().edit.text,
+            "terminal",
+            "distance {distance}, focus {:?}",
+            focused_key(&rt)
+        );
+        assert!(rt.state.scratchpad.canvas(id).composer.is_empty());
+        press_button(&mut rt, "search-close");
+        rt.frame(0.3);
+        assert!(rt.state.search.is_none());
+    }
+}
+
+#[test]
+fn canvas_document_menu_reset_undo_and_discard_are_scoped_to_the_active_file() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        for i in 0..6 {
+            s.scratchpad.push_artifact(
+                id,
+                format!("report-number-{i}-long-title.md"),
+                "before".into(),
+                None,
+                true,
+            );
+        }
+    });
+    for _ in 0..3 {
+        rt.frame(0.1);
+    }
+    let c = rt.state.scratchpad.canvas(id);
+    let first = c.artifacts[0].id;
+    let active = c.active_artifact.unwrap();
+    let ([left, _, width, _], _) = rt.presented("canvas-tabs").unwrap();
+    let ([x, _, w, _], _) = rt.presented(&format!("canvas-pill-{active}")).unwrap();
+    assert!(
+        x >= left - 1. && x + w <= left + width + 1.,
+        "{left} {width} {x} {w}"
+    );
+    press_button(&mut rt, "canvas-documents");
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.canvas(id).document_menu);
+    press_button(&mut rt, &format!("canvas-open-document-{first}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.scratchpad.canvas(id).active_artifact, Some(first));
+    rt.update(|s, _| {
+        s.scratchpad.set_view_mode(id, ArtifactViewMode::Source);
+        s.focus_canvas_editor();
+    });
+    rt.frame(0.1);
+    type_text(&mut rt, "edit");
+    rt.frame(0.1);
+    let modified = rt
+        .state
+        .scratchpad
+        .canvas(id)
+        .active()
+        .unwrap()
+        .source
+        .text
+        .clone();
+    assert!(modified.contains("edit"));
+    press_button(&mut rt, "canvas-source-reset");
+    rt.frame(0.1);
+    assert!(
+        !rt.state
+            .scratchpad
+            .canvas(id)
+            .active()
+            .unwrap()
+            .is_modified()
+    );
+    rt.update(|s, _| s.scratchpad.active_source_mut(id).unwrap().undo());
+    rt.frame(0.1);
+    let close = format!("canvas-artifact-close-{first}");
+    press_button(&mut rt, &close);
+    rt.frame(0.3);
+    assert!(rt.find("remove-prompt").is_some());
+    press_button(&mut rt, "confirm-cancel");
+    rt.frame(0.3);
+    assert_eq!(
+        rt.state.scratchpad.canvas(id).active().unwrap().source.text,
+        modified
+    );
+    press_button(&mut rt, &close);
+    rt.frame(0.3);
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.3);
+    assert_eq!(rt.state.scratchpad.canvas(id).artifacts.len(), 5);
+    assert!(rt.state.session(id).unwrap().alive());
 }

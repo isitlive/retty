@@ -17,6 +17,8 @@ const TERMINAL_ONE_LINE_H: f32 = 34.;
 const ROW_GAP: f32 = 8.;
 const TREE_GAP: f32 = 16.;
 const PAD_Y: f32 = 12.;
+/// Two 16-point margins, three minimum card widths, two column gaps.
+pub(super) const TREE_MIN_WIDTH: f32 = 32. + 212. + 172. + 260. + 64.;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct OverviewStats {
@@ -608,6 +610,7 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
         )
         .child(
             text(leaf.title.clone())
+                .key(format!("overview-terminal-title-{}", leaf.session_id))
                 .min_w(0.)
                 .grow(1.)
                 .truncate_fade()
@@ -671,6 +674,63 @@ enum PlacedNode<'a> {
     Terminal(&'a TerminalLeaf),
 }
 
+/// A narrow overview keeps the same targets and key identities as the forest.
+/// Use one scroll axis so the terminal and its status are always in view.
+fn list(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
+    let target = |index: usize| model.nav[index].target.clone();
+    let mut stack = col()
+        .key("overview-list")
+        .w_full()
+        .shrink_by(0.)
+        .px(14.)
+        .py(12.)
+        .gap(6.)
+        .on_mount(move |_: &mut AppState, tx| {
+            tx.scroll_into_view(format!("switch-item-{active}"));
+        });
+    for branch in &model.branches {
+        let i = branch.nav_idx;
+        stack = stack.child(
+            machine_card(ui, branch, active == i, target(i))
+                .h(MACHINE_H)
+                .shrink_by(0.),
+        );
+        for page in &branch.pages {
+            let i = page.nav_idx;
+            let mut group = col()
+                .w_full()
+                .shrink_by(0.)
+                .pl(12.)
+                .gap(5.)
+                .key(format!("overview-page-{}", page.id))
+                .child(
+                    page_card(ui, state, page, active == i, target(i))
+                        .h(PAGE_H)
+                        .shrink_by(0.),
+                );
+            for leaf in &page.terminals {
+                let i = leaf.nav_idx;
+                let h = if leaf.subtitle.is_some() {
+                    TERMINAL_TWO_LINE_H
+                } else {
+                    TERMINAL_ONE_LINE_H
+                };
+                group = group.child(
+                    row()
+                        .key(format!("overview-terminal-{}", leaf.session_id))
+                        .w_full()
+                        .pl(12.)
+                        .h(h)
+                        .shrink_by(0.)
+                        .child(terminal_card(ui, leaf, active == i, target(i))),
+                );
+            }
+            stack = stack.child(group);
+        }
+    }
+    stack
+}
+
 pub(super) fn view(
     ui: &Ui,
     state: &AppState,
@@ -679,6 +739,9 @@ pub(super) fn view(
     viewport_w: f32,
     viewport_h: f32,
 ) -> El {
+    if viewport_w < TREE_MIN_WIDTH {
+        return list(ui, state, model, active);
+    }
     let wide = ui.panel.width >= 960.;
     let pad_x = if wide { 24. } else { 16. };
     let col_gap = if wide { 44. } else { 32. };

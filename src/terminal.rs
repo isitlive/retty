@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rune::Waker;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::render::{Overlay, Palette};
 
 #[cfg(unix)]
@@ -465,12 +465,19 @@ struct DirectPty {
     reply_slots: Arc<()>,
 }
 
+#[cfg(unix)]
+type PendingSession = retty_daemon::SessionId;
+// Headless layout fixtures use an inert terminal, including on Windows.
+// The desktop build there has neither a daemon nor a pending backend.
+#[cfg(all(test, not(unix)))]
+type PendingSession = ();
+
 enum Backend {
     Direct(DirectPty),
     #[cfg(unix)]
     Daemon(Box<crate::remote::DaemonSession>),
-    #[cfg(unix)]
-    Pending(Option<retty_daemon::SessionId>),
+    #[cfg(any(unix, test))]
+    Pending(Option<PendingSession>),
 }
 
 fn next_input_version() -> u64 {
@@ -797,13 +804,13 @@ impl TerminalSession {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub fn pending(
         id: usize,
         page_id: String,
         cwd: PathBuf,
         shell_name: String,
-        previous: Option<retty_daemon::SessionId>,
+        previous: Option<PendingSession>,
     ) -> Self {
         Self {
             id,
@@ -818,7 +825,9 @@ impl TerminalSession {
             pending_input: std::cell::Cell::new(0),
             instance: next_input_version(),
             status: SessionStatus::Dormant,
+            #[cfg(unix)]
             capabilities: retty_daemon::SessionCapabilities::default(),
+            #[cfg(unix)]
             diagnostic: None,
             remote: true,
             hosted_remote: true,
@@ -852,6 +861,12 @@ impl TerminalSession {
         }
         fresh.command_generation = self.command_generation.wrapping_add(1);
         *self = fresh;
+    }
+
+    #[cfg(all(test, not(unix)))]
+    pub fn disconnect(&mut self, status: SessionStatus) {
+        assert!(matches!(self.backend, Backend::Pending(None)));
+        self.status = status;
     }
 
     #[cfg(unix)]
@@ -979,7 +994,7 @@ impl TerminalSession {
             }
             #[cfg(unix)]
             Backend::Daemon(session) => session.input(bytes),
-            #[cfg(unix)]
+            #[cfg(any(unix, test))]
             Backend::Pending(_) => {}
         }
     }
@@ -1005,7 +1020,7 @@ impl TerminalSession {
                     pixel_height: 0,
                 })
                 .is_ok(),
-            #[cfg(unix)]
+            #[cfg(any(unix, test))]
             Backend::Pending(_) => true,
             #[cfg(unix)]
             Backend::Daemon(session) => {
@@ -1335,7 +1350,9 @@ impl TerminalSession {
         match &self.backend {
             Backend::Direct(_) => self.parser.screen().scrollback_len(),
             #[cfg(unix)]
-            Backend::Daemon(_) | Backend::Pending(_) => self.history,
+            Backend::Daemon(_) => self.history,
+            #[cfg(any(unix, test))]
+            Backend::Pending(_) => self.history,
         }
     }
 
@@ -1381,7 +1398,9 @@ impl TerminalSession {
                 Some((actual, collect(self.parser.screen())))
             }
             #[cfg(unix)]
-            Backend::Pending(_) | Backend::Daemon(_) => None,
+            Backend::Daemon(_) => None,
+            #[cfg(any(unix, test))]
+            Backend::Pending(_) => None,
         }
     }
 
@@ -1470,7 +1489,7 @@ impl TerminalSession {
             }
             #[cfg(unix)]
             Backend::Daemon(d) => d.set_palette(colors),
-            #[cfg(unix)]
+            #[cfg(any(unix, test))]
             Backend::Pending(_) => {}
         }
     }
@@ -1505,7 +1524,7 @@ impl TerminalSession {
                 self.scroll = self.parser.screen().scrollback();
                 self.displayed_scroll = self.scroll;
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, test))]
             Backend::Pending(_) => {}
             #[cfg(unix)]
             Backend::Daemon(session) => {
@@ -1564,7 +1583,7 @@ impl TerminalSession {
             }
             #[cfg(unix)]
             Backend::Daemon(session) => session.close(),
-            #[cfg(unix)]
+            #[cfg(any(unix, test))]
             Backend::Pending(_) => {}
         }
     }

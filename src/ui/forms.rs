@@ -6,6 +6,34 @@ mod settings;
 use super::*;
 use crate::manage::{MachineForm, PageForm, SettingsForm};
 
+pub(super) fn server_actions(ui: &Ui) -> El {
+    row()
+        .gap(9.)
+        .center_y()
+        .w_full()
+        .flex_wrap()
+        .child(
+            text_button(
+                ui,
+                "add-machine",
+                tr!(ui, "switch.sshAddress"),
+                true,
+                |s, _| s.open_machine_form(None),
+            )
+            .focusable(true),
+        )
+        .child(
+            text_button(
+                ui,
+                "import-machines",
+                tr!(ui, "switch.sshImport"),
+                false,
+                |s, _| s.open_import(),
+            )
+            .focusable(true),
+        )
+}
+
 fn hint(ui: &Ui, value: impl Into<String>) -> El {
     text(value.into())
         .font(field_font())
@@ -45,7 +73,7 @@ fn field_input(
         .border(1.0, ui.border)
         .hover_border(ui.faint)
         .color(ui.foreground)
-        .placeholder(placeholder.to_owned(), ui.faint)
+        .placeholder(placeholder.to_owned(), ui.muted)
         .on_edit(move |s: &mut AppState| s.form_field(index))
         .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel());
     if multiline {
@@ -79,6 +107,8 @@ pub(super) fn switch(
     row()
         .key(key)
         .checked(on)
+        .focusable(true)
+        .focus_ring(1., 2., ui.accent)
         .role("switch")
         .label(format!(
             "{label} · {}",
@@ -178,7 +208,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 .h(36.)
                 .py(8.)
                 .color(ui.foreground)
-                .placeholder("ssh dev@host.example", ui.faint)
+                .placeholder("ssh dev@host.example", ui.muted)
                 .on_edit(|s: &mut AppState| s.form_field(1))
                 .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
                 .on_submit(|s: &mut AppState, _: &mut Tx| {
@@ -387,7 +417,7 @@ fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: 
         .fill(ui.raised)
         .border(1., ui.border)
         .color(ui.foreground)
-        .placeholder(placeholder, ui.faint)
+        .placeholder(placeholder, ui.muted)
         .on_edit(move |s: &mut AppState| s.form_field(index))
         .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
         .on_submit(|s: &mut AppState, _: &mut Tx| {
@@ -1012,7 +1042,7 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
                     .border(1.0, ui.border)
                     .hover_border(ui.faint)
                     .color(ui.foreground)
-                    .placeholder(tr!(ui, "import.filterHint"), ui.faint)
+                    .placeholder(tr!(ui, "import.filterHint"), ui.muted)
                     .on_edit(|s: &mut AppState| {
                         if let Panel::Import(f) = &mut s.panel {
                             f.limit = crate::import::PAGE_SIZE;

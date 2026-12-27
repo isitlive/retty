@@ -4,6 +4,8 @@
 //! artifact modes (`Read` with native Markdown/tables/LaTeX/Mermaid/Lightbox + per-block
 //! quote into composer, and `Source` with raw editing + one-click diff / full-text return).
 
+mod toolbar;
+
 use super::*;
 use crate::scratchpad::editor::MarkdownAction;
 use crate::scratchpad::{
@@ -11,6 +13,8 @@ use crate::scratchpad::{
 };
 use rune_kit_core::{Markdown, MarkdownStyle, Note, SegmentedControl, TextArea};
 use std::collections::HashMap;
+
+const COMPACT_WIDTH: f32 = 484.;
 
 fn has_note_blocks(src: &str) -> bool {
     src.lines().any(|line| {
@@ -311,12 +315,23 @@ fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays
 
 fn header_bar(
     ui: &Ui,
+    state: &AppState,
     session_id: usize,
-    canvas: &SessionCanvas,
-    docked: bool,
+    width: f32,
     k: &rune_kit_core::Kit,
+    overlays: &mut Vec<El>,
 ) -> El {
+    let canvas = state.scratchpad.canvas(session_id);
+    let docked = state.scratchpad_dock_visible();
+    let narrow = state.canvas_narrow_viewport();
     let mut left = row()
+        .key("canvas-tabs")
+        .on_layout(move |s: &mut AppState, rect| {
+            if (s.scratchpad.dock.tab_strip_width - rect[2]).abs() > 0.5 {
+                s.scratchpad.dock.tab_strip_width = rect[2];
+                s.scratchpad.canvas_mut(session_id).reveal_active = true;
+            }
+        })
         .min_w(0.)
         .grow(1.)
         .h(30.)
@@ -334,12 +349,26 @@ fn header_bar(
                     .color(ui.foreground)
                     .nowrap(),
             );
+        if let Some(title) = ui.titles.get(&session_id) {
+            let target = tr!(ui, "canvas.target", target = title);
+            left = left.child(
+                text(target.clone())
+                    .key("canvas-target")
+                    .max_w((width - 200.).max(50.))
+                    .truncate_fade()
+                    .help(target)
+                    .font(label_font(11., 500.))
+                    .color(ui.muted),
+            );
+        }
     } else {
         for art in &canvas.artifacts {
             let art_id = art.id;
             let active = canvas.active_artifact == Some(art_id);
             let mut pill = row()
-                .h(26.)
+                .key(format!("canvas-pill-{art_id}"))
+                .shrink_by(0.)
+                .h(28.)
                 .pl(8.)
                 .pr(if active { 4. } else { 8. })
                 .gap(4.)
@@ -360,20 +389,29 @@ fn header_bar(
                         .key(format!("canvas-artifact-{art_id}"))
                         .role("button")
                         .label(art.title.clone())
+                        .help(art.title.clone())
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(1.5, 1., ui.accent)
                         .min_w(0.)
                         .shrink()
                         .gap(4.)
                         .center_y()
                         .on_press(move |s: &mut AppState| {
                             s.scratchpad.select_artifact(session_id, Some(art_id));
+                            s.focus_canvas_editor();
                         })
                         .child(
-                            text(art.title.clone())
-                                .font(label_font(11.5, if active { 620. } else { 500. }))
-                                .color(if active { ui.foreground } else { ui.muted })
-                                .min_w(0.)
-                                .shrink()
-                                .truncate_fade(),
+                            text(if art.is_modified() {
+                                format!("• {}", art.title)
+                            } else {
+                                art.title.clone()
+                            })
+                            .font(label_font(11.5, if active { 620. } else { 500. }))
+                            .color(if active { ui.foreground } else { ui.muted })
+                            .min_w(0.)
+                            .shrink()
+                            .truncate_fade(),
                         ),
                 );
             if active {
@@ -381,30 +419,96 @@ fn header_bar(
                     glyph_button(
                         ui,
                         format!("canvas-artifact-close-{art_id}"),
-                        tr!(ui, "terminal.close"),
+                        tr!(ui, "canvas.closeDocument"),
                         &CLOSE,
-                        move |s, _| s.scratchpad.close_artifact(session_id, art_id),
+                        move |s, _| {
+                            s.scratchpad.close_artifact(session_id, art_id);
+                            if s.scratchpad.closing_document().is_none() {
+                                s.focus_canvas_editor();
+                            }
+                        },
                     )
-                    .size(18., 18.),
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(1.5, 1., ui.accent)
+                    .size(24., 24.),
                 );
             }
             left = left.child(pill);
         }
-        left = left.child(
-            glyph_button(
-                ui,
-                "canvas-new-draft",
-                tr!(ui, "canvas.newDraft"),
-                &PLUS,
-                move |s, tx| {
-                    s.scratchpad.select_artifact(session_id, None);
-                    s.scratchpad.dock.editor_focused = true;
-                    tx.focus("scratchpad-composer", false);
-                },
-            )
-            .size(24., 24.),
-        );
     }
+    let documents = (canvas.artifacts.len() > 1).then(|| {
+        let label = tr!(ui, "canvas.documents", count = canvas.artifacts.len());
+        let trigger = button(ui, row())
+            .key("canvas-documents")
+            .role("button")
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, 1., ui.accent)
+            .label(label.clone())
+            .help(label)
+            .h(26.)
+            .px(6.)
+            .gap(3.)
+            .center()
+            .radius(6.)
+            .fill(ui.raised)
+            .child(symbol(&DOCUMENT, 12., ui.body))
+            .child(
+                text(canvas.artifacts.len().to_string())
+                    .font(label_font(11.5, 580.))
+                    .color(ui.body),
+            )
+            .on_press(move |s: &mut AppState| {
+                let canvas = s.scratchpad.canvas_mut(session_id);
+                canvas.document_menu = !canvas.document_menu;
+            });
+        let mut menu = rune_kit_core::Menu::new("canvas-documents-list")
+            .trigger(trigger)
+            .open(canvas.document_menu)
+            .min_width(220.)
+            .max_width(320.)
+            .on_close(move |s: &mut AppState| {
+                s.scratchpad.canvas_mut(session_id).document_menu = false;
+                s.focus_canvas_editor();
+            });
+        if canvas.document_menu {
+            for art in &canvas.artifacts {
+                let id = art.id;
+                let title = if art.is_modified() {
+                    format!("• {}", art.title)
+                } else {
+                    art.title.clone()
+                };
+                menu = menu.item(
+                    rune_kit_core::MenuItem::new(title)
+                        .key(format!("canvas-open-document-{id}"))
+                        .selected(canvas.active_artifact == Some(id))
+                        .on_select(move |s: &mut AppState| {
+                            s.scratchpad.select_artifact(session_id, Some(id));
+                            s.focus_canvas_editor();
+                        }),
+                );
+            }
+        }
+        menu.build(k, overlays)
+    });
+    let new_draft = (!canvas.artifacts.is_empty()).then(|| {
+        glyph_button(
+            ui,
+            "canvas-new-draft",
+            tr!(ui, "canvas.newDraft"),
+            &PLUS,
+            move |s, _| {
+                s.scratchpad.select_artifact(session_id, None);
+                s.focus_canvas_editor();
+            },
+        )
+        .size(26., 26.)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, 1., ui.accent)
+    });
 
     let mut right = row().shrink_by(0.).gap(6.).center_y();
     if canvas.active_artifact.is_some() {
@@ -425,18 +529,39 @@ fn header_bar(
                     ArtifactViewMode::Read
                 };
                 s.scratchpad.set_view_mode(session_id, mode);
+                s.focus_canvas_editor();
             })
             .build(k)
             .key("canvas-view-mode"),
         );
     }
 
+    if narrow && state.sidebar_open {
+        right = right.child(
+            glyph_button(
+                ui,
+                "canvas-hide-sidebar",
+                tr!(ui, "sidebar.collapse"),
+                &SIDE,
+                |s, _| {
+                    s.sidebar_open = false;
+                    s.save();
+                },
+            )
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, 1., ui.accent)
+            .size(26., 26.),
+        );
+    }
     right = right
         .child(
             glyph_button(
                 ui,
                 "canvas-toggle-full",
-                if docked {
+                if narrow {
+                    tr!(ui, "canvas.narrow")
+                } else if docked {
                     tr!(ui, "canvas.expand")
                 } else {
                     tr!(ui, "canvas.shrink")
@@ -444,19 +569,47 @@ fn header_bar(
                 if docked { &EXPAND } else { &SHRINK },
                 |s, _| s.toggle_scratchpad_dock(),
             )
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, 1., ui.accent)
+            .disabled(narrow)
+            .opacity(if narrow { 0.48 } else { 1. })
             .size(26., 26.),
         )
         .child(
             glyph_button(
                 ui,
                 "canvas-close",
-                tr!(ui, "terminal.close"),
+                tr!(ui, "canvas.hide"),
                 &CLOSE,
                 |s, _| s.close_scratchpad(),
             )
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, 1., ui.accent)
             .size(26., 26.),
         );
 
+    if width < COMPACT_WIDTH && canvas.active_artifact.is_some() {
+        return col()
+            .key("canvas-header")
+            .w_full()
+            .px(10.)
+            .py(4.)
+            .gap(2.)
+            .shrink_by(0.)
+            .border_sides([0., 0., 1., 0.], ui.hairline)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(left)
+                    .children(documents)
+                    .children(new_draft),
+            )
+            .child(row().w_full().child(el().grow(1.)).child(right));
+    }
     row()
         .key("canvas-header")
         .w_full()
@@ -466,6 +619,8 @@ fn header_bar(
         .center_y()
         .border_sides([0., 0., 1., 0.], ui.hairline)
         .child(left)
+        .children(documents)
+        .children(new_draft)
         .child(right)
 }
 
@@ -576,7 +731,7 @@ fn read_body(
                         .border(1., ui.hairline)
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.quote_canvas_block(session_id, block_text.clone());
-                            tx.focus("scratchpad-composer", false);
+                            tx.focus_in("scratchpad-composer", "input", false);
                         })
                         .child(
                             text(tr!(ui, "canvas.quoteAll"))
@@ -630,7 +785,7 @@ fn read_body(
                             .group_opacity(0., 1.)
                             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 s.quote_canvas_block(session_id, block_quote.clone());
-                                tx.focus("scratchpad-composer", false);
+                                tx.focus_in("scratchpad-composer", "input", false);
                             })
                             .child(
                                 text(tr!(ui, "canvas.quote"))
@@ -656,22 +811,36 @@ fn read_body(
 
 fn source_body(
     ui: &Ui,
+    state: &AppState,
     session_id: usize,
     artifact: &CanvasArtifact,
     k: &rune_kit_core::Kit,
 ) -> El {
     let modified = artifact.is_modified();
+    let blocked = toolbar::delivery_blocked(ui, state, session_id, &artifact.source);
+    let full_blocked = blocked.or_else(|| {
+        artifact
+            .source
+            .text
+            .trim()
+            .is_empty()
+            .then(|| tr!(ui, "scratchpad.empty"))
+    });
+    let diff_blocked = blocked.or_else(|| (!modified).then(|| tr!(ui, "canvas.noDiff")));
     let editor = TextArea::new(&artifact.source)
         .plain()
         .width(None)
-        .rows(10)
+        .rows(2)
+        .max_height((ui.panel.height - 168.).max(48.))
         .scroll_bar(true)
         .return_inserts_newline(true)
         .label(tr!(ui, "canvas.modeSource"))
-        .on_edit(move |s: &mut AppState| {
-            if s.scratchpad_dock_visible() {
+        .on_focus_change(move |s: &mut AppState, focused, _| {
+            if focused && s.focused_id() == Some(session_id) {
                 s.scratchpad.dock.editor_focused = true;
             }
+        })
+        .on_edit(move |s: &mut AppState| {
             if let Some(src) = s.scratchpad.active_source_mut(session_id) {
                 src
             } else {
@@ -703,14 +872,21 @@ fn source_body(
             button(ui, row())
                 .key("canvas-source-reset")
                 .role("button")
-                .label(tr!(ui, "canvas.reset"))
+                .label(tr!(ui, "canvas.resetUndo"))
+                .help(tr!(ui, "canvas.resetUndo"))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 1., ui.accent)
                 .h(26.)
                 .px(9.)
                 .center()
                 .radius(6.)
                 .fill(ui.raised)
                 .border(1., ui.hairline)
-                .on_press(move |s: &mut AppState| s.scratchpad.reset_active_artifact(session_id))
+                .on_press(move |s: &mut AppState| {
+                    s.scratchpad.reset_active_artifact(session_id);
+                    s.focus_canvas_editor();
+                })
                 .child(
                     text(tr!(ui, "canvas.reset"))
                         .font(label_font(11., 580.))
@@ -724,7 +900,13 @@ fn source_body(
             button(ui, row())
                 .key("canvas-send-full")
                 .role("button")
-                .label(tr!(ui, "canvas.sendFull"))
+                .label(tr!(ui, "canvas.fullHelp"))
+                .help(full_blocked.unwrap_or_else(|| tr!(ui, "canvas.fullHelp")))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 1., ui.accent)
+                .disabled(full_blocked.is_some())
+                .opacity(if full_blocked.is_some() { 0.55 } else { 1. })
                 .h(26.)
                 .px(10.)
                 .center()
@@ -743,12 +925,17 @@ fn source_body(
             button(ui, row())
                 .key("canvas-send-diff")
                 .role("button")
-                .label(tr!(ui, "canvas.sendDiff"))
+                .label(tr!(ui, "canvas.diffHelp"))
+                .help(diff_blocked.unwrap_or_else(|| tr!(ui, "canvas.diffHelp")))
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 1., ui.accent)
+                .disabled(diff_blocked.is_some())
                 .h(26.)
                 .px(10.)
                 .center()
                 .radius(6.)
-                .opacity(if modified { 1.0 } else { 0.45 })
+                .opacity(if diff_blocked.is_some() { 0.55 } else { 1. })
                 .fill(if modified { ui.accent } else { ui.raised })
                 .border(1., if modified { ui.accent } else { ui.hairline })
                 .on_press(|s: &mut AppState| s.send_canvas_diff(true))
@@ -796,7 +983,19 @@ fn source_body(
                         .radius(9.)
                         .clip_rounded(9.)
                         .fill(ui.field_bg)
-                        .border(1., ui.border)
+                        .border(
+                            1.,
+                            if artifact.source.focused {
+                                ui.accent
+                            } else {
+                                ui.border
+                            },
+                        )
+                        .cursor(rune::Cursor::Text)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.focus_canvas_editor();
+                            tx.focus_in("canvas-source-editor", "input", false);
+                        })
                         .child(editor),
                 ),
         )
@@ -823,10 +1022,15 @@ fn attachments_bar(
         .center_y();
     for att in &composer.attachments {
         let id = att.id;
-        let dot_color = match &att.status {
-            AttachmentStatus::Uploading => ui.warning,
-            AttachmentStatus::Ready(_) => ui.online,
-            AttachmentStatus::Failed(_) => ui.danger,
+        let (dot_color, hint) = match &att.status {
+            AttachmentStatus::Uploading => {
+                (ui.warning, tr!(ui, "scratchpad.uploadingBusy").to_string())
+            }
+            AttachmentStatus::Ready(_) => (
+                ui.online,
+                format!("{} · {}", tr!(ui, "scratchpad.insertAtCursor"), att.name),
+            ),
+            AttachmentStatus::Failed(err) => (ui.danger, format!("{} · {err}", att.name)),
         };
         let chip = row()
             .key(format!("scratchpad-att-{id}"))
@@ -841,12 +1045,17 @@ fn attachments_bar(
                 button(ui, row())
                     .key(format!("scratchpad-att-insert-{id}"))
                     .role("button")
-                    .label(att.name.clone())
+                    .label(hint.clone())
+                    .help(hint)
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(1.5, 1., ui.accent)
+                    .disabled(!matches!(att.status, AttachmentStatus::Ready(_)))
                     .gap(5.)
                     .center_y()
                     .on_press(move |s: &mut AppState| {
                         s.scratchpad.insert_attachment_into_composer(session_id, id);
-                        s.focus_requested = true;
+                        s.focus_canvas_editor();
                     })
                     .child(el().size(6., 6.).radius(3.).fill(dot_color))
                     .child(if att.is_image {
@@ -864,11 +1073,17 @@ fn attachments_bar(
                 glyph_button(
                     ui,
                     format!("scratchpad-att-remove-{id}"),
-                    tr!(ui, "terminal.close"),
+                    format!("{} · {}", tr!(ui, "scratchpad.removeAttachment"), att.name),
                     &CLOSE,
-                    move |s, _| s.scratchpad.remove_attachment(id),
+                    move |s, _| {
+                        s.scratchpad.remove_attachment(id);
+                        s.focus_canvas_editor();
+                    },
                 )
-                .size(18., 18.),
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(1.5, 1., ui.accent)
+                .size(24., 24.),
             );
         if att.is_image
             && let Some(img) = att
@@ -887,7 +1102,11 @@ fn attachments_bar(
                         button(ui, el())
                             .key(format!("scratchpad-att-preview-{id}"))
                             .role("button")
-                            .label(att.name.clone())
+                            .label(format!("{} · {}", tr!(ui, "scratchpad.preview"), att.name))
+                            .help(tr!(ui, "scratchpad.preview"))
+                            .focusable(true)
+                            .press_on_return()
+                            .focus_ring(1.5, 1., ui.accent)
                             .size(26., 26.)
                             .radius(5.)
                             .clip_rounded(5.)
@@ -914,20 +1133,10 @@ fn composer_panel(
     session_id: usize,
     canvas: &SessionCanvas,
     fill_space: bool,
+    width: f32,
     k: &rune_kit_core::Kit,
 ) -> El {
     let composer = &canvas.composer;
-    let send_hint = if cfg!(target_os = "macos") {
-        "⌘↵"
-    } else {
-        "Ctrl+↵"
-    };
-    let fill_hint = if cfg!(target_os = "macos") {
-        "⇧⌘↵"
-    } else {
-        "Ctrl+⇧↵"
-    };
-
     let target_editor_h = if fill_space {
         (ui.panel.height - 180.).max(120.)
     } else {
@@ -936,7 +1145,8 @@ fn composer_panel(
         } else {
             34.
         };
-        let available = (ui.panel.height - 220. - att_h).max(60.);
+        let extra = if width < COMPACT_WIDTH { 66. } else { 0. };
+        let available = (ui.panel.height - 220. - extra - att_h).max(50.);
         composer.height.min(ui.panel.height * 0.45).min(available)
     };
     let editor_rows = if fill_space {
@@ -956,18 +1166,27 @@ fn composer_panel(
         .return_inserts_newline(true)
         .label(tr!(ui, "canvas.title"))
         .placeholder(tr!(ui, "canvas.composerPlaceholder"))
-        .on_edit(move |s: &mut AppState| {
-            if s.scratchpad_dock_visible() {
+        .on_focus_change(move |s: &mut AppState, focused, _| {
+            if focused && s.focused_id() == Some(session_id) {
                 s.scratchpad.dock.editor_focused = true;
             }
-            &mut s.scratchpad.canvas_mut(session_id).composer.edit
         })
+        .on_edit(move |s: &mut AppState| &mut s.scratchpad.canvas_mut(session_id).composer.edit)
         .on_input_paste(
             move |s: &mut AppState, content: &rune::ClipboardContent, _| {
                 s.paste_into_scratchpad(session_id, content)
             },
         )
         .on_key_preview(move |s: &mut AppState, ev: &rune::KeyEvent, _| {
+            if s.scratchpad
+                .canvas(session_id)
+                .composer
+                .edit
+                .preedit()
+                .is_some()
+            {
+                return false;
+            }
             if ev.mods.cmd
                 && ev.mods.shift
                 && !ev.mods.alt
@@ -996,15 +1215,7 @@ fn composer_panel(
             if ev.key == rune::Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
                 return s.scratchpad.indent_composer(session_id, ev.mods.shift);
             }
-            if ev.key == rune::Key::Enter
-                && ev.mods == rune::Mods::NONE
-                && s.scratchpad
-                    .canvas(session_id)
-                    .composer
-                    .edit
-                    .preedit()
-                    .is_none()
-            {
+            if ev.key == rune::Key::Enter && ev.mods == rune::Mods::NONE {
                 return s.scratchpad.continue_composer_list(session_id);
             }
             false
@@ -1014,6 +1225,7 @@ fn composer_panel(
         .key("scratchpad-composer");
 
     let mut box_el = col()
+        .key("canvas-input-box")
         .w_full()
         .px(8.)
         .py(6.)
@@ -1022,16 +1234,16 @@ fn composer_panel(
         .fill(ui.field_bg)
         .border(
             1.,
-            if state.scratchpad.drop_hover {
+            if state.scratchpad.drop_hover || composer.edit.focused {
                 ui.accent
             } else {
                 ui.border
             },
         )
-        .on_press(|s: &mut AppState| {
-            if s.scratchpad_dock_visible() {
-                s.scratchpad.dock.editor_focused = true;
-            }
+        .cursor(rune::Cursor::Text)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.focus_canvas_editor();
+            tx.focus_in("scratchpad-composer", "input", false);
         })
         .child(area);
     if fill_space {
@@ -1039,117 +1251,6 @@ fn composer_panel(
     } else {
         box_el = box_el.h(target_editor_h);
     }
-
-    let fmt_btn = |key: &'static str, label: &'static str, action: MarkdownAction| {
-        button(ui, row())
-            .key(key)
-            .role("button")
-            .label(label)
-            .size(24., 24.)
-            .center()
-            .radius(5.)
-            .fill(ui.raised)
-            .on_press(move |s: &mut AppState| {
-                s.scratchpad.apply_markdown_action(session_id, action);
-                s.focus_requested = true;
-            })
-            .child(
-                text(label)
-                    .font(label_font(10.5, 650.).mono())
-                    .color(ui.muted),
-            )
-    };
-
-    let as_file = composer.effective_as_file();
-    let toolbar = row()
-        .w_full()
-        .h(30.)
-        .px(12.)
-        .gap(4.)
-        .center_y()
-        .child(fmt_btn("canvas-fmt-bold", "B", MarkdownAction::Bold))
-        .child(fmt_btn("canvas-fmt-code", "<>", MarkdownAction::InlineCode))
-        .child(fmt_btn("canvas-fmt-list", "•", MarkdownAction::BulletList))
-        .child(fmt_btn("canvas-fmt-link", "[]", MarkdownAction::Link))
-        .child(
-            button(ui, row())
-                .key("scratchpad-as-file")
-                .role("button")
-                .label(tr!(ui, "scratchpad.asFile"))
-                .h(24.)
-                .px(7.)
-                .gap(4.)
-                .center()
-                .radius(5.)
-                .fill(if as_file {
-                    ui.accent.alpha(0.16)
-                } else {
-                    ui.raised
-                })
-                .on_press(move |s: &mut AppState| {
-                    let c = &mut s.scratchpad.canvas_mut(session_id).composer;
-                    c.as_file = !c.as_file;
-                })
-                .child(symbol(
-                    &DOCUMENT,
-                    11.,
-                    if as_file { ui.accent } else { ui.muted },
-                )),
-        )
-        .child(el().grow(1.))
-        .children((!composer.is_empty()).then(|| {
-            glyph_button(
-                ui,
-                "scratchpad-clear-draft",
-                tr!(ui, "scratchpad.clearDraft"),
-                &TRASH,
-                move |s, _| {
-                    s.scratchpad.clear_composer_draft(session_id);
-                    s.focus_requested = true;
-                },
-            )
-            .size(24., 24.)
-        }))
-        .child(
-            button(ui, row())
-                .key("scratchpad-fill")
-                .role("button")
-                .label(format!("{} {fill_hint}", tr!(ui, "canvas.fill")))
-                .h(26.)
-                .px(8.)
-                .gap(4.)
-                .center()
-                .radius(6.)
-                .fill(ui.raised)
-                .border(1., ui.hairline)
-                .on_press(|s: &mut AppState| s.inject_scratchpad_only())
-                .child(
-                    text(tr!(ui, "canvas.fill"))
-                        .font(label_font(11., 580.))
-                        .color(ui.foreground)
-                        .nowrap(),
-                ),
-        )
-        .child(
-            button(ui, row())
-                .key("scratchpad-send")
-                .role("button")
-                .label(format!("{} {send_hint}", tr!(ui, "canvas.send")))
-                .h(26.)
-                .px(10.)
-                .gap(5.)
-                .center()
-                .radius(6.)
-                .fill(ui.accent)
-                .on_press(|s: &mut AppState| s.inject_scratchpad())
-                .child(symbol(&SEND, 11.5, ui.accent_text))
-                .child(
-                    text(tr!(ui, "canvas.send"))
-                        .font(label_font(11., 620.))
-                        .color(ui.accent_text)
-                        .nowrap(),
-                ),
-        );
 
     let mut panel = col()
         .key("canvas-composer-panel")
@@ -1181,7 +1282,11 @@ fn composer_panel(
         panel = panel.border_sides([1., 0., 0., 0.], ui.hairline);
     }
 
-    let mut editor_wrap = col().w_full().px(12.).child(box_el);
+    let mut editor_wrap = col()
+        .key("canvas-input-wrap")
+        .w_full()
+        .px(12.)
+        .child(box_el);
     if fill_space {
         editor_wrap = editor_wrap.flex_basis(0.).grow(1.).min_h(0.);
     }
@@ -1189,7 +1294,7 @@ fn composer_panel(
     panel
         .children(attachments_bar(ui, state, session_id, composer))
         .child(editor_wrap)
-        .child(toolbar)
+        .child(toolbar::composer_actions(ui, state, session_id, width))
 }
 
 fn canvas_surface(
@@ -1197,6 +1302,7 @@ fn canvas_surface(
     state: &AppState,
     session_id: usize,
     docked: bool,
+    width: f32,
     overlays: &mut Vec<El>,
 ) -> El {
     let k = ui_kit(ui);
@@ -1218,21 +1324,101 @@ fn canvas_surface(
         .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
             s.drop_scratchpad_files(files.to_vec())
         })
-        .child(header_bar(ui, session_id, canvas, docked, &k));
+        .on_mount(move |s: &mut AppState, _| {
+            // Resizing or toggling the sidebar may replace both the dock and its
+            // focused input. In full view the terminal is no longer a target.
+            if (!docked || s.scratchpad.dock.editor_focused)
+                && s.focused_id() == Some(session_id)
+                && matches!(s.panel, Panel::None)
+            {
+                s.focus_canvas_editor();
+            }
+        })
+        .on_key_preview(move |s: &mut AppState, ev: &rune::KeyEvent, tx| {
+            if ev.mods != rune::Mods::NONE
+                || !matches!(ev.key, rune::Key::Escape | rune::Key::Function(6))
+            {
+                return false;
+            }
+            let c = s.scratchpad.canvas(session_id);
+            let edit = c
+                .active()
+                .filter(|_| c.view_mode == ArtifactViewMode::Source)
+                .map_or(&c.composer.edit, |a| &a.source);
+            if edit.preedit().is_some() || c.document_menu || s.scratchpad.zoom_target.is_some() {
+                return false;
+            }
+            if ev.key == rune::Key::Function(6) {
+                // Tab indents a draft. F6 moves between the editor and its
+                // actions, unless the user assigned it to another shortcut.
+                if crate::shortcuts::match_action(
+                    &s.config.shortcuts,
+                    ev,
+                    crate::shortcuts::ShortcutAction::visible(),
+                )
+                .is_some()
+                {
+                    return false;
+                }
+                if !edit.focused {
+                    s.focus_canvas_editor();
+                } else if s.scratchpad.is_staging(session_id) {
+                    tx.focus("canvas-cancel-upload", true);
+                } else if c.view_mode == ArtifactViewMode::Source {
+                    tx.focus_next_in("canvas-source-footer", true);
+                } else {
+                    tx.focus_next_in("canvas-format-actions", true);
+                }
+                return true;
+            }
+            s.back();
+            true
+        })
+        .child(header_bar(ui, state, session_id, width, &k, overlays));
 
+    if !state.session(session_id).is_some_and(|s| s.alive()) {
+        surface = surface.child(
+            text(tr!(ui, "canvas.unavailable"))
+                .key("canvas-unavailable")
+                .w_full()
+                .px(12.)
+                .py(4.)
+                .font(label_font(11.5, 550.))
+                .color(ui.body)
+                .wrap_anywhere(),
+        );
+    } else if state.scratchpad.is_staging(session_id) {
+        surface = surface.child(toolbar::upload_status(ui, session_id));
+    }
+    if canvas.waiting_count() > 0 {
+        surface = surface.child(
+            text(tr!(ui, "canvas.queued", count = canvas.waiting_count()))
+                .key("canvas-waiting")
+                .w_full()
+                .px(12.)
+                .py(4.)
+                .font(label_font(11.5, 600.))
+                .color(ui.warning)
+                .wrap_anywhere(),
+        );
+    }
     if let Some(artifact) = canvas.active() {
         match canvas.view_mode {
             ArtifactViewMode::Read => {
                 surface = surface
                     .child(read_body(ui, state, session_id, artifact, &k))
-                    .child(composer_panel(ui, state, session_id, canvas, false, &k));
+                    .child(composer_panel(
+                        ui, state, session_id, canvas, false, width, &k,
+                    ));
             }
             ArtifactViewMode::Source => {
-                surface = surface.child(source_body(ui, session_id, artifact, &k));
+                surface = surface.child(source_body(ui, state, session_id, artifact, &k));
             }
         }
     } else {
-        surface = surface.child(composer_panel(ui, state, session_id, canvas, true, &k));
+        surface = surface.child(composer_panel(
+            ui, state, session_id, canvas, true, width, &k,
+        ));
     }
 
     if docked {
@@ -1242,23 +1428,25 @@ fn canvas_surface(
     }
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState, _width: f32, overlays: &mut Vec<El>) -> Option<El> {
+pub(super) fn view(ui: &Ui, state: &AppState, width: f32, overlays: &mut Vec<El>) -> Option<El> {
     if !state.scratchpad_open() {
         return None;
     }
     let session_id = state.focused_id()?;
-    Some(canvas_surface(ui, state, session_id, false, overlays))
+    Some(canvas_surface(
+        ui, state, session_id, false, width, overlays,
+    ))
 }
 
 pub(super) fn docked_view(
     ui: &Ui,
     state: &AppState,
-    _width: f32,
+    width: f32,
     overlays: &mut Vec<El>,
 ) -> Option<El> {
     if !state.scratchpad_dock_visible() {
         return None;
     }
     let session_id = state.focused_id()?;
-    Some(canvas_surface(ui, state, session_id, true, overlays))
+    Some(canvas_surface(ui, state, session_id, true, width, overlays))
 }

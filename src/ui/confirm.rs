@@ -8,6 +8,13 @@ struct Prompt {
 }
 
 fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
+    if let Some(document) = state.scratchpad.closing_document() {
+        return Some(Prompt {
+            title: tr!(ui, "canvas.discardTitle", name = document.title),
+            message: tr!(ui, "canvas.discardHelp").into(),
+            action: tr!(ui, "canvas.discard"),
+        });
+    }
     let delete = tr!(ui, "form.delete");
     if let Some(request) = &state.closing {
         if !request.valid(state) {
@@ -15,13 +22,28 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
         }
         let id = request.id;
         let session = state.session(id)?;
+        if !session.alive() {
+            return Some(Prompt {
+                title: tr!(
+                    ui,
+                    "canvas.discardTitle",
+                    name = ui.titles.get(&id).unwrap_or(&session.shell_name)
+                ),
+                message: tr!(ui, "canvas.discardTabHelp").into(),
+                action: tr!(ui, "canvas.discard"),
+            });
+        }
         return Some(Prompt {
             title: tr!(
                 ui,
                 "terminal.endTitle",
                 name = ui.titles.get(&id).unwrap_or(&session.shell_name)
             ),
-            message: tr!(ui, "terminal.endHelp").into(),
+            message: if state.scratchpad.canvas(id).has_unsent_edits() {
+                tr!(ui, "canvas.endHelp").into()
+            } else {
+                tr!(ui, "terminal.endHelp").into()
+            },
             action: tr!(ui, "terminal.end"),
         });
     }
@@ -238,6 +260,7 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
         };
         let body = card(ui, ConfirmKind::Removal, prompt, None, false)
             .w(326.)
+            .focus_return("inbox-clear")
             .anchored_fit("inbox-clear", rune::Side::Top, rune::Align::End, 5.);
         return Some(present(state, body, 0., 3.));
     }
@@ -276,6 +299,7 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
     };
     let body = card(ui, ConfirmKind::Removal, prompt, None, false)
         .w(326.)
+        .focus_return(anchor.clone())
         .anchored_fit(anchor, rune::Side::Bottom, rune::Align::End, 5.);
     Some(present(state, body, 0., -3.))
 }
@@ -370,7 +394,7 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> Option<El> {
                 .closing
                 .as_ref()
                 .and_then(|request| state.session(request.id))
-                .is_some_and(|s| s.daemon_id().is_some()),
+                .is_some_and(|s| s.alive() && s.daemon_id().is_some()),
         )
         .w(384.)
     };

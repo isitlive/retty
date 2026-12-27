@@ -121,8 +121,8 @@ def prepare_ssh(tmp, env):
     ssh.chmod(0o700)
     env["PATH"] = f"{wrapper}:{env['PATH']}"
     env.pop("RETTY_DAEMON_DIR", None)
-    # Exercise actual Include discovery. Only this one literal alias should be
-    # importable. The wildcard must never become a connection destination.
+    # Both literal aliases come from Include. Neither the wildcard nor the
+    # negated pattern should become a connection destination.
     conf = tmp / ".ssh"
     conf.mkdir(mode=0o700)
     (conf / "config").write_text(f'Include "{ssh_config}"\nHost * !blocked\n')
@@ -139,10 +139,11 @@ def remote_delivery(ui, home, config, env):
     assert not path.exists()
     ui.keys("Control_L", "comma")
     time.sleep(0.35)
-    ui.click(754, 166)  # Servers
-    ui.click(507, 215)  # Import SSH config
+    ui.click(640, 156)  # Servers
+    ui.click(533, 204)  # Import SSH config
     ui.capture("import")
-    ui.click(836, 644)
+    ui.click(417, 441)  # Exclude retty-transfer, the separate slow-link fixture.
+    ui.click(836, 644)  # Import only retty-test, without connecting.
     wait_for(lambda: len(workspace()["machines"]) == 2, "import selected SSH alias")
     settings = workspace()
     remote = next(m for m in settings["machines"] if m.get("host") == "retty-test")
@@ -152,7 +153,7 @@ def remote_delivery(ui, home, config, env):
     ui.capture("imported")
     ui.keys("Escape")
     ui.capture("inactive-server")
-    ui.click(189, 179)  # + opens saved destinations, without adding a server
+    ui.click(189, 143)  # + opens saved destinations, without adding a server
     time.sleep(0.3)
     ui.type_text("retty test")
     ui.capture("switch-server")
@@ -203,8 +204,11 @@ def remote_delivery(ui, home, config, env):
     result = next(item for item in sent if item["name"] == "result.csv")
     marker = config / "inbox" / result["id"] / "read"
     assert not marker.exists(), "searching must not open the file"
-    ui.click(1198, 761)  # Mark read without launching a desktop application
-    wait_for(marker.exists, "mark received files read")
+    ui.click(1180, 714)  # Mark the filtered result without opening it.
+    wait_for(marker.exists, "mark remote search result read")
+    for item in sent:
+        if item["id"] != result["id"]:
+            assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
     ui.capture("remote-read")
     ui.click(1238, 41)  # Close inbox, not the underlying session.
     if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
@@ -325,13 +329,21 @@ def run(tmp):
         def preferences():
             return json.loads((config / "config.json").read_text())
 
+        # Centers in the 1280 × 800 Xvfb window. The language selector is
+        # right aligned and changes width with the selected translation.
+        def select_language(language):
+            ui.click(942, 583)
+            ui.click(850, {"system": 615, "zh-CN": 645, "en": 675}[language])
+
+        def preview_light_teal():
+            ui.click(640, 270)
+            ui.click(850, 357)
+
         original = preferences()
         ui.keys("Control_L", "comma")
         ui.capture("settings")
-        ui.click(883, 592)
-        ui.click(848, 655)  # 简体中文
-        ui.click(631, 280)  # Light
-        ui.click(811, 367)  # Teal
+        select_language("zh-CN")
+        preview_light_teal()
         ui.capture("appearance-preview")
         ui.keys("Escape")
         ui.capture("appearance-cancel")
@@ -341,26 +353,23 @@ def run(tmp):
         # language. Nothing typed into the picker may reach either remote PTY.
         ui.keys("Control_L", "comma")
         time.sleep(0.35)
-        ui.click(883, 592)
-        ui.click(848, 685)  # English
-        ui.click(734, 418)
+        select_language("en")
+        ui.click(760, 408)
         time.sleep(0.2)
         ui.type_text("system mono")
         time.sleep(0.15)
         ui.keys("Return")
         time.sleep(0.25)
-        ui.click(881, 418)
+        ui.click(918, 408)
         ui.keys("Control_L", "a")
         time.sleep(0.1)
         ui.type_text("18")
         time.sleep(0.15)
-        ui.click(883, 592)
-        ui.click(848, 655)
+        select_language("zh-CN")
         time.sleep(0.5 if os.environ.get("CI") else 0.2)
-        ui.click(635, 280)
-        ui.click(811, 367)
+        preview_light_teal()
         ui.capture("appearance-edited")
-        ui.click(898, 683)  # Save
+        ui.click(940, 693)  # Save
         wait_for(lambda: preferences()["font_size"] == 18, "save font size")
         saved = preferences()["appearance"]
         assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
@@ -380,10 +389,9 @@ def run(tmp):
         assert all(s["size"]["rows"] < split_rows for s in sessions())
         ui.keys("Control_L", "comma")
         ui.capture("appearance-restored")
-        ui.click(393, 683)  # Reset only visual choices
-        ui.click(883, 592)
-        ui.click(848, 625)  # Follow system language
-        ui.click(898, 683)
+        ui.click(370, 693)  # Reset only visual choices
+        select_language("system")
+        ui.click(940, 693)
         wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
         assert preferences()["font_size"] == original["font_size"]
         wait_for(lambda: all(s["size"]["rows"] == split_rows for s in sessions()), "restore PTY rows")
@@ -429,8 +437,10 @@ def run(tmp):
                 ui.keys(name)
             ui.capture("image-find")
             assert not (receipt / "read").exists()
-            ui.click(1198, 761)
+            ui.click(1180, 714)  # Mark the one search result, leaving the other receipts unread.
             wait_for((receipt / "read").exists, "mark received PNG read")
+            for item in sent:
+                assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
             ui.capture("image-read")
             ui.click(1238, 41)
         else:

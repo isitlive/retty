@@ -53,10 +53,23 @@ cases = [
 
 def child():
     tty.setraw(0)
-    time.sleep(0.65)
+    # A shell can start before the window and VT are ready. Synchronize on a
+    # complete reply, keeping the 400 ms limit for each measured query below.
+    os.write(1, b'\x1b[5n')
+    ready = bytearray()
+    deadline = time.monotonic() + 5
+    while len(ready) < 4:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([0], [], [], left)[0]:
+            raise TimeoutError(f'no startup DSR reply: {ready!r}')
+        ready.extend(os.read(0, 128))
+    assert ready == b'\x1b[0n', ready
     os.write(1, b'\x1b[2J\x1b[3;7H')
-    results = dict(term=os.getenv("TERM"), size=list(os.get_terminal_size(0)))
+    results = dict(term=os.getenv("TERM"))
     for name, query in queries.items():
+        if name == 'screen size':
+            # The initial PTY may be resized by the first window layout.
+            results['size'] = list(os.get_terminal_size(0))
         os.write(1, query)
         buf = bytearray()
         end = time.monotonic() + 0.4
@@ -111,6 +124,9 @@ def run(mode):
         for key in ['RETTY_CLI','RETTY_NO_DAEMON','WAYLAND_DISPLAY','RETTY_SOCKET',
                     'XDG_CONFIG_HOME','DBUS_SESSION_BUS_ADDRESS']:
             env.pop(key,None)
+        # Let Xvfb finish software GPU initialization before the startup DSR.
+        # The default asynchronous handoff can stall a later timed query.
+        env.setdefault('RUNE_CPU_FIRST', 'off')
         if mode == 'direct':
             env['RETTY_NO_DAEMON'] = '1'
         build = Path(os.environ.get('RETTY_TEST_BUILD_DIR', 'target/release'))
