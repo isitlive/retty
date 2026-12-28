@@ -721,7 +721,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
                 state.shortcut_label(crate::shortcuts::ShortcutAction::OpenSettings),
             )),
         );
-    present(state, bar, -12., 0.)
+    present_solid(state, bar, -12., 0.)
 }
 
 pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
@@ -909,5 +909,5 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 );
         }
     }
-    Some(present(state, floating(ui, menu, 11.), 0., -3.))
+    Some(present_solid(state, floating(ui, menu, 11.), 0., -3.))
 }

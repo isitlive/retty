@@ -311,6 +311,6 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> Option<El> {
             .size(ui.panel.width, ui.panel.height)
             .center()
             .fill(c(0x050615).alpha(if ui.dark { 0.44 } else { 0.23 }))
-            .child(present(state, body, 0., 5.)),
+            .child(present_solid(state, body, 0., 5.)),
     )
 }

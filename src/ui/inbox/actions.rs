@@ -163,5 +163,5 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             &TRASH,
             move |s, _| s.inbox.request_remove(id),
         ));
-    Some(present(state, floating(ui, body, 11.), 0., -3.))
+    Some(present_solid(state, floating(ui, body, 11.), 0., -3.))
 }

@@ -318,24 +318,13 @@ fn connect_view(
     dialog(ui, state, body, width, height)
 }
 
-fn stat_pill(
-    icon_el: El,
-    label: String,
-    fg: rune::Color,
-    bg: rune::Color,
-    border: rune::Color,
-) -> El {
-    row()
-        .shrink_by(0.)
-        .h(24.)
-        .px(8.)
-        .gap(5.)
-        .center_y()
-        .radius(12.)
-        .fill(bg)
-        .border(1., border)
-        .child(row().size(13., 13.).center().shrink_by(0.).child(icon_el))
-        .child(text(label).font(label_font(11., 580.)).color(fg).nowrap())
+fn stat_metric(label: String, fg: rune::Color, weight: f32) -> El {
+    row().shrink_by(0.).h(24.).px(4.).center_y().child(
+        text(label)
+            .font(label_font(12., weight).mono())
+            .color(fg)
+            .nowrap(),
+    )
 }
 
 fn cycle_in_list(list: &[usize], current: usize) -> Option<usize> {
@@ -357,7 +346,11 @@ fn select_overview_node(
     viewport: [f32; 2],
     tx: &mut Tx,
 ) {
+    let animate = !s.reduce_motion();
     if let Panel::Overview { selected, .. } = &mut s.panel {
+        if animate {
+            tx.animated();
+        }
         *selected = Some(next);
         if narrow {
             tx.scroll_into_view(format!("switch-item-{next}"));
@@ -386,16 +379,17 @@ fn overview_view(
     let working_nodes = model.working_nodes.clone();
     let remembered = last_child.clone();
 
-    let header_h = 52.;
+    let header_h = 56.;
     let viewport_w = ui.panel.width;
     let usable_w = viewport_w - ui.panel.chrome.leading - ui.panel.chrome.trailing;
     let inline_strip = count > 0 && usable_w >= 680.0;
     let sub_strip = count > 0 && !inline_strip;
     let sub_h = if sub_strip { 36. } else { 0. };
-    let viewport_h = (ui.panel.height - header_h - sub_h).max(0.);
     let narrow = viewport_w < tree::LIST_FALLBACK_WIDTH;
+    let footer_h = if count > 0 && !narrow { 40. } else { 0. };
+    let viewport_h = (ui.panel.height - header_h - sub_h - footer_h).max(0.);
 
-    let (canvas_area, node_boxes) = if count == 0 {
+    let (canvas_area, node_boxes, footer_bar) = if count == 0 {
         (
             col().key("quick-list").w_full().min_h(0.).grow(1.).child(
                 col()
@@ -418,6 +412,7 @@ fn overview_view(
                     )),
             ),
             Vec::new(),
+            None,
         )
     } else if narrow {
         let scroller = col()
@@ -427,48 +422,38 @@ fn overview_view(
             .grow(1.)
             .scroll(rune::ScrollSpec::default())
             .child(tree::list(ui, state, &model, active));
-        (scroller, Vec::new())
+        (scroller, Vec::new(), None)
     } else {
         let built = tree::canvas(ui, state, &model, active, viewport_w, viewport_h);
         let pct = (state.overview_zoom.scale() * 100.0)
             .round()
             .clamp(1.0, 999.0) as u32;
-        let show_hint = viewport_w >= 760.0;
+        let show_hint = viewport_w >= 720.0;
         type CanvasAction = Box<dyn Fn(&mut AppState, &mut Tx)>;
         let ctrl_btn =
-            |key: &'static str, label: String, active_pill: bool, action: CanvasAction| {
+            |key: &'static str, label: String, active_ctrl: bool, action: CanvasAction| {
                 button(ui, row())
                     .key(key)
                     .role("button")
                     .label(label.clone())
                     .h(24.)
-                    .px(8.)
+                    .px(6.)
                     .center()
-                    .radius(6.)
-                    .fill(if active_pill {
-                        ui.foreground.alpha(0.14)
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover_fill(ui.foreground.alpha(0.10))
+                    .radius(4.)
+                    .hover_fill(ui.foreground.alpha(0.06))
                     .on_press(move |s: &mut AppState, tx: &mut Tx| action(s, tx))
                     .child(
                         text(label)
-                            .font(label_font(11., 580.).mono())
-                            .color(if active_pill { ui.foreground } else { ui.body })
+                            .font(label_font(11., if active_ctrl { 600. } else { 400. }).mono())
+                            .color(if active_ctrl { ui.foreground } else { ui.muted })
                             .nowrap(),
                     )
             };
-        let mut pill = row()
+        let controls = row()
             .key("overview-canvas-controls")
-            .h(34.)
-            .px(8.)
-            .gap(3.)
+            .shrink_by(0.)
             .center_y()
-            .radius(17.)
-            .fill(ui.panel_bg.alpha(0.92))
-            .border(1., ui.border)
-            .on_drag(|_: &mut AppState, _: &mut rune::Drag, _: &mut Tx| {})
+            .gap(6.)
             .child(ctrl_btn(
                 "overview-zoom-out",
                 "−".to_owned(),
@@ -491,7 +476,7 @@ fn overview_view(
                     s.overview_zoom.zoom_by(1.25, tx);
                 }),
             ))
-            .child(el().w(1.).h(14.).mx(3.).fill(ui.hairline))
+            .child(el().w(1.).h(12.).mx(2.).fill(ui.hairline))
             .child(ctrl_btn(
                 "overview-zoom-fit",
                 tr!(ui, "switch.canvasFit").to_owned(),
@@ -507,24 +492,33 @@ fn overview_view(
                         .zoom_at(1.0, [viewport_w * 0.5, viewport_h * 0.5], tx);
                 }),
             ));
+        let mut footer = row()
+            .key("overview-footer")
+            .w_full()
+            .h(footer_h)
+            .shrink_by(0.)
+            .px(28.)
+            .gap(16.)
+            .center_y()
+            .border_sides([1., 0., 0., 0.], ui.hairline);
         if show_hint {
-            pill = pill
-                .child(el().w(1.).h(14.).mx(4.).fill(ui.hairline))
-                .child(
-                    text(tr!(ui, "switch.canvasHint"))
-                        .font(label_font(10.5, 500.))
-                        .color(ui.faint)
-                        .px(4.)
-                        .nowrap(),
-                );
+            footer = footer.child(
+                text(tr!(ui, "switch.canvasHint"))
+                    .font(label_font(11., 400.).mono())
+                    .color(ui.faint)
+                    .min_w(0.)
+                    .truncate_fade()
+                    .nowrap(),
+            );
         }
+        footer = footer.child(el().grow(1.)).child(controls);
+
         let area = col()
             .key("quick-list")
             .w_full()
             .min_h(0.)
             .grow(1.)
             .clip_soft(0.0)
-            .child(tree::dot_grid_backdrop(ui, viewport_w, viewport_h))
             .child(
                 rune_kit_core::Canvas::new(
                     |s: &mut AppState| &mut s.overview_zoom,
@@ -540,17 +534,8 @@ fn overview_view(
                 .padding(32.0)
                 .grows(false)
                 .build(&state.overview_zoom, [viewport_w, viewport_h]),
-            )
-            .child(
-                row()
-                    .inert()
-                    .absolute(0., (viewport_h - 48.).max(8.))
-                    .w_full()
-                    .h(38.)
-                    .center()
-                    .child(pill),
             );
-        (area, built.boxes)
+        (area, built.boxes, Some(footer))
     };
 
     let nav_boxes = node_boxes;
@@ -560,40 +545,34 @@ fn overview_view(
             .key("overview-status-strip")
             .min_w(0.)
             .grow(1.)
-            .gap(if sub_strip { 6. } else { 8. })
+            .gap(if sub_strip { 10. } else { 18. })
             .center_y()
-            .justify_center()
-            .child(stat_pill(
-                symbol(&SERVER, 12., ui.online),
+            .child(stat_metric(
                 tr!(ui, "switch.treeStatOnline", count = stats.machines),
-                ui.body,
-                ui.raised.alpha(0.75),
-                ui.border,
+                ui.muted,
+                400.,
             ))
-            .child(stat_pill(
-                symbol(&PROMPT, 12., ui.muted),
+            .child(stat_metric(
                 tr!(ui, "switch.treeStatTotal", count = stats.total),
-                ui.body,
-                ui.raised.alpha(0.75),
-                ui.border,
+                ui.muted,
+                400.,
             ));
         if stats.attention > 0 {
             let attn_list = attention_nodes.clone();
             let attn_boxes = nav_boxes.clone();
-            let pill = stat_pill(
-                symbol(&ALERT, 12., ui.warning),
+            let metric = stat_metric(
                 tr!(ui, "switch.treeStatAttention", count = stats.attention),
                 ui.warning,
-                ui.warning.alpha(0.12),
-                ui.warning.alpha(0.36),
+                600.,
             );
             strip = strip.child(
-                button(ui, pill)
+                button(ui, metric)
                     .key("overview-jump-attention")
                     .role("button")
                     .label(tr!(ui, "switch.overviewJumpAttention"))
                     .help(tr!(ui, "switch.overviewJumpAttention"))
-                    .radius(12.)
+                    .radius(4.)
+                    .hover_fill(ui.foreground.alpha(0.06))
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if let Some(next) = cycle_in_list(&attn_list, active) {
                             select_overview_node(
@@ -609,39 +588,26 @@ fn overview_view(
             );
         }
         if !sub_strip || stats.working > 0 {
-            let pill = stat_pill(
-                if stats.working > 0 {
-                    spinner(ui, 11.5, ui.accent)
-                } else {
-                    symbol(&PROMPT, 11.5, ui.faint)
-                },
+            let metric = stat_metric(
                 tr!(ui, "switch.treeStatWorking", count = stats.working),
                 if stats.working > 0 {
-                    ui.accent
+                    ui.foreground
                 } else {
-                    ui.muted
+                    ui.faint
                 },
-                if stats.working > 0 {
-                    ui.accent.alpha(0.12)
-                } else {
-                    ui.raised.alpha(0.55)
-                },
-                if stats.working > 0 {
-                    ui.accent.alpha(0.36)
-                } else {
-                    ui.hairline
-                },
+                400.,
             );
             if stats.working > 0 {
                 let work_list = working_nodes.clone();
                 let work_boxes = nav_boxes.clone();
                 strip = strip.child(
-                    button(ui, pill)
+                    button(ui, metric)
                         .key("overview-jump-working")
                         .role("button")
                         .label(tr!(ui, "switch.overviewJumpWorking"))
                         .help(tr!(ui, "switch.overviewJumpWorking"))
-                        .radius(12.)
+                        .radius(4.)
+                        .hover_fill(ui.foreground.alpha(0.06))
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             if let Some(next) = cycle_in_list(&work_list, active) {
                                 select_overview_node(
@@ -656,16 +622,14 @@ fn overview_view(
                         }),
                 );
             } else {
-                strip = strip.child(pill);
+                strip = strip.child(metric);
             }
         }
         if viewport_w >= 860.0 {
-            strip = strip.child(stat_pill(
-                dot(ui.muted.alpha(0.6)),
+            strip = strip.child(stat_metric(
                 tr!(ui, "switch.treeStatIdle", count = stats.idle),
-                ui.muted,
-                ui.raised.alpha(0.45),
-                ui.hairline,
+                ui.faint,
+                400.,
             ));
         }
         strip
@@ -673,15 +637,14 @@ fn overview_view(
     let mut header = row()
         .w_full()
         .h(header_h)
-        .pl(20. + ui.panel.chrome.leading)
+        .pl(28. + ui.panel.chrome.leading)
         .pr(20. + ui.panel.chrome.trailing)
-        .gap(12.)
+        .gap(24.)
         .center_y()
         .border_sides([0., 0., if sub_strip { 0. } else { 1. }, 0.], ui.hairline)
-        .child(symbol(&GRID, 17., ui.accent))
         .child(
             text(title)
-                .font(label_font(14.5, 650.))
+                .font(label_font(15., 600.))
                 .color(ui.foreground)
                 .min_w(0.)
                 .truncate_fade()
@@ -798,11 +761,15 @@ fn overview_view(
                 }
                 _ => return false,
             };
+            let animate = !s.reduce_motion();
             if let Panel::Overview {
                 selected,
                 last_child,
             } = &mut s.panel
             {
+                if animate {
+                    tx.animated();
+                }
                 if let Some((parent, child)) = record_parent {
                     last_child.insert(parent, child);
                 }
@@ -822,7 +789,8 @@ fn overview_view(
         })
         .child(header)
         .children(sub_header)
-        .child(canvas_area);
+        .child(canvas_area)
+        .children(footer_bar);
     full_overlay(ui, state, body)
 }
 

@@ -2279,7 +2279,12 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     // 1. Mixed-state Workspace pip row + Machine segmented status bar render all 3 states.
     assert!(rt.find("overview-canvas").is_some());
     assert!(rt.find("overview-canvas-controls").is_some());
-    assert!(rt.find("overview-machine-bar-local").is_some());
+    assert!(rt.find("overview-machine-bar-local").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("overview-focus-"))
+    }));
     let signal_key = format!("overview-signal-{page_id}");
     let elements = rt.elements();
     let signal = elements
@@ -2416,4 +2421,69 @@ fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_a
     press_button(&mut rt, "overview-connect-machine");
     rt.frame(0.1);
     assert!(matches!(rt.state.panel, Panel::ConnectPicker { .. }));
+}
+
+#[test]
+fn settings_drawer_sidebar_and_overview_open_opaque_without_fade_in() {
+    let mut rt = runtime(state_with_terminal());
+    rt.state.sidebar_open = false;
+    rt.frame(0.1);
+
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.016);
+    let settings = rt.elements();
+    let dialog = settings
+        .iter()
+        .find(|e| e.key.as_deref() == Some("dialog") && !e.exiting)
+        .expect("settings dialog must render");
+    assert!(
+        dialog.opacity > 0.99,
+        "settings dialog must open opaque, got opacity={}",
+        dialog.opacity
+    );
+    rt.update(|s, _| s.close_panel());
+    rt.frame(0.25);
+
+    rt.update(|s, _| s.toggle_tools());
+    rt.frame(0.016);
+    let tools = rt.elements();
+    let drawer = tools
+        .iter()
+        .find(|e| e.key.as_deref() == Some("drawer") && !e.exiting)
+        .expect("drawer must render");
+    assert!(
+        drawer.opacity > 0.99,
+        "drawer must open opaque, got opacity={}",
+        drawer.opacity
+    );
+    rt.update(|s, _| s.toggle_tools());
+    rt.frame(0.25);
+
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.016);
+    let overview = rt.elements();
+    let overview_dialog = overview
+        .iter()
+        .find(|e| e.key.as_deref() == Some("dialog") && !e.exiting)
+        .expect("overview dialog must render");
+    assert!(
+        overview_dialog.opacity > 0.99,
+        "overview dialog must open opaque, got opacity={}",
+        overview_dialog.opacity
+    );
+    rt.update(|s, _| s.close_panel());
+    rt.frame(0.25);
+
+    rt.update(|s, _| s.sidebar_open = true);
+    rt.frame(0.016);
+    let elements = rt.elements();
+    let sidebar = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sidebar") && !e.exiting)
+        .expect("sidebar must render");
+    assert!(
+        sidebar.opacity > 0.99,
+        "sidebar must open opaque, got opacity={}",
+        sidebar.opacity
+    );
 }

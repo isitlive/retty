@@ -86,7 +86,7 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState, main_width: f32) -> Option<E
             &CLOSE,
             |s, _| s.close_search(),
         ));
-    Some(present(state, floating(ui, bar, 10.), 0., -4.))
+    Some(present_solid(state, floating(ui, bar, 10.), 0., -4.))
 }
 
 // ---- panes ---------------------------------------------------------------------------------

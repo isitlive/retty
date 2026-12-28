@@ -221,5 +221,5 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 .scroll(rune::ScrollSpec::default())
                 .child(items),
         );
-    Some(present(state, floating(ui, body, 11.), 0., -3.))
+    Some(present_solid(state, floating(ui, body, 11.), 0., -3.))
 }

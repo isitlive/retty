@@ -196,6 +196,29 @@ pub(crate) struct CurveEdge {
     pub draw_ports: bool,
 }
 
+pub(crate) fn sample_cubic_bezier(from: [f32; 2], to: [f32; 2], t: f32) -> [f32; 2] {
+    let [x1, y1] = from;
+    let [x2, y2] = to;
+    let t = t.clamp(0.0, 1.0);
+    if (y2 - y1).abs() < 0.25 {
+        return [x1 + (x2 - x1) * t, y1 + (y2 - y1) * t];
+    }
+    let dx = ((x2 - x1).abs() * 0.52).max(16.0);
+    let cx1 = x1 + dx;
+    let cx2 = x2 - dx;
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let t2 = t * t;
+    let w0 = u2 * u;
+    let w1 = 3.0 * u2 * t;
+    let w2 = 3.0 * u * t2;
+    let w3 = t2 * t;
+    [
+        w0 * x1 + w1 * cx1 + w2 * cx2 + w3 * x2,
+        w0 * y1 + w1 * y1 + w2 * y2 + w3 * y2,
+    ]
+}
+
 pub(crate) fn build_edge_scene(width: f32, height: f32, edges: &[CurveEdge]) -> VectorScene {
     let mut scene = VectorScene::new(width.max(1.0), height.max(1.0));
     for edge in edges {
@@ -345,6 +368,17 @@ mod tests {
         let scene = build_edge_scene(layout.width, layout.height, &edges);
         assert!(!scene.is_empty());
         assert_eq!(scene.view_box(), [layout.width, layout.height]);
+
+        let from = [10.0, 20.0];
+        let to = [110.0, 80.0];
+        assert_eq!(sample_cubic_bezier(from, to, 0.0), from);
+        assert_eq!(sample_cubic_bezier(from, to, 1.0), to);
+        let mid = sample_cubic_bezier(from, to, 0.5);
+        assert!((mid[0] - 60.0).abs() < 0.01);
+        assert!((mid[1] - 50.0).abs() < 0.01);
+        let flat_mid = sample_cubic_bezier([10.0, 20.0], [110.0, 20.0], 0.5);
+        assert!((flat_mid[0] - 60.0).abs() < 0.01);
+        assert!((flat_mid[1] - 20.0).abs() < 0.01);
 
         // Multi-root forest
         let forest = vec![

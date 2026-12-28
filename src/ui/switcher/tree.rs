@@ -10,14 +10,72 @@ use crate::terminal::SessionStatus;
 use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, NodeBox, TreeSpec};
 use std::path::Path;
 
-const MACHINE_H: f32 = 60.;
-const PAGE_H: f32 = 54.;
-const TERMINAL_TWO_LINE_H: f32 = 50.;
-const TERMINAL_ONE_LINE_H: f32 = 36.;
-const ROW_GAP: f32 = 9.;
-const TREE_GAP: f32 = 20.;
-const PAD_Y: f32 = 14.;
-const MAX_INLINE_PIPS: usize = 6;
+const MACHINE_H: f32 = 62.;
+const PAGE_H: f32 = 56.;
+const TERMINAL_TWO_LINE_H: f32 = 56.;
+const TERMINAL_ONE_LINE_H: f32 = 44.;
+const ROW_GAP: f32 = 10.;
+const TREE_GAP: f32 = 32.;
+const PAD_Y: f32 = 18.;
+const MAX_FLOW_EDGES: usize = 24;
+
+const ATTN_RIPPLE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.72).scale(1.0),
+    rune::Beat::new(1.5)
+        .opacity(0.0)
+        .scale(2.15)
+        .easing(rune::Easing::EASE_OUT),
+    rune::Beat::new(2.2)
+        .opacity(0.0)
+        .scale(2.15)
+        .easing(rune::Easing::LINEAR),
+];
+
+const EDGE_REVEAL: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.25),
+    rune::Beat::new(0.20)
+        .opacity(1.0)
+        .easing(rune::Easing::EASE_OUT),
+];
+
+const ENTER_REVEAL: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.0).translate(-8.0, 0.0),
+    rune::Beat::new(0.18)
+        .opacity(1.0)
+        .translate(0.0, 0.0)
+        .easing(rune::Easing::EASE_OUT),
+];
+
+const FLOW_STOPS: &[(f32, f32)] = &[(0.0, 0.0), (0.07, 0.88), (0.16, 0.0), (1.0, 0.0)];
+const FLOW_TS: [f32; 6] = [0.12, 0.27, 0.42, 0.58, 0.73, 0.88];
+
+const fn flow_cycle(phase: f32) -> rune::Cycle {
+    rune::Cycle {
+        period: 2.4,
+        phase,
+        stops: FLOW_STOPS,
+        still: 0.0,
+        fps: 30.0,
+    }
+}
+
+const FLOW_MW_CYCLES: [rune::Cycle; 6] = [
+    flow_cycle(0.00),
+    flow_cycle(0.08),
+    flow_cycle(0.16),
+    flow_cycle(0.24),
+    flow_cycle(0.32),
+    flow_cycle(0.40),
+];
+
+const FLOW_WT_CYCLES: [rune::Cycle; 6] = [
+    flow_cycle(0.46),
+    flow_cycle(0.54),
+    flow_cycle(0.62),
+    flow_cycle(0.70),
+    flow_cycle(0.78),
+    flow_cycle(0.86),
+];
 
 /// Ultra-narrow fallback switches to vertical list; wider viewports render the
 /// auto-fit infinite pan/zoom forest with zero scrollbars.
@@ -68,20 +126,6 @@ impl StatusCounts {
         self.blocked + self.error
     }
 
-    fn dominant(&self) -> StatusBucket {
-        if self.blocked > 0 {
-            StatusBucket::Blocked
-        } else if self.error > 0 {
-            StatusBucket::Error
-        } else if self.working > 0 {
-            StatusBucket::Working
-        } else if self.done > 0 {
-            StatusBucket::Done
-        } else {
-            StatusBucket::Idle
-        }
-    }
-
     fn summary_tooltip(&self) -> String {
         let mut parts = Vec::new();
         if self.blocked > 0 {
@@ -103,13 +147,15 @@ impl StatusCounts {
     }
 }
 
-fn bucket_color(ui: &Ui, bucket: StatusBucket) -> rune::Color {
-    match bucket {
-        StatusBucket::Blocked => ui.warning,
-        StatusBucket::Error => ui.danger,
-        StatusBucket::Working => ui.accent,
-        StatusBucket::Done => ui.online,
-        StatusBucket::Idle => ui.muted,
+fn bucket_is_attention(bucket: StatusBucket) -> bool {
+    matches!(bucket, StatusBucket::Blocked | StatusBucket::Error)
+}
+
+fn attention_color(ui: &Ui, counts: StatusCounts) -> rune::Color {
+    if counts.error > 0 {
+        ui.danger
+    } else {
+        ui.warning
     }
 }
 
@@ -180,7 +226,6 @@ struct TerminalLeaf {
     subtitle: Option<String>,
     state_kind: TerminalState,
     state_label: &'static str,
-    grouped: bool,
     tooltip: String,
     focused: bool,
 }
@@ -199,7 +244,6 @@ struct MachineBranch {
     nav_idx: usize,
     id: String,
     name: String,
-    is_local: bool,
     connecting: bool,
     tooltip: String,
     counts: StatusCounts,
@@ -441,7 +485,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     .cloned()
                     .unwrap_or_else(|| session.shell_name.clone());
                 let status = session.status();
-                let grouped = view.group_of(sid).is_some();
                 let has_bell = state.tab_has_bell(sid);
                 let (state_kind, state_label) = match (state.session_activity(sid), status) {
                     (SessionActivity::Working, _) => {
@@ -509,7 +552,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     subtitle,
                     state_kind,
                     state_label,
-                    grouped,
                     tooltip: tip,
                     focused,
                 });
@@ -538,7 +580,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             nav_idx: m_nav_idx,
             id: machine.id.clone(),
             name,
-            is_local: machine.is_local(),
             connecting,
             tooltip,
             counts: machine_counts,
@@ -562,95 +603,57 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     }
 }
 
-fn enter_badge(ui: &Ui) -> El {
-    row()
-        .key("overview-selected-enter")
-        .shrink_by(0.)
-        .h(16.)
-        .px(5.)
-        .center()
-        .radius(4.)
-        .fill(ui.foreground.alpha(0.16))
-        .child(
-            text("↵")
-                .font(label_font(9.5, 700.))
-                .color(ui.foreground)
-                .nowrap(),
-        )
-}
-
-fn status_accent_bar(color: rune::Color) -> El {
-    el().w(3.).h_full().shrink_by(0.).fill(color)
-}
-
-fn card_border(ui: &Ui, selected: bool, focused: bool, base: rune::Color) -> (f32, rune::Color) {
-    if selected {
-        (2.0, ui.foreground.alpha(0.92))
-    } else if focused {
-        (1.2, ui.foreground.alpha(0.36))
-    } else {
-        (1.0, base)
-    }
-}
-
-fn page_status_pips(ui: &Ui, page: &PageBranch) -> El {
-    let key = format!("overview-signal-{}", page.id);
+fn attn_signal_dot(ui: &Ui, color: rune::Color, ripple: bool) -> El {
     let mut wrap = row()
-        .key(key)
+        .size(14., 14.)
+        .center()
         .shrink_by(0.)
-        .gap(3.5)
-        .center_y()
-        .help(page.counts.summary_tooltip());
-
-    if page.counts.total() <= MAX_INLINE_PIPS {
-        let mut buckets: Vec<StatusBucket> = page
-            .terminals
-            .iter()
-            .map(|t| t.state_kind.bucket())
-            .collect();
-        buckets.sort_by(|a, b| b.cmp(a));
-        for bucket in buckets {
-            let pip = if bucket == StatusBucket::Idle {
-                el().size(6., 6.)
-                    .radius(3.)
-                    .border(1., ui.muted.alpha(0.45))
-            } else {
-                el().size(6., 6.).radius(3.).fill(bucket_color(ui, bucket))
-            };
-            wrap = wrap.child(pip);
-        }
-    } else {
-        let badge = |n: usize, color: rune::Color, suffix: &str| {
-            row()
-                .h(16.)
-                .px(4.5)
-                .center()
-                .radius(8.)
-                .fill(color.alpha(0.16))
-                .child(
-                    text(format!("{n}{suffix}"))
-                        .font(label_font(9.5, 650.).mono())
-                        .color(color)
-                        .nowrap(),
-                )
-        };
-        if page.counts.blocked > 0 {
-            wrap = wrap.child(badge(page.counts.blocked, ui.warning, "!"));
-        }
-        if page.counts.error > 0 {
-            wrap = wrap.child(badge(page.counts.error, ui.danger, "×"));
-        }
-        if page.counts.working > 0 {
-            wrap = wrap.child(badge(page.counts.working, ui.accent, "•"));
-        }
-        if page.counts.done > 0 {
-            wrap = wrap.child(badge(page.counts.done, ui.online, "✓"));
-        }
-        if page.counts.idle > 0 {
-            wrap = wrap.child(badge(page.counts.idle, ui.muted, ""));
-        }
+        .child(el().size(6., 6.).radius(3.).fill(color));
+    if ripple && !ui.reduce_motion {
+        wrap = wrap.child(
+            el().inert()
+                .absolute(4., 4.)
+                .size(6., 6.)
+                .radius(3.)
+                .border(1., color)
+                .sequence(rune::Sequence::new(ATTN_RIPPLE).repeating().fps(30.0)),
+        );
     }
     wrap
+}
+
+fn node_surface_colors(ui: &Ui, selected: bool) -> (rune::Color, rune::Color) {
+    let fill = if selected {
+        ui.raised
+    } else {
+        ui.raised.alpha(if ui.dark { 0.72 } else { 0.96 })
+    };
+    let border = if selected {
+        rune::Color::TRANSPARENT
+    } else {
+        ui.foreground.alpha(if ui.dark { 0.065 } else { 0.08 })
+    };
+    (fill, border)
+}
+
+fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
+    let key = format!("overview-signal-{}", page.id);
+    let indicator = if page.counts.attention() > 0 {
+        el().size(5., 5.)
+            .radius(2.5)
+            .fill(attention_color(ui, page.counts))
+    } else if page.counts.working > 0 {
+        spinner(ui, 11., ui.foreground)
+    } else {
+        el().size(5., 5.).radius(2.5).fill(ui.faint.alpha(0.35))
+    };
+    row()
+        .key(key)
+        .shrink_by(0.)
+        .size(14., 14.)
+        .center()
+        .help(page.counts.summary_tooltip())
+        .child(indicator)
 }
 
 fn machine_card(
@@ -661,46 +664,44 @@ fn machine_card(
     target: Target,
 ) -> El {
     let counts = branch.counts;
-    let dominant = counts.dominant();
     let summary = tr!(
         ui,
         "switch.treeSummary",
         pages = branch.pages.len(),
         terminals = counts.total()
     );
-    let mut header = row().w_full().center_y().gap(6.);
-    if branch.is_local {
-        header = header.child(symbol(&PROMPT, 14., ui.accent).shrink_by(0.));
+    let indicator = if counts.attention() > 0 {
+        attn_signal_dot(ui, attention_color(ui, counts), true)
     } else {
-        let mut indicator = dot(if branch.connecting {
-            ui.warning
-        } else {
-            ui.online
-        })
-        .shrink_by(0.);
+        let mut d = el()
+            .size(5., 5.)
+            .radius(2.5)
+            .fill(if branch.connecting {
+                ui.warning
+            } else {
+                ui.faint.alpha(0.55)
+            })
+            .shrink_by(0.);
         if branch.connecting && !ui.reduce_motion {
-            indicator = indicator.cycle(BREATHE_CYCLE);
+            d = d.cycle(BREATHE_CYCLE);
         }
-        header = header.child(indicator);
-    }
-    header = header.child(
+        row().size(14., 14.).center().shrink_by(0.).child(d)
+    };
+    let header = row().w_full().center_y().gap(6.).child(indicator).child(
         text(branch.name.clone())
             .min_w(0.)
             .grow(1.)
             .truncate_fade()
-            .font(label_font(12.5, 650.))
+            .font(label_font(15.5, 600.))
             .color(ui.foreground),
     );
-    if selected {
-        header = header.child(enter_badge(ui));
-    }
 
-    let mut meta = row().w_full().center_y().gap(6.).child(
+    let mut meta = row().w_full().center_y().gap(7.).child(
         text(summary.clone())
             .min_w(0.)
             .shrink()
             .truncate_fade()
-            .font(label_font(10.5, 500.))
+            .font(label_font(11., 400.).mono())
             .color(ui.muted),
     );
     if counts.attention() > 0 {
@@ -710,51 +711,20 @@ fn machine_card(
                 "switch.treeStatAttention",
                 count = counts.attention()
             ))
-            .font(label_font(10., 620.))
-            .color(if counts.error > 0 {
-                ui.danger
-            } else {
-                ui.warning
-            })
+            .font(label_font(11., 600.).mono())
+            .color(attention_color(ui, counts))
             .nowrap(),
         );
     } else if counts.working > 0 {
         meta = meta.child(
             text(tr!(ui, "switch.treeStatWorking", count = counts.working))
-                .font(label_font(10., 600.))
-                .color(ui.accent)
+                .font(label_font(11., 400.).mono())
+                .color(ui.foreground)
                 .nowrap(),
         );
     }
 
-    let mut bar = row()
-        .key(format!("overview-machine-bar-{}", branch.id))
-        .w_full()
-        .h(3.)
-        .shrink_by(0.);
-    for (n, color) in [
-        (counts.blocked, ui.warning),
-        (counts.error, ui.danger),
-        (counts.working, ui.accent),
-        (counts.done, ui.online),
-        (counts.idle, ui.faint.alpha(0.32)),
-    ] {
-        if n > 0 {
-            bar = bar.child(el().grow(n as f32).h_full().fill(color));
-        }
-    }
-
-    let base_border = match dominant {
-        StatusBucket::Idle => ui.border,
-        other => bucket_color(ui, other).alpha(0.34),
-    };
-    let (bw, bc) = card_border(ui, selected, false, base_border);
-    let fill = if selected {
-        ui.raised
-    } else {
-        ui.raised.alpha(0.94)
-    };
-
+    let (fill, border) = node_surface_colors(ui, selected);
     button(ui, col())
         .key(format!("switch-item-{}", branch.nav_idx))
         .role("button")
@@ -762,169 +732,138 @@ fn machine_card(
         .help(format!("{}\n{}", branch.tooltip, counts.summary_tooltip()))
         .w_full()
         .h_full()
-        .radius(10.)
-        .clip_rounded(10.)
+        .px(16.)
+        .center_y()
+        .gap(3.)
+        .radius(8.)
+        .clip_rounded(8.)
         .fill(fill)
-        .border(bw, bc)
-        .opacity(if dimmed { 0.58 } else { 1.0 })
-        .hover_border(ui.foreground.alpha(0.55))
+        .border(1.0, border)
+        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(
-            col()
-                .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .center_y()
-                .px(11.)
-                .py(6.)
-                .gap(3.)
-                .child(header)
-                .child(meta),
-        )
-        .child(bar)
+        .child(header)
+        .child(meta)
 }
 
 fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: Target) -> El {
-    let dominant = page.counts.dominant();
-    let mut header = row().w_full().center_y().gap(6.);
-    header = header.child(
-        symbol(
-            if page.is_current { &FOLDER_OPEN } else { &PAGE },
-            14.,
-            if page.is_current { ui.accent } else { ui.muted },
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(
+            text(page.title.clone())
+                .key(format!("overview-title-{}", page.id))
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade()
+                .font(label_font(13.5, 600.))
+                .color(ui.foreground)
+                .help(page.title.clone()),
         )
-        .key(format!("overview-current-{}", page.id))
-        .shrink_by(0.),
-    );
-    header = header.child(
-        text(page.title.clone())
-            .key(format!("overview-title-{}", page.id))
-            .min_w(0.)
-            .grow(1.)
-            .truncate_fade()
-            .font(label_font(12., 600.))
-            .color(ui.foreground)
-            .help(page.title.clone()),
-    );
-    header = header.child(page_status_pips(ui, page));
-    if selected {
-        header = header.child(enter_badge(ui));
-    }
+        .child(page_status_signal(ui, page));
 
-    let base_border = match dominant {
-        StatusBucket::Idle => ui.border,
-        other => bucket_color(ui, other).alpha(0.32),
-    };
-    let (bw, bc) = card_border(ui, selected, page.is_current, base_border);
-    let fill = if selected {
-        ui.raised
-    } else if dominant != StatusBucket::Idle {
-        bucket_color(ui, dominant).alpha(0.06)
-    } else {
-        ui.panel_bg
-    };
-
-    let mut card = button(ui, row())
+    let (fill, border) = node_surface_colors(ui, selected);
+    button(ui, col())
         .key(format!("switch-item-{}", page.nav_idx))
         .role("button")
         .checked(page.is_current)
         .label(format!("{} {}", page.title, page.cwd))
         .w_full()
         .h_full()
-        .radius(9.)
-        .clip_rounded(9.)
+        .px(16.)
+        .center_y()
+        .gap(2.)
+        .radius(8.)
+        .clip_rounded(8.)
         .fill(fill)
-        .border(bw, bc)
-        .opacity(if dimmed { 0.58 } else { 1.0 })
-        .hover_border(ui.foreground.alpha(0.55))
-        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s));
-
-    if dominant != StatusBucket::Idle {
-        card = card.child(status_accent_bar(bucket_color(ui, dominant)));
-    }
-    card.child(
-        col()
-            .min_w(0.)
-            .grow(1.)
-            .h_full()
-            .center_y()
-            .px(10.)
-            .py(5.)
-            .gap(2.)
-            .child(header)
-            .child(
-                text(page.cwd.clone())
-                    .w_full()
-                    .min_w(0.)
-                    .truncate_fade()
-                    .font(label_font(10.5, 450.).mono())
-                    .color(ui.faint)
-                    .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip())),
-            ),
-    )
+        .border(1.0, border)
+        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
+        .child(header)
+        .child(
+            text(page.cwd.clone())
+                .w_full()
+                .min_w(0.)
+                .truncate_fade()
+                .font(label_font(11., 400.).mono())
+                .color(ui.faint)
+                .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip())),
+        )
 }
 
 fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, target: Target) -> El {
     let state_key = format!("overview-term-signal-{}", leaf.session_id);
     let label = leaf.state_label;
     let bucket = leaf.state_kind.bucket();
-    let leading_child = match leaf.state_kind {
-        TerminalState::Working => spinner(ui, 13., ui.accent)
+    let is_attention = bucket_is_attention(bucket);
+
+    let status_el = match leaf.state_kind {
+        TerminalState::Blocked | TerminalState::Bell => row()
             .key(state_key)
+            .role("text")
             .label(label)
-            .help(label),
-        TerminalState::Blocked => symbol(&CIRCLE_HELP, 13., ui.warning)
+            .help(label)
+            .shrink_by(0.)
+            .center_y()
+            .gap(6.)
+            .child(attn_signal_dot(ui, ui.warning, true))
+            .child(
+                text(label)
+                    .font(label_font(11.5, 600.).mono())
+                    .color(ui.warning)
+                    .nowrap(),
+            ),
+        TerminalState::Error | TerminalState::Stopped => row()
             .key(state_key)
+            .role("text")
             .label(label)
-            .help(label),
-        TerminalState::Error => symbol(&ALERT, 13., ui.danger)
+            .help(label)
+            .shrink_by(0.)
+            .center_y()
+            .gap(6.)
+            .child(attn_signal_dot(ui, ui.danger, false))
+            .child(
+                text(label)
+                    .font(label_font(11.5, 600.).mono())
+                    .color(ui.danger)
+                    .nowrap(),
+            ),
+        TerminalState::Working | TerminalState::Connecting => row()
             .key(state_key)
+            .role("text")
             .label(label)
-            .help(label),
-        TerminalState::Done => symbol(&CHECK, 13., ui.online)
+            .help(label)
+            .shrink_by(0.)
+            .center_y()
+            .gap(6.)
+            .child(spinner(ui, 12., ui.foreground))
+            .child(
+                text(label)
+                    .font(label_font(11.5, 400.).mono())
+                    .color(ui.foreground)
+                    .nowrap(),
+            ),
+        TerminalState::Done | TerminalState::Idle => row()
             .key(state_key)
+            .role("text")
             .label(label)
-            .help(label),
-        TerminalState::Connecting => spinner(ui, 13., ui.warning)
-            .key(state_key)
-            .label(label)
-            .help(label),
-        TerminalState::Stopped => symbol(&UNPLUG, 13., ui.danger)
-            .key(state_key)
-            .label(label)
-            .help(label),
-        TerminalState::Bell => {
-            let mut b = dot(ui.warning).key(state_key).label(label).help(label);
-            if !ui.reduce_motion {
-                b = b.cycle(BREATHE_CYCLE);
-            }
-            b
-        }
-        TerminalState::Idle => symbol(
-            tabs::program_icon(&leaf.title, leaf.grouped),
-            14.,
-            if leaf.focused {
-                ui.foreground
-            } else {
-                ui.muted
-            },
-        )
-        .key(state_key)
-        .label(label)
-        .help(label),
+            .help(label)
+            .shrink_by(0.)
+            .center_y()
+            .child(
+                text(label)
+                    .font(label_font(11.5, 400.).mono())
+                    .color(ui.faint)
+                    .nowrap(),
+            ),
     };
 
-    let mut header = row()
+    let header = row()
         .w_full()
         .center_y()
-        .gap(6.)
-        .child(
-            row()
-                .size(15., 15.)
-                .center()
-                .shrink_by(0.)
-                .child(leading_child),
-        )
+        .gap(12.)
         .child(
             text(leaf.title.clone())
                 .key(format!("overview-terminal-title-{}", leaf.session_id))
@@ -932,54 +871,21 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
                 .grow(1.)
                 .truncate_fade()
                 .font(label_font(
-                    12.,
-                    if leaf.focused || bucket != StatusBucket::Idle {
-                        620.
-                    } else {
-                        520.
-                    },
+                    13.5,
+                    if selected || is_attention { 600. } else { 400. },
                 ))
                 .color(
-                    if bucket == StatusBucket::Idle && !leaf.focused && !selected {
-                        ui.body
-                    } else {
+                    if selected || is_attention || bucket == StatusBucket::Working {
                         ui.foreground
+                    } else {
+                        ui.body
                     },
                 ),
-        );
+        )
+        .child(status_el);
 
-    if bucket != StatusBucket::Idle {
-        let tone = bucket_color(ui, bucket);
-        header = header.child(
-            row()
-                .shrink_by(0.)
-                .h(17.)
-                .px(5.5)
-                .center()
-                .radius(5.)
-                .fill(tone.alpha(0.14))
-                .child(text(label).font(label_font(9.5, 620.)).color(tone).nowrap()),
-        );
-    }
-    if selected {
-        header = header.child(enter_badge(ui));
-    }
-
-    let base_border = if bucket == StatusBucket::Idle {
-        ui.hairline
-    } else {
-        bucket_color(ui, bucket).alpha(0.28)
-    };
-    let (bw, bc) = card_border(ui, selected, leaf.focused, base_border);
-    let fill = if selected {
-        ui.raised
-    } else if bucket == StatusBucket::Idle {
-        ui.raised.alpha(0.62)
-    } else {
-        bucket_color(ui, bucket).alpha(0.07)
-    };
-
-    let mut card = button(ui, row())
+    let (fill, border) = node_surface_colors(ui, selected);
+    let mut card = button(ui, col())
         .key(format!("switch-item-{}", leaf.nav_idx))
         .role("button")
         .checked(leaf.focused)
@@ -990,37 +896,28 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
         .help(leaf.tooltip.clone())
         .w_full()
         .h_full()
+        .px(16.)
+        .center_y()
+        .gap(2.)
         .radius(8.)
         .clip_rounded(8.)
         .fill(fill)
-        .border(bw, bc)
-        .opacity(if dimmed { 0.56 } else { 1.0 })
-        .hover_border(ui.foreground.alpha(0.55))
-        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s));
-
-    if bucket != StatusBucket::Idle {
-        card = card.child(status_accent_bar(bucket_color(ui, bucket)));
-    }
-    let mut inner = col()
-        .min_w(0.)
-        .grow(1.)
-        .h_full()
-        .center_y()
-        .px(10.)
-        .py(4.)
-        .gap(2.)
+        .border(1.0, border)
+        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header);
     if let Some(sub) = &leaf.subtitle {
-        inner = inner.child(
+        card = card.child(
             text(sub.clone())
                 .w_full()
                 .min_w(0.)
                 .truncate_fade()
-                .font(label_font(10.5, 450.).mono())
+                .font(label_font(11., 400.).mono())
                 .color(ui.faint),
         );
     }
-    card.child(inner)
+    card
 }
 
 enum PlacedNode<'a> {
@@ -1085,31 +982,6 @@ pub(super) fn list(ui: &Ui, _state: &AppState, model: &TreeModel, active: usize)
     stack
 }
 
-/// Subtle repeating dot-grid backdrop rendered in a single GPU vector path.
-pub(super) fn dot_grid_backdrop(ui: &Ui, width: f32, height: f32) -> El {
-    let step = 28.0_f32;
-    let w = width.max(1.0);
-    let h = height.max(1.0);
-    let cols = ((w / step).ceil() as usize).min(72);
-    let rows = ((h / step).ceil() as usize).min(48);
-    let mut path = String::with_capacity(cols * rows * 16);
-    let ox = (w - (cols.saturating_sub(1) as f32) * step) * 0.5;
-    let oy = (h - (rows.saturating_sub(1) as f32) * step) * 0.5;
-    for r in 0..rows {
-        let y = oy + r as f32 * step;
-        for c in 0..cols {
-            let x = ox + c as f32 * step;
-            use std::fmt::Write as _;
-            let _ = write!(path, "M {x:.1} {y:.1} h 0.1 ");
-        }
-    }
-    let scene = rune::VectorScene::new(w, h).shape(
-        rune::VectorShape::svg(&path)
-            .stroke(rune::VectorStroke::new(ui.foreground.alpha(0.065), 1.6).round()),
-    );
-    graph_canvas::edge_layer(&scene, w, h)
-}
-
 /// Pans `zoom` only when the selected card box moves outside the padded viewport.
 pub(super) fn ensure_box_visible(
     zoom: &mut rune_kit_core::ZoomPan,
@@ -1149,19 +1021,22 @@ pub(super) fn canvas(
     _viewport_h: f32,
 ) -> BuiltCanvas {
     let wide = ui.panel.width >= 960.;
-    let pad_x = if wide { 28. } else { 20. };
-    let col_gap = if wide { 48. } else { 36. };
-    let machine_w = if wide { 244. } else { 216. };
-    let page_w = if wide { 214. } else { 188. };
-    let terminal_w =
-        (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(260., 360.);
+    let pad_x = if wide { 36. } else { 20. };
+    let col_gap = if wide { 64. } else { 44. };
+    let machine_w = if wide { 220. } else { 196. };
+    let page_w = if wide { 272. } else { 228. };
+    let terminal_w = (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(
+        if wide { 300. } else { 260. },
+        if wide { 420. } else { 360. },
+    );
 
     let spotlight = compute_spotlight(&model.nav, active);
 
     let mut specs = Vec::new();
     let mut placed = Vec::new();
     let mut roots = Vec::new();
-    let mut edges_meta: Vec<(usize, usize, StatusBucket, bool)> = Vec::new();
+    // (parent_idx, child_idx, is_mw, is_running, is_attention, is_lit)
+    let mut edges_meta: Vec<(usize, usize, bool, bool, bool, bool)> = Vec::new();
 
     for branch in &model.branches {
         let m_idx = specs.len();
@@ -1185,7 +1060,14 @@ pub(super) fn canvas(
 
             let mp_lit = spotlight.get(branch.nav_idx).copied().unwrap_or(false)
                 && spotlight.get(page.nav_idx).copied().unwrap_or(false);
-            edges_meta.push((m_idx, p_idx, page.counts.dominant(), mp_lit));
+            edges_meta.push((
+                m_idx,
+                p_idx,
+                true,
+                page.counts.working > 0,
+                page.counts.attention() > 0,
+                mp_lit,
+            ));
 
             for leaf in &page.terminals {
                 let t_idx = specs.len();
@@ -1204,7 +1086,15 @@ pub(super) fn canvas(
 
                 let pt_lit = spotlight.get(page.nav_idx).copied().unwrap_or(false)
                     && spotlight.get(leaf.nav_idx).copied().unwrap_or(false);
-                edges_meta.push((p_idx, t_idx, leaf.state_kind.bucket(), pt_lit));
+                let bucket = leaf.state_kind.bucket();
+                edges_meta.push((
+                    p_idx,
+                    t_idx,
+                    false,
+                    bucket == StatusBucket::Working,
+                    bucket_is_attention(bucket),
+                    pt_lit,
+                ));
             }
         }
     }
@@ -1221,103 +1111,190 @@ pub(super) fn canvas(
         },
     );
 
-    let edges: Vec<CurveEdge> = edges_meta
-        .into_iter()
-        .map(|(p_idx, c_idx, bucket, lit)| {
-            let base = if bucket == StatusBucket::Idle {
-                ui.foreground
-            } else {
-                bucket_color(ui, bucket)
-            };
-            let (alpha, width) = if lit {
-                (
-                    if bucket == StatusBucket::Idle {
-                        0.65
-                    } else {
-                        0.88
-                    },
-                    2.2,
-                )
-            } else if bucket == StatusBucket::Idle {
-                (0.16, 1.3)
-            } else {
-                (0.32, 1.5)
-            };
-            CurveEdge {
-                from: layout.boxes[p_idx].right_port(),
-                to: layout.boxes[c_idx].left_port(),
-                color: base.alpha(alpha),
-                width,
-                draw_ports: lit,
-            }
-        })
-        .collect();
-    let scene = graph_canvas::build_edge_scene(layout.width, layout.height, &edges);
+    let base_color = ui.foreground.alpha(if ui.dark { 0.095 } else { 0.12 });
+    let mut base_edges = Vec::with_capacity(edges_meta.len());
+    let mut active_edges = Vec::new();
+    let mut flow_edges: Vec<([f32; 2], [f32; 2], bool)> = Vec::new();
 
-    let header_h = 24.;
+    for (p_idx, c_idx, is_mw, is_running, is_attn, lit) in edges_meta {
+        let from = layout.boxes[p_idx].right_port();
+        let to = layout.boxes[c_idx].left_port();
+        base_edges.push(CurveEdge {
+            from,
+            to,
+            color: base_color,
+            width: 1.2,
+            draw_ports: false,
+        });
+        if lit {
+            active_edges.push(CurveEdge {
+                from,
+                to,
+                color: if is_attn {
+                    ui.warning.alpha(0.78)
+                } else {
+                    ui.foreground.alpha(0.72)
+                },
+                width: 1.75,
+                draw_ports: true,
+            });
+        }
+        if is_running && !ui.reduce_motion && flow_edges.len() < MAX_FLOW_EDGES {
+            flow_edges.push((from, to, is_mw));
+        }
+    }
+
+    let base_scene = graph_canvas::build_edge_scene(layout.width, layout.height, &base_edges);
+    let active_scene = graph_canvas::build_edge_scene(layout.width, layout.height, &active_edges);
+    let mut active_layer = graph_canvas::edge_layer(&active_scene, layout.width, layout.height)
+        .key(format!("overview-active-edges-{active}"));
+    if !ui.reduce_motion && !active_edges.is_empty() {
+        active_layer = active_layer.sequence(rune::Sequence::new(EDGE_REVEAL));
+    }
+
+    let header_h = 26.;
     let content_w = layout.width;
-    let content_h = header_h + 4. + layout.height + 8.;
+    let content_h = header_h + 6. + layout.height + 12.;
     let mut nav_boxes = vec![NodeBox::default(); model.nav.len()];
-    let mut graph =
-        el().size(layout.width, layout.height)
-            .shrink_by(0.)
-            .child(graph_canvas::edge_layer(
-                &scene,
-                layout.width,
-                layout.height,
-            ));
+    let mut active_box: Option<(NodeBox, bool)> = None;
+    let mut graph = el()
+        .size(layout.width, layout.height)
+        .shrink_by(0.)
+        .child(graph_canvas::edge_layer(
+            &base_scene,
+            layout.width,
+            layout.height,
+        ))
+        .child(active_layer);
+
+    if !flow_edges.is_empty() {
+        let dot_color = ui.foreground.alpha(0.90);
+        let mut flow_layer = el()
+            .key("overview-flow-packets")
+            .inert()
+            .absolute(0., 0.)
+            .size(layout.width, layout.height);
+        for (edge_idx, (from, to, is_mw)) in flow_edges.into_iter().enumerate() {
+            let cycles = if is_mw {
+                &FLOW_MW_CYCLES
+            } else {
+                &FLOW_WT_CYCLES
+            };
+            for (k, &t) in FLOW_TS.iter().enumerate() {
+                let [px, py] = graph_canvas::sample_cubic_bezier(from, to, t);
+                flow_layer = flow_layer.child(
+                    el().key(format!("overview-flow-{edge_idx}-{k}"))
+                        .inert()
+                        .absolute(px - 1.5, py - 1.5)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(dot_color)
+                        .cycle(cycles[k]),
+                );
+            }
+        }
+        graph = graph.child(flow_layer);
+    }
 
     for (idx, node) in placed.into_iter().enumerate() {
         let b = layout.boxes[idx];
         let offset_box = NodeBox {
-            y: b.y + header_h + 4.,
+            y: b.y + header_h + 6.,
             ..b
         };
-        let node_el = match node {
+        let (node_el, delay) = match node {
             PlacedNode::Machine(branch) => {
                 nav_boxes[branch.nav_idx] = offset_box;
+                let selected = active == branch.nav_idx;
+                if selected {
+                    active_box = Some((b, branch.counts.attention() > 0));
+                }
                 let dimmed = !spotlight.get(branch.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[branch.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-machine-{}", branch.id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(machine_card(
-                        ui,
-                        branch,
-                        active == branch.nav_idx,
-                        dimmed,
-                        target,
-                    ))
+                (
+                    row()
+                        .key(format!("overview-machine-{}", branch.id))
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h)
+                        .child(machine_card(ui, branch, selected, dimmed, target)),
+                    0.0,
+                )
             }
             PlacedNode::Page(page) => {
                 nav_boxes[page.nav_idx] = offset_box;
+                let selected = active == page.nav_idx;
+                if selected {
+                    active_box = Some((b, page.counts.attention() > 0));
+                }
                 let dimmed = !spotlight.get(page.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[page.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-page-{}", page.id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(page_card(ui, page, active == page.nav_idx, dimmed, target))
+                (
+                    row()
+                        .key(format!("overview-page-{}", page.id))
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h)
+                        .child(page_card(ui, page, selected, dimmed, target)),
+                    0.035,
+                )
             }
             PlacedNode::Terminal(leaf) => {
                 nav_boxes[leaf.nav_idx] = offset_box;
+                let selected = active == leaf.nav_idx;
+                if selected {
+                    active_box = Some((b, bucket_is_attention(leaf.state_kind.bucket())));
+                }
                 let dimmed = !spotlight.get(leaf.nav_idx).copied().unwrap_or(true);
                 let target = model.nav[leaf.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-terminal-{}", leaf.session_id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(terminal_card(
-                        ui,
-                        leaf,
-                        active == leaf.nav_idx,
-                        dimmed,
-                        target,
-                    ))
+                (
+                    row()
+                        .key(format!("overview-terminal-{}", leaf.session_id))
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h)
+                        .child(terminal_card(ui, leaf, selected, dimmed, target)),
+                    0.070,
+                )
             }
         };
+        let node_el = if ui.reduce_motion {
+            node_el
+        } else {
+            node_el.sequence(rune::Sequence::new(ENTER_REVEAL).delay(delay))
+        };
         graph = graph.child(node_el);
+    }
+
+    if let Some((b, is_attn)) = active_box {
+        let mut focus_ring = el()
+            .key(format!("overview-focus-{active}"))
+            .inert()
+            .absolute(b.x, b.y)
+            .size(b.w, b.h)
+            .radius(8.)
+            .fill(ui.foreground.alpha(if ui.dark { 0.05 } else { 0.04 }))
+            .border(
+                1.,
+                if is_attn {
+                    ui.warning.alpha(0.62)
+                } else {
+                    ui.foreground.alpha(if ui.dark { 0.24 } else { 0.30 })
+                },
+            );
+        if ui.dark {
+            focus_ring = focus_ring.child(
+                el().inert()
+                    .absolute(8., 0.)
+                    .w((b.w - 16.).max(0.))
+                    .h(1.)
+                    .fill(ui.foreground.alpha(0.09)),
+            );
+        }
+        if !ui.reduce_motion {
+            focus_ring = focus_ring
+                .matched("overview-focus-ring")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.22, 0.04));
+        }
+        graph = graph.child(focus_ring);
     }
 
     let canvas_el = col()
@@ -1325,23 +1302,23 @@ pub(super) fn canvas(
         .w(content_w)
         .h(content_h)
         .shrink_by(0.)
-        .gap(4.)
-        .pb(8.)
+        .gap(6.)
+        .pb(12.)
         .child(
             row()
                 .key("overview-tree-headers")
                 .w(content_w)
                 .h(header_h)
                 .px(pad_x)
-                .pt(6.)
+                .pt(8.)
                 .center_y()
                 .child(
                     text(tr!(ui, "switch.treeMachine"))
                         .w(machine_w)
                         .shrink_by(0.)
-                        .px(4.)
+                        .px(2.)
                         .truncate_fade()
-                        .font(label_font(10.5, 650.))
+                        .font(label_font(11., 400.).mono())
                         .color(ui.faint),
                 )
                 .child(el().w(col_gap).shrink_by(0.))
@@ -1349,9 +1326,9 @@ pub(super) fn canvas(
                     text(tr!(ui, "switch.treeConfig"))
                         .w(page_w)
                         .shrink_by(0.)
-                        .px(4.)
+                        .px(2.)
                         .truncate_fade()
-                        .font(label_font(10.5, 650.))
+                        .font(label_font(11., 400.).mono())
                         .color(ui.faint),
                 )
                 .child(el().w(col_gap).shrink_by(0.))
@@ -1359,9 +1336,9 @@ pub(super) fn canvas(
                     text(tr!(ui, "switch.treeTerminal"))
                         .w(terminal_w)
                         .shrink_by(0.)
-                        .px(4.)
+                        .px(2.)
                         .truncate_fade()
-                        .font(label_font(10.5, 650.))
+                        .font(label_font(11., 400.).mono())
                         .color(ui.faint),
                 ),
         )

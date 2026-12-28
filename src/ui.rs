@@ -53,6 +53,17 @@ fn present(state: &AppState, node: El, x: f32, y: f32) -> El {
     }
 }
 
+fn present_solid(state: &AppState, node: El, x: f32, y: f32) -> El {
+    if state.reduce_motion() || state.system_reduced_motion.get() || (x == 0. && y == 0.) {
+        node
+    } else {
+        node.transition(Transition::offset(x, y).springs(SpringPair::new(
+            Spring::snappy(0.22, 0.01),
+            Spring::smooth(0.16, 0.0),
+        )))
+    }
+}
+
 const BREATHE_STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.36), (1.0, 1.0)];
 
 const BREATHE_CYCLE: rune::Cycle = rune::Cycle {
@@ -306,12 +317,7 @@ struct PanelLayout {
 }
 
 fn floating(ui: &Ui, node: El, radius: f32) -> El {
-    let base = node
-        .fill(if ui.reduce_motion {
-            ui.panel_bg
-        } else {
-            ui.panel_bg.alpha(if ui.dark { 0.91 } else { 0.94 })
-        })
+    node.fill(ui.panel_bg)
         .radius(radius)
         .clip_rounded(radius)
         .border(1., ui.foreground.alpha(if ui.dark { 0.13 } else { 0.11 }))
@@ -320,12 +326,7 @@ fn floating(ui: &Ui, node: El, radius: f32) -> El {
             blur: 55.,
             color: c(0x050615).alpha(if ui.dark { 0.38 } else { 0.16 }),
             ..Default::default()
-        });
-    if ui.reduce_motion {
-        base
-    } else {
-        base.backdrop_blur(rune::BackdropBlur::new(14.0).saturate(1.3))
-    }
+        })
 }
 
 fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
@@ -378,9 +379,9 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
         .child(if drawer {
-            present(state, card, 24., 0.)
+            present_solid(state, card, 24., 0.)
         } else {
-            present(state, card, 0., 9.)
+            present_solid(state, card, 0., 8.)
         })
 }
 
@@ -391,7 +392,7 @@ fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
 /// Full-window opaque overlay matching the entire application window surface.
 /// Used by Page Overview so active machines, work status, and network topology
 /// cover the underlying workspace completely without peeking chrome.
-fn full_overlay(ui: &Ui, state: &AppState, body: El) -> El {
+fn full_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
     let panel = ui.panel;
     let surface = col()
         .key("dialog")
@@ -404,7 +405,7 @@ fn full_overlay(ui: &Ui, state: &AppState, body: El) -> El {
         .key("overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
-        .child(present(state, surface, 0., 8.))
+        .child(surface)
 }
 fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     let mut kit = rune_kit_core::Kit::neutral(ui.dark);

@@ -662,7 +662,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             }
         },
     ));
-    Some(present(state, floating(ui, menu, 11.), 0., -3.))
+    Some(present_solid(state, floating(ui, menu, 11.), 0., -3.))
 }
 
 pub(super) fn tab_bar(
