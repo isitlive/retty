@@ -154,8 +154,12 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
 
     // The daemon should accept a command after the desktop disappears.
     rt.state.focused_session().unwrap().send(format!(
-        "sleep 0.3; printf offline > '{name}'; \"$RETTY_CLI\" send --json '{name}'\r"
+        "echo QUEUE_ARMED; (sleep 0.3; printf offline > '{name}'; \"$RETTY_CLI\" send --json '{name}') &\r"
     ));
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "QUEUE_ARMED"
+    )));
     rt.state.detach_host(&host);
     assert!(wait(&mut rt, |_| client.outbox().unwrap().len() == 1));
     assert_eq!(rt.state.inbox.entries.len(), 1);

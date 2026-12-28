@@ -1,8 +1,6 @@
 //! Minimal JSON-line Unix domain socket RPC protocol between unprivileged
 //! `retty-daemon` and the optional Linux privileged `retty-net-helper`.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

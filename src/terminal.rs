@@ -412,6 +412,7 @@ enum Backend {
     #[cfg(unix)]
     Daemon(Box<crate::remote::DaemonSession>),
     #[cfg(any(unix, test))]
+    #[cfg_attr(not(unix), allow(dead_code))]
     Pending(Option<PendingSession>),
 }
 
@@ -800,7 +801,8 @@ impl TerminalSession {
 
     #[cfg(all(test, not(unix)))]
     pub fn disconnect(&mut self, status: SessionStatus) {
-        assert!(matches!(self.backend, Backend::Pending(None)));
+        self.backend = Backend::Pending(None);
+        self.events = mpsc::channel().1;
         self.status = status;
     }
 
