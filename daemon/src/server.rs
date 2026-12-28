@@ -7,7 +7,7 @@ use crate::session::{CreateSpec, Session};
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -756,6 +756,10 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             },
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
+        Request::ListDir { path } => {
+            let listing = blocking(move || list_dir_blocking(path)).await?;
+            Response::Dir(listing)
+        }
         Request::Notes { watch: false, .. } => Response::Notes(state.notes.list()),
         Request::DeleteNote { id } => {
             let state = state.clone();
@@ -1027,6 +1031,93 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }
+    })
+}
+
+fn list_dir_blocking(path: Option<PathBuf>) -> io::Result<crate::DirListing> {
+    const MAX_DIR_ENTRIES: usize = 512;
+    const MAX_SCAN_ENTRIES: usize = 4096;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let target = match path {
+        None => home,
+        Some(p) => {
+            let raw = p.to_string_lossy();
+            if raw.chars().any(char::is_control) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid directory path",
+                ));
+            }
+            if raw.is_empty() || raw == "~" {
+                home
+            } else if let Some(rest) = raw.strip_prefix("~/") {
+                home.join(rest)
+            } else if p.is_absolute() {
+                p
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory path must be absolute",
+                ));
+            }
+        }
+    };
+    let resolved = std::fs::canonicalize(&target)?;
+    if !std::fs::metadata(&resolved)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&resolved)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        entries.push(crate::DirEntryInfo {
+            name,
+            is_dir,
+            bytes: if is_dir { 0 } else { meta.len() },
+            modified,
+        });
+        if entries.len() >= MAX_SCAN_ENTRIES {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        (!a.is_dir)
+            .cmp(&(!b.is_dir))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries.truncate(MAX_DIR_ENTRIES);
+    let parent = resolved
+        .parent()
+        .filter(|p| *p != resolved.as_path())
+        .map(Path::to_path_buf);
+    Ok(crate::DirListing {
+        path: resolved,
+        parent,
+        entries,
     })
 }
 

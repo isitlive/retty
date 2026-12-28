@@ -673,8 +673,13 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
             id: sending_id,
             name: "live.bin".into(),
             machine: "srv".into(),
-            status: Delivery::Sending,
+            status: Delivery::Sending { sent: 0, total: 10 },
             time: 10,
+            host: "srv".into(),
+            bytes: 10,
+            source: None,
+            cancel: None,
+            speed: None,
         },
         Dispatch {
             id: sent_a,
@@ -682,6 +687,11 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
             machine: "srv".into(),
             status: Delivery::Sent("/remote/a.txt".into()),
             time: 9,
+            host: "srv".into(),
+            bytes: 1,
+            source: None,
+            cancel: None,
+            speed: None,
         },
         Dispatch {
             id: sent_b,
@@ -689,6 +699,11 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
             machine: "srv".into(),
             status: Delivery::Sent("/remote/b.txt".into()),
             time: 8,
+            host: "srv".into(),
+            bytes: 1,
+            source: None,
+            cancel: None,
+            speed: None,
         },
         Dispatch {
             id: failed_id,
@@ -696,6 +711,11 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
             machine: "srv".into(),
             status: Delivery::Failed("offline".into()),
             time: 7,
+            host: "srv".into(),
+            bytes: 1,
+            source: None,
+            cancel: None,
+            speed: None,
         },
     ];
     inbox.select(Filter::Sent);
@@ -729,6 +749,11 @@ fn corrupt_sent_json_is_blocked_and_never_overwritten_by_new_dispatches() {
         machine: "srv".into(),
         status: Delivery::Sent("/remote/report.pdf".into()),
         time: 42,
+        host: "srv".into(),
+        bytes: 0,
+        source: None,
+        cancel: None,
+        speed: None,
     });
     inbox.save_dispatches();
     assert!(inbox.remove_sent(id));
@@ -739,4 +764,184 @@ fn corrupt_sent_json_is_blocked_and_never_overwritten_by_new_dispatches() {
         corrupt_bytes,
         "corrupted sent.json must remain byte-for-byte untouched"
     );
+}
+
+#[test]
+fn small_file_jumps_ahead_of_large_queued_transfer() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    let make_entry = |name: &str, bytes: u64, phase: Phase| Entry {
+        phase,
+        unread: false,
+        record: Record {
+            host: "host".into(),
+            machine: "srv".into(),
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: name.into(),
+                bytes,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            received_at: None,
+        },
+    };
+    let large_id = TransferId::new_v4();
+    let small_id = TransferId::new_v4();
+    // List is newest first; older large file sits at index 1, newer small file at index 0.
+    let mut small = make_entry("summary.md", 1024, Phase::Queued);
+    small.record.file.id = small_id;
+    let mut large = make_entry("weights.bin", SMALL_FILE_BYTES + 1, Phase::Queued);
+    large.record.file.id = large_id;
+    inbox.entries = vec![small, large];
+    let picked = inbox.next_index("host", false).unwrap();
+    assert_eq!(inbox.entries[picked].record.file.id, small_id);
+
+    // Same priority applies for automatic acceptance of Waiting offers.
+    inbox.entries[0].phase = Phase::Waiting;
+    inbox.entries[1].phase = Phase::Waiting;
+    let picked_auto = inbox.next_index("host", true).unwrap();
+    assert_eq!(inbox.entries[picked_auto].record.file.id, small_id);
+}
+
+#[test]
+fn accept_all_queues_waiting_paused_and_failed_on_connected_hosts() {
+    let f = Fixture::start();
+    let mut inbox = f.watch();
+    let entry = |host: &str, phase: Phase| Entry {
+        phase,
+        unread: false,
+        record: Record {
+            host: host.into(),
+            machine: "srv".into(),
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: "a.bin".into(),
+                bytes: 128,
+                sha256: "b".repeat(64),
+                created_at: 1,
+            },
+            received_at: None,
+        },
+    };
+    let waiting = entry("host", Phase::Waiting);
+    let paused = entry("host", Phase::Paused(10));
+    let failed = entry("host", Phase::Failed("boom".into()));
+    let offline = entry("other", Phase::Waiting);
+    let paused_id = paused.record.file.id;
+    let offline_id = offline.record.file.id;
+    inbox.paused.insert(paused_id, 10);
+    inbox.entries = vec![waiting, paused, failed, offline];
+
+    assert_eq!(inbox.pending_acceptable_count(), 3);
+    assert_eq!(inbox.accept_all(), 3);
+    assert!(inbox.paused.is_empty());
+    assert_eq!(inbox.pending_acceptable_count(), 0);
+    for e in &inbox.entries {
+        if e.record.file.id == offline_id {
+            assert_eq!(e.phase, Phase::Waiting);
+        } else {
+            assert_eq!(e.phase, Phase::Queued);
+        }
+    }
+}
+
+#[test]
+fn export_to_dir_avoids_overwriting_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("exports");
+    fs::create_dir_all(&out).unwrap();
+    let src1 = dir.path().join("s1");
+    let src2 = dir.path().join("s2");
+    let src3 = dir.path().join("s3");
+    fs::write(&src1, b"first").unwrap();
+    fs::write(&src2, b"second").unwrap();
+    fs::write(&src3, b"third").unwrap();
+
+    let p1 = disk::export_to_dir(&src1, &out, "report.txt").unwrap();
+    let p2 = disk::export_to_dir(&src2, &out, "report.txt").unwrap();
+    let p3 = disk::export_to_dir(&src3, &out, "report.txt").unwrap();
+
+    assert_eq!(p1, out.join("report.txt"));
+    assert_eq!(p2, out.join("report (1).txt"));
+    assert_eq!(p3, out.join("report (2).txt"));
+    assert_eq!(fs::read(&p1).unwrap(), b"first");
+    assert_eq!(fs::read(&p2).unwrap(), b"second");
+    assert_eq!(fs::read(&p3).unwrap(), b"third");
+}
+
+#[test]
+fn active_transfer_summary_combines_download_upload_and_staging() {
+    let f = Fixture::start();
+    let mut inbox = f.watch();
+    let dl_id = TransferId::new_v4();
+    inbox.entries.push(Entry {
+        phase: Phase::Receiving(30),
+        unread: false,
+        record: Record {
+            host: "host".into(),
+            machine: "srv".into(),
+            file: Transfer {
+                id: dl_id,
+                name: "in.bin".into(),
+                bytes: 100,
+                sha256: "c".repeat(64),
+                created_at: 1,
+            },
+            received_at: None,
+        },
+    });
+    let dl_speed = Speed {
+        bytes_per_second: Some(1024),
+        ..Default::default()
+    };
+    inbox.sources.get_mut("host").unwrap().active = Some(Download {
+        id: dl_id,
+        speed: dl_speed,
+        stop: Arc::default(),
+    });
+    inbox.sent.push(Dispatch {
+        id: TransferId::new_v4(),
+        name: "out.bin".into(),
+        machine: "srv".into(),
+        status: Delivery::Sending {
+            sent: 50,
+            total: 200,
+        },
+        time: 1,
+        host: "host".into(),
+        bytes: 200,
+        source: None,
+        cancel: None,
+        speed: Some(2048),
+    });
+    inbox.begin_staging_pull("srv", "staged.bin");
+
+    let summary = inbox.active_transfer_summary().unwrap();
+    assert_eq!(summary.downloading, 1);
+    assert_eq!(summary.uploading, 1);
+    assert_eq!(summary.staging, 1);
+    assert_eq!(summary.done_bytes, 80);
+    assert_eq!(summary.total_bytes, 300);
+    assert_eq!(summary.speed, 3072);
+}
+
+#[test]
+fn auto_save_dir_exports_completed_receipt_without_clearing_unread() {
+    let f = Fixture::start();
+    let export_dir = f.temp.path().join("downloads");
+    fs::create_dir_all(&export_dir).unwrap();
+    let payload = b"auto saved report payload";
+    let record = f.send(payload);
+    let mut inbox = f.watch();
+    inbox.auto_save_dir = Some(export_dir.clone());
+    let exported = export_dir.join(&record.file.name);
+    until(|| {
+        inbox.poll(true, &mut None);
+        exported.exists()
+    });
+    assert_eq!(fs::read(&exported).unwrap(), payload);
+    assert_eq!(inbox.unread(), 1);
+    assert_eq!(inbox.entries[0].phase, Phase::Received);
+    assert!(inbox.confirmation.is_some());
 }

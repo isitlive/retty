@@ -60,6 +60,31 @@ pub struct Target {
     cli: String,
 }
 
+struct ProgressReader<R, F> {
+    inner: R,
+    sent: u64,
+    last_reported: u64,
+    last_at: std::time::Instant,
+    on_progress: F,
+}
+
+impl<R: Read, F: FnMut(u64)> Read for ProgressReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.sent += n as u64;
+            if self.sent.saturating_sub(self.last_reported) >= 64 * 1024
+                || self.last_at.elapsed() >= Duration::from_millis(100)
+            {
+                self.last_reported = self.sent;
+                self.last_at = std::time::Instant::now();
+                (self.on_progress)(self.sent);
+            }
+        }
+        Ok(n)
+    }
+}
+
 fn io_error(error: io::Error) -> String {
     error.to_string()
 }
@@ -320,15 +345,21 @@ impl Target {
         Ok(item)
     }
 
-    pub fn send_file(&self, path: &Path, inbox: bool) -> Result<(String, Method)> {
-        self.send_file_cancellable(path, inbox, &Cancellation::default())
-    }
-
     pub(crate) fn send_file_cancellable(
         &self,
         path: &Path,
         inbox: bool,
         cancel: &Cancellation,
+    ) -> Result<(String, Method)> {
+        self.send_file_with_progress(path, inbox, cancel, |_| {})
+    }
+
+    pub(crate) fn send_file_with_progress(
+        &self,
+        path: &Path,
+        inbox: bool,
+        cancel: &Cancellation,
+        mut on_progress: impl FnMut(u64),
     ) -> Result<(String, Method)> {
         if let Some(socket) = &self.socket {
             cancel.check()?;
@@ -337,7 +368,7 @@ impl Target {
                 .and_then(|s| s.to_str())
                 .ok_or(tr!("upload.invalidFile"))?;
             Transfer::check_name(name).map_err(io_error)?;
-            let mut source = OpenOptions::new()
+            let source = OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
                 .open(path)
@@ -346,15 +377,25 @@ impl Target {
             if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
                 return Err(tr!("upload.invalidFile").into());
             }
+            let total = meta.len();
+            on_progress(0);
+            let mut reader = ProgressReader {
+                inner: source,
+                sent: 0,
+                last_reported: 0,
+                last_at: std::time::Instant::now(),
+                on_progress: &mut on_progress,
+            };
             match retty_daemon::Client::put_cache(
                 socket,
                 name,
-                meta.len(),
+                total,
                 inbox,
-                &mut source,
+                &mut reader,
                 &cancel.0,
             ) {
                 Ok(remote_path) => {
+                    on_progress(total);
                     let validated =
                         validate_published_path(&remote_path.to_string_lossy(), name, inbox)?;
                     return Ok((validated, Method::Daemon));
@@ -366,7 +407,14 @@ impl Target {
                 }
             }
         }
-        self.send_with_cancellable(path, inbox, &[Method::Rsync, Method::Scp], cancel)
+        on_progress(0);
+        let result = self.send_with_cancellable(path, inbox, &[Method::Rsync, Method::Scp], cancel);
+        if result.is_ok()
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            on_progress(meta.len());
+        }
+        result
     }
 
     fn send_with_cancellable(

@@ -313,7 +313,8 @@ fn failed_batch_has_one_brief_warning_and_never_claims_success() {
     rt.state.inbox.root = tmp.path().join("receipts");
     rt.state
         .inbox
-        .send_files(
+        .send_files_with_meta(
+            "local",
             "local",
             None,
             vec![tmp.path().join("absent"), tmp.path().join("missing")],
@@ -463,13 +464,23 @@ fn inbox_bulk_clear_works_for_received_and_sent_views() {
         machine: "srv".into(),
         status: Delivery::Sent("/tmp/sent.txt".into()),
         time: 2,
+        host: "srv".into(),
+        bytes: 4,
+        source: None,
+        cancel: None,
+        speed: None,
     });
     state.inbox.sent.push(Dispatch {
         id: sending_id,
         name: "sending.txt".into(),
         machine: "srv".into(),
-        status: Delivery::Sending,
+        status: Delivery::Sending { sent: 2, total: 10 },
         time: 3,
+        host: "srv".into(),
+        bytes: 10,
+        source: None,
+        cancel: None,
+        speed: None,
     });
     state.open_inbox();
     let mut rt = runtime(state);
@@ -546,4 +557,230 @@ fn filtered_inbox_marks_only_the_displayed_scope_before_an_explicit_global_actio
     press_button(&mut rt, "inbox-read-all");
     rt.frame(0.2);
     assert_eq!(rt.state.inbox.unread(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_first_send_draft_supports_multi_machine_selection_and_forwarding() {
+    use crate::inbox::{Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("alpha.txt");
+    let b = tmp.path().join("beta.txt");
+    std::fs::write(&a, b"alpha").unwrap();
+    std::fs::write(&b, b"beta").unwrap();
+
+    let mut state = state_with_terminal();
+    state.inbox.root = tmp.path().join("receipts");
+    let mut rt = runtime(state);
+    rt.frame(0.);
+
+    rt.update(|s, _| {
+        s.stage_files_for_send(vec![a.clone(), b.clone()], None);
+    });
+    rt.frame(0.4);
+    assert!(rt.find("send-draft-sheet").is_some());
+    assert!(rt.find("staged-file-0").is_some());
+    assert!(rt.find("staged-file-1").is_some());
+    assert!(rt.find("send-target-local").is_some());
+    press_button(&mut rt, "send-draft-submit");
+    assert!(wait(&mut rt, |s| s.inbox.send_draft.is_none()
+        && s.inbox.sent.len() == 2));
+    assert!(rt.state.inbox.filter == inbox::Filter::Sent);
+
+    // Forwarding a verified received receipt stages it into send_draft.
+    let recv_id = TransferId::new_v4();
+    let recv_dir = rt.state.inbox.root.join(recv_id.to_string()).join("files");
+    std::fs::create_dir_all(&recv_dir).unwrap();
+    let recv_file = recv_dir.join("forwarded.txt");
+    std::fs::write(&recv_file, b"payload").unwrap();
+    rt.update(|s, _| {
+        s.inbox.entries.push(Entry {
+            phase: Phase::Received,
+            unread: true,
+            record: Record {
+                host: "local".into(),
+                machine: "本机".into(),
+                file: Transfer {
+                    id: recv_id,
+                    name: "forwarded.txt".into(),
+                    bytes: 7,
+                    sha256: "2".repeat(64),
+                    created_at: 1,
+                },
+                received_at: Some(1),
+            },
+        });
+        s.forward_received_to_send(vec![recv_id]);
+    });
+    rt.frame(0.4);
+    assert!(rt.find("send-draft-sheet").is_some());
+    assert!(
+        rt.state
+            .inbox
+            .send_draft
+            .as_ref()
+            .is_some_and(|d| d.files.len() == 1 && d.files[0].name == "forwarded.txt")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes_retry() {
+    use crate::inbox::{Delivery, Dispatch, Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = tmp.path().join("receipts");
+    state.tools_open = false;
+
+    let retryable_id = TransferId::new_v4();
+    let non_retryable_id = TransferId::new_v4();
+    state.inbox.sent = vec![
+        Dispatch {
+            id: TransferId::new_v4(),
+            name: "uploading.bin".into(),
+            machine: "local".into(),
+            status: Delivery::Sending {
+                sent: 40,
+                total: 100,
+            },
+            time: 10,
+            host: "local".into(),
+            bytes: 100,
+            source: None,
+            cancel: None,
+            speed: Some(1024),
+        },
+        Dispatch {
+            id: retryable_id,
+            name: "retry.bin".into(),
+            machine: "local".into(),
+            status: Delivery::Failed("offline".into()),
+            time: 9,
+            host: "local".into(),
+            bytes: 10,
+            source: Some(tmp.path().join("retry.bin")),
+            cancel: None,
+            speed: None,
+        },
+        Dispatch {
+            id: non_retryable_id,
+            name: "noretry.bin".into(),
+            machine: "local".into(),
+            status: Delivery::Failed("offline".into()),
+            time: 8,
+            host: "local".into(),
+            bytes: 10,
+            source: None,
+            cancel: None,
+            speed: None,
+        },
+    ];
+    let mut rt = runtime(state);
+    rt.frame(0.2);
+    assert!(rt.find("top-transfer-progress").is_some());
+    // Clicking upload-only progress opens Inbox straight on Sent filter.
+    press_button(&mut rt, "top-transfer-progress");
+    rt.frame(0.4);
+    assert!(rt.state.inbox_open());
+    assert!(rt.state.inbox.filter == inbox::Filter::Sent);
+    assert!(rt.find(&format!("retry-sent-{retryable_id}")).is_some());
+    assert!(rt.find(&format!("retry-sent-{non_retryable_id}")).is_none());
+
+    // Adding an active download switches click target to Filter::All.
+    rt.update(|s, _| {
+        s.tools_open = false;
+        s.inbox.entries.push(Entry {
+            phase: Phase::Receiving(25),
+            unread: false,
+            record: Record {
+                host: "host".into(),
+                machine: "srv".into(),
+                file: Transfer {
+                    id: TransferId::new_v4(),
+                    name: "dl.bin".into(),
+                    bytes: 100,
+                    sha256: "3".repeat(64),
+                    created_at: 1,
+                },
+                received_at: None,
+            },
+        });
+    });
+    rt.frame(0.4);
+    assert!(rt.find("top-transfer-progress").is_some());
+    press_button(&mut rt, "top-transfer-progress");
+    rt.frame(0.4);
+    assert!(rt.state.inbox_open());
+    assert!(rt.state.inbox.filter == inbox::Filter::All);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_browser_disconnected_host_never_lists_local_disk_and_local_multi_select_renders() {
+    use crate::inbox::RemoteBrowser;
+    use retty_daemon::DirEntryInfo;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    let mut state = state_with_terminal();
+    let mut remote = config::Machine::ssh("gpu", "gpu.example.invalid");
+    remote.remote_daemon = true;
+    let remote_id = remote.id.clone();
+    state.config.upsert_machine(remote);
+    let mut rt = runtime(state);
+    rt.frame(0.2);
+
+    rt.update(|s, _| {
+        s.browse_remote_dir(&remote_id, Some(PathBuf::from("/tmp")));
+    });
+    rt.frame(0.2);
+    let browser = rt.state.inbox.browser.as_ref().unwrap();
+    assert!(!browser.loading);
+    assert!(browser.error.is_some());
+    assert!(browser.entries.is_empty());
+
+    rt.update(|s, _| {
+        s.open_inbox();
+        s.inbox.fetch_open = true;
+        s.inbox.browser = Some(RemoteBrowser {
+            host: "local".into(),
+            path: PathBuf::from("/tmp"),
+            parent: Some(PathBuf::from("/")),
+            entries: vec![
+                DirEntryInfo {
+                    name: "logs".into(),
+                    is_dir: true,
+                    bytes: 0,
+                    modified: 1,
+                },
+                DirEntryInfo {
+                    name: "a.txt".into(),
+                    is_dir: false,
+                    bytes: 12,
+                    modified: 1,
+                },
+                DirEntryInfo {
+                    name: "b.txt".into(),
+                    is_dir: false,
+                    bytes: 24,
+                    modified: 1,
+                },
+            ],
+            selected: HashSet::new(),
+            loading: false,
+            error: None,
+            request_id: 99,
+        });
+    });
+    rt.frame(0.4);
+    assert!(rt.find("inbox-remote-browser").is_some());
+    assert!(rt.find("inbox-remote-pull-selected").is_none());
+    press_button(&mut rt, "remote-file-1");
+    rt.frame(0.2);
+    press_button(&mut rt, "remote-file-2");
+    rt.frame(0.2);
+    assert!(rt.find("inbox-remote-pull-selected").is_some());
+    assert_eq!(rt.state.inbox.browser.as_ref().unwrap().selected.len(), 2);
 }

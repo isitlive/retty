@@ -601,6 +601,8 @@ pub struct AppConfig {
     pub copy_on_select: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<PathBuf>,
     pub auto_check_updates: bool,
     /// Automatically rebuild remote sessions reported as missing after a remote host reboot.
     pub auto_rebuild_missing_remote: bool,
@@ -641,6 +643,7 @@ impl Default for AppConfig {
             copy_on_select: false,
             confirm_paste: true,
             auto_receive: true,
+            download_dir: None,
             auto_check_updates: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,

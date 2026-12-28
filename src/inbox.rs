@@ -4,7 +4,7 @@ mod changes;
 mod disk;
 mod launch;
 mod outgoing;
-pub use outgoing::{Delivery, Dispatch};
+pub use outgoing::{Delivery, Dispatch, SendDraft};
 
 use changes::{Change, Changes};
 
@@ -21,6 +21,42 @@ use std::time::{Duration, Instant};
 pub const AUTO_BYTES: u64 = 128 * 1024 * 1024;
 pub const PAGE_SIZE: usize = 40;
 const AUTO_TOTAL: u64 = 1024 * 1024 * 1024;
+const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct StagingPull {
+    pub id: u64,
+    pub machine: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DirSource {
+    Daemon(PathBuf),
+    Local,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteBrowser {
+    pub host: String,
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    pub entries: Vec<retty_daemon::DirEntryInfo>,
+    pub selected: HashSet<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub request_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferSummary {
+    pub downloading: usize,
+    pub uploading: usize,
+    pub staging: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub speed: u64,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
@@ -180,8 +216,19 @@ type LatestProgress = Arc<Mutex<Option<u64>>>;
 
 enum Event {
     Sent(TransferId, Result<String, String>),
+    SendProgress(TransferId, u64, Option<u64>),
     SentBatch {
         failed: usize,
+    },
+    DirListed {
+        request_id: u64,
+        host: String,
+        result: Result<retty_daemon::DirListing, String>,
+    },
+    ExportedMany {
+        count: usize,
+        failed: usize,
+        folder: PathBuf,
     },
     Offers(Vec<Transfer>),
     Offline(String),
@@ -199,6 +246,7 @@ enum Event {
         failed: Vec<(TransferId, String)>,
     },
     Exported(TransferId, PathBuf),
+    AutoExported(PathBuf),
     PathReady(TransferId, rune::PathAction),
     Notice(String),
 }
@@ -336,6 +384,14 @@ pub struct Inbox {
     pub fetch_path: rune::TextEdit,
     pub fetch_host: Option<String>,
     pub fetch_error: Option<String>,
+    pub send_draft: Option<SendDraft>,
+    pub drop_hover: bool,
+    pub selected: HashSet<TransferId>,
+    pub staging_pulls: Vec<StagingPull>,
+    next_staging_id: u64,
+    pub browser: Option<RemoteBrowser>,
+    next_browse_id: u64,
+    pub auto_save_dir: Option<PathBuf>,
     pub actions: Option<TransferId>,
     pub query: rune::TextEdit,
     pub limit: usize,
@@ -388,6 +444,14 @@ impl Inbox {
             fetch_path: rune::TextEdit::new(""),
             fetch_host: None,
             fetch_error: None,
+            send_draft: None,
+            drop_hover: false,
+            selected: HashSet::new(),
+            staging_pulls: Vec::new(),
+            next_staging_id: 1,
+            browser: None,
+            next_browse_id: 1,
+            auto_save_dir: None,
             actions: None,
             query: rune::TextEdit::new(""),
             limit: PAGE_SIZE,
@@ -460,13 +524,169 @@ impl Inbox {
     pub fn pending(&self) -> usize {
         self.sent
             .iter()
-            .filter(|e| matches!(e.status, Delivery::Sending))
+            .filter(|e| matches!(e.status, Delivery::Sending { .. }))
             .count()
             + self
                 .entries
                 .iter()
                 .filter(|e| e.phase != Phase::Received)
                 .count()
+            + self.staging_pulls.len()
+    }
+
+    pub fn has_active_transfer(&self) -> bool {
+        !self.staging_pulls.is_empty()
+            || self
+                .entries
+                .iter()
+                .any(|e| matches!(e.phase, Phase::Receiving(_) | Phase::Queued))
+            || self
+                .sent
+                .iter()
+                .any(|d| matches!(d.status, Delivery::Sending { .. }))
+    }
+
+    pub fn active_transfer_summary(&self) -> Option<TransferSummary> {
+        let mut summary = TransferSummary {
+            staging: self.staging_pulls.len(),
+            ..Default::default()
+        };
+        for entry in &self.entries {
+            if let Phase::Receiving(done) = entry.phase {
+                summary.downloading += 1;
+                summary.done_bytes = summary.done_bytes.saturating_add(done);
+                summary.total_bytes = summary.total_bytes.saturating_add(entry.record.file.bytes);
+                if let Some(rate) = self.speed(&entry.record) {
+                    summary.speed = summary.speed.saturating_add(rate);
+                }
+            }
+        }
+        for dispatch in &self.sent {
+            if let Delivery::Sending { sent, total } = dispatch.status {
+                summary.uploading += 1;
+                summary.done_bytes = summary.done_bytes.saturating_add(sent);
+                summary.total_bytes = summary.total_bytes.saturating_add(total);
+                if let Some(rate) = dispatch.speed {
+                    summary.speed = summary.speed.saturating_add(rate);
+                }
+            }
+        }
+        (summary.downloading > 0 || summary.uploading > 0 || summary.staging > 0).then_some(summary)
+    }
+
+    pub fn begin_staging_pull(&mut self, machine: &str, name: &str) -> u64 {
+        let id = self.next_staging_id;
+        self.next_staging_id += 1;
+        self.staging_pulls.insert(
+            0,
+            StagingPull {
+                id,
+                machine: machine.to_owned(),
+                name: name.to_owned(),
+            },
+        );
+        id
+    }
+
+    pub fn finish_staging_pull(&mut self, id: u64) {
+        self.staging_pulls.retain(|p| p.id != id);
+    }
+
+    pub fn begin_browse(&mut self, host: &str, initial_path: PathBuf) -> u64 {
+        let request_id = self.next_browse_id;
+        self.next_browse_id += 1;
+        self.browser = Some(RemoteBrowser {
+            host: host.to_owned(),
+            path: initial_path,
+            parent: None,
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            loading: true,
+            error: None,
+            request_id,
+        });
+        request_id
+    }
+
+    pub(crate) fn spawn_dir_list(
+        &self,
+        request_id: u64,
+        host: String,
+        source: DirSource,
+        path: Option<PathBuf>,
+    ) {
+        let sender = self.sender("", Arc::default());
+        std::thread::Builder::new()
+            .name("retty-dir-list".into())
+            .spawn(move || {
+                let result = match source {
+                    DirSource::Daemon(sock) => Client::connect(&sock)
+                        .and_then(|mut c| c.list_dir(path.as_deref()))
+                        .map_err(|e| e.to_string()),
+                    DirSource::Local => local_list_dir(path).map_err(|e| e.to_string()),
+                };
+                sender.emit(Event::DirListed {
+                    request_id,
+                    host,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    pub fn toggle_selected(&mut self, id: TransferId) {
+        if !self.selected.remove(&id) {
+            self.selected.insert(id);
+        }
+    }
+
+    pub fn clear_selected(&mut self) {
+        self.selected.clear();
+    }
+
+    pub fn selected_received_ids(&self) -> Vec<TransferId> {
+        self.entries
+            .iter()
+            .filter(|e| e.phase == Phase::Received && self.selected.contains(&e.record.file.id))
+            .map(|e| e.record.file.id)
+            .collect()
+    }
+
+    pub fn pending_acceptable_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                self.sources.contains_key(&e.record.host)
+                    && matches!(
+                        e.phase,
+                        Phase::Waiting | Phase::Failed(_) | Phase::Paused(_)
+                    )
+            })
+            .count()
+    }
+
+    pub fn accept_all(&mut self) -> usize {
+        let mut count = 0usize;
+        for entry in &mut self.entries {
+            if self.sources.contains_key(&entry.record.host)
+                && matches!(
+                    entry.phase,
+                    Phase::Waiting | Phase::Failed(_) | Phase::Paused(_)
+                )
+            {
+                entry.phase = Phase::Queued;
+                self.paused.remove(&entry.record.file.id);
+                let record = entry.record.clone();
+                if let Some(changes) = &self.changes {
+                    changes.enqueue(Change::Pause(record, false));
+                }
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.schedule = true;
+        }
+        count
     }
 
     fn sender(&self, host: &str, stop: Arc<Stop>) -> Sender {
@@ -709,10 +929,21 @@ impl Inbox {
     }
 
     fn next_index(&self, host: &str, auto: bool) -> Option<usize> {
-        // The list displays newest first. Give explicit accepts priority,
-        // then receive eligible offers from oldest to newest.
-        let queued = self.entries.iter().rposition(|e| {
-            e.record.host == host && e.phase == Phase::Queued && !self.removing(e.record.file.id)
+        // The list displays newest first. Give explicit accepts priority, and
+        // let small files jump ahead of multi-gigabyte transfers so reports never
+        // stall behind a bulk download.
+        let small_queued = self.entries.iter().rposition(|e| {
+            e.record.host == host
+                && e.phase == Phase::Queued
+                && !self.removing(e.record.file.id)
+                && e.record.file.bytes <= SMALL_FILE_BYTES
+        });
+        let queued = small_queued.or_else(|| {
+            self.entries.iter().rposition(|e| {
+                e.record.host == host
+                    && e.phase == Phase::Queued
+                    && !self.removing(e.record.file.id)
+            })
         });
         if queued.is_some() || !auto {
             return queued;
@@ -723,12 +954,21 @@ impl Inbox {
             .filter(|e| matches!(e.phase, Phase::Received | Phase::Receiving(_)))
             .map(|e| e.record.file.bytes)
             .sum::<u64>();
-        self.entries.iter().rposition(|e| {
+        let small_waiting = self.entries.iter().rposition(|e| {
             e.record.host == host
                 && e.phase == Phase::Waiting
                 && !self.removing(e.record.file.id)
-                && e.record.file.bytes <= AUTO_BYTES
+                && e.record.file.bytes <= SMALL_FILE_BYTES
                 && used + e.record.file.bytes <= AUTO_TOTAL
+        });
+        small_waiting.or_else(|| {
+            self.entries.iter().rposition(|e| {
+                e.record.host == host
+                    && e.phase == Phase::Waiting
+                    && !self.removing(e.record.file.id)
+                    && e.record.file.bytes <= AUTO_BYTES
+                    && used + e.record.file.bytes <= AUTO_TOTAL
+            })
         })
     }
 
@@ -808,9 +1048,70 @@ impl Inbox {
         }
         let mut sent_changed = false;
         while let Ok((host, stop, event)) = self.rx.try_recv() {
+            if let Event::SendProgress(id, sent, speed) = event {
+                if let Some(record) = self.sent.iter_mut().find(|r| r.id == id)
+                    && let Delivery::Sending { total, .. } = record.status
+                {
+                    record.status = Delivery::Sending { sent, total };
+                    if speed.is_some() {
+                        record.speed = speed;
+                    }
+                }
+                changed = true;
+                continue;
+            }
             if let Event::Sent(id, result) = event {
                 self.complete_dispatch(id, result);
                 sent_changed = true;
+                changed = true;
+                continue;
+            }
+            if let Event::DirListed {
+                request_id,
+                host,
+                result,
+            } = event
+            {
+                if let Some(browser) = self.browser.as_mut()
+                    && browser.request_id == request_id
+                    && browser.host == host
+                {
+                    browser.loading = false;
+                    match result {
+                        Ok(listing) => {
+                            browser.path = listing.path;
+                            browser.parent = listing.parent;
+                            browser.entries = listing.entries;
+                            browser.selected.clear();
+                            browser.error = None;
+                        }
+                        Err(err) => {
+                            browser.error = Some(err);
+                        }
+                    }
+                    changed = true;
+                }
+                continue;
+            }
+            if let Event::ExportedMany {
+                count,
+                failed,
+                folder,
+            } = event
+            {
+                if failed > 0 {
+                    *notice = Some(tr!(
+                        "inbox.exportManyPartial",
+                        count = count,
+                        failed = failed
+                    ));
+                } else if count > 0 {
+                    self.confirmation = Some(tr!(
+                        "inbox.exportManyDone",
+                        count = count,
+                        path = folder.display()
+                    ));
+                }
                 changed = true;
                 continue;
             }
@@ -870,6 +1171,11 @@ impl Inbox {
             }
             if let Event::Exported(id, target) = event {
                 self.mark_read(id);
+                self.confirmation = Some(tr!("inbox.saved", path = target.display()));
+                changed = true;
+                continue;
+            }
+            if let Event::AutoExported(target) = event {
                 self.confirmation = Some(tr!("inbox.saved", path = target.display()));
                 changed = true;
                 continue;
@@ -945,6 +1251,9 @@ impl Inbox {
                         Ok(record) => {
                             self.paused.remove(&id);
                             self.entries.retain(|e| e.record.file.id != id);
+                            let auto_dir = self.auto_save_dir.clone();
+                            let source_path = record.path(&self.root);
+                            let file_name = record.file.name.clone();
                             self.entries.insert(
                                 0,
                                 Entry {
@@ -953,6 +1262,21 @@ impl Inbox {
                                     unread: true,
                                 },
                             );
+                            if let Some(dir) = auto_dir {
+                                let sender = self.sender("", Arc::default());
+                                std::thread::Builder::new()
+                                    .name("retty-auto-export".into())
+                                    .spawn(move || {
+                                        match disk::export_to_dir(&source_path, &dir, &file_name) {
+                                            Ok(target) => sender.emit(Event::AutoExported(target)),
+                                            Err(e) => sender.emit(Event::Notice(tr!(
+                                                "inbox.exportFailed",
+                                                error = e
+                                            ))),
+                                        }
+                                    })
+                                    .ok();
+                            }
                         }
                         Err(error) => {
                             if !self.sources[&host].listed.contains(&id) {
@@ -980,9 +1304,13 @@ impl Inbox {
                 }
                 Event::Notice(_)
                 | Event::Sent(..)
+                | Event::SendProgress(..)
                 | Event::SentBatch { .. }
+                | Event::DirListed { .. }
+                | Event::ExportedMany { .. }
                 | Event::PathReady(..)
                 | Event::Exported(_, _)
+                | Event::AutoExported(_)
                 | Event::Removed { .. }
                 | Event::RemovedMany { .. } => unreachable!(),
             }
@@ -1090,7 +1418,7 @@ impl Inbox {
     pub fn request_clear_sent(&mut self) {
         let ids: Vec<TransferId> = self
             .matching_sent()
-            .filter(|e| !matches!(e.status, Delivery::Sending))
+            .filter(|e| !matches!(e.status, Delivery::Sending { .. }))
             .map(|e| e.id)
             .collect();
         if !ids.is_empty() {
@@ -1260,6 +1588,115 @@ impl Inbox {
             });
         });
     }
+
+    pub fn export_many(&mut self, ids: Vec<TransferId>, folder: PathBuf) {
+        let jobs: Vec<(PathBuf, String)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let entry = self
+                    .entries
+                    .iter()
+                    .find(|e| e.record.file.id == id && e.phase == Phase::Received)?;
+                Some((
+                    entry.record.path(&self.root),
+                    entry.record.file.name.clone(),
+                ))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.clear_selected();
+        let sender = self.sender("", Arc::default());
+        std::thread::Builder::new()
+            .name("retty-export-many".into())
+            .spawn(move || {
+                let mut count = 0usize;
+                let mut failed = 0usize;
+                for (source, name) in jobs {
+                    match disk::export_to_dir(&source, &folder, &name) {
+                        Ok(_) => count += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+                sender.emit(Event::ExportedMany {
+                    count,
+                    failed,
+                    folder,
+                });
+            })
+            .ok();
+    }
+}
+
+fn local_list_dir(path: Option<PathBuf>) -> io::Result<retty_daemon::DirListing> {
+    const MAX_DIR_ENTRIES: usize = 512;
+    const MAX_SCAN_ENTRIES: usize = 4096;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let target = match path {
+        None => home,
+        Some(p) if p.as_os_str().is_empty() || p == Path::new("~") => home,
+        Some(p) => {
+            if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) {
+                home.join(rest)
+            } else if p.is_absolute() {
+                p
+            } else {
+                home.join(p)
+            }
+        }
+    };
+    let resolved = std::fs::canonicalize(&target)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&resolved)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        entries.push(retty_daemon::DirEntryInfo {
+            name,
+            is_dir,
+            bytes: if is_dir { 0 } else { meta.len() },
+            modified,
+        });
+        if entries.len() >= MAX_SCAN_ENTRIES {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        (!a.is_dir)
+            .cmp(&(!b.is_dir))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries.truncate(MAX_DIR_ENTRIES);
+    let parent = resolved
+        .parent()
+        .filter(|p| *p != resolved.as_path())
+        .map(Path::to_path_buf);
+    Ok(retty_daemon::DirListing {
+        path: resolved,
+        parent,
+        entries,
+    })
 }
 
 #[cfg(test)]

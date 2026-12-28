@@ -518,6 +518,11 @@ pub(crate) enum Request {
         host: String,
         port: u16,
     },
+    /// Lists regular files and subdirectories on the daemon host (read-only).
+    ListDir {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+    },
     /// Protocol 20: switches this connection into a multiplexed framed host stream.
     Mux,
     /// Protocol 20: subscribes `id` on an active `Mux` connection.
@@ -539,6 +544,24 @@ pub(crate) enum Request {
         id: SessionId,
         ms: u64,
     },
+}
+
+/// Single directory entry returned by `Request::ListDir`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+    pub modified: u64,
+}
+
+/// Directory listing returned by `Request::ListDir`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirListing {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<PathBuf>,
+    pub entries: Vec<DirEntryInfo>,
 }
 
 /// Host-side probe summary returned by `Request::ProbeHelper`.
@@ -660,6 +683,7 @@ pub(crate) enum Response {
     Notes(Vec<crate::Note>),
     HelperProbe(HelperProbeInfo),
     CachePath(PathBuf),
+    Dir(DirListing),
     Ack,
     Error { code: ErrorCode, message: String },
 }

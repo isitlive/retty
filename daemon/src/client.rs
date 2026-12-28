@@ -565,6 +565,16 @@ impl Client {
         files(self.call(&Request::Outbox { watch: false })?)
     }
 
+    /// Lists subdirectories and regular files on the daemon host (read-only).
+    pub fn list_dir(&mut self, path: Option<&Path>) -> io::Result<crate::DirListing> {
+        match self.call(&Request::ListDir {
+            path: path.map(Path::to_path_buf),
+        })? {
+            Response::Dir(listing) => Ok(listing),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Submit an already-open regular file. Only the basename crosses the wire.
     pub fn send_file(
         path: &Path,

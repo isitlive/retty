@@ -6,10 +6,17 @@ use std::io::Read;
 
 const HISTORY: usize = 256;
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Delivery {
     #[serde(skip)]
-    Sending,
+    Sending {
+        sent: u64,
+        total: u64,
+    },
     #[serde(skip)]
     Failed(String),
     Sent(String),
@@ -22,6 +29,29 @@ pub struct Dispatch {
     pub machine: String,
     pub status: Delivery,
     pub time: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
+    #[serde(skip)]
+    pub cancel: Option<crate::upload::Cancellation>,
+    #[serde(skip)]
+    pub speed: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SendDraft {
+    pub files: Vec<StagedFile>,
+    pub targets: HashSet<String>,
 }
 
 pub(super) fn load(root: &Path) -> (Vec<Dispatch>, bool) {
@@ -54,6 +84,244 @@ pub(super) fn load(root: &Path) -> (Vec<Dispatch>, bool) {
 }
 
 impl AppState {
+    fn connected_send_hosts(&self) -> Vec<String> {
+        self.config
+            .machines
+            .iter()
+            .filter(|m| m.is_local() || (m.remote_daemon && self.hosts.connected(&m.id)))
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Opens the system multi-file picker FIRST, then stages the selection into
+    /// `Inbox::send_draft` so the user can choose one or more target machines.
+    pub fn pick_files_to_send(&mut self, preselect_host: Option<String>, tx: &mut rune::Tx) {
+        let title = tr!("upload.chooseFiles").to_owned();
+        tx.open_files(
+            rune::FileDialogOptions {
+                title,
+                confirm_label: Some(tr!("upload.nextSelectTargets").to_owned()),
+                add_to_recent: false,
+                ..Default::default()
+            },
+            move |state: &mut Self, selection, _| {
+                let paths = match selection {
+                    Ok(Some(paths)) if !paths.is_empty() => paths,
+                    Err(error) => {
+                        state.warn(tr!("file.dialogError", error = format_args!("{error:?}")));
+                        return;
+                    }
+                    _ => return,
+                };
+                state.stage_files_for_send(paths, preselect_host);
+            },
+        );
+    }
+
+    /// Validates regular local files and populates/extends `send_draft`, opening the
+    /// Inbox drawer directly to the target-selection sheet.
+    pub fn stage_files_for_send(&mut self, paths: Vec<PathBuf>, preselect_host: Option<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut staged = Vec::new();
+        let mut rejected = 0usize;
+        for path in paths {
+            let Some(name) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| Transfer::check_name(s).is_ok())
+                .map(str::to_owned)
+            else {
+                rejected += 1;
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                rejected += 1;
+                continue;
+            };
+            if !meta.is_file() || meta.len() > retty_daemon::MAX_FILE_SIZE {
+                rejected += 1;
+                continue;
+            }
+            staged.push(StagedFile {
+                path,
+                name,
+                bytes: meta.len(),
+            });
+        }
+        if staged.is_empty() {
+            self.warn(tr!("upload.invalidFile"));
+            return;
+        }
+        if rejected > 0 {
+            self.warn(tr!("upload.skippedInvalid", count = rejected));
+        }
+        let connected = self.connected_send_hosts();
+        let active_id = self.config.active_page().machine_id.clone();
+        let mut too_many = false;
+        let draft = self.inbox.send_draft.get_or_insert_with(SendDraft::default);
+        for file in staged {
+            if !draft
+                .files
+                .iter()
+                .any(|existing| existing.path == file.path)
+            {
+                if draft.files.len() >= 256 {
+                    too_many = true;
+                    break;
+                }
+                draft.files.push(file);
+            }
+        }
+        if draft.targets.is_empty() {
+            if let Some(host) = preselect_host.filter(|h| connected.contains(h)) {
+                draft.targets.insert(host);
+            } else if connected.contains(&active_id) {
+                draft.targets.insert(active_id);
+            } else if let Some(first) = connected.first() {
+                draft.targets.insert(first.clone());
+            }
+        }
+        if too_many {
+            self.warn(tr!("upload.tooMany"));
+        }
+        self.open_inbox();
+    }
+
+    /// Stages verified received receipts into `send_draft` to forward from one machine
+    /// to one or more other connected machines in two clicks.
+    pub fn forward_received_to_send(&mut self, ids: Vec<TransferId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
+        let mut source_hosts = HashSet::new();
+        for id in ids {
+            if let Some(entry) = self
+                .inbox
+                .entries
+                .iter()
+                .find(|e| e.record.file.id == id && e.phase == Phase::Received)
+            {
+                let path = entry.record.path(&self.inbox.root);
+                if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    source_hosts.insert(entry.record.host.clone());
+                    paths.push(path);
+                }
+            }
+        }
+        if paths.is_empty() {
+            self.warn(tr!("inbox.moved"));
+            return;
+        }
+        let connected = self.connected_send_hosts();
+        let preferred = connected
+            .iter()
+            .find(|id| !source_hosts.contains(*id))
+            .cloned();
+        self.inbox.clear_selected();
+        self.inbox.send_draft = None;
+        self.stage_files_for_send(paths, preferred);
+    }
+
+    pub fn commit_send_draft(&mut self) {
+        let Some(draft) = self.inbox.send_draft.clone() else {
+            return;
+        };
+        if draft.files.is_empty() || draft.targets.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = draft.files.iter().map(|f| f.path.clone()).collect();
+        let mut targets: Vec<String> = draft.targets.into_iter().collect();
+        targets.sort();
+        let mut launched = 0usize;
+        let mut first_error = None;
+        let messages = self.appearance().language.messages();
+        for host_id in targets {
+            let Some(machine) = self.config.machine(&host_id).cloned() else {
+                continue;
+            };
+            let name = machine.display_name(messages).to_owned();
+            let target = if machine.is_local() {
+                None
+            } else {
+                match Target::with_socket(
+                    &machine,
+                    self.hosts.control(&host_id),
+                    self.hosts.socket(&host_id),
+                ) {
+                    Ok(target) => Some(target),
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        continue;
+                    }
+                }
+            };
+            match self
+                .inbox
+                .send_files_with_meta(&host_id, &name, target, paths.clone())
+            {
+                Ok(()) => launched += 1,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if launched > 0 {
+            self.inbox.send_draft = None;
+        }
+        if let Some(err) = first_error {
+            self.warn(err);
+        }
+    }
+
+    pub fn retry_dispatch(&mut self, id: TransferId) {
+        let Some((host_id, source)) = self
+            .inbox
+            .sent
+            .iter()
+            .find(|r| r.id == id && matches!(r.status, Delivery::Failed(_)))
+            .and_then(|r| Some((r.host.clone(), r.source.clone()?)))
+        else {
+            self.warn(tr!("upload.invalidFile"));
+            return;
+        };
+        let Some(machine) = self.config.machine(&host_id).cloned() else {
+            self.warn(tr!("upload.disconnected"));
+            return;
+        };
+        let name = machine
+            .display_name(self.appearance().language.messages())
+            .to_owned();
+        let target = if machine.is_local() {
+            None
+        } else {
+            match Target::with_socket(
+                &machine,
+                self.hosts.control(&host_id),
+                self.hosts.socket(&host_id),
+            ) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    self.warn(e);
+                    return;
+                }
+            }
+        };
+        self.inbox.sent.retain(|r| r.id != id);
+        if let Err(err) = self
+            .inbox
+            .send_files_with_meta(&host_id, &name, target, vec![source])
+        {
+            self.warn(err);
+        }
+    }
+
     /// Capture the exact machine and SSH master *before* entering the system
     /// picker. A tab switch or a reconnection must not redirect the selection.
     pub fn pick_delivery(&mut self, host: &str, tx: &mut rune::Tx) {
@@ -99,7 +367,11 @@ impl AppState {
                         }
                     }
                 };
-                if let Err(issue) = state.inbox.send_files(&name, target, paths) {
+                if let Err(issue) =
+                    state
+                        .inbox
+                        .send_files_with_meta(&machine.id, &name, target, paths)
+                {
                     state.warn(issue);
                 }
             },
@@ -108,8 +380,9 @@ impl AppState {
 }
 
 impl Inbox {
-    pub(crate) fn send_files(
+    pub(crate) fn send_files_with_meta(
         &mut self,
+        host_id: &str,
         machine: &str,
         target: Option<Target>,
         files: Vec<PathBuf>,
@@ -129,28 +402,48 @@ impl Inbox {
                 .filter(|s| Transfer::check_name(s).is_ok())
                 .ok_or(tr!("upload.invalidFile"))?
                 .to_owned();
+            let total = std::fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
             let id = TransferId::new_v4();
+            let cancel = crate::upload::Cancellation::default();
             pending.push(Dispatch {
                 id,
                 name: name.clone(),
                 machine: machine.to_owned(),
-                status: Delivery::Sending,
+                status: Delivery::Sending { sent: 0, total },
                 time: disk::now(),
+                host: host_id.to_owned(),
+                bytes: total,
+                source: Some(path.clone()),
+                cancel: Some(cancel.clone()),
+                speed: None,
             });
-            jobs.push((id, name, path));
+            jobs.push((id, name, path, total, cancel));
         }
         let sender = self.sender("", Arc::default());
         std::thread::Builder::new()
             .name("retty-delivery".into())
             .spawn(move || {
                 let mut failed = 0;
-                for (id, name, source) in jobs {
+                for (id, name, source, total, cancel) in jobs {
+                    let mut speed = Speed::default();
                     let result = match &target {
-                        Some(target) => target.send_file(&source, true).map(|(path, _)| path),
-                        None => disk::open_regular(&source)
-                            .and_then(|file| retty_daemon::cache::deliver(&name, file))
-                            .map(|path| path.to_string_lossy().into_owned())
-                            .map_err(|e| e.to_string()),
+                        Some(target) => target
+                            .send_file_with_progress(&source, true, &cancel, |sent| {
+                                speed.record(Instant::now(), sent);
+                                sender.emit(Event::SendProgress(id, sent, speed.bytes_per_second));
+                            })
+                            .map(|(path, _)| path),
+                        None => (|| {
+                            cancel.check()?;
+                            let file = disk::open_regular(&source).map_err(|e| e.to_string())?;
+                            let path = retty_daemon::cache::deliver(&name, file)
+                                .map_err(|e| e.to_string())?;
+                            sender.emit(Event::SendProgress(id, total, None));
+                            Ok(path.to_string_lossy().into_owned())
+                        })(),
                     };
                     failed += usize::from(result.is_err());
                     sender.emit(Event::Sent(id, result));
@@ -165,10 +458,23 @@ impl Inbox {
         Ok(())
     }
 
+    pub fn cancel_dispatch(&mut self, id: TransferId) {
+        if let Some(record) = self.sent.iter().find(|r| r.id == id)
+            && let Some(cancel) = &record.cancel
+        {
+            cancel.cancel();
+        }
+    }
+
     pub(super) fn complete_dispatch(&mut self, id: TransferId, result: Result<String, String>) {
         if let Some(record) = self.sent.iter_mut().find(|record| record.id == id) {
+            record.cancel = None;
+            record.speed = None;
             record.status = match result {
-                Ok(path) => Delivery::Sent(path),
+                Ok(path) => {
+                    record.source = None;
+                    Delivery::Sent(path)
+                }
                 Err(e) => Delivery::Failed(e),
             };
             record.time = disk::now();
@@ -178,7 +484,7 @@ impl Inbox {
     pub(super) fn save_dispatches(&mut self) {
         let (mut sent, mut failed) = (0, 0);
         self.sent.retain(|entry| match entry.status {
-            Delivery::Sending => true,
+            Delivery::Sending { .. } => true,
             Delivery::Sent(_) => {
                 sent += 1;
                 sent <= HISTORY
@@ -202,7 +508,7 @@ impl Inbox {
     pub fn matching_sent(&self) -> impl Iterator<Item = &Dispatch> {
         let query = self.query.text.trim().to_lowercase();
         self.sent.iter().filter(move |record| {
-            (self.filter != Filter::Pending || matches!(record.status, Delivery::Sending))
+            (self.filter != Filter::Pending || matches!(record.status, Delivery::Sending { .. }))
                 && (query.is_empty()
                     || record.name.to_lowercase().contains(&query)
                     || record.machine.to_lowercase().contains(&query))
@@ -211,14 +517,14 @@ impl Inbox {
 
     pub fn clearable_sent(&self) -> usize {
         self.matching_sent()
-            .filter(|record| !matches!(record.status, Delivery::Sending))
+            .filter(|record| !matches!(record.status, Delivery::Sending { .. }))
             .count()
     }
 
     pub fn remove_sent(&mut self, id: TransferId) -> bool {
         let before = self.sent.len();
         self.sent
-            .retain(|record| record.id != id || matches!(record.status, Delivery::Sending));
+            .retain(|record| record.id != id || matches!(record.status, Delivery::Sending { .. }));
         if self.sent.len() == before {
             return false;
         }
@@ -232,7 +538,7 @@ impl Inbox {
         }
         let before = self.sent.len();
         self.sent.retain(|record| {
-            matches!(record.status, Delivery::Sending) || !ids.contains(&record.id)
+            matches!(record.status, Delivery::Sending { .. }) || !ids.contains(&record.id)
         });
         let removed = before.saturating_sub(self.sent.len());
         if removed > 0 {

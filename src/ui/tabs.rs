@@ -797,6 +797,74 @@ pub(super) fn tab_bar(
             );
         }
     }
+    #[cfg(unix)]
+    if let Some(sum) = state.inbox.active_transfer_summary() {
+        let arrow = if sum.downloading > 0 {
+            "↓"
+        } else if sum.uploading > 0 {
+            "↑"
+        } else {
+            "↓"
+        };
+        let active_count = sum.downloading + sum.uploading + sum.staging;
+        let ratio = if sum.total_bytes > 0 {
+            (sum.done_bytes as f32 / sum.total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let label = if sum.total_bytes > 0 {
+            let pct = (sum.done_bytes.saturating_mul(100) / sum.total_bytes.max(1)).min(100);
+            let mut text_val = if active_count > 1 {
+                format!("{arrow} {active_count} · {pct}%")
+            } else {
+                format!("{arrow} {pct}%")
+            };
+            if sum.speed > 0 {
+                text_val.push_str(&format!(" · {}/s", super::inbox::size(sum.speed)));
+            }
+            text_val
+        } else {
+            format!("{arrow} {}", tr!(ui, "inbox.transferPreparing"))
+        };
+        let open_sent = sum.uploading > 0 && sum.downloading == 0 && sum.staging == 0;
+        let mut pill = col()
+            .key("top-transfer-progress")
+            .role("button")
+            .label(label.clone())
+            .help(label.clone())
+            .h(26.)
+            .px(8.)
+            .radius(6.)
+            .fill(ui.raised)
+            .border(1., ui.border)
+            .center_y()
+            .gap(2.)
+            .child(
+                text(label)
+                    .font(label_font(11., 500.).mono())
+                    .color(ui.foreground)
+                    .nowrap(),
+            );
+        if sum.total_bytes > 0 {
+            pill = pill.child(
+                row()
+                    .w_full()
+                    .h(2.)
+                    .radius(1.)
+                    .fill(ui.hairline)
+                    .child(el().flex_basis(0.).grow(ratio).h_full().fill(ui.accent))
+                    .child(el().flex_basis(0.).grow(1.0 - ratio)),
+            );
+        }
+        bar = bar.child(button(ui, pill).on_press(move |s: &mut AppState| {
+            s.open_inbox();
+            if open_sent {
+                s.inbox.select(crate::inbox::Filter::Sent);
+            } else {
+                s.inbox.select(crate::inbox::Filter::All);
+            }
+        }));
+    }
     if let Some(update) = state.updater.available() {
         let label = format!("v{}", update.version);
         let hint = tr!(ui, "update.badge", version = update.version);

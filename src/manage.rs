@@ -35,6 +35,7 @@ pub struct SettingsForm {
     pub copy_on_select: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
+    pub download_dir: Option<PathBuf>,
     pub auto_check_updates: bool,
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
@@ -616,6 +617,7 @@ impl AppState {
             copy_on_select: self.config.copy_on_select,
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
+            download_dir: self.config.download_dir.clone(),
             auto_check_updates: self.config.auto_check_updates,
             shortcuts: self.config.shortcuts.clone(),
             recording_shortcut: None,
@@ -830,6 +832,10 @@ impl AppState {
         }
         if self.config.auto_receive != form.auto_receive {
             self.config.auto_receive = form.auto_receive;
+            changed = true;
+        }
+        if self.config.download_dir != form.download_dir {
+            self.config.download_dir = form.download_dir.clone();
             changed = true;
         }
         if self.config.auto_check_updates != form.auto_check_updates {

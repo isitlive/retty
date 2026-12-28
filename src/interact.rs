@@ -988,6 +988,7 @@ impl AppState {
             });
             Box::new(move || queue_local_file(&socket, &path, &task_file_name))
         };
+        let pull_id = self.inbox.begin_staging_pull(&machine_name, &file_name);
         let ack_name = file_name.clone();
         self.acknowledge(tr!("links.fileSending", name = ack_name));
         std::thread::Builder::new()
@@ -995,6 +996,7 @@ impl AppState {
             .spawn(move || {
                 let result = task();
                 let _ = tx.send(crate::app::FileSendOutcome {
+                    pull_id: Some(pull_id),
                     name: file_name,
                     machine: machine_name,
                     result,
@@ -1002,16 +1004,106 @@ impl AppState {
                 crate::terminal::wake(&waker);
             })
             .map(|_| ())
-            .map_err(|err| tr!("links.fileSendFailed", name = label_on_err, error = err))
+            .map_err(|err| {
+                self.inbox.finish_staging_pull(pull_id);
+                tr!("links.fileSendFailed", name = label_on_err, error = err)
+            })
     }
 
-    /// Pulls a remote or local file by path directly from the Inbox drawer into Retty's
-    /// outbox/inbox pipeline on a background thread, without typing into the foreground PTY.
+    #[cfg(unix)]
+    pub fn browse_remote_dir(&mut self, host: &str, path: Option<std::path::PathBuf>) {
+        let Some(machine) = self.config.machine(host).cloned() else {
+            return;
+        };
+        let initial = path.clone().unwrap_or_else(|| {
+            self.focused_id()
+                .filter(|&sid| {
+                    self.session(sid)
+                        .and_then(|s| self.config.page(&s.page_id))
+                        .is_some_and(|p| p.machine_id == machine.id)
+                })
+                .and_then(|sid| {
+                    self.session(sid)
+                        .map(|s| s.display_cwd().to_path_buf())
+                        .filter(|p| p.is_absolute())
+                })
+                .or_else(|| {
+                    if machine.is_local() {
+                        std::env::var_os("HOME").map(std::path::PathBuf::from)
+                    } else {
+                        self.hosts.home(&machine.id)
+                    }
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("/"))
+        });
+        let source = if machine.is_local() {
+            self.local_daemon_identity()
+                .map_or(crate::inbox::DirSource::Local, |id| {
+                    crate::inbox::DirSource::Daemon(id.socket)
+                })
+        } else if !machine.remote_daemon {
+            self.inbox.begin_browse(&machine.id, initial);
+            if let Some(browser) = self.inbox.browser.as_mut() {
+                browser.loading = false;
+                browser.error = Some(tr!("links.fileNeedsDaemon").to_owned());
+            }
+            return;
+        } else if let Some(sock) = self.hosts.socket(&machine.id) {
+            crate::inbox::DirSource::Daemon(sock)
+        } else {
+            self.inbox.begin_browse(&machine.id, initial);
+            if let Some(browser) = self.inbox.browser.as_mut() {
+                browser.loading = false;
+                browser.error = Some(tr!("upload.disconnected").to_owned());
+            }
+            return;
+        };
+        let request_id = self.inbox.begin_browse(&machine.id, initial.clone());
+        self.inbox
+            .spawn_dir_list(request_id, machine.id, source, Some(initial));
+    }
+
+    #[cfg(unix)]
+    pub fn pull_selected_remote_files(&mut self) -> usize {
+        let Some((host, dir, names)) = self.inbox.browser.as_mut().map(|b| {
+            let mut names: Vec<String> = b.selected.drain().collect();
+            names.sort();
+            (b.host.clone(), b.path.clone(), names)
+        }) else {
+            return 0;
+        };
+        if names.is_empty() {
+            return 0;
+        }
+        let Some(machine) = self.config.machine(&host).cloned() else {
+            self.warn(tr!("machine.missing"));
+            return 0;
+        };
+        let mut queued = 0usize;
+        for name in names {
+            let full = dir.join(&name);
+            let raw = full.to_string_lossy().into_owned();
+            match self.spawn_file_send(&machine, raw.clone(), name, &raw) {
+                Ok(()) => queued += 1,
+                Err(err) => {
+                    self.inbox.fetch_error = Some(err);
+                    break;
+                }
+            }
+        }
+        if queued > 0 && self.inbox.fetch_error.is_none() {
+            self.inbox.fetch_open = false;
+        }
+        queued
+    }
+
+    /// Pulls remote or local file(s) by path (supporting newline-separated batch paste)
+    /// directly from the Inbox drawer into Retty's outbox/inbox pipeline.
     #[cfg(unix)]
     pub fn submit_inbox_fetch(&mut self) -> bool {
         self.inbox.fetch_error = None;
-        let raw = self.inbox.fetch_path.text.trim().to_owned();
-        if raw.is_empty() {
+        let raw_text = self.inbox.fetch_path.text.trim().to_owned();
+        if raw_text.is_empty() {
             self.inbox.fetch_error = Some(tr!("inbox.fetchEmpty").to_owned());
             return false;
         }
@@ -1042,45 +1134,53 @@ impl AppState {
             return false;
         };
         let remote = !machine.is_local();
-        let resolved = self
-            .focused_id()
-            .filter(|&sid| {
-                self.session(sid)
-                    .and_then(|s| self.config.page(&s.page_id))
-                    .is_some_and(|p| p.machine_id == machine.id)
-            })
-            .and_then(|sid| self.resolve_session_file(sid, &raw))
-            .or_else(|| {
-                let home = if remote {
-                    self.hosts.home(&machine.id)
-                } else {
-                    std::env::var_os("HOME").map(std::path::PathBuf::from)
-                };
-                crate::file_links::resolve_file_path(&raw, home.as_deref(), home.as_deref())
-            });
-        let Some((path, file_name)) = resolved else {
-            self.inbox.fetch_error = Some(tr!("links.fileBadPath").to_owned());
-            return false;
-        };
-        match self.spawn_file_send(&machine, path, file_name, &raw) {
-            Ok(()) => {
-                self.inbox.fetch_path = TextEdit::new("");
-                self.inbox.fetch_open = false;
-                self.inbox.fetch_error = None;
-                true
-            }
-            Err(err) => {
-                if err == tr!("links.fileNeedsDaemon")
-                    || err == tr!("upload.disconnected")
-                    || err == tr!("links.fileNeedsLocalDaemon")
-                {
-                    self.inbox.fetch_error = Some(err);
-                } else {
-                    self.warn(err);
+        let lines: Vec<&str> = raw_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut any_ok = false;
+        for raw in lines {
+            let resolved = self
+                .focused_id()
+                .filter(|&sid| {
+                    self.session(sid)
+                        .and_then(|s| self.config.page(&s.page_id))
+                        .is_some_and(|p| p.machine_id == machine.id)
+                })
+                .and_then(|sid| self.resolve_session_file(sid, raw))
+                .or_else(|| {
+                    let home = if remote {
+                        self.hosts.home(&machine.id)
+                    } else {
+                        std::env::var_os("HOME").map(std::path::PathBuf::from)
+                    };
+                    crate::file_links::resolve_file_path(raw, home.as_deref(), home.as_deref())
+                });
+            let Some((path, file_name)) = resolved else {
+                self.inbox.fetch_error = Some(tr!("links.fileBadPath").to_owned());
+                continue;
+            };
+            match self.spawn_file_send(&machine, path, file_name, raw) {
+                Ok(()) => any_ok = true,
+                Err(err) => {
+                    if err == tr!("links.fileNeedsDaemon")
+                        || err == tr!("upload.disconnected")
+                        || err == tr!("links.fileNeedsLocalDaemon")
+                    {
+                        self.inbox.fetch_error = Some(err);
+                    } else {
+                        self.warn(err);
+                    }
+                    break;
                 }
-                false
             }
         }
+        if any_ok && self.inbox.fetch_error.is_none() {
+            self.inbox.fetch_path = TextEdit::new("");
+            self.inbox.fetch_open = false;
+        }
+        any_ok
     }
 
     /// Forward remote loopback services only after a completed click.

@@ -2405,3 +2405,36 @@ fn protocol_20_scm_rights_handoff_survives_public_daemon_retire() {
     let d2 = Daemon::start_in(d.into_dir());
     d2.client().shutdown(true).unwrap();
 }
+
+#[test]
+fn list_dir_returns_sorted_directories_and_files_with_parent() {
+    let daemon = Daemon::start();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("beta_dir")).unwrap();
+    std::fs::create_dir(root.join("Alpha_dir")).unwrap();
+    std::fs::write(root.join("z.txt"), b"12345").unwrap();
+    std::fs::write(root.join("A.bin"), b"01").unwrap();
+
+    let mut client = daemon.client();
+    let listing = client.list_dir(Some(root)).unwrap();
+    assert_eq!(listing.path, std::fs::canonicalize(root).unwrap());
+    assert!(listing.parent.is_some());
+    let names: Vec<(&str, bool, u64)> = listing
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_dir, e.bytes))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("Alpha_dir", true, 0),
+            ("beta_dir", true, 0),
+            ("A.bin", false, 2),
+            ("z.txt", false, 5),
+        ]
+    );
+    assert!(client.list_dir(Some(&root.join("nonexistent"))).is_err());
+    assert!(client.list_dir(Some(Path::new("relative/path"))).is_err());
+    client.shutdown(true).unwrap();
+}

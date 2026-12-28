@@ -120,10 +120,46 @@ fn receipt_time(entry: &Entry) -> Option<DateTime<Local>> {
     DateTime::from_timestamp_secs(time).map(|stamp| stamp.with_timezone(&Local))
 }
 
+fn active_fetch_host(state: &AppState) -> String {
+    let cur = &state.config.active_page().machine_id;
+    state
+        .config
+        .machine(cur)
+        .filter(|m| m.is_local() || (m.remote_daemon && state.hosts.connected(&m.id)))
+        .or_else(|| {
+            state
+                .config
+                .machines
+                .iter()
+                .find(|m| !m.is_local() && m.remote_daemon && state.hosts.connected(&m.id))
+        })
+        .or_else(|| state.config.machines.iter().find(|m| m.is_local()))
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| cur.clone())
+}
+
+fn format_eta(ui: &Ui, remaining: u64, rate: u64) -> Option<String> {
+    if rate == 0 || remaining == 0 {
+        return None;
+    }
+    let secs = remaining.div_ceil(rate);
+    if secs >= 60 {
+        Some(tr!(
+            ui,
+            "file.etaMin",
+            minutes = secs / 60,
+            seconds = secs % 60
+        ))
+    } else {
+        Some(tr!(ui, "file.eta", seconds = secs))
+    }
+}
+
 fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
     let id = file.id;
     let ready = entry.phase == FilePhase::Received && !state.inbox.removing(id);
+    let checked = ready && state.inbox.selected.contains(&id);
     let (label, ink) = match &entry.phase {
         FilePhase::Received => (
             entry.record.age(),
@@ -140,9 +176,18 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
             (tr!(ui, "file.verifying").into(), ui.accent)
         }
         FilePhase::Receiving(n) => {
-            let mut progress = tr!(ui, "file.receiving", percent = 100 * n / file.bytes.max(1));
+            let pct = 100 * n / file.bytes.max(1);
+            let mut progress = format!(
+                "{} · {} / {}",
+                tr!(ui, "file.receiving", percent = pct),
+                size(*n),
+                size(file.bytes)
+            );
             if let Some(rate) = state.inbox.speed(&entry.record) {
-                progress.push_str(&format!("   ·   {}/s", size(rate)));
+                progress.push_str(&format!(" · {}/s", size(rate)));
+                if let Some(eta) = format_eta(ui, file.bytes.saturating_sub(*n), rate) {
+                    progress.push_str(&format!(" · {eta}"));
+                }
             }
             (progress, ui.accent)
         }
@@ -226,29 +271,49 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
         .w_full()
         .h(if ready { 62. } else { 74. })
         .px(5.)
-        .gap(11.)
+        .gap(9.)
         .center_y()
         .radius(8.)
         .hover_group()
-        .hover(ui.foreground.alpha(0.05))
-        .child(document)
-        .child(details);
+        .hover(ui.foreground.alpha(0.05));
+    if ready {
+        line = line.child(
+            button(ui, row())
+                .key(format!("select-file-{id}"))
+                .role("checkbox")
+                .checked(checked)
+                .label(tr!(ui, "file.select"))
+                .size(20., 20.)
+                .shrink_by(0.)
+                .center()
+                .radius(5.)
+                .border(1., if checked { ui.accent } else { ui.border })
+                .fill(if checked {
+                    ui.accent.alpha(0.18)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState| s.inbox.toggle_selected(id))
+                .children(checked.then(|| symbol(&CHECK, 12., ui.accent))),
+        );
+    }
+    line = line.child(document).child(details);
     if ready {
         // Keep the menu anchored to an identifiable row even when the pointer
         // moves into the popover and the usual hover group loses its hover.
         let selected = state.inbox.actions == Some(id) || state.inbox.confirm_remove == Some(id);
-        if selected {
+        if selected || checked {
             line = line.fill(ui.foreground.alpha(0.05));
         }
         let stamp = receipt_time(entry).map_or(label, |t| t.format("%H:%M").to_string());
         line = line.child(
             row()
-                .w(94.)
+                .w(122.)
                 .h(32.)
                 .child(
                     row()
                         .absolute(0., 0.)
-                        .w(94.)
+                        .w(122.)
                         .h(32.)
                         .pr(4.)
                         .center_y()
@@ -367,16 +432,32 @@ fn servers(ui: &Ui, state: &AppState) -> El {
     list
 }
 
-fn sent_row(ui: &Ui, item: &Dispatch) -> El {
-    let (label, ink) = match &item.status {
-        Delivery::Sending => (tr!(ui, "upload.sending"), ui.accent),
-        Delivery::Sent(_) => (tr!(ui, "upload.sent"), ui.muted),
-        Delivery::Failed(_) => (tr!(ui, "upload.failedShort"), ui.warning),
+fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
+    let (label, ink, progress) = match &item.status {
+        Delivery::Sending { sent, total } => {
+            let text_val = if *total > 0 {
+                let pct = (sent.saturating_mul(100) / (*total).max(1)).min(100);
+                let mut s = format!("{pct}% · {} / {}", size(*sent), size(*total));
+                if let Some(rate) = item.speed {
+                    s.push_str(&format!(" · {}/s", size(rate)));
+                    if let Some(eta) = format_eta(ui, total.saturating_sub(*sent), rate) {
+                        s.push_str(&format!(" · {eta}"));
+                    }
+                }
+                s
+            } else {
+                tr!(ui, "upload.sending").to_owned()
+            };
+            let ratio = (*total > 0).then(|| (*sent as f32 / (*total).max(1) as f32).clamp(0., 1.));
+            (text_val, ui.accent, ratio)
+        }
+        Delivery::Sent(_) => (tr!(ui, "upload.sent").to_owned(), ui.muted, None),
+        Delivery::Failed(_) => (tr!(ui, "upload.failedShort").to_owned(), ui.warning, None),
     };
     let mut line = row()
         .key(format!("sent-{}", item.id))
         .w_full()
-        .h(60.)
+        .h(if progress.is_some() { 68. } else { 60. })
         .px(6.)
         .center_y()
         .gap(10.)
@@ -404,8 +485,34 @@ fn sent_row(ui: &Ui, item: &Dispatch) -> El {
                 ),
         );
     let id = item.id;
+    let can_insert = matches!(&item.status, Delivery::Sent(_))
+        && !item.host.is_empty()
+        && state.focused_id().is_some_and(|sid| {
+            state.session(sid).is_some_and(|s| {
+                s.alive()
+                    && state
+                        .config
+                        .page(&s.page_id)
+                        .is_some_and(|p| p.machine_id == item.host)
+            })
+        });
     match &item.status {
         Delivery::Sent(path) => {
+            if can_insert {
+                let insert_path = path.clone();
+                line = line.child(glyph_button(
+                    ui,
+                    format!("insert-sent-{id}"),
+                    tr!(ui, "inbox.insertPath"),
+                    &PROMPT,
+                    move |s, _| {
+                        if let Some(sid) = s.focused_id() {
+                            let quoted = retty_net::share::shell_quote(&insert_path);
+                            s.paste_clipboard(sid, &rune::ClipboardContent::new(quoted));
+                        }
+                    },
+                ));
+            }
             let path = path.clone();
             line = line
                 .child(glyph_button(
@@ -429,6 +536,19 @@ fn sent_row(ui: &Ui, item: &Dispatch) -> El {
                 ));
         }
         Delivery::Failed(error) => {
+            if item.source.is_some() && !item.host.is_empty() {
+                line = line.child(
+                    text_button(
+                        ui,
+                        format!("retry-sent-{id}"),
+                        tr!(ui, "upload.retry"),
+                        false,
+                        move |s, _| s.retry_dispatch(id),
+                    )
+                    .h(26.)
+                    .px(8.),
+                );
+            }
             line = line
                 .child(symbol(&ALERT, 15., ui.warning))
                 .child(glyph_button(
@@ -442,9 +562,32 @@ fn sent_row(ui: &Ui, item: &Dispatch) -> El {
                 ))
                 .help(error.clone())
         }
-        Delivery::Sending => {}
+        Delivery::Sending { .. } => {
+            if item.cancel.is_some() {
+                line = line.child(glyph_button(
+                    ui,
+                    format!("cancel-sent-{id}"),
+                    tr!(ui, "upload.cancel"),
+                    &CLOSE,
+                    move |s, _| s.inbox.cancel_dispatch(id),
+                ));
+            }
+        }
     }
-    line
+    let mut wrap = col().w_full().gap(2.).child(line);
+    if let Some(ratio) = progress {
+        wrap = wrap.child(
+            row()
+                .key(format!("sent-progress-{id}"))
+                .h(3.0)
+                .w_full()
+                .fill(ui.selected_bg)
+                .radius(1.5)
+                .child(el().flex_basis(0.0).grow(ratio).h_full().fill(ui.accent))
+                .child(el().flex_basis(0.0).grow(1.0 - ratio)),
+        );
+    }
+    wrap
 }
 
 fn search(ui: &Ui, state: &AppState) -> El {
@@ -725,6 +868,47 @@ fn list(ui: &Ui, state: &AppState) -> El {
         return list.child(send_help(ui, state));
     }
     let mut show_sent = false;
+    if !matches!(inbox.filter, Filter::Sent | Filter::Pending) && !inbox.staging_pulls.is_empty() {
+        let query = inbox.query.text.trim().to_lowercase();
+        for pull in inbox.staging_pulls.iter().filter(|pull| {
+            query.is_empty()
+                || pull.name.to_lowercase().contains(&query)
+                || pull.machine.to_lowercase().contains(&query)
+        }) {
+            list = list.child(
+                row()
+                    .key(format!("staging-pull-{}", pull.id))
+                    .w_full()
+                    .h(56.)
+                    .px(8.)
+                    .gap(10.)
+                    .center_y()
+                    .radius(8.)
+                    .fill(ui.field_bg)
+                    .child(spinner(ui, 14., ui.accent))
+                    .child(
+                        col()
+                            .min_w(0.)
+                            .grow(1.)
+                            .gap(2.)
+                            .child(
+                                text(pull.name.clone())
+                                    .font(label_font(13., 600.))
+                                    .color(ui.foreground)
+                                    .w_full()
+                                    .truncate_fade(),
+                            )
+                            .child(
+                                text(tr!(ui, "inbox.preparing", machine = pull.machine))
+                                    .font(label_font(11.5, 500.))
+                                    .color(ui.muted)
+                                    .w_full()
+                                    .truncate_fade(),
+                            ),
+                    ),
+            );
+        }
+    }
     if matches!(inbox.filter, Filter::Sent | Filter::Pending) {
         let mut outgoing = inbox.matching_sent();
         let mut last = None;
@@ -737,7 +921,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
                 list = list.child(day_title(ui, day, today));
                 last = day;
             }
-            list = list.child(sent_row(ui, item));
+            list = list.child(sent_row(ui, state, item));
         }
         if outgoing.next().is_some() {
             list = list.child(text_button(
@@ -749,7 +933,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
             ));
         }
     }
-    if !show_sent && matches.peek().is_none() {
+    if !show_sent && inbox.staging_pulls.is_empty() && matches.peek().is_none() {
         let (title, help) = if inbox.loading() {
             (tr!(ui, "inbox.loading"), "")
         } else if !inbox.query.text.trim().is_empty() {
@@ -852,10 +1036,246 @@ fn list(ui: &Ui, state: &AppState) -> El {
     list
 }
 
+fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -> El {
+    let mut file_list = col().w_full().gap(4.);
+    for (idx, file) in draft.files.iter().enumerate() {
+        let path = file.path.clone();
+        file_list = file_list.child(
+            row()
+                .key(format!("staged-file-{idx}"))
+                .w_full()
+                .h(42.)
+                .px(8.)
+                .gap(8.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.field_bg)
+                .child(symbol(&DOCUMENT, 16., ui.muted))
+                .child(
+                    col()
+                        .min_w(0.)
+                        .grow(1.)
+                        .gap(1.)
+                        .child(
+                            text(file.name.clone())
+                                .font(label_font(12.5, 600.))
+                                .color(ui.foreground)
+                                .w_full()
+                                .truncate_fade(),
+                        )
+                        .child(
+                            text(size(file.bytes))
+                                .font(label_font(11., 450.).mono())
+                                .color(ui.muted),
+                        ),
+                )
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("staged-remove-{idx}"),
+                        tr!(ui, "file.cancel"),
+                        &CLOSE,
+                        move |s, _| {
+                            if let Some(d) = &mut s.inbox.send_draft {
+                                d.files.retain(|f| f.path != path);
+                                if d.files.is_empty() {
+                                    s.inbox.send_draft = None;
+                                }
+                            }
+                        },
+                    )
+                    .size(24., 24.),
+                ),
+        );
+    }
+
+    let mut targets_list = col().w_full().gap(4.);
+    let active_id = &state.config.active_page().machine_id;
+    let mut machines: Vec<_> = state
+        .config
+        .machines
+        .iter()
+        .filter(|m| m.is_local() || m.remote_daemon)
+        .collect();
+    machines.sort_by_key(|m| {
+        (
+            !(m.is_local() || state.hosts.connected(&m.id)),
+            &m.id != active_id,
+        )
+    });
+    let mut selected_connected = 0usize;
+    for machine in machines {
+        let id = machine.id.clone();
+        let name = machine.display_name(ui.messages).to_owned();
+        let connected = machine.is_local() || state.hosts.connected(&id);
+        let checked = connected && draft.targets.contains(&id);
+        if checked {
+            selected_connected += 1;
+        }
+        let mut entry = row()
+            .key(format!("send-target-{id}"))
+            .w_full()
+            .h(42.)
+            .px(8.)
+            .gap(8.)
+            .center_y()
+            .radius(7.)
+            .fill(if checked {
+                ui.accent.alpha(0.10)
+            } else {
+                ui.field_bg
+            })
+            .border(1., if checked { ui.accent } else { ui.border });
+        if connected {
+            let toggle_id = id.clone();
+            entry = button(ui, entry)
+                .role("checkbox")
+                .checked(checked)
+                .label(name.clone())
+                .on_press(move |s: &mut AppState| {
+                    if let Some(d) = &mut s.inbox.send_draft
+                        && !d.targets.remove(&toggle_id)
+                    {
+                        d.targets.insert(toggle_id.clone());
+                    }
+                })
+                .child(
+                    row()
+                        .size(18., 18.)
+                        .shrink_by(0.)
+                        .center()
+                        .radius(4.)
+                        .border(1., if checked { ui.accent } else { ui.border })
+                        .fill(if checked {
+                            ui.accent
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .children(checked.then(|| symbol(&CHECK, 11., ui.accent_text))),
+                )
+                .child(dot(ui.online))
+                .child(
+                    text(name)
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                );
+        } else {
+            entry = entry
+                .child(dot(ui.faint))
+                .child(
+                    text(name)
+                        .font(label_font(12.5, 500.))
+                        .color(ui.muted)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
+                .child(sync_button(
+                    ui,
+                    state,
+                    id.clone(),
+                    format!("sync-inbox-{id}"),
+                ));
+        }
+        targets_list = targets_list.child(entry);
+    }
+
+    let can_submit = !draft.files.is_empty() && selected_connected > 0;
+    let body = col()
+        .key("send-draft-sheet")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(18.)
+        .gap(12.)
+        .child(
+            row()
+                .h(30.)
+                .w_full()
+                .gap(7.)
+                .center_y()
+                .child(glyph_button(
+                    ui,
+                    "send-draft-cancel",
+                    tr!(ui, "inbox.back"),
+                    &BACK,
+                    |s, _| s.inbox.send_draft = None,
+                ))
+                .child(
+                    text(tr!(ui, "upload.selectTargets"))
+                        .font(label_font(14., 650.))
+                        .color(ui.foreground)
+                        .grow(1.),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        "send-draft-add",
+                        tr!(ui, "upload.addFiles"),
+                        false,
+                        |s, tx| s.pick_files_to_send(None, tx),
+                    )
+                    .h(26.)
+                    .px(9.),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .gap(12.)
+                .scroll(rune::ScrollSpec::default())
+                .child(file_list)
+                .child(el().w_full().h(1.).fill(ui.hairline))
+                .child(targets_list),
+        );
+
+    let footer = row()
+        .w_full()
+        .h(56.)
+        .px(18.)
+        .center_y()
+        .border_sides([1., 0., 0., 0.], ui.hairline)
+        .fill(ui.raised)
+        .child(
+            text_button(
+                ui,
+                "send-draft-submit",
+                tr!(ui, "upload.sendToCount", count = selected_connected),
+                can_submit,
+                |s, _| s.commit_send_draft(),
+            )
+            .w_full()
+            .h(34.)
+            .disabled(!can_submit),
+        );
+
+    col()
+        .key("inbox-panel")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .accepts_drag(|_s: &AppState, paths| crate::file_drop::acceptable_paths(paths))
+        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.inbox.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+            s.inbox.drop_hover = false;
+            s.stage_files_for_send(files.to_vec(), None);
+        })
+        .child(body)
+        .child(footer)
+}
+
 pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let inbox = &state.inbox;
     if let Some(menu) = confirm::file(ui, state).or_else(|| actions::menu(ui, state)) {
         overlays.push(menu);
+    }
+    if let Some(draft) = &inbox.send_draft {
+        return send_draft_view(ui, state, draft);
     }
     let sending = inbox.filter == Filter::Servers;
     let mut page = col()
@@ -872,13 +1292,130 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             page = page.child(search(ui, state))
         }
         page = page.child(filters(ui, state));
+        let selected_ids = inbox.selected_received_ids();
+        if !selected_ids.is_empty() && inbox.filter != Filter::Sent {
+            let count = selected_ids.len();
+            let export_ids = selected_ids.clone();
+            let forward_ids = selected_ids.clone();
+            page = page.child(
+                row()
+                    .key("inbox-selection-bar")
+                    .w_full()
+                    .h(34.)
+                    .px(8.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(7.)
+                    .fill(ui.field_bg)
+                    .border(1., ui.border)
+                    .child(
+                        text(tr!(ui, "inbox.selectedCount", count = count))
+                            .font(label_font(11.5, 600.))
+                            .color(ui.foreground)
+                            .min_w(0.)
+                            .nowrap()
+                            .truncate_fade()
+                            .grow(1.),
+                    )
+                    .child(
+                        text_button(
+                            ui,
+                            "inbox-export-selected",
+                            tr!(ui, "inbox.exportSelected", count = count),
+                            true,
+                            move |_, tx| {
+                                let ids = export_ids.clone();
+                                let opts = rune::FileDialogOptions {
+                                    title: tr!("settings.downloadDirChoose").into(),
+                                    ..Default::default()
+                                };
+                                tx.open_folder(
+                                    opts,
+                                    move |s: &mut AppState, result, _| match result {
+                                        Ok(Some(folder)) => s.inbox.export_many(ids, folder),
+                                        Ok(None) => {}
+                                        Err(e) => s.warn(tr!(
+                                            "file.dialogError",
+                                            error = format_args!("{e:?}")
+                                        )),
+                                    },
+                                );
+                            },
+                        )
+                        .h(24.)
+                        .px(8.),
+                    )
+                    .child(
+                        text_button(
+                            ui,
+                            "inbox-forward-selected",
+                            tr!(ui, "inbox.forwardSelected", count = count),
+                            false,
+                            move |s, _| s.forward_received_to_send(forward_ids.clone()),
+                        )
+                        .h(24.)
+                        .px(8.),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            "inbox-clear-selected",
+                            tr!(ui, "inbox.clearSelection"),
+                            &CLOSE,
+                            |s, _| s.inbox.clear_selected(),
+                        )
+                        .size(24., 24.),
+                    ),
+            );
+        } else if inbox.filter != Filter::Sent && inbox.pending_acceptable_count() >= 2 {
+            let count = inbox.pending_acceptable_count();
+            page = page.child(
+                row().w_full().center_y().child(el().grow(1.)).child(
+                    text_button(
+                        ui,
+                        "inbox-accept-all",
+                        tr!(ui, "inbox.acceptAll", count = count),
+                        true,
+                        |s, _| {
+                            s.inbox.accept_all();
+                        },
+                    )
+                    .h(26.)
+                    .px(10.),
+                ),
+            );
+        }
     }
     let mut body = col()
         .key("inbox-panel")
         .w_full()
         .min_h(0.)
         .grow(1.)
+        .accepts_drag(|_s: &AppState, paths| crate::file_drop::acceptable_paths(paths))
+        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.inbox.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+            s.inbox.drop_hover = false;
+            s.stage_files_for_send(files.to_vec(), None);
+        })
         .child(page.child(list(ui, state)));
+    if inbox.drop_hover {
+        body = body.child(
+            row().inert().absolute(0., 12.).w_full().px(12.).child(
+                row()
+                    .w_full()
+                    .h(34.)
+                    .center()
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .border(1., ui.accent)
+                    .child(
+                        text(tr!(ui, "inbox.dropToSend"))
+                            .font(label_font(12., 600.))
+                            .color(ui.accent),
+                    ),
+            ),
+        );
+    }
     if !sending {
         if inbox.fetch_open {
             let candidates: Vec<(String, String)> = state
@@ -933,7 +1470,8 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                 .border(1., ui.border)
                 .on_press(move |s: &mut AppState| {
                     if let Some(next) = next_host_id.clone() {
-                        s.inbox.fetch_host = Some(next);
+                        s.inbox.fetch_host = Some(next.clone());
+                        s.browse_remote_dir(&next, None);
                     }
                 })
                 .child(symbol(&SERVER, 12., ui.muted))
@@ -996,6 +1534,191 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             .px(10.),
                         ),
                 );
+            if let Some(browser) = &inbox.browser {
+                let b_host = browser.host.clone();
+                let cur_dir = browser.path.clone();
+                let mut dir_scroll = col()
+                    .key("inbox-remote-browser")
+                    .w_full()
+                    .h(184.)
+                    .gap(2.)
+                    .px(6.)
+                    .py(6.)
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .border(1., ui.border)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(
+                        text(cur_dir.to_string_lossy().into_owned())
+                            .font(label_font(10.5, 500.).mono())
+                            .color(ui.faint)
+                            .px(4.)
+                            .w_full()
+                            .truncate_fade(),
+                    );
+                if let Some(parent) = browser.parent.clone() {
+                    let h = b_host.clone();
+                    dir_scroll = dir_scroll.child(
+                        button(ui, row())
+                            .key("remote-dir-up")
+                            .role("button")
+                            .label(tr!(ui, "inbox.browserParent"))
+                            .w_full()
+                            .h(28.)
+                            .px(6.)
+                            .gap(6.)
+                            .center_y()
+                            .radius(5.)
+                            .on_press(move |s: &mut AppState| {
+                                s.browse_remote_dir(&h, Some(parent.clone()));
+                            })
+                            .child(symbol(&BACK, 12., ui.muted))
+                            .child(
+                                text("..")
+                                    .font(label_font(11.5, 600.).mono())
+                                    .color(ui.body),
+                            ),
+                    );
+                }
+                if browser.loading {
+                    dir_scroll = dir_scroll.child(
+                        row()
+                            .w_full()
+                            .h(48.)
+                            .gap(8.)
+                            .center()
+                            .child(spinner(ui, 13., ui.accent))
+                            .child(
+                                text(tr!(ui, "inbox.browserLoading"))
+                                    .font(label_font(11.5, 500.))
+                                    .color(ui.muted),
+                            ),
+                    );
+                } else if let Some(err) = &browser.error {
+                    dir_scroll = dir_scroll.child(
+                        text(err.clone())
+                            .font(label_font(11.5, 500.))
+                            .color(ui.warning)
+                            .px(6.)
+                            .wrap_anywhere(),
+                    );
+                } else if browser.entries.is_empty() {
+                    dir_scroll = dir_scroll.child(
+                        row().w_full().h(48.).center().child(
+                            text(tr!(ui, "inbox.browserEmpty"))
+                                .font(label_font(11.5, 500.))
+                                .color(ui.faint),
+                        ),
+                    );
+                } else {
+                    for (idx, entry) in browser.entries.iter().enumerate() {
+                        if entry.is_dir {
+                            let next = cur_dir.join(&entry.name);
+                            let h = b_host.clone();
+                            dir_scroll = dir_scroll.child(
+                                button(ui, row())
+                                    .key(format!("remote-dir-{idx}"))
+                                    .role("button")
+                                    .label(entry.name.clone())
+                                    .w_full()
+                                    .h(28.)
+                                    .px(6.)
+                                    .gap(6.)
+                                    .center_y()
+                                    .radius(5.)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.browse_remote_dir(&h, Some(next.clone()));
+                                    })
+                                    .child(symbol(&FOLDER_OPEN, 13., ui.accent))
+                                    .child(
+                                        text(entry.name.clone())
+                                            .font(label_font(11.5, 600.).mono())
+                                            .color(ui.foreground)
+                                            .grow(1.)
+                                            .min_w(0.)
+                                            .truncate_fade(),
+                                    ),
+                            );
+                        } else {
+                            let name = entry.name.clone();
+                            let picked = browser.selected.contains(&name);
+                            let toggle_name = name.clone();
+                            dir_scroll = dir_scroll.child(
+                                button(ui, row())
+                                    .key(format!("remote-file-{idx}"))
+                                    .role("checkbox")
+                                    .checked(picked)
+                                    .label(name.clone())
+                                    .w_full()
+                                    .h(28.)
+                                    .px(6.)
+                                    .gap(6.)
+                                    .center_y()
+                                    .radius(5.)
+                                    .fill(if picked {
+                                        ui.accent.alpha(0.14)
+                                    } else {
+                                        rune::Color::TRANSPARENT
+                                    })
+                                    .on_press(move |s: &mut AppState| {
+                                        if let Some(b) = &mut s.inbox.browser
+                                            && !b.selected.remove(&toggle_name)
+                                        {
+                                            b.selected.insert(toggle_name.clone());
+                                        }
+                                    })
+                                    .child(
+                                        row()
+                                            .size(15., 15.)
+                                            .shrink_by(0.)
+                                            .center()
+                                            .radius(3.)
+                                            .border(1., if picked { ui.accent } else { ui.border })
+                                            .fill(if picked {
+                                                ui.accent
+                                            } else {
+                                                rune::Color::TRANSPARENT
+                                            })
+                                            .children(
+                                                picked.then(|| symbol(&CHECK, 10., ui.accent_text)),
+                                            ),
+                                    )
+                                    .child(
+                                        text(name)
+                                            .font(label_font(11.5, 450.).mono())
+                                            .color(ui.foreground)
+                                            .grow(1.)
+                                            .min_w(0.)
+                                            .truncate_fade(),
+                                    )
+                                    .child(
+                                        text(size(entry.bytes))
+                                            .font(label_font(10.5, 450.).mono())
+                                            .color(ui.faint)
+                                            .nowrap(),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                fetch_bar = fetch_bar.child(dir_scroll);
+                if !browser.selected.is_empty() {
+                    let count = browser.selected.len();
+                    fetch_bar = fetch_bar.child(
+                        text_button(
+                            ui,
+                            "inbox-remote-pull-selected",
+                            tr!(ui, "inbox.browserPullSelected", count = count),
+                            true,
+                            |s, _| {
+                                s.pull_selected_remote_files();
+                            },
+                        )
+                        .w_full()
+                        .h(30.),
+                    );
+                }
+            }
             if let Some(err) = &inbox.fetch_error {
                 fetch_bar = fetch_bar.child(
                     text(err.clone())
@@ -1008,16 +1731,12 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             }
             body = body.child(fetch_bar);
         }
-        let send_host = state.config.active_page().machine_id.clone();
-        let send_ready = state
-            .config
-            .machine(&send_host)
-            .is_some_and(|m| m.is_local() || state.hosts.connected(&m.id));
         let has_remote_daemon = state
             .config
             .machines
             .iter()
             .any(|m| !m.is_local() && m.remote_daemon);
+        let fetch_default_host = active_fetch_host(state);
         let mut footer = row()
             .h(if ui.panel.short { 48. } else { 58. })
             .w_full()
@@ -1036,12 +1755,8 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .gap(7.)
                     .center_y()
                     .radius(7.)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if send_ready {
-                            s.pick_delivery(&send_host, tx);
-                        } else {
-                            s.inbox.select(Filter::Servers);
-                        }
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.pick_files_to_send(None, tx);
                     })
                     .child(symbol(&SEND, 15., ui.muted))
                     .child(
@@ -1066,10 +1781,13 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     "inbox-fetch-toggle",
                     tr!(ui, "inbox.fetch"),
                     &IMPORT,
-                    |s, tx| {
+                    move |s, tx| {
                         s.inbox.fetch_open = !s.inbox.fetch_open;
                         s.inbox.fetch_error = None;
                         if s.inbox.fetch_open {
+                            let host = fetch_default_host.clone();
+                            s.inbox.fetch_host = Some(host.clone());
+                            s.browse_remote_dir(&host, None);
                             tx.focus("inbox-fetch-input", false);
                         }
                     },

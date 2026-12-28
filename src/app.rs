@@ -286,6 +286,7 @@ pub struct AppState {
 
 #[cfg(unix)]
 pub(crate) struct FileSendOutcome {
+    pub pull_id: Option<u64>,
     pub name: String,
     pub machine: String,
     pub result: Result<(), String>,
@@ -1323,6 +1324,9 @@ impl AppState {
             changed |= self.poll_net_helper_exits();
             while let Ok(done) = self.file_send_rx.try_recv() {
                 changed = true;
+                if let Some(id) = done.pull_id {
+                    self.inbox.finish_staging_pull(id);
+                }
                 match done.result {
                     Ok(()) => self.acknowledge(tr!(
                         "links.fileQueued",
@@ -1434,7 +1438,9 @@ impl AppState {
             changed |= self.poll_hosts();
             changed |= self.poll_close();
             changed |= self.poll_history(tx);
-            self.inbox.set_visible(self.inbox_open());
+            self.inbox
+                .set_visible(self.inbox_open() || self.inbox.has_active_transfer());
+            self.inbox.auto_save_dir = self.config.download_dir.clone();
             let mut issue = None;
             changed |= self
                 .inbox

@@ -27,23 +27,46 @@ pub(super) fn hover(ui: &Ui, entry: &Entry, selected: bool) -> El {
     let id = entry.record.file.id;
     row()
         .h(32.)
-        .w(94.)
+        .w(122.)
         .gap(2.)
         .center()
         .group_opacity(if selected { 1. } else { 0. }, 1.)
+        .child(glyph_button(
+            ui,
+            format!("export-quick-{id}"),
+            tr!(ui, "file.saveAs"),
+            &IMPORT,
+            move |s, tx| {
+                let Some(found) = s.inbox.entries.iter().find(|e| e.record.file.id == id) else {
+                    return;
+                };
+                let src = found.record.path(&s.inbox.root);
+                let name = found.record.file.name.clone();
+                let opts = rune::FileDialogOptions {
+                    title: tr!("file.saveDialog").into(),
+                    file_name: Some(name),
+                    ..Default::default()
+                };
+                tx.save_file(opts, move |s: &mut AppState, result, _| match result {
+                    Ok(Some(target)) => s.inbox.export(id, src, target),
+                    Ok(None) => {}
+                    Err(e) => s.warn(tr!("file.dialogError", error = format_args!("{e:?}"))),
+                });
+            },
+        ))
+        .child(glyph_button(
+            ui,
+            format!("forward-file-{id}"),
+            tr!(ui, "file.forward"),
+            &SEND,
+            move |s, _| s.forward_received_to_send(vec![id]),
+        ))
         .child(glyph_button(
             ui,
             format!("show-file-{id}"),
             reveal_label(ui),
             &FOLDER_OPEN,
             move |s, _| s.inbox.request_path(id, rune::PathAction::Reveal),
-        ))
-        .child(glyph_button(
-            ui,
-            format!("quick-remove-file-{id}"),
-            tr!(ui, "file.removeLocal"),
-            &TRASH,
-            move |s, _| s.inbox.request_remove(id),
         ))
         .child(more(ui, id))
 }
@@ -134,6 +157,13 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 s.inbox.mark_read(id);
                 s.acknowledge(tr!("file.copiedPath"));
             },
+        ))
+        .child(item(
+            ui,
+            format!("forward-menu-{id}"),
+            tr!(ui, "file.forward"),
+            &SEND,
+            move |s, _| s.forward_received_to_send(vec![id]),
         ))
         .child(item(
             ui,

@@ -40,10 +40,10 @@ pub use client::{
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
-    ActualNetDriver, DaemonInfo, Frame, HelperProbeInfo, PROTOCOL_VERSION, RequestedNetMode,
-    SessionCapabilities, SessionId, SessionInfo, SessionNetCapability, SessionNetHealth,
-    SessionNetworkInfo, SessionSignal, Size, Status, TextRange, build_id, fuzz_wire_frame,
-    short_build_id,
+    ActualNetDriver, DaemonInfo, DirEntryInfo, DirListing, Frame, HelperProbeInfo,
+    PROTOCOL_VERSION, RequestedNetMode, SessionCapabilities, SessionId, SessionInfo,
+    SessionNetCapability, SessionNetHealth, SessionNetworkInfo, SessionSignal, Size, Status,
+    TextRange, build_id, fuzz_wire_frame, short_build_id,
 };
 pub use relay_host::{RelayAgentStatus, RelayStatus};
 pub use server::serve;

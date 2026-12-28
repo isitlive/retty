@@ -2,12 +2,12 @@
 //! Completed files are published without clobbering an existing file, and only
 //! acknowledged after the receipt and content have both been synced.
 use super::{Record, Stop};
-use retty_daemon::{Client, TransferId};
+use retty_daemon::{Client, Transfer, TransferId};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> u64 {
@@ -362,6 +362,46 @@ pub fn export(source: &Path, target: &Path) -> io::Result<()> {
     io::copy(&mut file, &mut dst)?;
     dst.as_file().sync_all()?;
     dst.persist(target).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Copies a verified receipt into `dir` using a collision-free filename so existing
+/// user files are never silently overwritten.
+pub fn export_to_dir(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    Transfer::check_name(file_name)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other(tr!("inbox.invalidDestination")));
+    }
+    let mut file = open_regular(source)?;
+    let mut dst = tempfile::NamedTempFile::new_in(dir)?;
+    io::copy(&mut file, &mut dst)?;
+    dst.as_file().sync_all()?;
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    let mut temp = Some(dst);
+    for attempt in 0u32..1000 {
+        let candidate_name = if attempt == 0 {
+            file_name.to_owned()
+        } else if let Some(ext) = ext {
+            format!("{stem} ({attempt}).{ext}")
+        } else {
+            format!("{stem} ({attempt})")
+        };
+        let target = dir.join(candidate_name);
+        let current = temp.take().unwrap();
+        match current.persist_noclobber(&target) {
+            Ok(_) => return Ok(target),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                temp = Some(err.file);
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        tr!("inbox.targetExists"),
+    ))
 }
 
 pub fn remove(root: &Path, record: &Record) -> io::Result<()> {

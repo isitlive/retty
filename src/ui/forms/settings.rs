@@ -75,6 +75,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         )))
+        .children(cfg!(unix).then_some(download_dir_row(ui, form)))
         .child(divider(ui))
         .child(section_heading(
             ui,
@@ -143,6 +144,101 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(notify_options_card(ui, form))
         .child(notify_push::card(ui, state, form))
+}
+
+fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
+    let current = form
+        .download_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let has_dir = current.is_some();
+    let display = current.unwrap_or_else(|| tr!(ui, "settings.downloadDirDefault").to_owned());
+    let mut actions = row().shrink_by(0.).center_y().gap(6.);
+    if has_dir {
+        actions = actions.child(
+            text_button(
+                ui,
+                "setting-download-dir-clear",
+                tr!(ui, "settings.downloadDirClear"),
+                false,
+                |s, _| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        f.download_dir = None;
+                        s.apply_settings_now();
+                    }
+                },
+            )
+            .h(26.)
+            .px(8.),
+        );
+    }
+    actions = actions.child(
+        text_button(
+            ui,
+            "setting-download-dir-choose",
+            tr!(ui, "settings.downloadDirChoose"),
+            false,
+            |_, tx| {
+                let opts = rune::FileDialogOptions {
+                    title: tr!("settings.downloadDirChoose").into(),
+                    ..Default::default()
+                };
+                tx.open_folder(opts, |s: &mut AppState, result, _| match result {
+                    Ok(Some(path)) => {
+                        if let Panel::Settings(f) = &mut s.panel {
+                            f.download_dir = Some(path);
+                            s.apply_settings_now();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.warn(tr!("file.dialogError", error = format_args!("{e:?}"))),
+                });
+            },
+        )
+        .h(26.)
+        .px(10.),
+    );
+    col()
+        .key("setting-download-dir")
+        .w_full()
+        .px(12.)
+        .py(10.)
+        .gap(5.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    col()
+                        .min_w(0.)
+                        .grow(1.)
+                        .gap(2.)
+                        .child(
+                            text(tr!(ui, "settings.downloadDir"))
+                                .font(label_font(12., 600.))
+                                .color(ui.foreground),
+                        )
+                        .child(
+                            text(display)
+                                .font(label_font(11., 450.).mono())
+                                .color(ui.muted)
+                                .w_full()
+                                .truncate_fade(),
+                        ),
+                )
+                .child(actions),
+        )
+        .child(
+            text(tr!(ui, "settings.downloadDirHelp"))
+                .font(label_font(11.2, 450.))
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
+        )
 }
 
 fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
