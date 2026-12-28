@@ -654,7 +654,11 @@ impl Client {
                 "queued file identity changed",
             ));
         }
-        crate::flow_control::receive(&mut self.stream, remaining, rtt, write)
+        let result = crate::flow_control::receive(&mut self.stream, remaining, rtt, write);
+        if result.is_err() {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+        result
     }
 
     pub fn received(&mut self, item: &crate::Transfer) -> io::Result<()> {

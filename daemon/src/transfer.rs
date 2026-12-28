@@ -133,7 +133,18 @@ fn remove_copy(dir: &Path) -> io::Result<()> {
 
 fn peer_alive(stream: &UnixStream) -> bool {
     use nix::errno::Errno;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::socket::{MsgFlags, recv};
+    use std::os::fd::AsFd;
+
+    let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+    if poll(&mut fds, PollTimeout::ZERO).is_ok()
+        && fds[0].revents().is_some_and(|r| {
+            r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+        })
+    {
+        return false;
+    }
     let mut byte = [0u8; 1];
     match recv(
         stream.as_raw_fd(),
@@ -436,6 +447,18 @@ mod tests {
         drop(client);
         assert!(outbox.shutdown(false).is_ok());
         assert!(outbox.register(&server).is_err());
+    }
+
+    #[test]
+    fn shutdown_allows_closing_when_disconnected_fetch_peer_left_unread_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::open(&dir.path().join("daemon.sock"));
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let _active = outbox.register(&server).unwrap();
+        client.write_all(&[0, 0, 1, 0]).unwrap();
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        assert!(outbox.shutdown(false).is_ok());
     }
 
     #[test]
