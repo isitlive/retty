@@ -41,26 +41,26 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     assert!(contains(&rt, "终端字体") && contains(&rt, "笔记本"));
     press_button(&mut rt, "theme-light");
     settle(&mut rt, 3.0);
-    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xfcfcff));
+    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xfefefe));
     press_button(&mut rt, "accent-teal");
     settle(&mut rt, 4.0);
     assert_eq!(
-        fill(&rt, "form-save"),
+        fill(&rt, "preview-cursor"),
         rune::Color::srgb(Accent::Teal.color(false))
     );
     assert_eq!(rt.state.config.appearance.theme, Theme::Light);
     assert_eq!(rt.state.config.appearance.accent, Accent::Teal);
     rt.state.form_field(0).text = "NaN".into();
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "close-panel");
     settle(&mut rt, 5.0);
     assert!(contains(&rt, "字号应在 8 到 32 之间"));
     assert_eq!(rt.state.config.font_size, original.font_size);
     rt.state.form_field(0).text = original.font_size.to_string();
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "close-panel");
     settle(&mut rt, 6.0);
     assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(rt.state.focused_id(), id);
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfcfcff));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfefefe));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn font_picker_search_select_and_escape_keep_the_terminal_isolated() {
     settle(&mut rt, 5.0);
     assert!(!rt.state.font_pickers[0].is_open());
     assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "close-panel");
     settle(&mut rt, 6.0);
     assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(
@@ -130,14 +130,14 @@ fn save_and_reload_apply_size_theme_and_both_font_slots() {
     };
     form.appearance = saved.clone();
     form.fields[0].text = "18".into();
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "close-panel");
     settle(&mut rt, 1.0);
     assert_eq!(rt.state.focused_id(), active);
     assert_eq!(rt.state.font_size(), 18.0);
     assert_eq!(rt.state.config.appearance, saved);
     assert!(rt.font_families().0.contains("DejaVu Sans"));
     assert!(rt.font_families().1.contains("DejaVu Sans Mono"));
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfcfcff));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfefefe));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     rt.state.config.save(&path).unwrap();

@@ -55,7 +55,7 @@ impl Accent {
     pub fn color(self, dark: bool) -> u32 {
         let (night, day) = match self {
             Self::Blue => (0x86baff, 0x3065b4),
-            Self::Violet => (0xb5a2ff, 0x7655c2),
+            Self::Violet => (0xa59aff, 0x6449c3),
             Self::Teal => (0x75dcca, 0x147868),
             Self::Amber => (0xf0c484, 0x975a0e),
             Self::Coral => (0xff9f89, 0xad4432),

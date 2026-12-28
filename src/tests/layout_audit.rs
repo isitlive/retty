@@ -771,20 +771,19 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
+                manage::SettingsTab::About,
                 manage::SettingsTab::General,
                 manage::SettingsTab::Shortcuts,
                 manage::SettingsTab::Servers,
             ] {
-                if let app::Panel::Settings(form) = &mut rt.state.panel {
-                    form.tab = tab;
-                }
+                rt.update(|s, _| s.settings_tab(tab));
                 assert_clean_frame(
                     &mut rt,
                     &format!("settings-{tab:?}(theme={theme:?},dark={dark})"),
                     (w, h),
                 );
                 if tab == manage::SettingsTab::Servers {
-                    for target in ["servers-connected", "servers-saved"] {
+                    for target in ["server-directory", "server-advanced", "server-key"] {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
@@ -797,16 +796,14 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             // Audit English labels on newly added/modified tabs as well.
             rt.state.config.appearance.language = crate::i18n::Language::English;
             for tab in [manage::SettingsTab::General, manage::SettingsTab::Servers] {
-                if let app::Panel::Settings(form) = &mut rt.state.panel {
-                    form.tab = tab;
-                }
+                rt.update(|s, _| s.settings_tab(tab));
                 assert_clean_frame(
                     &mut rt,
                     &format!("settings-{tab:?}-en(theme={theme:?},dark={dark})"),
                     (w, h),
                 );
                 if tab == manage::SettingsTab::Servers {
-                    for target in ["servers-connected", "servers-saved"] {
+                    for target in ["server-directory", "server-advanced", "server-key"] {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,

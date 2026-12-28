@@ -49,7 +49,7 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
     vec![
         // App menu (macOS native app menu; omitted on non-macOS unless opted in)
         MenuItem::about(tr!(@get lang, "menu.about"), |s: &mut AppState, _| {
-            s.open_settings()
+            s.open_about()
         })
         .id("app-about"),
         item(
@@ -70,8 +70,7 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             "shell-new-page",
             Some(shell),
             |s, _| {
-                let machine = s.config.active_page().machine_id.clone();
-                s.new_page(&machine);
+                s.create_workspace();
             },
         ),
         item(

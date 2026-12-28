@@ -14,7 +14,7 @@ When remote output prints `http://localhost:3000`, `http://127.0.0.1:8080`, `htt
 
 ### Manual Port Forwarding (Databases, RPC & Non-HTTP Services)
 
-For services that never print a clickable URL—such as PostgreSQL (`5432`), Redis (`6379`), gRPC, or internal hosts—open **Activity → Connections → Port forwarding → + Add forward**:
+Click the signal bars or latency on a machine row to see recent measurements. Click `+` next to **Port forwarding** to map a service such as PostgreSQL or Redis.
 
 - Enter a remote `<port>` or `<host>:<port>` (e.g. `5432` or `10.0.0.8:6379`) plus an optional pinned local port (leave blank for auto).
 - Manual forwards start **pinned** automatically so they stay open across idle periods, and enforce strict self-loop guards against forwarding a local listener back onto itself.
@@ -35,7 +35,7 @@ For services that never print a clickable URL—such as PostgreSQL (`5432`), Red
 
 ## Per-Machine Local Network Sharing
 
-Enable **Share Local Network** per machine to let remote tools reach the internet through your desktop's network via SSH `-R` reverse mixed proxy (deterministic per-machine remote port in `127.0.0.1:20000..30000`, warnings only on failure—never drops the shell).
+Click the latency on a machine row and enable **Share local network** to let remote tools reach the internet through your desktop's network via SSH `-R` reverse mixed proxy (deterministic per-machine remote port in `127.0.0.1:20000..30000`, warnings only on failure—never drops the shell).
 
 Driver selection is decided by `retty-daemon` probing `retty-net-helper`:
 

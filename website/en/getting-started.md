@@ -51,7 +51,7 @@ Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/s
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # Pin a specific stable tag
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.1.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.2.0
 
 # Remove Retty.app and CLI symlink (never touches settings or running daemons)
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -74,8 +74,8 @@ Download from [GitHub Releases](https://github.com/isitlive/retty/releases/lates
 
 ```bash
 # Debian / Ubuntu
-sha256sum -c retty_2.1.0_amd64.deb.sha256
-sudo apt install ./retty_2.1.0_amd64.deb
+sha256sum -c retty_2.2.0_amd64.deb.sha256
+sudo apt install ./retty_2.2.0_amd64.deb
 
 # Generic Linux tarball
 sha256sum -c retty-linux-x86_64.tar.gz.sha256
@@ -89,11 +89,11 @@ tar -xzf retty-linux-x86_64.tar.gz
 Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upgrade/uninstall) or `Retty-<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest):
 
 ```powershell
-Get-FileHash .\Retty-2.1.0-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-2.2.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info Built-in updater
-Retty checks GitHub Releases in the background by default (configurable under **Settings → Behavior**) and verifies SHA-256 digests, versions, and signatures before applying updates. You can also run:
+Retty checks GitHub Releases in the background by default (configurable under **Settings → Appearance → More preferences**) and verifies SHA-256 digests, versions, and signatures before applying updates. You can also run:
 ```bash
 retty --check-update
 retty --update
@@ -124,8 +124,8 @@ cd retty
 ## First session
 
 1. **Open a terminal.** Start in a local shell. Use `⌘ T` or `Ctrl Shift T` to open a new tab.
-2. **Connect to a server.** Click `+` next to Machines to add a host or import SSH configuration. Enter an address and choose **Save & Connect**. Once you have saved hosts, use the same menu to reconnect or manage them under **Settings → Servers**.
-3. **Open Workspace overview.** Press `⌘ K` or `Ctrl Shift K`, select a terminal, and press Enter. Combine existing tabs into a split with `⌘ D` or `Ctrl Shift D`.
+2. **Open a machine.** Click `+` beside Machines to add or find a host. Select a machine, then choose **New workspace** or **New temporary terminal**. For imported SSH aliases, confirm the address, user, port and key in **Settings → Servers**.
+3. **Switch terminals.** Press `⌘ K` or `Ctrl Shift K`, select a terminal and press Enter. Use `⌘ D` or `Ctrl Shift D` to split right.
 4. **Open Canvas.** Use `⇧ ⌘ E` or `Ctrl Shift E`. Try this command in a managed terminal on macOS or Linux. You can also right-click a selection in the terminal to send it to Canvas.
 
 ```sh

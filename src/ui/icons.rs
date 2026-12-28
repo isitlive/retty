@@ -14,6 +14,27 @@ macro_rules! line {
         };
     };
 }
+#[cfg(unix)]
+line!(
+    FILES,
+    r#"<path d="M4 17H3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l3 3h9a2 2 0 0 1 2 2v3M10 14h11l-3-3M21 19H10l3 3"/>"#
+);
+line!(
+    BARS,
+    r#"<path d="M4 19v-2.5M9.3 19v-7M14.6 19V8M20 19V4" stroke-width="2.6"/>"#
+);
+line!(
+    LAPTOP,
+    r#"<rect x="4" y="3" width="16" height="13" rx="2"/><path d="m4 16-2 3a1 1 0 0 0 1 1h18a1 1 0 0 0 1-1l-2-3"/>"#
+);
+line!(
+    KEY,
+    r#"<path d="M14 12a6 6 0 1 0-2-2L2 20v2h4v-3h3v-3h2l3-4Z"/><circle cx="17" cy="7" r="1"/>"#
+);
+line!(
+    CHANNELS,
+    r#"<circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M9 18h9a3 3 0 0 0 0-6H6a3 3 0 0 1 0-6h9"/>"#
+);
 line!(PLUS, r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#);
 line!(
     PIN,
@@ -31,10 +52,6 @@ line!(
 line!(
     SIDE,
     r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#
-);
-line!(
-    PANEL_RIGHT,
-    r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#
 );
 line!(
     SPLIT,

@@ -190,7 +190,7 @@ impl AppState {
                     self.hosts.direct.insert(
                         machine.id.clone(),
                         DirectShare::start(
-                            machine,
+                            &self.config.effective_machine(machine),
                             Arc::clone(&self.hosts.share_proxy),
                             self.wake.clone(),
                         ),

@@ -71,7 +71,9 @@ fn three_shells_follow_direct_splits_resize_focus_zoom_and_return_to_tabs() {
     type_text(&mut rt, "echo THIRD_$((7*3))");
     rt.key(Key::Enter.into());
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "THIRD_21")));
-    tap(&mut rt, &format!("close-tab-{b}"));
+    assert!(rt.find(&format!("close-tab-{b}")).is_none());
+    tap(&mut rt, &format!("tab-options-{b}"));
+    tap(&mut rt, &format!("close-menu-tab-{b}"));
     assert!(rt.state.active_group().is_none());
     assert_eq!(rt.state.sessions.len(), 3);
 }

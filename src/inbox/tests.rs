@@ -984,6 +984,23 @@ fn received_and_sent_badges_are_strictly_separated_by_direction() {
     assert_eq!(inbox.incoming_pending(), 1);
     assert_eq!(inbox.uploading_count(), 1);
     assert_eq!(inbox.pending(), 2);
+    assert_eq!(
+        inbox.notification_count(),
+        1,
+        "only the waiting file needs input"
+    );
+    inbox.entries[0].phase = Phase::Receiving(1);
+    assert_eq!(inbox.notification_count(), 0);
+    inbox.entries[0].phase = Phase::Paused(1);
+    assert_eq!(inbox.notification_count(), 1);
+    inbox.entries[0].phase = Phase::Received;
+    inbox.entries[0].unread = true;
+    assert_eq!(inbox.notification_count(), 1);
+    inbox.entries[0].unread = false;
+    inbox.sent[0].status = Delivery::Failed("offline".into());
+    assert_eq!(inbox.notification_count(), 1);
+    assert_eq!(inbox.incoming_attention(), 0);
+    assert_eq!(inbox.failed_uploads(), 1);
 }
 
 #[test]

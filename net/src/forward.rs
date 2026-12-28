@@ -362,6 +362,9 @@ impl Connector for TcpConnector {
 /// machine's OpenSSH ControlMaster at `control_path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshConnector {
+    /// Use only the configured endpoint, even if OpenSSH has a matching alias.
+    pub independent: bool,
+    pub proxy_jump: Option<String>,
     /// `[user@]host` or a `Host` alias from `~/.ssh/config`.
     pub destination: String,
     pub port: Option<u16>,
@@ -373,6 +376,8 @@ impl SshConnector {
     pub fn new(destination: impl Into<String>, control_path: impl Into<PathBuf>) -> Self {
         Self {
             destination: destination.into(),
+            independent: false,
+            proxy_jump: None,
             port: None,
             identity_file: None,
             control_path: control_path.into(),
@@ -406,11 +411,18 @@ impl SshConnector {
                 "ControlPath={}",
                 ssh_option_path(&self.control_path)
             ));
+        if self.independent {
+            command.args(["-F", "none"]);
+        }
+        if let Some(jump) = &self.proxy_jump {
+            command.arg("-J").arg(jump);
+        }
         if let Some(port) = self.port {
             command.arg("-p").arg(port.to_string());
         }
         if let Some(identity) = &self.identity_file {
             command
+                .arg("-oIdentitiesOnly=yes")
                 .arg("-i")
                 .arg(identity.to_string_lossy().replace('%', "%%"));
         }
@@ -1338,6 +1350,8 @@ mod tests {
     fn ssh_command_full() {
         let ssh = SshConnector {
             destination: "me@host.example".into(),
+            independent: true,
+            proxy_jump: Some("jump".into()),
             port: Some(2222),
             identity_file: Some(PathBuf::from("/home/me/.ssh/id_ed25519")),
             control_path: PathBuf::from("/tmp/cm"),
@@ -1346,8 +1360,13 @@ mod tests {
             &ssh.command("::1", 3000),
             "ControlPath=/tmp/cm",
             &[
+                "-F",
+                "none",
+                "-J",
+                "jump",
                 "-p",
                 "2222",
+                "-oIdentitiesOnly=yes",
                 "-i",
                 "/home/me/.ssh/id_ed25519",
                 "-o",
@@ -1373,6 +1392,7 @@ mod tests {
             &ssh.command("localhost", 1),
             "ControlPath=\"/Users/me/Library/Application Support/Retty/cm-%%h\"",
             &[
+                "-oIdentitiesOnly=yes",
                 "-i",
                 "/keys/100%%key",
                 "-o",

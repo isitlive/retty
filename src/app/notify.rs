@@ -7,30 +7,29 @@ use rune::Tx;
 
 use super::{AppState, DrawerTab};
 use crate::core::notify::{
-    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
+    AlertKind, NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
 };
-#[cfg(unix)]
 use crate::terminal::TerminalSession;
+
+fn activity_of(session: &TerminalSession) -> SessionActivity {
+    #[cfg(unix)]
+    if let Some((_, state)) = session.program_signal() {
+        use retty_daemon::program::State;
+        return match state {
+            State::Working => SessionActivity::Working,
+            State::Done => SessionActivity::Done,
+            State::Error => SessionActivity::Error,
+            State::Blocked => SessionActivity::Blocked,
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = session;
+    SessionActivity::Idle
+}
 
 impl AppState {
     pub(crate) fn session_activity(&self, id: usize) -> SessionActivity {
-        #[cfg(unix)]
-        let terminal = self
-            .session(id)
-            .and_then(TerminalSession::program_signal)
-            .map(|(_, state)| match state {
-                retty_daemon::program::State::Working => SessionActivity::Working,
-                retty_daemon::program::State::Done => SessionActivity::Done,
-                retty_daemon::program::State::Error => SessionActivity::Error,
-                retty_daemon::program::State::Blocked => SessionActivity::Blocked,
-            });
-        #[cfg(not(unix))]
-        let terminal = {
-            let _ = id;
-            None
-        };
-
-        terminal.unwrap_or(SessionActivity::Idle)
+        self.session(id).map_or(SessionActivity::Idle, activity_of)
     }
 
     pub(crate) fn sync_notify_policy(&mut self) {
@@ -180,30 +179,30 @@ impl AppState {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Notifications)
     }
 
-    fn session_attention_priority(&self, sid: usize, focused: Option<usize>) -> Option<u8> {
+    fn session_attention_kind(
+        &self,
+        session: &TerminalSession,
+        focused: Option<usize>,
+    ) -> Option<AlertKind> {
+        let sid = session.id;
         if Some(sid) == focused {
             return None;
         }
-        let session = self.session(sid)?;
         if !session.alive() {
             return None;
         }
-        let activity = self.session_activity(sid);
+        let activity = activity_of(session);
         let alert_kind = self
             .notify_core
             .active_alerts()
             .iter()
             .find(|a| a.session_id == sid)
             .map(|a| a.kind);
-        if activity == SessionActivity::Blocked
-            || alert_kind == Some(crate::core::notify::AlertKind::Blocked)
-        {
-            return Some(0);
+        if activity == SessionActivity::Blocked || alert_kind == Some(AlertKind::Blocked) {
+            return Some(AlertKind::Blocked);
         }
-        if activity == SessionActivity::Error
-            || alert_kind == Some(crate::core::notify::AlertKind::Error)
-        {
-            return Some(1);
+        if activity == SessionActivity::Error || alert_kind == Some(AlertKind::Error) {
+            return Some(AlertKind::Error);
         }
         let has_unread_pad = self.scratchpad.unread(sid) > 0;
         #[cfg(unix)]
@@ -213,30 +212,58 @@ impl AppState {
         });
         #[cfg(not(unix))]
         let has_unseen_done = false;
-        if has_unread_pad
-            || has_unseen_done
-            || alert_kind == Some(crate::core::notify::AlertKind::Done)
-        {
-            return Some(2);
+        if has_unread_pad || has_unseen_done || alert_kind == Some(AlertKind::Done) {
+            return Some(AlertKind::Done);
         }
         let has_unseen_bell =
             session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
-        if has_unseen_bell || alert_kind == Some(crate::core::notify::AlertKind::Bell) {
-            return Some(3);
+        if has_unseen_bell || alert_kind == Some(AlertKind::Bell) {
+            return Some(AlertKind::Bell);
         }
         None
     }
 
+    fn session_attention_priority(
+        &self,
+        session: &TerminalSession,
+        focused: Option<usize>,
+    ) -> Option<u8> {
+        self.session_attention_kind(session, focused)
+            .map(|kind| match kind {
+                AlertKind::Blocked => 0,
+                AlertKind::Error => 1,
+                AlertKind::Done => 2,
+                AlertKind::Bell => 3,
+            })
+    }
+
+    /// Live signals can arrive before the delayed notification, or with
+    /// desktop notifications disabled. Prefer an existing history row for
+    /// the same session and kind, including when the user marked it read.
+    pub(crate) fn unrecorded_attention(&self) -> impl Iterator<Item = (usize, AlertKind)> + '_ {
+        let focused = self.focused_id();
+        self.sessions.iter().filter_map(move |session| {
+            let id = session.id;
+            let kind = self.session_attention_kind(session, focused)?;
+            (!self
+                .notify_center
+                .records()
+                .iter()
+                .any(|r| r.session_id == id && r.kind == kind))
+            .then_some((id, kind))
+        })
+    }
+
     /// Zero-allocation `(best_priority, count)` summary across unfocused live sessions.
     pub(crate) fn attention_summary(&self) -> Option<(u8, usize)> {
-        if self.sessions.len() <= 1 {
+        if self.sessions.is_empty() {
             return None;
         }
         let focused = self.focused_id();
         let mut best: Option<u8> = None;
         let mut count = 0usize;
         for session in &self.sessions {
-            if let Some(p) = self.session_attention_priority(session.id, focused) {
+            if let Some(p) = self.session_attention_priority(session, focused) {
                 best = Some(best.map_or(p, |cur| cur.min(p)));
                 count += 1;
             }
@@ -275,7 +302,9 @@ impl AppState {
 
         let mut ranked: Vec<(u8, usize, String, usize)> = Vec::new();
         for (order_idx, (page_id, sid)) in ordered.into_iter().enumerate() {
-            if let Some(p) = self.session_attention_priority(sid, focused) {
+            if let Some(session) = self.session(sid)
+                && let Some(p) = self.session_attention_priority(session, focused)
+            {
                 ranked.push((p, order_idx, page_id, sid));
             }
         }
@@ -286,25 +315,29 @@ impl AppState {
             .collect()
     }
 
-    /// Jumps to the highest-priority unfocused session needing attention (`Blocked > Error/Net > Unread/Done > Bell`).
+    pub(crate) fn jump_to_attention(&mut self, target_id: usize) -> bool {
+        let Some(page_id) = self.session(target_id).map(|t| t.page_id.clone()) else {
+            return false;
+        };
+        if let Some(current_id) = self.focused_id()
+            && self.attention_return.is_none()
+            && target_id != current_id
+        {
+            self.attention_return = Some((self.active_page_id(), current_id));
+        }
+        if !matches!(self.panel, crate::app::Panel::None) {
+            self.close_panel();
+        }
+        self.close_drawer();
+        self.focus_notification_target(target_id, &page_id);
+        true
+    }
+
+    /// Jumps to the highest-priority unfocused session needing attention.
     /// When no attention sessions remain, returns to the saved origin session if still live.
     pub fn jump_next_attention(&mut self) -> bool {
-        let candidates = self.attention_candidates();
-        if let Some((_, page_id, target_id)) = candidates.into_iter().next() {
-            if let Some(current_id) = self.focused_id() {
-                let current_page = self.active_page_id();
-                if self.attention_return.is_none() {
-                    self.attention_return = Some((current_page, current_id));
-                }
-            }
-            if !matches!(self.panel, crate::app::Panel::None) {
-                self.close_panel();
-            }
-            if self.tools_open {
-                self.close_drawer();
-            }
-            self.focus_notification_target(target_id, &page_id);
-            return true;
+        if let Some((_, _, target_id)) = self.attention_candidates().into_iter().next() {
+            return self.jump_to_attention(target_id);
         }
         if let Some((ret_page, ret_id)) = self.attention_return.take()
             && self.config.page(&ret_page).is_some()
@@ -364,7 +397,12 @@ impl AppState {
         self.notify_hud.sync(alerts, extra, dark, lang);
     }
 
-    fn short_notification_title(&self, id: usize, page_id: &str, home: &std::path::Path) -> String {
+    pub(crate) fn short_notification_title(
+        &self,
+        id: usize,
+        page_id: &str,
+        home: &std::path::Path,
+    ) -> String {
         let Some(session) = self.session(id) else {
             return String::new();
         };
@@ -406,21 +444,17 @@ impl AppState {
         let lang = self.config.appearance.language.messages();
         let mut home: Option<std::path::PathBuf> = None;
         for idx in 0..self.sessions.len() {
-            let (id, bell_count, alive) = {
-                let s = &self.sessions[idx];
-                (s.id, s.bell_count(), s.alive())
-            };
-            if !alive || self.reattaching_notify_seed.contains(&id) {
+            let session = &self.sessions[idx];
+            let id = session.id;
+            if !session.alive() || self.reattaching_notify_seed.contains(&id) {
                 continue;
             }
-            let activity = self.session_activity(id);
+            let bell_count = session.bell_count();
+            let activity = activity_of(session);
             if !self.notify_core.needs_observe(id, activity, bell_count) {
                 continue;
             }
             let home_ref = home.get_or_insert_with(crate::config::home_dir);
-            let Some(session) = self.session(id) else {
-                continue;
-            };
             let page_id = session.page_id.clone();
             let machine_name = self
                 .config
@@ -464,14 +498,13 @@ impl AppState {
         let mut home: Option<std::path::PathBuf> = None;
         let mut to_send = Vec::new();
         for idx in 0..self.sessions.len() {
-            let (id, bell_count, alive) = {
-                let s = &self.sessions[idx];
-                (s.id, s.bell_count(), s.alive())
-            };
-            if !alive || self.reattaching_notify_seed.contains(&id) {
+            let session = &self.sessions[idx];
+            let id = session.id;
+            if !session.alive() || self.reattaching_notify_seed.contains(&id) {
                 continue;
             }
-            let activity = self.session_activity(id);
+            let bell_count = session.bell_count();
+            let activity = activity_of(session);
             let focused = window_focused && focused_sid == Some(id);
             let needs_obs = self
                 .notify_push
@@ -481,9 +514,6 @@ impl AppState {
                 continue;
             }
             let home_ref = home.get_or_insert_with(crate::config::home_dir);
-            let Some(session) = self.session(id) else {
-                continue;
-            };
             let page_id = session.page_id.clone();
             let machine_name = self
                 .config

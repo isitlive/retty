@@ -98,6 +98,24 @@ impl AppState {
                 },
             );
         }
+        // A deliberately empty workspace is distinct from a first launch.
+        // A newly created page may not have a PageView yet. Preserve any layout
+        // from a daemon we could not reach in this window.
+        let active = &self.config.active_page_id;
+        if self
+            .pages
+            .get(active)
+            .is_none_or(|view| view.tabs.is_empty())
+        {
+            state.pages.entry(active.clone()).or_default();
+        } else if !self.uses_daemon()
+            && state
+                .pages
+                .get(active)
+                .is_some_and(|page| page == &PageRuntime::default())
+        {
+            state.pages.remove(active);
+        }
         persistence.save(&self.config, state);
     }
 

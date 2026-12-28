@@ -5,6 +5,7 @@ mod commands;
 mod confirm;
 mod forms;
 mod graph_canvas;
+mod home;
 mod icons;
 #[cfg(unix)]
 mod inbox;
@@ -74,61 +75,20 @@ const BREATHE_CYCLE: rune::Cycle = rune::Cycle {
     fps: 30.0,
 };
 
-const SPINNER_STOPS: &[(f32, f32)] = &[(0.0, 0.28), (0.28, 1.0), (0.62, 0.28), (1.0, 0.28)];
+fn spinner(ui: &Ui, size: f32, color: rune::Color) -> El {
+    rune_kit_core::Loader::new()
+        .size(size)
+        .color(color)
+        .paused(ui.reduce_motion)
+        .build(&ui_kit(ui))
+}
 
-const SPINNER_DOTS: &[rune::DotCycleDot] = &[
-    rune::DotCycleDot {
-        x: 1.5,
-        y: 6.25,
-        size: 3.5,
-        radius: 1.75,
-        still: 0.9,
-        cycle: Some(rune::Cycle {
-            period: 0.96,
-            phase: 0.0,
-            stops: SPINNER_STOPS,
-            still: 0.9,
-            fps: 30.0,
-        }),
-    },
-    rune::DotCycleDot {
-        x: 6.25,
-        y: 6.25,
-        size: 3.5,
-        radius: 1.75,
-        still: 0.65,
-        cycle: Some(rune::Cycle {
-            period: 0.96,
-            phase: 0.18,
-            stops: SPINNER_STOPS,
-            still: 0.65,
-            fps: 30.0,
-        }),
-    },
-    rune::DotCycleDot {
-        x: 11.0,
-        y: 6.25,
-        size: 3.5,
-        radius: 1.75,
-        still: 0.4,
-        cycle: Some(rune::Cycle {
-            period: 0.96,
-            phase: 0.36,
-            stops: SPINNER_STOPS,
-            still: 0.4,
-            fps: 30.0,
-        }),
-    },
-];
+fn working_color(ui: &Ui) -> rune::Color {
+    c(if ui.dark { 0x80baff } else { 0x3268b4 })
+}
 
-fn spinner(_ui: &Ui, size: f32, color: rune::Color) -> El {
-    el().size(size, size).dot_cycle(rune::DotCycle {
-        view: 16.0,
-        color,
-        fps: 30.0,
-        dots: SPINNER_DOTS,
-        essential: true,
-    })
+fn working_indicator(ui: &Ui, size: f32) -> El {
+    spinner(ui, size, working_color(ui))
 }
 
 fn caret_style(ui: &Ui) -> rune::CaretStyle {
@@ -153,14 +113,13 @@ fn button(ui: &Ui, node: El) -> El {
     }
 }
 
-pub const SIDEBAR_WIDTH: f32 = 226.0;
-const DRAWER_WIDTH: f32 = 408.;
-const TITLEBAR_HEIGHT: f32 = 52.0;
+pub const SIDEBAR_WIDTH: f32 = 246.0;
+const TITLEBAR_HEIGHT: f32 = 44.0;
 pub fn sidebar_width(width: f32) -> f32 {
-    if width < 940. {
-        195.
+    if width < 840. {
+        200.
     } else if width < 1100. {
-        207.
+        222.
     } else {
         SIDEBAR_WIDTH
     }
@@ -263,20 +222,20 @@ fn latency(
     let target = target?;
     let service = state.probes.service(&target);
     let mut help = match target {
-        Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
+        Endpoint::Ssh(..) | Endpoint::Direct(..) => tr!(ui, "latency.tcp").to_owned(),
         #[cfg(unix)]
         Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
         Endpoint::Relay { .. } => tr!(ui, "latency.relay").to_owned(),
     };
-    if matches!(target, Endpoint::Ssh(..)) {
+    if matches!(target, Endpoint::Ssh(..) | Endpoint::Direct(..)) {
         help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
     }
     let (label, color) = match state.probes.get(&target)? {
         Reading::Timed(d) => {
             let value = latency_duration(d);
             let prefix = match (&target, service) {
-                (Endpoint::Ssh(..), Service::Ssh) => "SSH ",
-                (Endpoint::Ssh(..), _) => "TCP ",
+                (Endpoint::Ssh(..) | Endpoint::Direct(..), Service::Ssh) => "SSH ",
+                (Endpoint::Ssh(..) | Endpoint::Direct(..), _) => "TCP ",
                 #[cfg(unix)]
                 (Endpoint::Tunnel(_), _) => "",
                 (Endpoint::Relay { .. }, _) => "",
@@ -332,15 +291,36 @@ fn floating(ui: &Ui, node: El, radius: f32) -> El {
 fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
     let panel = ui.panel;
     let margin = if drawer { 9. } else { 18. };
-    let w = width.min(panel.width - 2. * margin);
-    let x = if drawer {
+    // Keep the source controls reachable when switching between machine
+    // popovers. History and send forms need their full width for row actions.
+    let mut w = width.min(panel.width - 2. * margin);
+    if drawer && state.sidebar_open {
+        #[cfg(unix)]
+        let anchored =
+            !state.inbox_open() || state.inbox.fetch_open && state.inbox.send_draft.is_none();
+        #[cfg(not(unix))]
+        let anchored = true;
+        if anchored {
+            w = w.min((panel.width - sidebar_width(panel.width) - 2. * margin).max(302.));
+        }
+    }
+    let x = if drawer && state.notifications_open() {
         panel.width - margin - w
+    } else if drawer
+        && state.sidebar_open
+        && sidebar_width(panel.width) + w + 2. * margin <= panel.width
+    {
+        sidebar_width(panel.width) + 7.
+    } else if drawer && !state.sidebar_open {
+        margin
     } else {
         (panel.width - w) / 2.
     };
     let controls =
         x < panel.chrome.leading + 5. || x + w > panel.width - panel.chrome.trailing - 5.;
-    let top = if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
+    let top = if drawer {
+        TITLEBAR_HEIGHT + if ui.panel.short { 6. } else { 12. }
+    } else if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
         42.
     } else {
         margin
@@ -363,11 +343,12 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
     );
     let scrim = el()
         .key("scrim")
+        .inert()
         .absolute(0., 0.)
         .w_full()
         .h_full()
         .fill(c(0x050615).alpha(if drawer {
-            0.27
+            if panel.width < 620. { 0.2 } else { 0. }
         } else if ui.dark {
             0.44
         } else {
@@ -379,7 +360,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
         .child(if drawer {
-            present_solid(state, card, 24., 0.)
+            present_solid(state, card, 0., -5.)
         } else {
             present_solid(state, card, 0., 8.)
         })
@@ -426,7 +407,64 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
 }
 
 fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    layer(ui, state, body, DRAWER_WIDTH, ui.panel.height, true)
+    use crate::app::DrawerTab;
+    let (width, height) = match state.drawer_tab {
+        DrawerTab::Notifications => {
+            let rows = state.notify_center.records().len() + state.unrecorded_attention().count();
+            #[cfg(unix)]
+            let rows = rows + usize::from(state.inbox.notification_count() > 0);
+            (342., (148. + rows as f32 * 64.).clamp(242., 566.))
+        }
+        DrawerTab::Connections => {
+            let host = state
+                .tools_machine
+                .as_deref()
+                .unwrap_or(state.current_machine_id());
+            let more = state.net_ui.forward_form_open
+                || state.net_ui.details_open
+                || ui.mappings.iter().any(|m| m.machine_id == host)
+                || state
+                    .config
+                    .machine(host)
+                    .is_some_and(|m| m.share_network || m.has_multiple_routes());
+            (
+                368.,
+                if more {
+                    668.
+                } else if state.config.machine(host).is_some_and(|m| m.is_local()) {
+                    210.
+                } else {
+                    if state.net_ui.history_collapsed {
+                        336.
+                    } else {
+                        419.
+                    }
+                },
+            )
+        }
+        #[cfg(unix)]
+        DrawerTab::Inbox => {
+            let height = if state.inbox.fetch_open && state.inbox.send_draft.is_none() {
+                let rows = state
+                    .inbox
+                    .browser
+                    .as_ref()
+                    .map_or(3, |b| b.entries.len().max(2));
+                let edits =
+                    usize::from(state.inbox.path_open) + usize::from(state.inbox.search_open);
+                (205. + 40. * (rows + edits) as f32).min(576.)
+            } else if state.inbox.send_draft.is_none()
+                && state.inbox.entries.is_empty()
+                && state.inbox.sent.is_empty()
+            {
+                412.
+            } else {
+                676.
+            };
+            (398., height)
+        }
+    };
+    layer(ui, state, body, width, height, true)
 }
 
 // Transient messages never participate in layout, hit testing or focus.

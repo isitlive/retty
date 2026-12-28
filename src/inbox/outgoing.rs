@@ -96,6 +96,8 @@ impl AppState {
     /// Opens the system multi-file picker FIRST, then stages the selection into
     /// `Inbox::send_draft` so the user can choose one or more target machines.
     pub fn pick_files_to_send(&mut self, preselect_host: Option<String>, tx: &mut rune::Tx) {
+        self.inbox.file_picker_id = self.inbox.file_picker_id.wrapping_add(1);
+        let picker_id = self.inbox.file_picker_id;
         let title = tr!("upload.chooseFiles").to_owned();
         tx.open_files(
             rune::FileDialogOptions {
@@ -105,6 +107,9 @@ impl AppState {
                 ..Default::default()
             },
             move |state: &mut Self, selection, _| {
+                if picker_id != state.inbox.file_picker_id {
+                    return;
+                }
                 let paths = match selection {
                     Ok(Some(paths)) if !paths.is_empty() => paths,
                     Err(error) => {
@@ -125,12 +130,16 @@ impl AppState {
         self.inbox.fetch_open = false;
         self.inbox.fetch_error = None;
         let connected = self.connected_send_hosts();
-        let active_id = self.config.active_page().machine_id.clone();
+        let active_id = self.current_machine_id().to_owned();
         let draft = self.inbox.send_draft.get_or_insert_with(SendDraft::default);
-        if draft.targets.is_empty() {
-            if let Some(host) = preselect_host.filter(|h| connected.contains(h)) {
+        if let Some(host) = preselect_host {
+            // An explicitly addressed drop must never fall through to another machine.
+            draft.targets.clear();
+            if connected.contains(&host) {
                 draft.targets.insert(host);
-            } else if connected.contains(&active_id) {
+            }
+        } else if draft.targets.is_empty() {
+            if connected.contains(&active_id) {
                 draft.targets.insert(active_id);
             } else if let Some(first) = connected.first() {
                 draft.targets.insert(first.clone());
@@ -143,6 +152,15 @@ impl AppState {
     /// Inbox drawer directly to the target-selection sheet.
     pub fn stage_files_for_send(&mut self, paths: Vec<PathBuf>, preselect_host: Option<String>) {
         if paths.is_empty() {
+            return;
+        }
+        if let Some(host) = preselect_host.as_ref()
+            && let Some(draft) = self.inbox.send_draft.as_ref()
+            && !draft.files.is_empty()
+            && (draft.targets.len() != 1 || !draft.targets.contains(host))
+        {
+            self.open_inbox();
+            self.warn(tr!("upload.finishDraft"));
             return;
         }
         let mut staged = Vec::new();
@@ -179,7 +197,7 @@ impl AppState {
             self.warn(tr!("upload.skippedInvalid", count = rejected));
         }
         let connected = self.connected_send_hosts();
-        let active_id = self.config.active_page().machine_id.clone();
+        let active_id = self.current_machine_id().to_owned();
         let mut too_many = false;
         let draft = self.inbox.send_draft.get_or_insert_with(SendDraft::default);
         for file in staged {
@@ -195,10 +213,14 @@ impl AppState {
                 draft.files.push(file);
             }
         }
-        if draft.targets.is_empty() {
-            if let Some(host) = preselect_host.filter(|h| connected.contains(h)) {
+        if let Some(host) = preselect_host {
+            // An explicitly addressed drop must never fall through to another machine.
+            draft.targets.clear();
+            if connected.contains(&host) {
                 draft.targets.insert(host);
-            } else if connected.contains(&active_id) {
+            }
+        } else if draft.targets.is_empty() {
+            if connected.contains(&active_id) {
                 draft.targets.insert(active_id);
             } else if let Some(first) = connected.first() {
                 draft.targets.insert(first.clone());

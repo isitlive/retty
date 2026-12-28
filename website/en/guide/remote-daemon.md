@@ -46,10 +46,10 @@ When a local computer or remote server actually reboots, OS processes and PTYs a
 
 - **Tier 1 (safe by default)**:
   - Persists each tab's last working directory (`session_cwds`): local tabs recreate in their exact last directory after a reboot (falling back to the page root if deleted).
-  - Remote tabs reported as `Missing` after a server reboot rebuild **in place**—preserving tab order, split group slot, custom title/pin state, and last directory—via the bottom **Rebuild** button (or automatically when you opt into **Auto-rebuild remote sessions after reboot** in **Settings → Behavior**).
+  - Remote tabs reported as `Missing` after a server reboot rebuild **in place**—preserving tab order, split group slot, custom title/pin state, and last directory—via the bottom **Rebuild** button (or automatically when you opt into **Auto-rebuild remote sessions after reboot** in **Settings → Appearance → More preferences**).
 - **Tier 2 (explicit, opt-in process resume)**:
   - **Per-tab reboot command**: right-click a tab → **Rename tab** to set an optional single-line **Reboot resume command** (e.g. `tmux attach || tmux`, ≤512 bytes, control characters rejected).
-  - Review any saved restart command before running it. Automatic execution is optional under **Settings → Behavior**.
+  - Review any saved restart command before running it. Automatic execution is optional under **Settings → Appearance → More preferences**.
 
 ---
 

@@ -29,11 +29,16 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     rt.frame(0.0);
     let original = rt.state.focused_id();
     assert!(!rt.state.inbox.watching(&host));
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.3);
-    press_button(&mut rt, "drawer-tab-inbox");
+    rt.key(KeyEvent {
+        key: Key::Command('i'),
+        mods: rune::Mods {
+            shift: true,
+            ..rune::Mods::CMD
+        },
+    });
     rt.frame(0.5);
     rt.frame(0.5);
+    assert!(rt.state.inbox_open());
     press_button(&mut rt, "inbox-servers");
     rt.frame(0.5);
     press_button(&mut rt, &format!("sync-inbox-{host}"));
@@ -174,11 +179,11 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
         .iter()
         .any(|e| e.phase == Phase::Waiting)));
     assert_eq!(rt.state.inbox.unread(), 1);
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.2);
-    press_button(&mut rt, "drawer-tab-inbox");
-    rt.frame(0.2);
-    rt.frame(0.2);
+    press_button(&mut rt, "open-notifications");
+    rt.frame(0.3);
+    press_button(&mut rt, "notification-transfers");
+    rt.frame(0.3);
+    rt.frame(0.3);
     assert!(rt.find("inbox-panel").is_some());
     let id = rt.state.inbox.entries[0].record.file.id;
     assert!(rt.find(&format!("receive-{id}")).is_some());
@@ -290,7 +295,10 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert!(rt.find("status-bar").is_none());
     assert!(rt.find(&format!("machine-dot-{host}")).is_some());
     assert!(rt.find("tools-latency").is_none());
-    assert!(rt.find("toggle-tools").is_some());
+    assert!(rt.find("toggle-tools").is_none());
+    assert!(rt.find(&format!("latency-{host}")).is_some());
+    assert!(rt.find(&format!("files-{host}")).is_some());
+    assert!(rt.find(&format!("menu-machine-{host}")).is_none());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();
@@ -615,9 +623,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert!(wait(&mut rt, |_| partial
         .metadata()
         .is_ok_and(|m| m.len() > 0)));
-    press_button(&mut rt, "toggle-tools");
-    rt.frame(0.3);
-    press_button(&mut rt, "drawer-tab-inbox");
+    press_button(&mut rt, "top-transfer-progress");
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(wait(
@@ -964,6 +970,11 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.frame(0.45);
     rt.frame(0.85);
     press_button(&mut rt, "switch-item-0");
+    assert!(wait(&mut rt, |s| s.hosts.connected(&host)));
+    rt.frame(0.3);
+    assert_eq!(rt.state.machine_home.as_deref(), Some(host.as_str()));
+    assert!(rt.state.focused_id().is_none());
+    press_button(&mut rt, "home-new-terminal");
     assert!(wait(&mut rt, |s| s
         .focused_session()
         .is_some_and(|t| t.hosted_remote && t.alive())));
@@ -1003,6 +1014,8 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.frame(2.3); // Dispatch the queued Rune clipboard event before switching.
     assert!(rt.state.is_uploading(id));
     rt.state.connect_machine("local");
+    assert!(rt.state.focused_id().is_none());
+    rt.state.open_home_terminal(local_id);
     assert_eq!(rt.state.focused_id(), Some(local_id));
     assert!(wait(&mut rt, |s| !s.paste_core.is_uploading_any()));
     assert!(!screen(&rt.state).contains(".retty/cache"));
@@ -1015,11 +1028,13 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.frame(4.);
     rt.frame(4.5);
     let send = format!("send-to-{host}");
+    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
     press_button(&mut rt, &send);
     rt.frame(4.7);
     rt.resolve_file_dialog_files(None).unwrap();
     rt.frame(5.);
     assert!(rt.state.inbox.sent.is_empty());
+    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
     press_button(&mut rt, &send);
     rt.frame(5.3);
     rt.resolve_file_dialog_files(Some(vec![source.clone()]))
@@ -1046,9 +1061,14 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
             .unwrap()
             .contains(source.to_str().unwrap())
     );
+    // The first delivery expands the empty history into the full list.
+    // Allow the footer to settle at its new position before clicking again.
+    rt.frame(0.35);
+    assert!(rt.find("sent-list").is_some());
     press_button(&mut rt, "inbox-servers");
     rt.frame(6.);
     rt.frame(6.5);
+    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
     press_button(&mut rt, &send);
     rt.frame(6.7);
     assert!(rt.file_dialog_multiple());
@@ -1300,7 +1320,7 @@ check() {
     fi
 }
 check '\033[?1u'
-check '\033]11;rgb:fcfc/fcfc/ffff\033\\'
+check '\033]11;rgb:fefe/fefe/fefe\033\\'
 printf '\r\nTUI_READY\r\n'
 check '\033[13;2u'
 check '\r'
@@ -1759,4 +1779,102 @@ esac
     unsafe {
         std::env::remove_var("RETTY_HELPER_DIR");
     }
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
+    use crate::app::Panel;
+    use crate::manage::RouteField;
+    use rune::TextEdit;
+
+    let config = std::path::PathBuf::from(std::env::var_os("RETTY_TEST_SSH_CONFIG").unwrap());
+    let contents = std::fs::read_to_string(&config).unwrap();
+    let port = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Port "))
+        .unwrap();
+    let shared_key = config.with_file_name("key");
+    let mut state = state_with_terminal();
+    let mut form = import::ImportForm {
+        // The fixture's alias supplies only its name and endpoint. The imported
+        // login policy must not try this user, port, key or jump command.
+        input: TextEdit::new(
+            "Host lab\n  HostName 127.0.0.1\n  Port 1\n  User wrong\n  IdentityFile /no/such/key\n  ProxyCommand false",
+        ),
+        ..Default::default()
+    };
+    form.parse(&state.config);
+    state.panel = Panel::Import(Box::new(form));
+    state.import_selected();
+    let machine = state.config.machines.last().unwrap();
+    let base = crate::deploy::test_install_dir(machine).unwrap();
+    let _guard = TestServer(base.clone());
+    assert_eq!(machine.ssh_alias.as_deref(), Some("lab"));
+    assert!(machine.user.is_none() && machine.port.is_none() && machine.identity_file.is_none());
+    let host = machine.id.clone();
+    let page_count = state.config.pages.len();
+    state.edit_server(&host);
+    let Panel::Settings(f) = &mut state.panel else {
+        panic!()
+    };
+    f.servers.default_key = TextEdit::new(shared_key.display().to_string());
+    assert!(state.apply_default_key());
+    *state.route_field(0, RouteField::PortOrNode) = TextEdit::new(port);
+    assert!(state.save_machine_form());
+    assert!(state.config.machine(&host).unwrap().identity_file.is_none());
+    assert_eq!(
+        state.config.connection_machine(&host).unwrap().all_routes()[0].identity_file,
+        Some(shared_key)
+    );
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.frame(0.3);
+    press_button(&mut rt, &format!("connect-server-{host}"));
+    assert!(
+        wait(&mut rt, |s| s.hosts.connected(&host)),
+        "{:?}",
+        rt.state.notice
+    );
+    let control = rt.state.hosts.control(&host).unwrap();
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    rt.frame(0.3);
+    assert_eq!(rt.state.config.pages.len(), page_count);
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert_eq!(rt.state.machine_home.as_deref(), Some(host.as_str()));
+    assert!(client.list().unwrap().is_empty());
+    for _ in 0..2 {
+        press_button(&mut rt, &format!("machine-open-{host}"));
+        rt.frame(0.2);
+    }
+    press_button(&mut rt, &format!("files-{host}"));
+    assert!(wait(&mut rt, |s| s
+        .inbox
+        .browser
+        .as_ref()
+        .is_some_and(|b| !b.loading)));
+    let browser = rt.state.inbox.browser.as_ref().unwrap();
+    assert_eq!(browser.host, host);
+    assert_eq!(browser.error, None);
+    assert!(rt.find("remote-upload").is_some());
+    press_button(&mut rt, "close-panel");
+    rt.frame(0.3);
+    press_button(&mut rt, &format!("latency-{host}"));
+    rt.frame(0.3);
+    assert!(rt.state.connections_open());
+    assert!(rt.find("toggle-share").is_some());
+    press_button(&mut rt, "close-panel");
+    rt.frame(0.3);
+    assert!(client.list().unwrap().is_empty());
+    press_button(&mut rt, "home-new-terminal");
+    assert!(wait(&mut rt, |s| s
+        .focused_session()
+        .is_some_and(|session| session.alive())));
+    assert_eq!(client.list().unwrap().len(), 1);
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert_eq!(rt.state.hosts.control(&host), Some(control));
+    assert!(rt.state.config.active_page().is_root());
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
 }

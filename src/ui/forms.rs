@@ -1,37 +1,10 @@
+mod import;
 mod notify_push;
 mod servers;
 mod settings;
 
 use super::*;
 use crate::manage::{MachineForm, PageForm, SettingsForm};
-
-pub(super) fn server_actions(ui: &Ui) -> El {
-    row()
-        .gap(9.)
-        .center_y()
-        .w_full()
-        .flex_wrap()
-        .child(
-            text_button(
-                ui,
-                "add-machine",
-                tr!(ui, "switch.sshAddress"),
-                true,
-                |s, _| s.open_machine_form(None),
-            )
-            .focusable(true),
-        )
-        .child(
-            text_button(
-                ui,
-                "import-machines",
-                tr!(ui, "switch.sshImport"),
-                false,
-                |s, _| s.open_import(),
-            )
-            .focusable(true),
-        )
-}
 
 fn hint(ui: &Ui, value: impl Into<String>) -> El {
     text(value.into())
@@ -129,7 +102,10 @@ pub(super) fn switch(
                 .min_w(0.0)
                 .gap(3.0)
                 .child(text(label).font(label_font(13., 600.)).color(ui.foreground))
-                .child(hint(ui, description).font(label_font(12., 500.))),
+                .children(
+                    (!description.is_empty())
+                        .then(|| hint(ui, description).font(label_font(12., 500.))),
+                ),
         )
         .child(
             el().size(36.0, 21.0)
@@ -183,7 +159,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
             tr!(ui, "machine.hostedHelp"),
             form.remote_daemon,
             |s, _| {
-                if let Panel::Machine(f) = &mut s.panel {
+                if let Some(f) = s.panel.machine_form_mut() {
                     f.remote_daemon = !f.remote_daemon;
                 }
             },
@@ -215,7 +191,12 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 });
             body = body
                 .gap(10.)
-                .child(server_tabs(ui, false))
+                .children(
+                    state
+                        .settings_parent
+                        .is_none()
+                        .then(|| server_tabs(ui, false)),
+                )
                 .child(
                     col()
                         .mt(4.)
@@ -249,7 +230,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                         .px(4.)
                         .radius(5.)
                         .on_press(|s: &mut AppState| {
-                            if let Panel::Machine(f) = &mut s.panel {
+                            if let Some(f) = s.panel.machine_form_mut() {
                                 f.advanced = !f.advanced
                             }
                         })
@@ -319,6 +300,7 @@ fn route_input(
     };
     text_input(edit, font)
         .key(format!("route-field-{row}-{field:?}"))
+        .label(placeholder.to_owned())
         .single_line()
         .h(34.)
         .px(9.)
@@ -331,7 +313,7 @@ fn route_input(
         .color(ui.foreground)
         .placeholder(placeholder, ui.muted)
         .on_edit(move |s: &mut AppState| s.route_field(row, field))
-        .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.back())
         .on_submit(|s: &mut AppState, _: &mut Tx| {
             s.save_machine_form();
         })
@@ -705,7 +687,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                         true,
                     ));
             }
-            section = section.child(card);
+            section = section.child(card.child(servers::editor::channel_key(ui, i, draft)));
         }
     }
     section
@@ -718,10 +700,10 @@ fn page(ui: &Ui, form: &PageForm) -> El {
         tr!(ui, "workspace.env"),
         tr!(ui, "workspace.commands"),
     ];
-    let mut body = col()
-        .w_full()
-        .gap(16.0)
-        .child(hint(ui, tr!(ui, "workspace.settingsHint")));
+    let mut body = col().w_full().gap(16.);
+    if form.new_on.is_none() {
+        body = body.child(hint(ui, tr!(ui, "workspace.settingsHint")));
+    }
     for (i, placeholder) in [
         tr!(ui, "workspace.nameHint"),
         "~",
@@ -731,14 +713,19 @@ fn page(ui: &Ui, form: &PageForm) -> El {
     .iter()
     .enumerate()
     {
-        body = body.child(field(
-            ui,
-            labels[i],
-            i,
-            &form.fields[i],
-            i >= 2,
-            placeholder,
-        ));
+        if form.new_on.is_some() && i >= 2 {
+            break;
+        }
+        let mut input = field_input(ui, labels[i], i, &form.fields[i], i >= 2, placeholder);
+        if form.new_on.is_some() {
+            if i == 0 {
+                input = input.autofocus();
+            }
+            input = input.on_submit(|s: &mut AppState, _: &mut Tx| {
+                s.save_page_form();
+            });
+        }
+        body = body.child(labeled_field(ui, labels[i], input));
     }
     body
 }
@@ -791,231 +778,94 @@ fn server_tabs(ui: &Ui, import: bool) -> El {
     bar
 }
 
-fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
-    let all = form.rows.iter().all(|r| r.selected);
-    let mut list = col().key("import-hosts").gap(3.0).w_full();
-    let mut matches = form.matching().peekable();
-    if !form.rows.is_empty() && matches.peek().is_none() {
-        list = list.child(hint(ui, tr!(ui, "import.noMatches")));
-    }
-    for (index, candidate) in matches.by_ref().take(form.limit) {
-        let picked = candidate.selected;
-        let mut check = el()
-            .size(17.0, 17.0)
-            .center()
-            .radius(5.0)
-            .border(1.0, if picked { ui.accent } else { ui.faint });
-        if picked {
-            check = check.fill(ui.accent).child(symbol(&CHECK, 14.0, ui.bg));
-        }
-        let name = candidate.machine.name.clone();
-        list = list.child(
-            row()
-                .key(format!("import-host-{index}"))
-                .checked(picked)
-                .fill(ui.field_bg)
-                .role("checkbox")
-                .label(name.clone())
-                .w_full()
-                .h(46.0)
-                .center_y()
-                .px(10.0)
-                .gap(10.0)
-                .radius(6.0)
-                .hover(ui.selected_bg)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut AppState, _: &mut Tx| {
-                    if let Panel::Import(f) = &mut s.panel
-                        && let Some(row) = f.rows.get_mut(index)
-                    {
-                        row.selected = !row.selected
-                    }
-                })
-                .child(check)
-                .child(
-                    text(name.clone())
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .help(name)
-                        .font(field_font().mono())
-                        .color(ui.foreground)
-                        .truncate_fade(),
-                ),
-        );
-    }
-    let parse = text_button(
-        ui,
-        "import-parse",
-        tr!(ui, "import.preview"),
-        false,
-        |s: &mut AppState, _: &mut Tx| {
-            if let Panel::Import(f) = &mut s.panel {
-                f.parse(&s.config);
-            }
-        },
-    );
-    let reload = text_button(
-        ui,
-        "import-ssh",
-        tr!(ui, "import.reload"),
-        false,
-        |s: &mut AppState, _: &mut Tx| {
-            if let Panel::Import(f) = &mut s.panel {
-                f.pasting = false;
-                f.load(crate::config::home_dir().join(".ssh"), s.wake.clone());
-            }
-        },
-    );
-    let daemon = switch(
-        ui,
-        "import-daemon",
-        tr!(ui, "machine.hosted"),
-        tr!(ui, "import.hostedHelp"),
-        !form.direct,
-        |s, _| {
-            if let Panel::Import(f) = &mut s.panel {
-                f.direct = !f.direct;
-            }
-        },
-    );
-    let mut body = col()
-        .w_full()
-        .gap(10.)
-        .child(server_tabs(ui, true))
-        .child(hint(ui, tr!(ui, "import.configHelp")).font(label_font(12., 500.)));
-    if form.pasting || (form.rows.is_empty() && form.pending.is_none()) {
-        body = body
-            .child(field(
-                ui,
-                tr!(ui, "import.paste"),
-                0,
-                &form.input,
-                true,
-                "dev@host:2222\nssh -p 22 user@server",
-            ))
-            .child(row().w_full().center_y().gap(8.).child(parse).child(reload));
+fn add_server_surface(
+    ui: &Ui,
+    state: &AppState,
+    title: &str,
+    content: El,
+    error: Option<&String>,
+    actions: El,
+) -> El {
+    let nested = state.settings_parent.is_some();
+    let compact = ui.panel.width < 740.;
+    let max = if matches!(state.panel, Panel::Import(_)) {
+        1080.
     } else {
-        body = body.child(
-            row()
+        720.
+    };
+    let margin = ((ui.panel.width - max) * 0.5).max(if compact { 20. } else { 36. });
+    let mut root = col().key("section-server-form").w_full().h_full();
+    if nested {
+        root = root.child(settings::header(ui, crate::manage::SettingsTab::Servers));
+    }
+    let mut top = row()
+        .w_full()
+        .center_y()
+        .gap(10.)
+        .h(if nested { 44. } else { 56. });
+    if nested {
+        top = top.child(glyph_button(
+            ui,
+            "server-form-back",
+            tr!(ui, "settings.servers"),
+            &BACK,
+            |s, _| s.dismiss_panel(),
+        ));
+    } else {
+        top = top
+            .pl(ui.panel.chrome.leading)
+            .pr(ui.panel.chrome.trailing)
+            .window_drag();
+    }
+    top = top.child(
+        text(title.to_owned())
+            .font(label_font(20., 660.))
+            .color(ui.foreground)
+            .min_w(0.)
+            .grow(1.)
+            .truncate_fade(),
+    );
+    if !nested {
+        top = top.child(glyph_button(
+            ui,
+            "close-panel",
+            tr!(ui, "form.close"),
+            &CLOSE,
+            |s, _| s.dismiss_panel(),
+        ));
+    }
+    let mut page = col()
+        .key("server-form-body")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .px(margin)
+        .pt(if nested && !ui.panel.short { 28. } else { 4. })
+        .gap(10.)
+        .child(top)
+        .child(
+            col()
+                .key(format!("form-scroll-{title}"))
                 .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    text_button(
-                        ui,
-                        "import-enter",
-                        tr!(ui, "import.enter"),
-                        false,
-                        |s, tx| {
-                            if let Panel::Import(f) = &mut s.panel {
-                                f.pasting = true;
-                                tx.focus("form-field-0", false);
-                            }
-                        },
-                    )
-                    .h(28.)
-                    .px(9.),
-                )
-                .child(reload.h(28.).px(9.)),
+                .grow(1.)
+                .min_h(0.)
+                .scroll(rune::ScrollSpec::default())
+                .child(content.pb(18.)),
         );
+    if let Some(error) = error {
+        page = page.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
     }
-    if !form.summary.is_empty() {
-        body = body.child(hint(ui, form.summary.clone()).font(label_font(11.5, 500.)));
-    }
-    if !form.rows.is_empty() {
-        let narrowed = !form.filter.text.trim().is_empty();
-        let mut tools = row()
-            .key("import-actions")
-            .center_y()
-            .gap(8.0)
-            .w_full()
-            .child(text_button(
-                ui,
-                "import-all",
-                if narrowed {
-                    tr!(ui, "import.matching")
-                } else if all {
-                    tr!(ui, "import.deselect")
-                } else {
-                    tr!(ui, "import.select")
-                },
-                false,
-                |s: &mut AppState, _: &mut Tx| {
-                    if let Panel::Import(f) = &mut s.panel {
-                        f.select_results();
-                    }
-                },
-            ));
-        if form.rows.len() >= crate::import::FILTER_AT {
-            tools = tools.child(
-                text_input(&form.filter, field_font())
-                    .key("import-filter")
-                    .label(tr!(ui, "import.filter"))
-                    .single_line()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(32.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(7.0)
-                    .fill(ui.field_bg)
-                    .border(1.0, ui.border)
-                    .hover_border(ui.faint)
-                    .color(ui.foreground)
-                    .placeholder(tr!(ui, "import.filterHint"), ui.muted)
-                    .on_edit(|s: &mut AppState| {
-                        if let Panel::Import(f) = &mut s.panel {
-                            f.limit = crate::import::PAGE_SIZE;
-                            &mut f.filter
-                        } else {
-                            &mut s.scratch
-                        }
-                    })
-                    .on_escape(|s: &mut AppState, tx: &mut Tx| {
-                        if let Panel::Import(f) = &mut s.panel
-                            && !f.filter.text.is_empty()
-                        {
-                            f.filter = TextEdit::default();
-                            tx.focus("import-filter", false);
-                        } else {
-                            s.dismiss_panel();
-                        }
-                    }),
-            );
-        }
-        if !form.filter.text.is_empty() {
-            tools = tools.child(glyph_button(
-                ui,
-                "import-clear",
-                tr!(ui, "import.clear"),
-                &CLOSE,
-                |s, tx| {
-                    if let Panel::Import(f) = &mut s.panel {
-                        f.filter = TextEdit::default();
-                        tx.focus("import-filter", false);
-                    }
-                },
-            ));
-        }
-        body = body.child(tools).child(list);
-        if matches.next().is_some() {
-            body = body.child(row().key("more-servers").child(text_button(
-                ui,
-                "import-more",
-                tr!(ui, "list.more"),
-                false,
-                |s, _| {
-                    if let Panel::Import(f) = &mut s.panel {
-                        f.limit += crate::import::PAGE_SIZE;
-                    }
-                },
-            )));
-        }
-    }
-    if cfg!(unix) {
-        body = body.child(divider(ui)).child(daemon);
-    }
-    body
+    full_overlay(
+        ui,
+        state,
+        root.child(
+            page.child(
+                actions
+                    .h(if ui.panel.short { 50. } else { 70. })
+                    .border_sides([1., 0., 0., 0.], ui.border),
+            ),
+        ),
+    )
 }
 
 pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option<El> {
@@ -1048,6 +898,13 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 !local && form.id.is_some(),
             )
         }
+        Panel::Page(form) if form.new_on.is_some() => (
+            tr!(ui, "home.newWorkspace"),
+            page(ui, form),
+            tr!(ui, "home.createWorkspace").into(),
+            form.error.as_ref(),
+            false,
+        ),
         Panel::Page(form) => (
             tr!(ui, "workspace.settings"),
             page(ui, form),
@@ -1055,16 +912,10 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             form.error.as_ref(),
             state.config.pages.len() > 1,
         ),
-        Panel::Settings(form) => (
-            tr!(ui, "settings.title"),
-            settings::view(ui, state, form, overlays),
-            tr!(ui, "settings.done").into(),
-            form.error.as_ref(),
-            false,
-        ),
+        Panel::Settings(form) => return Some(settings::surface(ui, state, form, overlays)),
         Panel::Import(form) => (
-            tr!(ui, "machine.add"),
-            import(ui, form),
+            tr!(ui, "import.title"),
+            import::view(ui, form, state.settings_parent.is_some()),
             if form.previewed != form.input.text {
                 tr!(ui, "import.preview").into()
             } else if form.pending.is_some() {
@@ -1081,7 +932,6 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ),
     };
     let mut actions = row().key("form-actions").w_full().gap(9.0).center_y();
-    let is_settings = matches!(&state.panel, Panel::Settings(_));
     let new_remote_machine = matches!(&state.panel, Panel::Machine(form) if form.id.is_none());
     let import_can_connect = matches!(
         &state.panel,
@@ -1090,15 +940,6 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 && form.pending.is_none()
                 && form.rows.iter().any(|c| c.selected)
     );
-    if let Panel::Settings(form) = &state.panel {
-        use crate::manage::SettingsTab;
-        actions = match form.tab {
-            SettingsTab::Appearance => actions.child(settings::reset(ui)),
-            SettingsTab::General => actions.child(settings::open_config(ui)),
-            SettingsTab::Shortcuts => actions.child(settings::reset_shortcuts(ui)),
-            _ => actions,
-        };
-    }
     if delete {
         actions = actions.child(
             button(ui, row())
@@ -1114,19 +955,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         );
     }
     actions = actions.child(el().grow(1.0));
-    if is_settings {
-        actions = actions.child(text_button(
-            ui,
-            "form-save",
-            save,
-            true,
-            |s: &mut AppState, _: &mut Tx| {
-                if s.apply_settings_now() {
-                    s.dismiss_panel();
-                }
-            },
-        ));
-    } else if import_can_connect {
+    if import_can_connect {
         actions = actions
             .child(text_button(
                 ui,
@@ -1135,20 +964,18 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 false,
                 |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
             ))
-            .child(text_button(
-                ui,
-                "form-save",
-                save,
-                false,
-                |s: &mut AppState, _: &mut Tx| s.import_selected(),
-            ))
-            .child(text_button(
-                ui,
-                "form-import-connect",
-                tr!(ui, "import.importAndConnect"),
-                true,
-                |s: &mut AppState, _: &mut Tx| s.import_and_connect_selected(),
-            ));
+            .children(state.settings_parent.is_none().then(|| {
+                text_button(
+                    ui,
+                    "form-import-connect",
+                    tr!(ui, "import.importAndConnect"),
+                    false,
+                    |s, _| s.import_and_connect_selected(),
+                )
+            }))
+            .child(text_button(ui, "form-save", save, true, |s, _| {
+                s.import_selected()
+            }));
     } else if new_remote_machine {
         actions = actions
             .child(text_button(
@@ -1193,12 +1020,18 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 |s: &mut AppState, _: &mut Tx| s.submit_form(),
             ));
     }
+    if matches!(state.panel, Panel::Import(_))
+        || (new_remote_machine && state.settings_parent.is_some())
+    {
+        return Some(add_server_surface(
+            ui, state, title, content, error, actions,
+        ));
+    }
     let (icon, width, height) = match &state.panel {
-        Panel::Settings(_) => (&SETTINGS, 700., 650.),
-        Panel::Import(_) => (&SERVER, 530., 552.),
         Panel::Machine(f) if f.id.is_none() && !f.advanced => {
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
+        Panel::Page(f) if f.new_on.is_some() => (&ADD_PAGE, 448., 320.),
         Panel::Page(_) => (&PAGE, 544., 596.),
         _ => (&SERVER, 548., 592.),
     };
@@ -1212,12 +1045,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         .min_h(0.)
         .w_full()
         .child(panel_heading(ui, title, icon));
-    let scroll_key = if let Panel::Settings(form) = &state.panel {
-        wrap = wrap.child(settings::tabs(ui, form).key("settings-tabs"));
-        format!("settings-scroll-{:?}", form.tab)
-    } else {
-        format!("form-scroll-{title}")
-    };
+    let scroll_key = format!("form-scroll-{title}");
     wrap = wrap.child(
         col()
             .key(scroll_key)
@@ -1231,11 +1059,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         wrap = wrap.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
     }
     let body = col()
-        .key(if matches!(state.panel, Panel::Settings(_)) {
-            "section-settings".to_owned()
-        } else {
-            format!("section-{title}")
-        })
+        .key(format!("section-{title}"))
         .h_full()
         .min_h(0.)
         .w_full()

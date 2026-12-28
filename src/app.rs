@@ -136,6 +136,8 @@ pub struct AppState {
     pub(crate) system_dark: std::cell::Cell<bool>,
     pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     pub pages: HashMap<String, PageView>,
+    /// Browsing a machine leaves the last workspace (and its focused PTY) intact.
+    pub machine_home: Option<String>,
     pub(crate) next_id: usize,
     pub wake: SharedWaker,
     #[cfg(unix)]
@@ -252,10 +254,12 @@ pub struct AppState {
     pub(crate) server_other_tab: Option<Panel>,
     pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
     pub(crate) focus_form: bool,
-    /// The unified right-hand floating drawer (connections, forwards, inbox).
+    pub(crate) key_picker_id: u64,
+    /// Only one utility popover can own keyboard focus.
     pub tools_open: bool,
     pub drawer_tab: DrawerTab,
     pub tools_machine: Option<String>,
+    pub tools_picker: bool,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
     pub forward_urls: HashMap<u64, String>,
@@ -377,7 +381,14 @@ pub struct TabDrag {
     pub reordered: bool,
 }
 
-/// Active section inside the unified right-hand floating drawer.
+/// A machine can have a control link, terminal sessions, or both.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MachinePresence {
+    pub connected: bool,
+    pub connecting: bool,
+}
+
+/// Which utility is presented, independently of the terminal layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
@@ -500,7 +511,22 @@ impl AppState {
             });
         }
         let startup_notice = state.notice.take();
-        state.ensure_terminal();
+        let page = state.config.active_page();
+        let local_root = page.is_root()
+            && state
+                .config
+                .machine(&page.machine_id)
+                .is_some_and(|machine| machine.is_local());
+        let saved_empty = state
+            .persistence
+            .as_ref()
+            .and_then(|storage| storage.initial.pages.get(&page.id))
+            .is_some_and(|layout| layout.sessions.is_empty());
+        // Retain the first local shell. Restoring an empty user workspace or
+        // a closed remote root must not allocate a terminal or run its init.
+        if local_root || !saved_empty {
+            state.ensure_terminal();
+        }
         #[cfg(unix)]
         state.discover_remote_daemons();
         state.notice = state.notice.or(startup_notice);
@@ -537,6 +563,7 @@ impl AppState {
             system_dark: std::cell::Cell::new(true),
             system_reduced_motion: std::cell::Cell::new(false),
             pages: HashMap::new(),
+            machine_home: None,
             next_id: 1,
             wake: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
@@ -623,9 +650,11 @@ impl AppState {
             settings_parent: None,
             server_other_tab: None,
             focus_form: false,
+            key_picker_id: 0,
             tools_open: false,
             drawer_tab: DrawerTab::Connections,
             tools_machine: None,
+            tools_picker: false,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
             tab_drag: None,
@@ -723,18 +752,29 @@ impl AppState {
         }
     }
 
-    pub fn machine_active(&self, host: &str) -> bool {
+    pub(crate) fn machine_presence(&self, host: &str) -> MachinePresence {
+        let mut presence = MachinePresence::default();
         #[cfg(unix)]
-        if self.hosts.connected(host) || self.hosts.syncing(host) {
-            return true;
+        {
+            presence.connected = self.hosts.connected(host);
+            presence.connecting = !presence.connected && self.hosts.syncing(host);
         }
-        self.sessions.iter().any(|s| {
-            (s.alive() || matches!(s.status(), SessionStatus::Connecting(_)))
-                && self
-                    .config
-                    .page(&s.page_id)
-                    .is_some_and(|p| p.machine_id == host)
-        })
+        for session in &self.sessions {
+            if self
+                .config
+                .page(&session.page_id)
+                .is_some_and(|page| page.machine_id == host)
+            {
+                presence.connected |= session.alive();
+                presence.connecting |= matches!(session.status(), SessionStatus::Connecting(_));
+            }
+        }
+        presence
+    }
+
+    pub fn machine_active(&self, host: &str) -> bool {
+        let presence = self.machine_presence(host);
+        presence.connected || presence.connecting
     }
 
     pub fn daemon_label(&self) -> String {
@@ -1088,7 +1128,16 @@ impl AppState {
     }
 
     pub fn current_view(&self) -> Option<&PageView> {
+        if self.machine_home.is_some() {
+            return None;
+        }
         self.pages.get(&self.config.active_page_id)
+    }
+
+    pub fn current_machine_id(&self) -> &str {
+        self.machine_home
+            .as_deref()
+            .unwrap_or_else(|| &self.config.active_page().machine_id)
     }
 
     pub fn focused_id(&self) -> Option<usize> {
@@ -1182,7 +1231,7 @@ impl AppState {
 
     /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
     pub(crate) fn terminal_active(&self) -> bool {
-        self.window_focused && self.pane_unobscured()
+        self.window_focused && self.machine_home.is_none() && self.pane_unobscured()
     }
 
     pub(crate) fn has_modal_overlay(&self) -> bool {
@@ -1210,11 +1259,16 @@ impl AppState {
         #[cfg(unix)]
         {
             self.inbox.actions = None;
+            self.inbox.file_picker_id = self.inbox.file_picker_id.wrapping_add(1);
+            self.inbox.drop_hover = false;
+            self.inbox.drop_host = None;
             self.inbox.clear_confirmations();
             self.close_probes.clear();
         }
         self.tools_open = false;
         self.tools_machine = None;
+        self.tools_picker = false;
+        self.net_ui.close_controls();
         self.pending_paste = None;
         self.confirm_delete = None;
     }
@@ -1732,6 +1786,16 @@ impl AppState {
         if self.last_fit_key.as_ref() != Some(&fit_key) {
             self.fit_visible();
             self.last_fit_key = Some(fit_key);
+        }
+        if let Panel::Settings(form) = &mut self.panel
+            && form.tab == crate::manage::SettingsTab::Servers
+            && let Some(id) = form.servers.reveal.take()
+        {
+            tx.scroll_center_unless_visible_in_instant(
+                "server-directory",
+                format!("server-settings-{id}"),
+            );
+            changed = true;
         }
         if std::mem::take(&mut self.focus_form) && !matches!(self.panel, Panel::None) {
             let index = match &self.panel {

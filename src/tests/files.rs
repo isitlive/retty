@@ -10,9 +10,12 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
         rt.find("inbox").is_none(),
         "inbox must live in the right drawer"
     );
-    press_button(&mut rt, "toggle-tools");
+    rt.key(KeyEvent {
+        key: Key::Command('i'),
+        mods: rune::Mods::CMD | rune::Mods::SHIFT,
+    });
     rt.frame(0.4);
-    press_button(&mut rt, "drawer-tab-inbox");
+    assert!(rt.state.inbox_open());
     rt.frame(0.4);
     rt.frame(0.4);
     press_button(&mut rt, "inbox-sent");
@@ -22,7 +25,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.frame(0.4);
     press_button(&mut rt, "setting-receive");
     rt.frame(0.4);
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "close-panel");
     rt.frame(0.4);
     assert!(!rt.state.config.auto_receive);
     assert!(rt.state.inbox_open());
@@ -85,9 +88,9 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
     rt.frame(0.0);
     assert!(rt.find("quick-inbox").is_none());
     assert!(rt.find("unread-count").is_some());
-    press_button(&mut rt, "toggle-tools");
+    press_button(&mut rt, "open-notifications");
     rt.frame(0.4);
-    press_button(&mut rt, "drawer-tab-inbox");
+    press_button(&mut rt, "notification-transfers");
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(rt.find("inbox-more").is_some());
@@ -680,6 +683,19 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
     let mut rt = runtime(state);
     rt.frame(0.2);
     assert!(rt.find("top-transfer-progress").is_some());
+    assert_eq!(
+        rt.state.inbox.notification_count(),
+        2,
+        "only the two failed uploads"
+    );
+    press_button(&mut rt, "open-notifications");
+    rt.frame(0.4);
+    press_button(&mut rt, "notification-transfers");
+    rt.frame(0.4);
+    assert!(rt.state.inbox_open());
+    assert!(rt.state.inbox.filter == inbox::Filter::Sent);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.4);
     // Clicking upload-only progress opens Inbox straight on Sent filter.
     press_button(&mut rt, "top-transfer-progress");
     rt.frame(0.4);

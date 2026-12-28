@@ -1,206 +1,291 @@
-//! Notification center tab inside the unified right-hand drawer.
-
+//! The bell presents live reminders and their history without changing the terminal grid.
 use super::*;
 use crate::core::notify::AlertKind;
 use crate::notify::center::NotificationRecord;
 
-fn kind_visuals(ui: &Ui, kind: AlertKind) -> (&'static str, rune::Color) {
-    match kind {
-        AlertKind::Blocked => (tr!(ui, "notify.blocked"), ui.warning),
-        AlertKind::Error => (tr!(ui, "notify.error"), ui.danger),
-        AlertKind::Done => (tr!(ui, "notify.done"), ui.online),
-        AlertKind::Bell => (tr!(ui, "notify.bell"), ui.accent),
-    }
-}
-
-fn record_card(ui: &Ui, record: &NotificationRecord) -> El {
-    let (status_label, tone) = kind_visuals(ui, record.kind);
-    let id = record.id;
-    let title = record.machine_name.clone();
-    let age = relative_age(ui, record.received_at);
-    let badge = row()
-        .px(7.)
-        .py(2.)
-        .radius(6.)
-        .fill(tone.alpha(0.16))
-        .center_y()
-        .gap(5.)
-        .child(dot(tone))
-        .child(
-            text(status_label)
-                .font(label_font(10.5, 650.))
-                .color(tone)
-                .nowrap(),
-        );
-
-    let header = row()
-        .w_full()
-        .center_y()
-        .gap(6.)
-        .child(badge)
-        .children(
-            record
-                .unread
-                .then(|| dot(ui.accent).key(format!("notify-unread-{id}"))),
-        )
-        .child(el().grow(1.))
-        .child(
-            text(age)
-                .font(label_font(10.5, 500.))
-                .color(ui.faint)
-                .nowrap(),
-        )
-        .child(
-            glyph_button(
-                ui,
-                format!("notify-remove-{id}"),
-                tr!(ui, "notify.remove"),
-                &CLOSE,
-                move |s, _| s.remove_notification_record(id),
-            )
-            .size(22., 22.),
-        );
-
-    button(ui, col())
-        .key(format!("notify-item-{id}"))
-        .role("button")
-        .label(format!("{status_label} · {title} · {}", record.tab_title))
-        .w_full()
-        .px(12.)
-        .py(10.)
-        .gap(5.)
-        .radius(10.)
-        .fill(if record.unread {
-            ui.raised
-        } else {
-            ui.field_bg
+fn card(
+    ui: &Ui,
+    state: &AppState,
+    session: usize,
+    kind: AlertKind,
+    record: Option<&NotificationRecord>,
+) -> El {
+    use super::tabs::{SignalBadge, signal_icon};
+    let (label, mark) = match kind {
+        AlertKind::Blocked => (tr!(ui, "notify.blocked"), Some(SignalBadge::Blocked)),
+        AlertKind::Error => (tr!(ui, "notify.error"), Some(SignalBadge::Error)),
+        AlertKind::Done if record.is_none() && state.scratchpad.unread(session) > 0 => {
+            (tr!(ui, "canvas.title"), None)
+        }
+        AlertKind::Done => (tr!(ui, "notify.done"), Some(SignalBadge::Done)),
+        AlertKind::Bell => (tr!(ui, "notify.bell"), None),
+    };
+    let alert = record.map(|r| r.id);
+    let key = alert.map_or_else(
+        || format!("notify-live-{session}"),
+        |id| format!("notify-item-{id}"),
+    );
+    let icon = match mark {
+        Some(status) => signal_icon(ui, status, format!("{key}-icon")),
+        None if kind == AlertKind::Bell => symbol(&BELL, 15., ui.accent),
+        None => symbol(&DOCUMENT, 15., ui.accent),
+    };
+    let Some(page_id) = record
+        .map(|r| r.page_id.as_str())
+        .or_else(|| state.session(session).map(|s| s.page_id.as_str()))
+    else {
+        return el();
+    };
+    let page = state.config.page(page_id);
+    let mut path = record
+        .map(|r| r.machine_name.clone())
+        .or_else(|| {
+            page.and_then(|p| state.config.machine(&p.machine_id))
+                .map(|m| m.display_name(ui.messages).to_owned())
         })
-        .border(
-            1.,
-            if record.unread {
-                tone.alpha(0.32)
+        .unwrap_or_default();
+    if let Some(page) = page
+        && !page.is_root()
+    {
+        path.push_str("   ›   ");
+        path.push_str(page.display_name(ui.messages));
+    }
+    let title = record.map_or_else(
+        || state.short_notification_title(session, page_id, &crate::config::home_dir()),
+        |r| r.tab_title.clone(),
+    );
+    if let Some(record) = record {
+        path.push_str("   ·   ");
+        path.push_str(&relative_age(ui, record.received_at));
+    }
+    let hint = format!("{label} · {title} · {path}");
+    let unread = record.is_none_or(|r| r.unread);
+    let mut item = button(ui, row())
+        .key(key)
+        .role("button")
+        .label(hint.clone())
+        .help(hint)
+        .w_full()
+        .h(57.)
+        .center_y()
+        .gap(10.)
+        .px(9.)
+        .radius(7.)
+        .hover_group()
+        .on_press(move |s: &mut AppState| {
+            if let Some(id) = alert {
+                s.activate_notification(id)
             } else {
-                ui.border
-            },
-        )
-        .on_press(move |s: &mut AppState| s.activate_notification(id))
-        .child(header)
+                s.jump_to_attention(session);
+            }
+        })
+        .child(icon)
         .child(
-            text(title)
-                .font(label_font(12.5, if record.unread { 650. } else { 550. }))
-                .color(ui.foreground)
-                .nowrap()
-                .w_full()
-                .truncate_fade(),
-        )
-        .child(
-            text(record.tab_title.clone())
-                .font(label_font(11.5, 450.))
-                .color(ui.muted)
-                .nowrap()
-                .w_full()
-                .truncate_fade(),
-        )
+            col()
+                .min_w(0.)
+                .grow(1.)
+                .gap(4.)
+                .child(
+                    text(title)
+                        .font(label_font(13., if unread { 610. } else { 510. }))
+                        .color(ui.foreground)
+                        .w_full()
+                        .truncate_fade(),
+                )
+                .child(
+                    text(path)
+                        .font(label_font(11.5, 460.))
+                        .color(ui.muted)
+                        .w_full()
+                        .truncate_fade(),
+                ),
+        );
+    if let Some(id) = alert {
+        item = item.child(
+            row()
+                .size(22., 22.)
+                .center()
+                .shrink_by(0.)
+                .children(unread.then(|| {
+                    dot(ui.accent)
+                        .key(format!("notify-unread-{id}"))
+                        .group_opacity(1., 0.)
+                }))
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("notify-remove-{id}"),
+                        tr!(ui, "notify.remove"),
+                        &CLOSE,
+                        move |s, _| s.remove_notification_record(id),
+                    )
+                    .absolute(0., 0.)
+                    .size(22., 22.)
+                    .group_opacity(0., 1.),
+                ),
+        );
+    }
+    item
 }
 
 pub(super) fn body(ui: &Ui, state: &AppState) -> El {
-    let records = state.notify_center.records();
-    let unread = state.notify_center.unread_count();
-    let mut top = row()
-        .key("notify-center-toolbar")
-        .w_full()
-        .center_y()
-        .gap(6.)
-        .child(
-            text(if unread > 0 {
-                tr!(ui, "notify.unreadSummary", count = unread)
-            } else {
-                tr!(ui, "notify.allCount", count = records.len())
-            })
-            .font(label_font(11.5, 600.))
-            .color(ui.muted)
-            .grow(1.),
-        );
-    if unread > 0 {
-        top = top.child(
-            text_button(
-                ui,
-                "notify-mark-all-read",
-                tr!(ui, "notify.markAllRead"),
-                false,
-                |s, _| s.mark_all_notifications_read(),
-            )
-            .h(24.)
-            .px(8.),
-        );
-    }
-    if !records.is_empty() {
-        top = top.child(
-            text_button(
-                ui,
-                "notify-clear",
-                tr!(ui, "notify.clear"),
-                false,
-                |s, _| s.clear_notifications(),
-            )
-            .h(24.)
-            .px(8.),
-        );
-    }
-
     let mut list = col()
         .key("notify-center-scroll")
         .scroll(rune::ScrollSpec::default())
         .min_h(0.)
         .grow(1.)
         .w_full()
-        .pb(18.)
-        .gap(8.);
-
-    let live_records: Vec<_> = state
-        .notify_center
-        .records()
-        .iter()
-        .filter(|r| state.session(r.session_id).is_some())
-        .collect();
-    if live_records.is_empty() {
+        .pb(8.);
+    let mut populated = false;
+    #[cfg(unix)]
+    {
+        let count = state.inbox.notification_count();
+        if count > 0 {
+            populated = true;
+            list = list.child(
+                button(ui, row())
+                    .key("notification-transfers")
+                    .role("button")
+                    .label(tr!(ui, "inbox.title"))
+                    .w_full()
+                    .h(40.)
+                    .center_y()
+                    .gap(10.)
+                    .px(9.)
+                    .radius(7.)
+                    .on_press(|s: &mut AppState| {
+                        s.open_inbox();
+                        if s.inbox.incoming_attention() == 0 && s.inbox.failed_uploads() > 0 {
+                            s.inbox.select(crate::inbox::Filter::Sent);
+                        }
+                    })
+                    .child(symbol(&INBOX, 16., ui.accent))
+                    .child(
+                        text(tr!(ui, "inbox.title"))
+                            .font(field_font())
+                            .color(ui.foreground)
+                            .grow(1.),
+                    )
+                    .child(text(count.to_string()).font(field_font()).color(ui.accent))
+                    .child(symbol(&RIGHT, 14., ui.muted)),
+            );
+        }
+    }
+    let mut live = state.unrecorded_attention().collect::<Vec<_>>();
+    live.sort_by_key(|&(_, kind)| std::cmp::Reverse(kind));
+    if !live.is_empty() {
+        populated = true;
+        list = list.child(
+            text(tr!(ui, "notify.attentionJump", count = live.len()))
+                .font(label_font(11.5, 550.))
+                .color(ui.muted)
+                .px(10.)
+                .py(4.),
+        );
+        for (sid, kind) in live {
+            list = list.child(card(ui, state, sid, kind, None));
+        }
+    }
+    for unread in [true, false] {
+        let mut group = state
+            .notify_center
+            .records()
+            .iter()
+            .filter(|r| r.unread == unread && state.session(r.session_id).is_some())
+            .peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        if populated {
+            list = list.child(el().w_full().h(1.).my(6.).fill(ui.hairline));
+        }
+        populated = true;
+        list = list.child(
+            text(if unread {
+                tr!(ui, "notify.unread")
+            } else {
+                tr!(ui, "notify.read")
+            })
+            .font(label_font(11.5, 550.))
+            .color(ui.muted)
+            .px(10.)
+            .py(4.),
+        );
+        for record in group {
+            list = list.child(card(
+                ui,
+                state,
+                record.session_id,
+                record.kind,
+                Some(record),
+            ));
+        }
+    }
+    let attention = state.attention_summary();
+    if !populated {
+        let title = tr!(ui, "notify.empty");
+        let subtitle = tr!(ui, "notify.emptyHelp");
         list = list.child(
             col()
                 .key("notify-center-empty")
                 .w_full()
                 .px(16.)
-                .py(28.)
-                .gap(8.)
+                .py(18.)
+                .gap(6.)
                 .center()
-                .radius(12.)
-                .fill(ui.field_bg)
-                .child(symbol(&BELL, 22., ui.faint))
+                .child(symbol(&BELL, 20., ui.faint))
+                .child(text(title).font(label_font(13., 560.)).color(ui.body))
                 .child(
-                    text(tr!(ui, "notify.empty"))
-                        .font(label_font(13., 600.))
-                        .color(ui.body),
-                )
-                .child(
-                    text(tr!(ui, "notify.emptyHelp"))
+                    text(subtitle)
                         .font(label_font(11.5, 450.))
                         .color(ui.muted)
                         .w_full()
                         .wrap_anywhere(),
                 ),
         );
-    } else {
-        for record in live_records {
-            list = list.child(record_card(ui, record));
-        }
     }
-
-    col()
+    let mut content = col()
         .key("notifications-drawer")
         .w_full()
         .min_h(0.)
         .grow(1.)
-        .px(20.)
-        .gap(10.)
-        .child(top)
-        .child(list)
+        .px(10.)
+        .pb(8.)
+        .child(list);
+    if attention.is_some() || state.can_return_from_attention() {
+        content = content.child(
+            button(ui, row())
+                .key("top-attention-jump")
+                .role("button")
+                .label(tr!(ui, "notify.nextAttention"))
+                .help(tr!(ui, "notify.attentionJumpHelp"))
+                .center_y()
+                .h(36.)
+                .px(9.)
+                .w_full()
+                .radius(6.)
+                .on_press(|s: &mut AppState| {
+                    s.close_drawer();
+                    s.jump_next_attention();
+                })
+                .child(
+                    text(if attention.is_some() {
+                        tr!(ui, "notify.next")
+                    } else {
+                        tr!(ui, "notify.returnPrevious")
+                    })
+                    .grow(1.)
+                    .min_w(0.)
+                    .font(label_font(12., 470.))
+                    .color(ui.muted)
+                    .truncate_fade(),
+                )
+                .child(
+                    text(state.shortcut_label(crate::shortcuts::ShortcutAction::NextAttention))
+                        .font(label_font(11., 480.))
+                        .color(ui.muted),
+                ),
+        );
+    }
+    content
 }

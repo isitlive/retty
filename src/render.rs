@@ -65,11 +65,11 @@ impl Palette {
             }
         };
         Self {
-            foreground: color(0xebeaf5, 0x222535, 0xebece3),
-            background: color(0x151620, 0xfcfcff, 0x111b1c),
+            foreground: color(0xececf0, 0x222535, 0xebece3),
+            background: color(0x101114, 0xfefefe, 0x111b1c),
             cursor,
             preedit: color(0x94bdfe, 0x20559d, 0x8fb8de),
-            selection: color(0x484363, 0xdad7f9, 0x355154),
+            selection: color(0x3e3c58, 0xdad7f9, 0x355154),
             search: color(0x735425, 0xffdf91, 0x775823),
             ansi: if dark { &ANSI } else { &LIGHT_ANSI },
         }

@@ -38,9 +38,8 @@ impl AppState {
             .clone();
         let machine = self
             .config
-            .machine(&page.machine_id)
-            .ok_or_else(|| tr!("machine.missing").to_owned())?
-            .clone();
+            .connection_machine(&page.machine_id)
+            .ok_or_else(|| tr!("machine.missing").to_owned())?;
         let target = machine.target();
         let is_current = matches!(directory, StartDirectory::Current);
         let parent = is_current
@@ -141,8 +140,7 @@ impl AppState {
         let page = self.config.active_page().clone();
         let Some(mut machine) = self
             .config
-            .machine(&page.machine_id)
-            .cloned()
+            .connection_machine(&page.machine_id)
             .filter(|m| !m.is_local())
         else {
             return;
@@ -179,6 +177,25 @@ impl AppState {
     /// Workspaces left on the default home (`~`) inherit the active terminal's directory;
     /// workspaces with an explicit project directory always start in that directory.
     pub fn add_terminal(&mut self) {
+        if let Some(host) = self.machine_home.clone() {
+            let Some(machine) = self.config.machine(&host) else {
+                return;
+            };
+            let existing = self
+                .config
+                .pages_of(&host)
+                .find(|page| page.is_root())
+                .map(|p| p.id.clone());
+            let root_id = if let Some(id) = existing {
+                id
+            } else {
+                let root = crate::config::WorkPage::default_for(machine);
+                let id = root.id.clone();
+                self.config.pages.push(root);
+                id
+            };
+            self.show_page(&root_id);
+        }
         let page_id = self.active_page_id();
         let custom_cwd = self.config.page(&page_id).is_some_and(|page| {
             self.config
@@ -579,7 +596,7 @@ impl AppState {
     pub fn ensure_terminal(&mut self) {
         #[cfg(unix)]
         self.resume_page();
-        if self.current_view().is_none_or(|v| v.tabs.is_empty()) {
+        if self.machine_home.is_none() && self.current_view().is_none_or(|v| v.tabs.is_empty()) {
             self.add_terminal();
         }
     }
@@ -590,16 +607,42 @@ impl AppState {
         if self.config.page(page_id).is_none() {
             return;
         }
+        self.show_page(page_id);
+        #[cfg(unix)]
+        self.resume_page();
+        if let Some(id) = self.focused_id()
+            && (self.scratchpad_open() || self.scratchpad_dock_visible())
+        {
+            self.scratchpad.mark_read(id);
+        }
+        self.save();
+    }
+
+    /// Navigate without opening a shell. Only explicit terminal actions allocate a PTY.
+    pub(crate) fn show_page(&mut self, page_id: &str) {
+        if self.config.page(page_id).is_none() {
+            return;
+        }
+        self.reset_workspace_input(
+            self.machine_home.is_some() || self.config.active_page_id != page_id,
+        );
+        self.machine_home = None;
+        self.config.active_page_id = page_id.to_owned();
+        if let Some(page) = self.config.page(page_id) {
+            self.collapsed.remove(&page.machine_id);
+        }
+    }
+
+    fn reset_workspace_input(&mut self, changing: bool) {
         self.close_panel();
         self.close_search();
         self.renaming = None;
         self.tab_renaming = None;
-        if self.config.active_page_id != page_id {
+        if changing {
             self.scratchpad.retain_delivery_target(None);
             self.scratchpad.dock.editor_focused = false;
             self.scratchpad.clear_ui_transient();
         }
-        self.config.active_page_id = page_id.to_owned();
         #[cfg(unix)]
         {
             let _ = self
@@ -609,60 +652,61 @@ impl AppState {
         self.mouse_report = None;
         self.selection_scroll = None;
         self.wheel_accum = 0.0;
-        if let Some(page) = self.config.page(page_id) {
-            self.collapsed.remove(&page.machine_id);
-        }
+        self.link_hover = None;
         self.focus_requested = true;
         self.cancel_ime();
-        self.ensure_terminal();
-        if let Some(id) = self.focused_id()
-            && (self.scratchpad_open() || self.scratchpad_dock_visible())
-        {
-            self.scratchpad.mark_read(id);
-            self.focus_requested = true;
-        }
-        self.save();
     }
 
+    /// Seed a populated page for an interactive preview or integration test.
+    /// A user-created workspace starts empty via `save_page_form`.
     pub fn new_page(&mut self, machine_id: &str) {
         let previous = self.active_page_id();
         if let Some(page_id) = self.config.new_page(machine_id) {
             self.config.active_page_id = previous;
-            self.select_page(&page_id);
+            self.show_page(&page_id);
+            self.add_terminal();
         }
     }
 
-    /// Ungrouped tabs live on the machine row. Saving/importing a destination
-    /// never allocates a page or connects to a host.
+    /// A machine can have an SSH control connection without a workspace or PTY.
     pub fn connect_machine(&mut self, machine_id: &str) {
-        let Some(machine) = self.config.machine(machine_id) else {
+        if self.config.machine(machine_id).is_none() {
+            return;
+        }
+        if self.pause_server_exit(crate::manage::ServerExit::Enter(machine_id.to_owned())) {
+            return;
+        }
+        self.reset_workspace_input(true);
+        self.machine_home = Some(machine_id.to_owned());
+        self.collapsed.remove(machine_id);
+        self.focus_requested = true;
+        #[cfg(unix)]
+        if !self.machine_active(machine_id) {
+            self.connect_control(machine_id);
+        }
+    }
+
+    pub fn leave_machine_home(&mut self) {
+        if self.machine_home.take().is_some() {
+            self.focus_requested = true;
+        }
+    }
+
+    pub fn open_home_terminal(&mut self, id: usize) {
+        let Some(session) = self.session(id) else {
             return;
         };
-        let reconnect = !machine.is_local() && !self.machine_active(machine_id);
-        let existing = self
-            .config
-            .pages_of(machine_id)
-            .find(|page| page.is_root())
-            .map(|page| page.id.clone());
-        let id = match existing {
-            Some(id) => id,
-            None => {
-                let root = crate::config::WorkPage::default_for(machine);
-                let id = root.id.clone();
-                self.config.pages.push(root);
-                id
-            }
+        let Some(page) = self.config.page(&session.page_id) else {
+            return;
         };
-        self.select_page(&id);
-        if reconnect
-            && let Some(session) = self.focused_session()
-            && matches!(
-                session.status(),
-                SessionStatus::Lost(_) | SessionStatus::Exited(_)
-            )
-        {
-            self.restart_terminal(session.id);
+        if !page.is_root() || self.machine_home.as_deref() != Some(&page.machine_id) {
+            return;
         }
+        let page_id = page.id.clone();
+        self.show_page(&page_id);
+        self.activate_terminal(id);
+        #[cfg(unix)]
+        self.resume_page();
     }
 
     /// Saves the machine form and immediately connects to the newly created server.
@@ -849,12 +893,11 @@ impl AppState {
 
     /// Saves an `~/.ssh/config` alias (if not already present) and connects immediately.
     pub fn connect_omnibox_ssh_host(&mut self, mut machine: crate::config::Machine) {
-        let dest = machine.destination();
         if let Some(existing) = self
             .config
             .machines
             .iter()
-            .find(|m| !m.is_local() && m.destination() == dest)
+            .find(|m| crate::import::same_destination(m, &machine))
             .map(|m| m.id.clone())
         {
             self.connect_machine(&existing);
@@ -872,12 +915,11 @@ impl AppState {
         let Some(mut machine) = crate::import::parse_address(raw) else {
             return false;
         };
-        let dest = machine.destination();
         if let Some(existing) = self
             .config
             .machines
             .iter()
-            .find(|m| !m.is_local() && m.destination() == dest)
+            .find(|m| crate::import::same_destination(m, &machine))
             .map(|m| m.id.clone())
         {
             self.connect_machine(&existing);
@@ -899,12 +941,12 @@ impl AppState {
 
     /// Sizes visible terminals to their panes and slows hidden ones.
     pub(crate) fn fit_visible(&mut self) {
-        let visible = self
-            .pages
-            .get(&self.config.active_page_id)
-            .map_or(&[][..], |v| {
-                v.visible_ids(self.main_width, self.main_height)
-            });
+        let visible = match self.pages.get(&self.config.active_page_id) {
+            Some(view) if self.machine_home.is_none() => {
+                view.visible_ids(self.main_width, self.main_height)
+            }
+            _ => &[],
+        };
         let pane_rects = &self.pane_rects;
         for session in &mut self.sessions {
             let slot = visible.iter().position(|id| *id == session.id);

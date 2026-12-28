@@ -550,8 +550,7 @@ impl AppState {
             ShortcutAction::AddTerminal => self.add_terminal(),
             ShortcutAction::CloseTerminal => self.close_focused(),
             ShortcutAction::NewPage => {
-                let machine = self.config.active_page().machine_id.clone();
-                self.new_page(&machine);
+                self.create_workspace();
             }
             ShortcutAction::SplitRight => self.split_right(),
             ShortcutAction::SplitDown => self.split_down(),
@@ -575,7 +574,7 @@ impl AppState {
                 self.jump_next_attention();
             }
             #[cfg(unix)]
-            ShortcutAction::OpenInbox => self.open_inbox(),
+            ShortcutAction::OpenInbox => self.open_files(),
             ShortcutAction::ToggleScratchpad => self.toggle_scratchpad(),
             ShortcutAction::NextTerminal => self.cycle_terminal(1),
             ShortcutAction::PrevTerminal => self.cycle_terminal(-1),
@@ -641,7 +640,7 @@ impl AppState {
                         self.close_drawer();
                         return self.dispatch_shortcut(action, tx);
                     }
-                    ShortcutAction::ToggleTools | ShortcutAction::ToggleSidebar => {
+                    ShortcutAction::ToggleSidebar => {
                         self.close_drawer();
                         return true;
                     }
@@ -664,8 +663,13 @@ impl AppState {
                     ShortcutAction::Find,
                     event,
                 ) || event.is_command('f'))
-                && !(self.inbox.entries.is_empty() && self.inbox.sent.is_empty())
+                && self.inbox.send_draft.is_none()
             {
+                if self.inbox.fetch_open {
+                    self.inbox.search_open = true;
+                    tx.focus("remote-browser-filter", false);
+                    return true;
+                }
                 if self.inbox.filter == crate::inbox::Filter::Servers {
                     self.inbox.select(crate::inbox::Filter::All);
                 }
@@ -674,6 +678,9 @@ impl AppState {
                 return true;
             }
             return false;
+        }
+        if self.server_shortcut(event, tx) {
+            return true;
         }
         if let Panel::Import(form) = &self.panel
             && event.is_command('f')
@@ -702,6 +709,10 @@ impl AppState {
         }
         if self.renaming.is_some() || self.tab_renaming.is_some() {
             return false;
+        }
+        if self.machine_home.is_some() && event.key == Key::Escape {
+            self.leave_machine_home();
+            return true;
         }
         if self.search.is_some() {
             use crate::shortcuts::ShortcutAction;

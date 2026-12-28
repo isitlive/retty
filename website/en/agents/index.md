@@ -4,7 +4,7 @@ Read a report alongside the program that produced it, then draft a reply. If you
 
 ## Open Canvas
 
-Click the document icon in a running tab. You can also select terminal text and send it to Canvas from the context menu. When the window gets too narrow, Canvas temporarily fills the workspace. Hide the sidebar or widen the window to restore the split.
+Right-click a running terminal tab and open **Canvas**, or press `⇧ ⌘ E` on macOS or `Ctrl Shift E` on Linux and Windows. You can also select terminal text and send it to Canvas from the context menu. When the window gets too narrow, Canvas temporarily fills the workspace. Hide the sidebar or widen the window to restore the split.
 
 | Action | macOS | Linux / Windows |
 | --- | --- | --- |
@@ -56,11 +56,11 @@ retty send -- "$demo/report.md"
 retty outbox --json
 ```
 
-Open **Files** on the desktop with `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` under **Received** and save a copy (or enable the auto-save folder in **Settings** to keep a collision-free copy automatically while leaving the item unread). You can also click **Receive files** at the bottom of the drawer to pick a source machine, filter or multi-select across folders, or paste multi-line paths (`<= 16 MiB` small files jump ahead).
+Choose the folder on the machine row and open **Transfer history**, or press `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` under **Received** and save a copy. To save a copy automatically, choose a folder under **Settings → Appearance → More preferences**.
 
 ## Send a file from the desktop to a host
 
-Click **Send files** at the bottom of **Files** (or drag local files into the drawer) to open the Send sheet directly with no blocking modal picker. Drop files or click the dropzone to multi-select across folders, toggle one or more online target machines in either order, and broadcast with live progress, top-bar pill, small-file-first ordering, cancel, retry, and shell-quoted terminal insertion. Run `retty inbox --json` in a managed terminal on that host to list files received from the desktop. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
+Open the folder on the target machine row, then select **Upload** or drag files into the panel. Add files and check the destination machines before sending. Click the progress indicator for active jobs. Use **Transfer history → Sent** to retry a failed upload or copy the destination path. Run `retty inbox --json` on the receiving machine to list delivered files. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
 
 ## Signal a task that needs attention
 

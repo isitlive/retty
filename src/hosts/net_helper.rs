@@ -237,7 +237,7 @@ impl AppState {
     /// Probes the remote Linux host's `retty-net-helper` state in the background when
     /// the host is connected in Auto mode. Safe to call repeatedly (single-flight per host).
     pub fn probe_net_helper(&mut self, host: &str) {
-        let Some(machine) = self.config.machine(host).cloned() else {
+        let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
         if machine.is_local() || !machine.remote_daemon || !machine.share_network {
@@ -301,7 +301,7 @@ impl AppState {
             m.network_share_mode = NetworkShareMode::Auto;
             self.save();
         }
-        let Some(machine) = self.config.machine(host).cloned() else {
+        let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
         if machine.is_local() || !machine.remote_daemon || !machine.share_network {
@@ -572,7 +572,7 @@ impl AppState {
         staged_path: &Path,
         is_root: bool,
     ) -> Option<usize> {
-        let machine = self.config.machine(host)?.clone();
+        let machine = self.config.connection_machine(host)?;
         let page_id = if self.config.active_page().machine_id == host {
             self.config.active_page_id.clone()
         } else if let Some(page) = self.config.pages.iter().find(|p| p.machine_id == host) {

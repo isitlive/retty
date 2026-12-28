@@ -4,14 +4,8 @@ use crate::i18n::Language;
 use crate::manage::SettingsTab;
 use rune_kit_core::{Combobox, ComboboxOption, Kit};
 
-pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec<El>) -> El {
-    match form.tab {
-        SettingsTab::Appearance => appearance(ui, state, form, overlays),
-        SettingsTab::General => general(ui, state, form),
-        SettingsTab::Servers => super::servers::view(ui, state),
-        SettingsTab::Shortcuts => shortcuts(ui, form),
-    }
-}
+mod surface;
+pub(super) use surface::{header, surface};
 
 fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     col()
@@ -49,19 +43,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
-        .child(switch(
-            ui,
-            "setting-paste",
-            tr!(ui, "settings.paste"),
-            tr!(ui, "settings.pasteHelp"),
-            form.confirm_paste,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.confirm_paste = !f.confirm_paste;
-                    s.apply_settings_now();
-                }
-            },
-        ))
         .children(cfg!(unix).then_some(switch(
             ui,
             "setting-receive",
@@ -82,7 +63,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             "settings-window-heading",
             tr!(ui, "settings.groupWindow"),
         ))
-        .child(motion(ui, form))
         .child(switch(
             ui,
             "setting-tray",
@@ -506,6 +486,67 @@ pub(super) fn section_heading(ui: &Ui, key: &'static str, label: &'static str) -
         .child(text(label).font(label_font(11.5, 650.)).color(ui.muted))
 }
 
+fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
+    col()
+        .w_full()
+        .gap(7.)
+        .child(section_heading(
+            ui,
+            "interaction-title",
+            tr!(ui, "settings.interaction"),
+        ))
+        .child(switch(
+            ui,
+            "setting-sidebar",
+            tr!(ui, "settings.sidebar"),
+            "",
+            state.sidebar_open,
+            |s, _| {
+                s.sidebar_open = !s.sidebar_open;
+                s.save();
+            },
+        ))
+        .child(divider(ui))
+        .child(motion(ui, form))
+        .child(divider(ui))
+        .child(switch(
+            ui,
+            "setting-paste",
+            tr!(ui, "settings.paste"),
+            tr!(ui, "settings.pasteHelp"),
+            form.confirm_paste,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.confirm_paste = !f.confirm_paste;
+                    s.apply_settings_now();
+                }
+            },
+        ))
+        .child(
+            button(ui, row())
+                .key("general-tab")
+                .role("button")
+                .label(tr!(ui, "settings.additional"))
+                .h(34.)
+                .w_full()
+                .center_y()
+                .radius(6.)
+                .gap(8.)
+                .px(4.)
+                .on_press(|s: &mut AppState| s.settings_tab(SettingsTab::General))
+                .child(symbol(&SLIDERS, 15., ui.muted))
+                .child(
+                    text(tr!(ui, "settings.additional"))
+                        .font(label_font(12., 550.))
+                        .color(ui.body)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
+                .child(symbol(&RIGHT, 14., ui.muted)),
+        )
+}
+
 fn motion(ui: &Ui, form: &SettingsForm) -> El {
     switch(
         ui,
@@ -520,103 +561,6 @@ fn motion(ui: &Ui, form: &SettingsForm) -> El {
             }
         },
     )
-}
-
-pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
-    let mut bar = row()
-        .w_full()
-        .h(36.)
-        .px(3.)
-        .gap(3.)
-        .center_y()
-        .radius(9.)
-        .fill(ui.field_bg)
-        .role("group")
-        .label(tr!(ui, "settings.tabs"));
-    for (key, label, tab, icon) in [
-        (
-            "appearance-tab",
-            tr!(ui, "settings.appearance"),
-            SettingsTab::Appearance,
-            &PALETTE,
-        ),
-        (
-            "general-tab",
-            tr!(ui, "settings.general"),
-            SettingsTab::General,
-            &SLIDERS,
-        ),
-        (
-            "servers-tab",
-            tr!(ui, "settings.servers"),
-            SettingsTab::Servers,
-            &SERVER,
-        ),
-        (
-            "shortcuts-tab",
-            tr!(ui, "settings.shortcuts"),
-            SettingsTab::Shortcuts,
-            &KEYBOARD,
-        ),
-    ] {
-        let selected = tab == form.tab;
-        let color = if selected { ui.foreground } else { ui.muted };
-        let mut item = button(ui, row())
-            .key(key)
-            .label(label)
-            .role("button")
-            .checked(selected)
-            .grow(1.)
-            .flex_basis(0.)
-            .min_w(0.)
-            .h(30.)
-            .px(4.)
-            .center()
-            .gap(5.)
-            .radius(6.)
-            .fill(if selected && ui.reduce_motion {
-                ui.raised
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut AppState| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.tab = tab;
-                    f.recording_shortcut = None;
-                    f.shortcut_error = None;
-                }
-                s.focus_form = false;
-            });
-        if selected && !ui.reduce_motion {
-            item = item.child(
-                el().key(format!("{key}-pill"))
-                    .inert()
-                    .absolute(0., 0.)
-                    .w_full()
-                    .h_full()
-                    .radius(6.)
-                    .fill(ui.raised)
-                    .matched("settings-tab-pill")
-                    .matched_in_place()
-                    .matched_motion(Spring::snappy(0.22, 0.04)),
-            );
-        }
-        if ui.panel.width > 900. {
-            item = item.child(symbol(icon, 14.5, color).key(format!("{key}-icon")));
-        }
-        bar = bar.child(
-            item.child(
-                text(label)
-                    .key(format!("{key}-label"))
-                    .min_w(0.)
-                    .shrink()
-                    .truncate_fade()
-                    .font(label_font(12., if selected { 700. } else { 550. }))
-                    .color(color),
-            ),
-        );
-    }
-    bar
 }
 
 pub(super) fn reset(ui: &Ui) -> El {
@@ -809,45 +753,89 @@ fn preview(ui: &Ui, form: &SettingsForm) -> El {
         .filter(|v| (8.0..=32.0).contains(v))
         .unwrap_or(crate::config::DEFAULT_FONT_SIZE);
     let style = super::super::grid_font(size);
-    let sample = |label: &'static str, color| text(label).font(style).color(color).nowrap();
-    // Keep the controls below the specimen still while the user adjusts the
-    // point size. At large sizes, show a single unscaled line instead.
-    let compact = size > 19.;
-    let mut preview = col()
+    let sample = |value: &'static str, color| {
+        text(value)
+            .font(style)
+            .color(color)
+            .nowrap()
+            .min_w(0.)
+            .truncate_fade()
+    };
+    let mut panel = col()
         .key("font-preview")
         .w_full()
-        .h(69.)
-        .center_y()
-        .clip_rounded(9.0)
+        .h(194.)
+        .clip_rounded(10.)
         .fill(c(ui.terminal.background))
-        .border(1.0, ui.border)
-        .radius(9.0)
-        .px(16.0)
-        .gap(1.);
-    if !compact {
-        preview = preview.child(
+        .border(1., ui.border)
+        .radius(10.)
+        .gap(7.)
+        .px(15.)
+        .py(10.);
+    panel = panel.child(
+        row()
+            .w_full()
+            .h(29.)
+            .gap(14.)
+            .center_y()
+            .child(symbol(&SIDE, 14., ui.muted))
+            .child(
+                row()
+                    .gap(7.)
+                    .px(10.)
+                    .h(27.)
+                    .center_y()
+                    .radius(6.)
+                    .fill(ui.foreground.alpha(0.08))
+                    .child(symbol(&CHECK_CIRCLE, 13., ui.online))
+                    .child(
+                        text("build")
+                            .font(label_font(12.5, 550.))
+                            .color(ui.foreground),
+                    ),
+            )
+            .child(symbol(&ACTIVITY, 14., c(Accent::Blue.color(ui.dark))))
+            .child(text("docs").font(label_font(12., 520.)).color(ui.body))
+            .child(el().grow(1.))
+            .child(symbol(&PLUS, 15., ui.muted)),
+    );
+    let mut lines = col().grow(1.).min_h(0.).center_y().w_full().child(
+        row()
+            .w_full()
+            .child(sample("~/dev/retty ", c(Accent::Blue.color(ui.dark))))
+            .child(sample(" main", ui.accent)),
+    );
+    if size <= 20. {
+        lines = lines
+            .child(
+                row()
+                    .w_full()
+                    .child(sample("❯ ", ui.online))
+                    .child(sample("cargo test", ui.foreground)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .child(sample("✓ ", ui.online))
+                    .child(sample(tr!(ui, "settings.passed"), ui.body))
+                    .child(sample("    0.31s", ui.muted)),
+            )
+            .child(el().h(8.));
+    }
+    panel.child(
+        lines.child(
             row()
                 .center_y()
-                .child(sample(" ~/aurora ", c(Accent::Blue.color(ui.dark))))
-                .child(sample(" main", ui.accent)),
-        );
-    }
-    preview.child(
-        row()
-            .center_y()
-            .child(sample("❯ ", ui.online))
-            .child(sample("AaBb 0O1l → ", ui.foreground))
-            .child(if compact {
-                sample(" main", ui.accent)
-            } else {
-                sample(tr!(ui, "settings.preview"), ui.foreground)
-            })
-            .child(el().w(8.))
-            .child(
-                el().size(size * 0.56, size * 1.14)
-                    .radius(1.0)
-                    .fill(ui.accent),
-            ),
+                .w_full()
+                .child(sample("❯ ", ui.online))
+                .child(sample("Aa 0O1l → ", ui.foreground))
+                .child(
+                    el().key("preview-cursor")
+                        .size(size * 0.56, size * 1.14)
+                        .radius(1.)
+                        .fill(ui.accent),
+                ),
+        ),
     )
 }
 
@@ -1099,26 +1087,84 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
         .child(step(-1))
         .child(size)
         .child(step(1));
-    let terminal = row()
-        .gap(12.)
-        .center_y()
-        .child(font_picker(ui, state, form, true, overlays))
-        .child(size);
-    col()
+    let heading = |title: &'static str| {
+        text(title)
+            .font(label_font(14., 640.))
+            .color(ui.foreground)
+            .min_w(0.)
+            .truncate_fade()
+    };
+    let fonts = col()
+        .key("appearance-fonts")
         .w_full()
-        .pt(4.)
-        .child(themes(ui, form))
-        .child(setting(ui, tr!(ui, "settings.accent"), swatches(ui, form)))
+        .gap(1.)
+        .child(heading(tr!(ui, "settings.fonts")).mb(10.))
+        .child(setting(
+            ui,
+            tr!(ui, "settings.terminalFont"),
+            font_picker(ui, state, form, true, overlays),
+        ))
         .child(divider(ui))
-        .child(setting(ui, tr!(ui, "settings.terminalFont"), terminal))
-        .child(preview(ui, form).mb(5.))
+        .child(setting(ui, tr!(ui, "settings.textSize"), size))
+        .child(divider(ui))
         .child(setting(
             ui,
             tr!(ui, "settings.interfaceFont"),
             font_picker(ui, state, form, false, overlays),
         ))
         .child(divider(ui))
-        .child(setting(ui, tr!(ui, "settings.language"), language))
+        .child(setting(ui, tr!(ui, "settings.language"), language));
+    let palette = col()
+        .key("appearance-palette")
+        .gap(9.)
+        .w_full()
+        .child(themes(ui, form))
+        .child(setting(ui, tr!(ui, "settings.accent"), swatches(ui, form)));
+    let sample = col()
+        .key("appearance-sample")
+        .w_full()
+        .gap(10.)
+        .child(
+            row()
+                .center_y()
+                .w_full()
+                .child(heading(tr!(ui, "settings.previewTitle")))
+                .child(el().grow(1.))
+                .child(reset(ui)),
+        )
+        .child(preview(ui, form));
+    let behavior = interactions(ui, state, form).key("appearance-interactions");
+    if ui.panel.width >= 880. {
+        let half = |content: El| content.flex_basis(0.).min_w(0.).grow(1.);
+        let pair = |a, b| {
+            row()
+                .w_full()
+                .gap(if ui.panel.width >= 1080. { 64. } else { 32. })
+                .child(half(a))
+                .child(half(b))
+        };
+        col()
+            .w_full()
+            .gap(43.)
+            .child(pair(palette, sample).key("appearance-preview-row"))
+            .child(pair(fonts, behavior).key("appearance-behavior-row"))
+    } else if ui.panel.short {
+        col()
+            .w_full()
+            .gap(24.)
+            .child(fonts)
+            .child(palette)
+            .child(sample)
+            .child(behavior)
+    } else {
+        col()
+            .w_full()
+            .gap(24.)
+            .child(palette)
+            .child(fonts)
+            .child(sample)
+            .child(behavior)
+    }
 }
 
 fn themes(ui: &Ui, form: &SettingsForm) -> El {
@@ -1162,7 +1208,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
             "theme-dark",
             tr!(ui, "theme.dark"),
             Theme::Dark,
-            [0x151620, 0x292b3d, 0xb5a2ff, 0x62677e],
+            [0x101114, 0x24252b, 0xac9fff, 0x626370],
         ),
         (
             "theme-light",
@@ -1182,7 +1228,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
             || (system && (if ui.dark { Theme::Dark } else { Theme::Light }) == theme);
         let dash = |w: f32, color| el().w_full().max_w(w).h(3.).radius(1.5).fill(color);
         let thumb = row()
-            .h(77.)
+            .h(102.)
             .w_full()
             .fill(paper)
             .radius(8.)
@@ -1191,7 +1237,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
             .child(
                 col()
                     .h_full()
-                    .w(43.)
+                    .w(32.)
                     .gap(6.)
                     .pt(7.)
                     .px(6.)

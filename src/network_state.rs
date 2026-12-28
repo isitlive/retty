@@ -488,7 +488,8 @@ pub struct AppNetworkState {
     pub traffic: HashMap<String, HostTrafficSampler>,
     pub dismissed_stale_net: HashMap<usize, StaleReason>,
     pub terminals_expanded: HashSet<String>,
-    pub latency_expanded: HashSet<String>,
+    pub history_collapsed: bool,
+    pub details_open: bool,
     pub forward_form_open: bool,
     pub forward_remote: rune::TextEdit,
     pub forward_local: rune::TextEdit,
@@ -496,6 +497,15 @@ pub struct AppNetworkState {
 }
 
 impl AppNetworkState {
+    pub fn close_controls(&mut self) {
+        self.history_collapsed = false;
+        self.details_open = false;
+        self.forward_form_open = false;
+        self.forward_error = None;
+        self.forward_remote = Default::default();
+        self.forward_local = Default::default();
+    }
+
     pub fn remove_terminal(&mut self, id: usize) {
         self.session_meta.remove(&id);
         self.dismissed_stale_net.remove(&id);

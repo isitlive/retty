@@ -4,9 +4,7 @@
 
 use super::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use super::*;
-use crate::config::{Machine, ResolvedRoute, RoutePolicy};
-use crate::latency::{Endpoint, Reading};
-use crate::terminal::SessionStatus;
+use crate::config::{Machine, ResolvedRoute};
 use std::collections::{HashMap, HashSet};
 
 const TOPO_LOCAL_W: f32 = 128.;
@@ -49,32 +47,6 @@ fn route_kind_color(ui: &Ui, kind: RouteKind) -> rune::Color {
         RouteKind::Direct => ui.muted,
         RouteKind::Jump => ui.warning,
         RouteKind::Relay => ui.accent,
-    }
-}
-
-fn machine_connecting(state: &AppState, machine_id: &str) -> bool {
-    state.sessions.iter().any(|s| {
-        matches!(s.status(), SessionStatus::Connecting(_))
-            && state
-                .config
-                .page(&s.page_id)
-                .is_some_and(|p| p.machine_id == machine_id)
-    })
-}
-
-fn route_probe_display(
-    ui: &Ui,
-    reading: Option<Reading>,
-    proxied: bool,
-) -> (Option<String>, rune::Color) {
-    if proxied {
-        return (None, ui.faint);
-    }
-    match reading {
-        Some(Reading::Timed(duration)) => (Some(latency_duration(duration)), ui.online),
-        Some(Reading::TimedOut) => (Some(tr!(ui, "latency.timeout").to_owned()), ui.warning),
-        Some(Reading::Unreachable) => (Some(tr!(ui, "latency.unreachable").to_owned()), ui.danger),
-        Some(Reading::Unknown) | Some(Reading::Pending) | None => (None, ui.faint),
     }
 }
 
@@ -291,7 +263,7 @@ fn server_topology_pill(
     let phase = state.host_phase(&machine.id);
     let online = phase == HostPhase::Attached;
     let detached = phase == HostPhase::Detached;
-    let connecting = machine_connecting(state, &machine.id);
+    let connecting = state.machine_presence(&machine.id).connecting;
     let dot_color = if online {
         ui.online
     } else if connecting {
@@ -340,7 +312,6 @@ fn server_topology_pill(
     }
 
     let node_id = machine.id.clone();
-    let is_connected = phase == HostPhase::Attached;
     button(ui, row())
         .key(format!("topo-node-{}", machine.id))
         .role("button")
@@ -356,11 +327,7 @@ fn server_topology_pill(
         .border(1., border_color)
         .hover_border(ui.accent.alpha(0.70))
         .on_press(move |s: &mut AppState| {
-            if is_connected {
-                s.open_machine_form(Some(&node_id));
-            } else {
-                s.connect_from_settings(&node_id);
-            }
+            s.select_server(&node_id);
         })
         .child(dot(dot_color).shrink_by(0.))
         .child(
@@ -504,7 +471,7 @@ fn topology_card(
                 let routes = machine.all_routes();
                 let kind = primary_route_kind(&routes);
                 let phase = state.host_phase(&machine.id);
-                let connecting = machine_connecting(state, &machine.id);
+                let connecting = state.machine_presence(&machine.id).connecting;
                 let (color, width) = match phase {
                     crate::core::host_lifecycle::HostPhase::Attached => {
                         (ui.online.alpha(0.78), 1.8)
@@ -575,478 +542,7 @@ fn topology_card(
         .child(row().w_full().scroll_x().child(diagram_body))
 }
 
-fn local_server_card(ui: &Ui, state: &AppState, machine: &Machine) -> El {
-    let id = machine.id.clone();
-    let name = machine.display_name(ui.messages).to_owned();
-    let pages_count = state.config.pages_of(&machine.id).count();
-    let terminals_count: usize = state
-        .config
-        .pages_of(&machine.id)
-        .map(|p| state.terminal_count(&p.id))
-        .sum();
-    let summary = tr!(
-        ui,
-        "servers.localSummary",
-        pages = pages_count,
-        terminals = terminals_count
-    );
-
-    row()
-        .w_full()
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
-        .child(
-            button(
-                ui,
-                row()
-                    .key(format!("server-settings-{id}"))
-                    .role("button")
-                    .label(name.clone())
-                    .w_full()
-                    .px(12.)
-                    .py(10.)
-                    .center_y()
-                    .radius(10.)
-                    .gap(10.),
-            )
-            .grow(1.)
-            .min_w(0.)
-            .on_press(move |s: &mut AppState| s.open_machine_form(Some(&id)))
-            .child(symbol(&PROMPT, 15., ui.accent).shrink_by(0.))
-            .child(
-                col()
-                    .grow(1.)
-                    .min_w(0.)
-                    .gap(2.)
-                    .child(
-                        text(name)
-                            .min_w(0.)
-                            .truncate_fade()
-                            .font(label_font(13., 650.))
-                            .color(ui.foreground),
-                    )
-                    .child(
-                        text(summary)
-                            .min_w(0.)
-                            .truncate_fade()
-                            .font(label_font(11., 500.))
-                            .color(ui.muted),
-                    ),
-            )
-            .child(
-                symbol(&RIGHT, 15., ui.muted)
-                    .key(format!("machine-open-icon-{}", machine.id))
-                    .shrink_by(0.),
-            ),
-        )
-}
-
-fn remote_server_card(
-    ui: &Ui,
-    state: &AppState,
-    machine: &Machine,
-    machine_names: &HashMap<&str, &str>,
-    is_relay_host: bool,
-) -> El {
-    let id = machine.id.clone();
-    let name = machine.display_name(ui.messages).to_owned();
-    let phase = state.host_phase(&machine.id);
-    let connected = phase == crate::core::host_lifecycle::HostPhase::Attached;
-    let detached = phase == crate::core::host_lifecycle::HostPhase::Detached;
-    let connecting = machine_connecting(state, &machine.id);
-    let routes = machine.all_routes();
-    let route_count_text = tr!(ui, "servers.routeCount", count = routes.len());
-
-    #[cfg(unix)]
-    let active_route = state.hosts.route_id(&machine.id);
-    #[cfg(not(unix))]
-    let active_route: Option<String> = None;
-
-    let (phase_label, phase_color) = match phase {
-        crate::core::host_lifecycle::HostPhase::Attached => {
-            (tr!(ui, "host.phaseAttached"), ui.online)
-        }
-        crate::core::host_lifecycle::HostPhase::Detached => {
-            (tr!(ui, "host.phaseDetached"), ui.accent)
-        }
-        crate::core::host_lifecycle::HostPhase::Idle => (tr!(ui, "host.phaseIdle"), ui.muted),
-    };
-    let mut badges = row().w_full().gap(5.).flex_wrap().center_y();
-    badges = badges.child(
-        row()
-            .key(format!("server-phase-{}", machine.id))
-            .shrink_by(0.)
-            .child(kind_badge(ui, phase_label, phase_color, 0.12)),
-    );
-    badges = badges.child(kind_badge(
-        ui,
-        if machine.remote_daemon {
-            tr!(ui, "servers.daemonHosted")
-        } else {
-            tr!(ui, "servers.daemonPlain")
-        },
-        if machine.remote_daemon {
-            ui.accent
-        } else {
-            ui.muted
-        },
-        0.10,
-    ));
-    if machine.share_network {
-        badges = badges.child(kind_badge(
-            ui,
-            tr!(ui, "servers.networkShareOn"),
-            ui.online,
-            0.10,
-        ));
-    }
-    if is_relay_host {
-        badges = badges.child(kind_badge(
-            ui,
-            tr!(ui, "servers.relayHostBadge"),
-            ui.accent,
-            0.12,
-        ));
-    }
-
-    let status_dot = if connected {
-        dot(ui.online)
-            .key(format!("machine-online-{}", machine.id))
-            .shrink_by(0.)
-    } else if connecting {
-        dot(ui.warning).shrink_by(0.)
-    } else if detached {
-        dot(ui.accent).shrink_by(0.)
-    } else {
-        dot(ui.faint).shrink_by(0.)
-    };
-
-    let main_btn = button(
-        ui,
-        row()
-            .key(format!("server-settings-{id}"))
-            .role("button")
-            .label(name.clone())
-            .w_full()
-            .px(8.)
-            .py(6.)
-            .center_y()
-            .radius(8.)
-            .gap(9.),
-    )
-    .grow(1.)
-    .min_w(0.)
-    .on_press(move |s: &mut AppState| s.open_machine_form(Some(&id)))
-    .child(status_dot)
-    .child(
-        col()
-            .grow(1.)
-            .min_w(0.)
-            .gap(4.)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(7.)
-                    .child(
-                        text(name)
-                            .min_w(0.)
-                            .shrink()
-                            .truncate_fade()
-                            .font(label_font(13., 650.))
-                            .color(ui.foreground),
-                    )
-                    .child(
-                        row()
-                            .key(format!("server-routes-count-{}", machine.id))
-                            .shrink_by(0.)
-                            .h(18.)
-                            .px(6.)
-                            .center_y()
-                            .radius(4.)
-                            .fill(ui.raised)
-                            .border(1., ui.border)
-                            .child(
-                                text(route_count_text)
-                                    .font(label_font(10., 600.))
-                                    .color(ui.body)
-                                    .nowrap(),
-                            ),
-                    ),
-            )
-            .child(badges),
-    )
-    .child(
-        symbol(&RIGHT, 15., ui.muted)
-            .key(format!("machine-open-icon-{}", machine.id))
-            .shrink_by(0.),
-    );
-
-    let mut header_row = row().w_full().center_y().gap(6.).child(main_btn);
-    if !connected {
-        let connect_id = machine.id.clone();
-        header_row = header_row.child(
-            text_button(
-                ui,
-                format!("connect-server-{connect_id}"),
-                if detached {
-                    tr!(ui, "host.reattach")
-                } else {
-                    tr!(ui, "host.attach")
-                },
-                false,
-                move |s, _| s.connect_from_settings(&connect_id),
-            )
-            .h(26.)
-            .px(10.)
-            .shrink_by(0.),
-        );
-        #[cfg(unix)]
-        if detached && machine.remote_daemon {
-            let kill_id = machine.id.clone();
-            header_row = header_row.child(
-                button(ui, row())
-                    .key(format!("kill-server-{kill_id}"))
-                    .role("button")
-                    .label(tr!(ui, "host.kill"))
-                    .help(tr!(ui, "host.killHelp"))
-                    .size(26., 26.)
-                    .center()
-                    .radius(6.)
-                    .fill(ui.danger.alpha(0.10))
-                    .border(1., ui.danger.alpha(0.32))
-                    .shrink_by(0.)
-                    .on_press(move |s: &mut AppState| s.request_kill_host(&kill_id))
-                    .child(symbol(&TRASH, 13.5, ui.danger)),
-            );
-        }
-    } else {
-        #[cfg(unix)]
-        {
-            let detach_id = machine.id.clone();
-            let kill_id = machine.id.clone();
-            header_row = header_row
-                .child(
-                    text_button(
-                        ui,
-                        format!("detach-server-{detach_id}"),
-                        tr!(ui, "host.detachShort"),
-                        false,
-                        move |s, _| s.detach_host(&detach_id),
-                    )
-                    .h(26.)
-                    .px(8.)
-                    .shrink_by(0.)
-                    .help(tr!(ui, "host.detachHelp")),
-                )
-                .child(
-                    button(ui, row())
-                        .key(format!("kill-server-{kill_id}"))
-                        .role("button")
-                        .label(tr!(ui, "host.kill"))
-                        .help(tr!(ui, "host.killHelp"))
-                        .size(26., 26.)
-                        .center()
-                        .radius(6.)
-                        .fill(ui.danger.alpha(0.10))
-                        .border(1., ui.danger.alpha(0.32))
-                        .shrink_by(0.)
-                        .on_press(move |s: &mut AppState| s.request_kill_host(&kill_id))
-                        .child(symbol(&TRASH, 13.5, ui.danger)),
-                );
-        }
-    }
-
-    let mut routes_col = col()
-        .key(format!("server-routes-{}", machine.id))
-        .w_full()
-        .gap(5.)
-        .pt(6.)
-        .border_sides([1., 0., 0., 0.], ui.hairline);
-
-    if routes.len() > 1 {
-        let policy_label = match machine.route_policy {
-            RoutePolicy::Priority => tr!(ui, "route.policyPriority"),
-            RoutePolicy::Fastest => tr!(ui, "route.policyFastest"),
-        };
-        let toggle_id = machine.id.clone();
-        routes_col = routes_col.child(
-            row()
-                .w_full()
-                .px(2.)
-                .center_y()
-                .gap(8.)
-                .child(
-                    text(tr!(ui, "servers.routesHeading", count = routes.len()))
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate_fade()
-                        .font(label_font(10.5, 600.))
-                        .color(ui.muted),
-                )
-                .child(
-                    button(ui, row())
-                        .key(format!("server-route-policy-{}", machine.id))
-                        .role("button")
-                        .label(format!("{}: {policy_label}", tr!(ui, "route.policy")))
-                        .shrink_by(0.)
-                        .h(20.)
-                        .px(7.)
-                        .center_y()
-                        .radius(5.)
-                        .fill(ui.raised)
-                        .border(1., ui.border)
-                        .on_press(move |s: &mut AppState| s.toggle_machine_route_policy(&toggle_id))
-                        .child(
-                            text(policy_label)
-                                .font(label_font(10., 600.))
-                                .color(ui.body)
-                                .nowrap(),
-                        ),
-                ),
-        );
-    }
-
-    for (idx, route) in routes.into_iter().enumerate() {
-        let is_active = connected && active_route.as_deref() == Some(route.id.as_str());
-        let kind = route_kind(&route);
-        let endpoint = Endpoint::route(&route);
-        let reading = endpoint.as_ref().and_then(|e| state.probes.get(e));
-        let (rtt_opt, probe_color) = route_probe_display(ui, reading, endpoint.is_none());
-        let dot_color = if is_active { ui.online } else { probe_color };
-        let label = route.display_label(ui.messages);
-        let target = route.target_summary();
-        let jump_hint = route
-            .relay
-            .as_ref()
-            .and_then(|rel| rel.jump_machine_id.as_deref())
-            .and_then(|jid| machine_names.get(jid).copied())
-            .map(|jname| tr!(ui, "servers.relayVia", host = jname));
-
-        let mut title_row = row().w_full().center_y().gap(6.).child(
-            text(label.clone())
-                .min_w(0.)
-                .shrink()
-                .truncate_fade()
-                .font(label_font(11.5, 600.))
-                .color(ui.foreground)
-                .help(label),
-        );
-        if let Some(via) = jump_hint {
-            title_row = title_row.child(
-                text(via.clone())
-                    .min_w(0.)
-                    .shrink()
-                    .truncate_fade()
-                    .font(label_font(10., 550.))
-                    .color(ui.accent)
-                    .help(via),
-            );
-        }
-
-        let mut row_el = row()
-            .key(format!("server-route-{}-{}", machine.id, route.id))
-            .w_full()
-            .px(8.)
-            .py(6.)
-            .gap(7.)
-            .center_y()
-            .radius(7.)
-            .fill(if is_active {
-                ui.accent.alpha(0.10)
-            } else {
-                ui.raised
-            })
-            .border(
-                1.,
-                if is_active {
-                    ui.accent.alpha(0.32)
-                } else {
-                    rune::Color::TRANSPARENT
-                },
-            )
-            .child(
-                text(format!("#{}", idx + 1))
-                    .shrink_by(0.)
-                    .font(label_font(10., 600.).mono())
-                    .color(ui.faint),
-            )
-            .child(dot(dot_color).shrink_by(0.))
-            .child(kind_badge(
-                ui,
-                route_kind_label(ui, kind),
-                route_kind_color(ui, kind),
-                if kind == RouteKind::Direct {
-                    0.10
-                } else {
-                    0.12
-                },
-            ))
-            .child(
-                col().grow(1.).min_w(0.).gap(1.5).child(title_row).child(
-                    text(target.clone())
-                        .w_full()
-                        .min_w(0.)
-                        .truncate_fade()
-                        .font(label_font(10., 450.).mono())
-                        .color(ui.faint)
-                        .help(target),
-                ),
-            );
-
-        if let Some(rtt) = rtt_opt {
-            row_el = row_el.child(
-                text(rtt)
-                    .shrink_by(0.)
-                    .font(label_font(10., 550.).mono())
-                    .color(probe_color),
-            );
-        }
-
-        if is_active {
-            row_el = row_el.child(kind_badge(ui, tr!(ui, "route.active"), ui.online, 0.14));
-        } else if machine.remote_daemon {
-            #[cfg(unix)]
-            {
-                let host = machine.id.clone();
-                let rid = route.id.clone();
-                let action = if connected {
-                    tr!(ui, "route.switch")
-                } else {
-                    tr!(ui, "route.connect")
-                };
-                row_el = row_el.child(
-                    text_button(
-                        ui,
-                        format!("server-route-switch-{}-{}", machine.id, route.id),
-                        action,
-                        false,
-                        move |s, _| s.switch_route(&host, &rid),
-                    )
-                    .h(22.)
-                    .px(7.)
-                    .shrink_by(0.),
-                );
-            }
-        }
-
-        routes_col = routes_col.child(row_el);
-    }
-
-    col()
-        .w_full()
-        .px(8.)
-        .py(8.)
-        .gap(6.)
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
-        .child(header_row)
-        .child(routes_col)
-}
-
-pub(super) fn view(ui: &Ui, state: &AppState) -> El {
+fn topology(ui: &Ui, state: &AppState) -> El {
     let local = state.config.machines.iter().find(|m| m.is_local());
     let remotes: Vec<&Machine> = state
         .config
@@ -1054,13 +550,6 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         .iter()
         .filter(|m| !m.is_local())
         .collect();
-    let machine_names: HashMap<&str, &str> = state
-        .config
-        .machines
-        .iter()
-        .map(|m| (m.id.as_str(), m.display_name(ui.messages)))
-        .collect();
-
     let configured_count = remotes.len();
     let online_count = remotes
         .iter()
@@ -1079,14 +568,8 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
 
     let (children_map, roots, relay_hosts) = topology_children_map(&remotes);
 
-    let mut content = col()
-        .w_full()
-        .pb(12.)
-        .gap(12.)
-        .child(super::server_actions(ui));
-    if remotes.is_empty() {
-        content = content.child(super::hint(ui, tr!(ui, "switch.firstServer")));
-    } else if indirect_routes > 0 || total_routes > configured_count {
+    let mut content = col().w_full().pb(16.).gap(14.);
+    if !remotes.is_empty() {
         content = content
             .child(
                 row()
@@ -1143,50 +626,9 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             .child(super::divider(ui));
     }
 
-    let mut active = col().key("servers-connected").w_full().gap(8.);
-    let mut saved = col().key("servers-saved").w_full().gap(8.);
-    let mut has_active = false;
-    let mut has_saved = false;
-
-    for machine in &state.config.machines {
-        if machine.is_local() {
-            active = active.child(local_server_card(ui, state, machine));
-            has_active = true;
-            continue;
-        }
-        let card = remote_server_card(
-            ui,
-            state,
-            machine,
-            &machine_names,
-            relay_hosts.contains(&machine.id),
-        );
-        if state.machine_active(&machine.id) {
-            active = active.child(card);
-            has_active = true;
-        } else {
-            saved = saved.child(card);
-            has_saved = true;
-        }
-    }
-
-    if has_active {
-        content = content
-            .child(super::settings::section_heading(
-                ui,
-                "settings-connected-heading",
-                tr!(ui, "settings.connected"),
-            ))
-            .child(active);
-    }
-    if has_saved {
-        content = content
-            .child(super::settings::section_heading(
-                ui,
-                "settings-saved-heading",
-                tr!(ui, "settings.savedServers"),
-            ))
-            .child(saved);
-    }
     content
 }
+
+mod directory;
+pub(super) mod editor;
+pub(super) use directory::view;

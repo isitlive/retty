@@ -382,6 +382,9 @@ pub struct Inbox {
     pub previous: Filter,
     pub search_open: bool,
     pub fetch_open: bool,
+    pub path_open: bool,
+    pub file_picker_id: u64,
+    pub drop_host: Option<String>,
     pub fetch_path: rune::TextEdit,
     pub fetch_host: Option<String>,
     pub fetch_error: Option<String>,
@@ -442,6 +445,9 @@ impl Inbox {
             previous: Filter::All,
             search_open: false,
             fetch_open: false,
+            path_open: false,
+            file_picker_id: 0,
+            drop_host: None,
             fetch_path: rune::TextEdit::new(""),
             fetch_host: None,
             fetch_error: None,
@@ -537,8 +543,33 @@ impl Inbox {
             .count()
     }
 
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.uploading_count() + self.incoming_pending()
+    }
+
+    // The live progress control already owns active jobs. The bell is for
+    // new receipts and jobs that require a decision, counted once per file.
+    pub fn incoming_attention(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| match e.phase {
+                Phase::Received => e.unread,
+                Phase::Offline | Phase::Waiting | Phase::Paused(_) | Phase::Failed(_) => true,
+                Phase::Queued | Phase::Receiving(_) => false,
+            })
+            .count()
+    }
+
+    pub fn failed_uploads(&self) -> usize {
+        self.sent
+            .iter()
+            .filter(|e| matches!(e.status, Delivery::Failed(_)))
+            .count()
+    }
+
+    pub fn notification_count(&self) -> usize {
+        self.incoming_attention() + self.failed_uploads()
     }
 
     pub fn has_active_transfer(&self) -> bool {

@@ -172,11 +172,12 @@ fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     type_text(&mut rt, "16");
     rt.frame(0.2);
     assert_eq!(rt.state.form_field(0).text, "16");
-    press_button(&mut rt, "general-tab");
-    rt.frame(0.8);
     press_button(&mut rt, "setting-motion");
     rt.frame(0.2);
-    press_button(&mut rt, "form-save");
+    press_button(&mut rt, "general-tab");
+    rt.frame(0.8);
+    assert!(rt.find("setting-clipboard").is_some());
+    press_button(&mut rt, "close-panel");
     rt.frame(0.2);
     rt.frame(0.2);
     assert!(rt.state.config.reduce_motion);
@@ -215,9 +216,9 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     rt.set_viewport((520.0, 360.0), 1.0);
     rt.frame(1.7);
     rt.frame(2.5);
-    let (x, y) = rt.find("form-save").unwrap();
-    assert!(x < 520.0 && y < 360.0, "save clipped: {x},{y}");
-    press_button(&mut rt, "form-save");
+    let (x, y) = rt.find("close-panel").unwrap();
+    assert!(x < 520.0 && y < 360.0, "finish clipped: {x},{y}");
+    press_button(&mut rt, "close-panel");
     rt.frame(3.3);
     assert_eq!(rt.state.config.font_size, 15.0);
     assert!(rt.find(app::PRIMARY_PANE).is_some());
@@ -229,7 +230,7 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     form.parse(&rt.state.config);
     assert_eq!(form.rows.len(), 2);
     form.rows[0].selected = false;
-    rt.state.panel = app::Panel::Import(Box::new(form));
+    rt.update(|s, _| s.panel = app::Panel::Import(Box::new(form)));
     rt.frame(4.1);
     rt.frame(5.1);
     press_button(&mut rt, "form-save");
@@ -374,7 +375,7 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < close && close < center && center < plus && plus < 620.0,
+        0.0 < center && center < close && close < plus && plus < 620.0,
         "newest tab {center} close {close} plus {plus}"
     );
 }
@@ -415,7 +416,7 @@ fn late_osc_title_growth_on_earlier_tab_keeps_focused_tab_in_view() {
     let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < close && close < center && center < plus && plus < 620.0,
+        0.0 < center && center < close && close < plus && plus < 620.0,
         "focused tab pushed out of strip: center {center} close {close} plus {plus}"
     );
 }
@@ -679,6 +680,9 @@ fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_str
     rt.state.open_servers_settings();
     rt.frame(0.2);
 
+    assert!(rt.find("servers-topology-metrics").is_none());
+    press_button(&mut rt, "servers-topology");
+    rt.frame(0.33);
     assert!(rt.find("servers-topology-metrics").is_some());
     assert!(rt.find("servers-metric-configured").is_some());
     assert!(rt.find("servers-metric-online").is_some());
@@ -703,8 +707,8 @@ fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_str
         "expected local node vertically centered against roots: local_cy={local_cy} children_mid={children_mid}"
     );
 
-    // Scroll to server directory cards and verify route counts, rows, and policy toggle.
-    rt.update(|_, tx| tx.scroll_into_view(format!("server-routes-count-{multi_id}")));
+    // The graph is an optional view. Selecting a node opens its channels, without connecting.
+    press_button(&mut rt, &format!("topo-node-{multi_id}"));
     rt.frame(0.3);
     assert!(
         rt.find(&format!("server-routes-count-{multi_id}"))
@@ -716,16 +720,27 @@ fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_str
                 .is_some()
         );
     }
-    rt.update(|_, tx| tx.scroll_into_view(format!("server-route-{relay_id}-r-relay")));
+    press_button(&mut rt, &format!("server-settings-{relay_id}"));
     rt.frame(0.35);
     assert!(
-        rt.find(&format!("server-route-{relay_id}-r-relay"))
-            .is_some()
+        rt.state
+            .panel
+            .machine_form()
+            .unwrap()
+            .routes
+            .iter()
+            .any(|r| r.id == "r-relay" && r.is_relay)
     );
-
-    rt.update(|_, tx| tx.scroll_into_view(format!("server-route-policy-{multi_id}")));
-    rt.frame(0.4);
-    press_button(&mut rt, &format!("server-route-policy-{multi_id}"));
+    assert!(rt.find("route-row-0").is_some());
+    press_button(&mut rt, &format!("server-settings-{multi_id}"));
+    rt.frame(0.3);
+    press_button(&mut rt, "server-advanced");
+    rt.frame(0.35);
+    press_button(&mut rt, "route-policy-fastest");
+    rt.frame(0.3);
+    rt.update(|_, tx| tx.scroll_into_view("server-save"));
+    rt.frame(0.5);
+    press_button(&mut rt, "server-save");
     rt.frame(0.45);
     assert_eq!(
         rt.state.config.machine(&multi_id).unwrap().route_policy,
@@ -768,7 +783,9 @@ fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
     rt.frame(2.3);
     rt.frame(2.8);
     assert!(rt.find("machine-signal-local").is_some());
-    assert!(rt.state.config.active_page().is_root());
+    assert_eq!(rt.state.machine_home.as_deref(), Some("local"));
+    assert_eq!(rt.state.active_page_id(), page);
+    assert!(rt.state.focused_id().is_none());
     rt.state
         .session(id)
         .unwrap()
@@ -1321,15 +1338,12 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // Synthetic `notify_core` alerts alone don't mark real PTYs active, so `top-attention-jump`
-    // is hidden and `toggle-tools` falls back to showing `unread-count`.
-    assert!(rt.find("toggle-notifications").is_none());
-    assert!(rt.find("toggle-tools").is_some());
+    // A single bell remains in the same place, whether or not there is a live alert.
+    assert!(rt.find("toggle-tools").is_none());
+    assert!(rt.find("open-notifications").is_some());
     assert!(rt.find("top-attention-jump").is_none());
     assert!(rt.find("unread-count").is_some());
 
-    // Once a real unfocused terminal requests attention (BEL), `top-attention-jump` takes over
-    // on wide viewports so `toggle-tools` does not double-count, while narrow viewports fall back.
     #[cfg(unix)]
     {
         rt.state
@@ -1340,8 +1354,8 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
             s.session(second).is_some_and(|sess| sess.bell_count() > 0)
         }));
         rt.frame(0.1);
-        assert!(rt.find("top-attention-jump").is_some());
-        assert!(rt.find("unread-count").is_none());
+        assert!(rt.find("top-attention-jump").is_none());
+        assert!(rt.find("unread-count").is_some());
 
         rt.set_viewport((560.0, 600.0), 1.0);
         rt.frame(0.1);
@@ -1351,14 +1365,11 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         rt.frame(0.1);
     }
 
-    // Clicking the unified Activity button preserves drawer tab on wide viewports instead of
-    // hijacking to Notifications when the button badge did not show alert unreads.
-    press_button(&mut rt, "toggle-tools");
+    press_button(&mut rt, "open-notifications");
     rt.frame(10.2);
-    assert!(rt.find("drawer-tab-connections").is_some());
-    assert!(rt.find("drawer-tab-notifications").is_some());
-    assert!(rt.find("drawer-notifications-count").is_some());
-    press_button(&mut rt, "drawer-tab-notifications");
+    assert!(rt.find("drawer-tab-connections").is_none());
+    assert!(rt.find("drawer-tab-notifications").is_none());
+    assert!(rt.find("notify-mark-all-read").is_some());
     rt.frame(10.3);
     assert!(rt.state.notifications_open());
     assert!(rt.find("notifications-drawer").is_some());
@@ -1677,6 +1688,8 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
         }));
         rt.frame(0.2);
         rt.frame(0.2);
+        press_button(&mut rt, "open-notifications");
+        rt.frame(0.2);
         assert!(rt.find("top-attention-jump").is_some());
         press_button(&mut rt, "top-attention-jump");
         rt.frame(0.2);
@@ -1694,7 +1707,8 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
 
-    press_button(&mut rt, "toggle-tools");
+    secondary_click(&mut rt, "machine-open-local");
+    press_button(&mut rt, "machine-tools-local");
     rt.frame(0.2);
     assert!(rt.find("tools-add-forward-toggle").is_some());
     press_button(&mut rt, "tools-add-forward-toggle");
@@ -1753,7 +1767,7 @@ fn add_server_save_and_connect_and_offline_sidebar() {
     rt.frame(0.2);
     assert!(rt.find(&format!("saved-machine-{gpu_a}")).is_some());
 
-    // 2. Save & Connect creates the server and switches to its root page immediately.
+    // 2. Save & Connect opens the machine without creating a hidden workspace.
     rt.state.open_machine_form(None);
     rt.state.form_field(1).text = "ops@gpu-b.invalid".into();
     rt.frame(0.2);
@@ -1768,7 +1782,9 @@ fn add_server_save_and_connect_and_offline_sidebar() {
         .expect("gpu-b saved")
         .id
         .clone();
-    assert_eq!(rt.state.config.active_page().machine_id, gpu_b);
+    assert_eq!(rt.state.machine_home.as_ref(), Some(&gpu_b));
+    assert!(rt.state.config.pages_of(&gpu_b).next().is_none());
+    assert!(rt.state.focused_session().is_none());
 }
 
 #[test]
@@ -1972,9 +1988,7 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     }
     rt.frame(0.1);
     assert!(rt.find("settings-disconnect-mode").is_none());
-    if let app::Panel::Settings(form) = &mut rt.state.panel {
-        form.tab = crate::manage::SettingsTab::Servers;
-    }
+    rt.update(|s, _| s.settings_tab(crate::manage::SettingsTab::Servers));
     rt.frame(0.15);
     rt.update(|_, tx| tx.scroll_into_view(format!("server-phase-{host_id}")));
     rt.frame(0.2);
@@ -2042,7 +2056,8 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.frame(0.5);
     assert!(rt.find("tools-machine").is_none());
     assert!(rt.find(&format!("machine-{host_id}")).is_some());
-    press_button(&mut rt, &format!("menu-machine-{host_id}"));
+    assert!(rt.find(&format!("menu-machine-{host_id}")).is_none());
+    secondary_click(&mut rt, &format!("machine-open-{host_id}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("machine-attach-{host_id}")).is_some());
     assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
@@ -2107,7 +2122,8 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
 
     rt.frame(0.2);
-    press_button(&mut rt, &format!("menu-machine-{host_id}"));
+    assert!(rt.find(&format!("menu-machine-{host_id}")).is_none());
+    secondary_click(&mut rt, &format!("machine-open-{host_id}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
     assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
@@ -2123,8 +2139,9 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert!(rt.state.confirm_delete.is_none());
 
     // Confirm removes local tabs/sessions, purges notifications, returns to Idle, falls back to local.
-    rt.state.request_kill_host(&host_id);
+    rt.update(|s, _| s.request_kill_host(&host_id));
     rt.frame(0.2);
+    assert!(rt.state.confirm_delete.is_some());
     press_button(&mut rt, "confirm-remove");
     rt.frame(0.2);
     assert_eq!(rt.state.host_phase(&host_id), HostPhase::Idle);
@@ -2276,7 +2293,14 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
 
-    // 1. Mixed-state Workspace pip row + Machine segmented status bar render all 3 states.
+    // The header and localized workspace tooltip expose all three live states.
+    for name in ["blocked", "working", "idle"] {
+        assert!(
+            rt.find(&format!("overview-stat-{name}")).is_some(),
+            "{name}"
+        );
+    }
+    assert!(rt.find("overview-stat-done").is_none());
     assert!(rt.find("overview-canvas").is_some());
     assert!(rt.find("overview-canvas-controls").is_some());
     assert!(rt.find("overview-machine-bar-local").is_none());
@@ -2292,10 +2316,13 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
         .find(|e| e.key.as_deref() == Some(signal_key.as_str()))
         .expect("workspace pip row must render");
     let help = signal.help.as_deref().unwrap_or("");
-    assert!(
-        help.contains("1 blocked") && help.contains("1 working") && help.contains("1 idle"),
-        "expected full multi-state breakdown on workspace pip row, got {help:?}"
-    );
+    let messages = rt.state.appearance().language.messages();
+    let labels = [
+        tr!(@get messages,"program.blocked"),
+        tr!(@get messages,"program.working"),
+        tr!(@get messages,"switch.treeIdle"),
+    ];
+    assert_eq!(help, labels.map(|name| format!("{name} 1")).join(" · "));
     // Single-line deduplication: matching cwd omits subtitle while subdir shows `./sub`.
     let working_rect = rt
         .presented(&format!("overview-terminal-{t_working}"))

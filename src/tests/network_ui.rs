@@ -225,7 +225,7 @@ fn stale_proxy_shows_dismissible_banner_and_drawer_card_without_polluting_attent
 }
 
 #[test]
-fn healthy_latency_history_collapses_until_toggled_and_degraded_auto_expands() {
+fn latency_history_starts_visible_can_collapse_and_degraded_auto_expands() {
     use crate::latency::{Endpoint, Observation, Reading, Service};
     use std::time::{Duration, Instant};
 
@@ -251,11 +251,12 @@ fn healthy_latency_history_collapses_until_toggled_and_degraded_auto_expands() {
     rt.update(|s, _| s.open_network_details_for_pane(id1));
     rt.frame(1.0 / 60.0);
     assert!(rt.find("tools-card-latency").is_some());
-    assert!(rt.find("latency-history").is_none());
-
-    press_button(&mut rt, "tools-card-latency");
-    rt.frame(1.0 / 60.0);
     assert!(rt.find("latency-history").is_some());
+    for visible in [false, true] {
+        press_button(&mut rt, "tools-card-latency");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.find("latency-history").is_some(), visible);
+    }
 
     // Collapse back, then simulate a high-latency degraded reading -> auto-expands.
     press_button(&mut rt, "tools-card-latency");
@@ -303,4 +304,34 @@ fn disconnected_multi_route_pane_exposes_one_click_switch_route_button() {
     rt.frame(0.0);
     rt.frame(0.1);
     assert!(rt.find("switch-route-0").is_some());
+}
+
+#[test]
+fn latency_refresh_only_targets_the_machine_in_the_popover() {
+    use crate::latency::Endpoint;
+    let (mut state, _, _, id1, _) = remote_state_with_two_terminals();
+    state
+        .session_mut(id1)
+        .unwrap()
+        .disconnect(terminal::SessionStatus::Connecting("connecting".into()));
+    let focused = state.status_endpoint().unwrap();
+    let mut other = config::Machine::ssh("Lab", "lab.invalid");
+    other
+        .routes
+        .push(config::Route::new("backup", "backup.invalid"));
+    let id = other.id.clone();
+    let expected: Vec<_> = other
+        .all_routes()
+        .iter()
+        .filter_map(Endpoint::route)
+        .collect();
+    assert_eq!(expected.len(), 2);
+    state.config.upsert_machine(other);
+    state.machine_tools(&id);
+    let mut targets = Vec::new();
+    state.extend_connection_targets(&mut targets);
+    assert_eq!(targets, expected);
+    assert!(!targets.contains(&focused));
+    state.extend_connection_targets(&mut targets);
+    assert_eq!(targets, expected);
 }

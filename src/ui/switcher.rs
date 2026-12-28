@@ -75,7 +75,12 @@ fn connect_choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
     for candidate in &state.ssh_candidates {
         let addr = candidate.destination().unwrap_or_default();
         let name = candidate.name.as_str();
-        if !addr.is_empty() && seen_dests.contains(&addr.to_lowercase()) {
+        if state
+            .config
+            .machines
+            .iter()
+            .any(|m| crate::import::same_destination(m, candidate))
+        {
             continue;
         }
         if !needle.is_empty()
@@ -199,10 +204,15 @@ fn connect_view(
         .grow(1.)
         .scroll(rune::ScrollSpec::default())
         .key("quick-list");
-    for (i, item) in results.iter().enumerate() {
-        scroller = scroller.child(option(ui, state, item, i, active == i));
-    }
-    if count == 0 {
+    if count > 0 {
+        let ui = ui.clone();
+        scroller = scroller.child(col().key("quick-options").w_full().gap(2.).virtual_rows(
+            count,
+            42.,
+            |_: &AppState, i| format!("switch-item-{i}").into(),
+            move |s: &AppState, i| option(&ui, s, &results[i], i, i == active),
+        ));
+    } else {
         let label = if query.text.is_empty() {
             tr!(ui, "switch.noMachines")
         } else {
@@ -274,6 +284,7 @@ fn connect_view(
         .h_full()
         .child(
             row()
+                .key("connect-search")
                 .w_full()
                 .h(55.)
                 .px(17.)
@@ -293,6 +304,7 @@ fn connect_view(
         .child(scroller)
         .child(
             row()
+                .key("connect-actions")
                 .h(50.)
                 .px(12.)
                 .gap(8.)
@@ -318,13 +330,28 @@ fn connect_view(
     dialog(ui, state, body, width, height)
 }
 
-fn stat_metric(label: String, fg: rune::Color, weight: f32) -> El {
-    row().shrink_by(0.).h(24.).px(4.).center_y().child(
-        text(label)
-            .font(label_font(12., weight).mono())
-            .color(fg)
-            .nowrap(),
-    )
+fn stat_metric(
+    ui: &Ui,
+    icon: &'static rune::Icon,
+    label: String,
+    count: usize,
+    compact: bool,
+) -> El {
+    row()
+        .shrink_by(0.)
+        .h(26.)
+        .px(3.)
+        .gap(7.)
+        .center_y()
+        .label(label.clone())
+        .help(label.clone())
+        .child(symbol(icon, 15., ui.muted))
+        .child(
+            text(if compact { count.to_string() } else { label })
+                .font(label_font(12., 500.))
+                .color(ui.body)
+                .nowrap(),
+        )
 }
 
 fn cycle_in_list(list: &[usize], current: usize) -> Option<usize> {
@@ -367,7 +394,7 @@ fn overview_view(
     last_child: &HashMap<usize, usize>,
 ) -> El {
     let model = tree::build(ui, state);
-    let stats = model.stats;
+    use tree::StatusBucket::{Blocked, Done, Error, Idle, Working};
     let count = model.nav.len();
     let active = selected
         .unwrap_or(model.default_selected)
@@ -375,8 +402,18 @@ fn overview_view(
     let choice = model.nav.get(active).map(|n| n.target.clone());
     let moves: Vec<tree::NavMoves> = model.nav.iter().map(tree::NavNode::moves).collect();
     let parents: Vec<Option<usize>> = model.nav.iter().map(|n| n.parent).collect();
-    let attention_nodes = model.attention_nodes.clone();
-    let working_nodes = model.working_nodes.clone();
+    let statuses: Vec<_> = model.states().collect();
+    let attention_nodes: Vec<_> = statuses
+        .iter()
+        .filter_map(|&(i, status)| matches!(status, Blocked | Error).then_some(i))
+        .collect();
+    let nodes_for = |bucket| {
+        statuses
+            .iter()
+            .filter_map(|&(i, status)| (status == bucket).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    let working_nodes = nodes_for(Working);
     let remembered = last_child.clone();
 
     let header_h = 56.;
@@ -541,100 +578,100 @@ fn overview_view(
     let nav_boxes = node_boxes;
     let title = tr!(ui, "switch.title");
     let status_strip = (count > 0).then(|| {
+        let machines = model.machine_count();
+        let total = statuses.len();
+        let compact = if sub_strip {
+            viewport_w < 590.
+        } else {
+            usable_w < 800.
+        };
         let mut strip = row()
             .key("overview-status-strip")
             .min_w(0.)
             .grow(1.)
-            .gap(if sub_strip { 10. } else { 18. })
+            .gap(if compact { 5. } else { 10. })
             .center_y()
             .child(stat_metric(
-                tr!(ui, "switch.treeStatOnline", count = stats.machines),
-                ui.muted,
-                400.,
+                ui,
+                &SERVER,
+                tr!(ui, "switch.treeStatOnline", count = machines),
+                machines,
+                compact,
             ))
             .child(stat_metric(
-                tr!(ui, "switch.treeStatTotal", count = stats.total),
-                ui.muted,
-                400.,
-            ));
-        if stats.attention > 0 {
-            let attn_list = attention_nodes.clone();
-            let attn_boxes = nav_boxes.clone();
-            let metric = stat_metric(
-                tr!(ui, "switch.treeStatAttention", count = stats.attention),
-                ui.warning,
-                600.,
+                ui,
+                &PROMPT,
+                tr!(ui, "switch.treeStatTotal", count = total),
+                total,
+                compact,
+            ))
+            .child(el().w(1.).h(16.).mx(5.).fill(ui.border));
+        let mut first_attention = true;
+        for (bucket, kind) in [
+            (Blocked, "blocked"),
+            (Error, "error"),
+            (Working, "working"),
+            (Done, "done"),
+            (Idle, "idle"),
+        ] {
+            let list = nodes_for(bucket);
+            if list.is_empty() {
+                continue;
+            }
+            let key = if matches!(bucket, Blocked | Error) && first_attention {
+                first_attention = false;
+                "overview-jump-attention".to_string()
+            } else {
+                format!("overview-jump-{kind}")
+            };
+            let title = tr!(
+                ui,
+                "switch.jumpStatus",
+                status = bucket.label(ui),
+                count = list.len()
             );
+            let amount = list.len().to_string();
+            let boxes = nav_boxes.clone();
             strip = strip.child(
-                button(ui, metric)
-                    .key("overview-jump-attention")
+                button(ui, row())
+                    .key(key)
                     .role("button")
-                    .label(tr!(ui, "switch.overviewJumpAttention"))
-                    .help(tr!(ui, "switch.overviewJumpAttention"))
-                    .radius(4.)
-                    .hover_fill(ui.foreground.alpha(0.06))
+                    .label(title.clone())
+                    .help(title)
+                    .radius(6.)
+                    .h(28.)
+                    .px(5.)
+                    .center_y()
+                    .gap(6.)
+                    .shrink_by(0.)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Some(next) = cycle_in_list(&attn_list, active) {
+                        if let Some(next) = cycle_in_list(&list, active) {
                             select_overview_node(
                                 s,
                                 next,
                                 narrow,
-                                &attn_boxes,
+                                &boxes,
                                 [viewport_w, viewport_h],
                                 tx,
                             );
                         }
-                    }),
+                    })
+                    .child(bucket.icon(ui, format!("overview-stat-{kind}")))
+                    .child(
+                        text(amount)
+                            .font(label_font(12., 540.))
+                            .color(if bucket == Idle {
+                                ui.muted
+                            } else {
+                                ui.foreground
+                            }),
+                    ),
             );
-        }
-        if !sub_strip || stats.working > 0 {
-            let metric = stat_metric(
-                tr!(ui, "switch.treeStatWorking", count = stats.working),
-                if stats.working > 0 {
-                    ui.foreground
-                } else {
-                    ui.faint
-                },
-                400.,
-            );
-            if stats.working > 0 {
-                let work_list = working_nodes.clone();
-                let work_boxes = nav_boxes.clone();
-                strip = strip.child(
-                    button(ui, metric)
-                        .key("overview-jump-working")
-                        .role("button")
-                        .label(tr!(ui, "switch.overviewJumpWorking"))
-                        .help(tr!(ui, "switch.overviewJumpWorking"))
-                        .radius(4.)
-                        .hover_fill(ui.foreground.alpha(0.06))
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            if let Some(next) = cycle_in_list(&work_list, active) {
-                                select_overview_node(
-                                    s,
-                                    next,
-                                    narrow,
-                                    &work_boxes,
-                                    [viewport_w, viewport_h],
-                                    tx,
-                                );
-                            }
-                        }),
-                );
-            } else {
-                strip = strip.child(metric);
-            }
-        }
-        if viewport_w >= 860.0 {
-            strip = strip.child(stat_metric(
-                tr!(ui, "switch.treeStatIdle", count = stats.idle),
-                ui.faint,
-                400.,
-            ));
         }
         strip
     });
     let mut header = row()
+        .key("overview-heading")
         .w_full()
         .h(header_h)
         .pl(28. + ui.panel.chrome.leading)

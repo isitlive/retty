@@ -142,6 +142,8 @@ impl Route {
 /// A concrete SSH route ready to probe or connect, with inherited machine defaults applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRoute {
+    /// Imported machines already have a concrete endpoint and must not run ssh -G.
+    pub independent: bool,
     pub id: String,
     pub label: String,
     pub host: String,
@@ -195,6 +197,12 @@ pub struct Machine {
     /// Missing in older configs. Only infer defaults for the original local IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_name: Option<bool>,
+    /// Original display alias. Its presence marks a standalone copy of the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_alias: Option<String>,
+    /// Explicit IdentityFile path suggestions. They do not select credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_hints: Vec<PathBuf>,
     /// SSH host. `None` means this computer.
     #[serde(default)]
     pub host: Option<String>,
@@ -248,6 +256,8 @@ impl Machine {
             id: "local".into(),
             name: tr!("machine.local").into(),
             default_name: None,
+            ssh_alias: None,
+            identity_hints: Vec::new(),
             host: None,
             user: None,
             port: None,
@@ -313,6 +323,7 @@ impl Machine {
                     continue;
                 };
                 list.push(ResolvedRoute {
+                    independent: self.ssh_alias.is_some(),
                     id: route.id.clone(),
                     label: route.label.clone(),
                     host: route_host,
@@ -322,10 +333,12 @@ impl Machine {
                         .identity_file
                         .clone()
                         .or_else(|| self.identity_file.clone()),
+                    // In unified mode the top-level jump mirrors the first
+                    // channel for legacy readers. Never leak it to a direct sibling.
                     proxy_jump: if route.relay.is_some() {
                         None
                     } else {
-                        route.proxy_jump.clone().or_else(|| self.proxy_jump.clone())
+                        route.proxy_jump.clone()
                     },
                     relay: route.relay.clone(),
                 });
@@ -338,6 +351,7 @@ impl Machine {
         };
         let mut list = Vec::with_capacity(1 + self.routes.len());
         list.push(ResolvedRoute {
+            independent: self.ssh_alias.is_some(),
             id: PRIMARY_ROUTE_ID.to_owned(),
             label: String::new(),
             host: host.clone(),
@@ -358,6 +372,7 @@ impl Machine {
                 continue;
             };
             list.push(ResolvedRoute {
+                independent: self.ssh_alias.is_some(),
                 id: route.id.clone(),
                 label: route.label.clone(),
                 host: route_host,
@@ -388,6 +403,10 @@ impl Machine {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn with_route(&self, route: &ResolvedRoute) -> Self {
         let mut copy = self.clone();
+        // A concrete channel must not get redirected to the first unified route
+        // when destination() is called by the SSH master.
+        copy.routes.clear();
+        copy.unified_routes = false;
         copy.host = Some(route.host.clone());
         copy.user = route.user.clone();
         copy.port = route.port;
@@ -416,20 +435,37 @@ impl Machine {
             })
     }
 
+    pub fn primary_transport(&self) -> std::borrow::Cow<'_, Self> {
+        if self.unified_routes
+            && let Some(first) = self.all_routes().into_iter().next()
+        {
+            return std::borrow::Cow::Owned(self.with_route(&first));
+        }
+        std::borrow::Cow::Borrowed(self)
+    }
+
     pub fn control_path(&self) -> PathBuf {
+        if let std::borrow::Cow::Owned(first) = self.primary_transport() {
+            return first.control_path();
+        }
         // A changed account or relay must never reuse the previous destination's master.
         ssh_control_path(&format!(
-            "{}:{:?}:{:?}:{:?}:{:?}:{}",
+            "{}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}",
             self.id,
             self.destination(),
             self.port,
             self.identity_file,
             self.relay.as_ref().map(|r| (&r.server, &r.node)),
+            self.proxy_jump,
+            self.ssh_alias.is_some(),
             retty_net::compression_option()
         ))
     }
 
     pub fn target(&self) -> TerminalTarget {
+        if let std::borrow::Cow::Owned(first) = self.primary_transport() {
+            return first.target();
+        }
         match self.destination() {
             Some(destination) => {
                 let share = self.network_share();
@@ -440,7 +476,23 @@ impl Machine {
                     control_path: self.control_path(),
                     // Plain SSH asks its authenticated ControlMaster separately.
                     // Passing -R here would make a later acknowledgement ambiguous.
-                    extra_args: Vec::new(),
+                    extra_args: {
+                        let mut extra = Vec::new();
+                        if self.ssh_alias.is_some() {
+                            extra.extend(["-F".into(), "none".into()]);
+                        }
+                        if self.identity_file.is_some() {
+                            extra.push("-oIdentitiesOnly=yes".into());
+                        }
+                        if let Some(jump) = self
+                            .proxy_jump
+                            .as_deref()
+                            .filter(|j| crate::import::valid_proxy_jump(j))
+                        {
+                            extra.extend(["-J".into(), jump.to_string()]);
+                        }
+                        extra
+                    },
                     remote_env: share.as_ref().map(NetworkShare::env).unwrap_or_default(),
                 }
             }
@@ -572,6 +624,9 @@ impl WorkPage {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Optional fallback path, never private key material. Per-machine and route paths override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_identity_file: Option<PathBuf>,
     pub machines: Vec<Machine>,
     pub pages: Vec<WorkPage>,
     pub active_page_id: String,
@@ -622,6 +677,7 @@ pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            default_identity_file: None,
             machines: vec![Machine::local()],
             pages: vec![WorkPage {
                 id: "page-1".into(),
@@ -740,6 +796,21 @@ impl AppConfig {
                 .unwrap();
             self.active_page_id.clone_from(&fallback.id);
         }
+    }
+
+    pub fn connection_machine(&self, id: &str) -> Option<Machine> {
+        self.machine(id).map(|m| self.effective_machine(m))
+    }
+
+    /// Snapshot at the I/O boundary. Never write inherited settings into a saved definition.
+    pub fn effective_machine(&self, machine: &Machine) -> Machine {
+        let mut machine = machine.clone();
+        if !machine.is_local() && machine.identity_file.is_none() {
+            machine
+                .identity_file
+                .clone_from(&self.default_identity_file);
+        }
+        machine
     }
 
     pub fn machine(&self, id: &str) -> Option<&Machine> {

@@ -8,6 +8,7 @@ use crate::app::AppState;
 use crate::appearance::Theme;
 use crate::render::Palette;
 
+#[derive(Clone)]
 pub(super) struct Ui {
     pub panel: PanelLayout,
     pub messages: &'static rune_i18n::I18n,
@@ -59,24 +60,24 @@ impl Ui {
             messages: appearance.language.messages(),
             dark,
             reduce_motion: state.reduce_motion(),
-            bg: color(0x1b1c29, 0xf0f1f8, 0x172324),
-            sidebar_bg: color(0x25263b, 0xf2f2f9, 0x192929),
-            selected_bg: color(0x30313e, 0xdcdde5, 0x2c3737),
-            panel_bg: color(0x222330, 0xf9fafe, 0x1c2c2b),
-            raised: color(0x2c2d3b, 0xffffff, 0x293e3d),
-            body: color(0xc0c0d3, 0x41485d, 0xc5d2ce),
-            accent_text: color(0x21183c, 0xffffff, 0x171624),
-            field_bg: color(0x191a27, 0xedecf4, 0x121f1e),
-            border: color(0x30313c, 0xdcdde5, 0x303c3b),
-            hairline: color(0x282836, 0xe5e6ed, 0x242e2f),
+            bg: color(0x17181c, 0xf4f4f6, 0x172324),
+            sidebar_bg: color(0x17181c, 0xf4f4f6, 0x172324),
+            selected_bg: color(0x2c2d33, 0xdcdde5, 0x2c3737),
+            panel_bg: color(0x202126, 0xf9fafe, 0x1c2c2b),
+            raised: color(0x2b2d34, 0xffffff, 0x293e3d),
+            body: color(0xc9cbd2, 0x41485d, 0xc5d2ce),
+            accent_text: color(0x151429, 0xffffff, 0x171624),
+            field_bg: color(0x18191e, 0xedecf4, 0x121f1e),
+            border: color(0x2c2d33, 0xdcdde5, 0x303c3b),
+            hairline: color(0x25262d, 0xe5e6ed, 0x242e2f),
             foreground: c(terminal.foreground),
-            muted: color(0x999bb2, 0x626981, 0x94aba8),
-            faint: color(0x83869e, 0x727890, 0x839995),
+            muted: color(0x9a9da8, 0x626981, 0x94aba8),
+            faint: color(0x80848f, 0x727890, 0x839995),
             accent: c(accent),
-            online: color(0x62d6a4, 0x149b69, 0x74d9a4),
-            danger: color(0xff939c, 0xb4293e, 0xff9995),
-            warning: color(0xf0c784, 0x985611, 0xf0c784),
-            track: color(0x515364, 0xb2bac6, 0x415652),
+            online: color(0x67d6a0, 0x149b69, 0x74d9a4),
+            danger: color(0xff8285, 0xb4293e, 0xff9995),
+            warning: color(0xefb869, 0x985611, 0xefb869),
+            track: color(0x50535d, 0xb2bac6, 0x415652),
             terminal,
         }
     }

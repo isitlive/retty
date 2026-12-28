@@ -799,6 +799,22 @@ impl TerminalSession {
         *self = fresh;
     }
 
+    /// Render-only fixture. No PTY, network connection or daemon session.
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    pub(crate) fn preview(
+        id: usize,
+        page_id: String,
+        title: &str,
+        dir: &str,
+        output: &[u8],
+    ) -> Self {
+        let mut session = Self::pending(id, page_id, dir.into(), title.into(), None);
+        session.status = SessionStatus::Running;
+        session.hosted_remote = false;
+        session.parser.process(output);
+        session
+    }
+
     #[cfg(all(test, not(unix)))]
     pub fn disconnect(&mut self, status: SessionStatus) {
         self.backend = Backend::Pending(None);

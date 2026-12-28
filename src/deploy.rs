@@ -335,9 +335,22 @@ fn relay_proxy_command(relay: &crate::config::RelayRoute) -> Option<String> {
 
 fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64) -> Command {
     let mut cmd = Command::new("ssh");
-    #[cfg(test)]
-    if let Some(config) = std::env::var_os("RETTY_TEST_SSH_CONFIG") {
-        cmd.arg("-F").arg(config);
+    if machine.ssh_alias.is_some() {
+        cmd.args(["-F", "none"]);
+        #[cfg(test)]
+        if let Some(config) = std::env::var_os("RETTY_TEST_SSH_CONFIG") {
+            let known_hosts = std::path::Path::new(&config).with_file_name("known_hosts");
+            cmd.arg(format!("-oUserKnownHostsFile={}", known_hosts.display()))
+                .args([
+                    "-oGlobalKnownHostsFile=/dev/null",
+                    "-oStrictHostKeyChecking=yes",
+                ]);
+        }
+    } else {
+        #[cfg(test)]
+        if let Some(config) = std::env::var_os("RETTY_TEST_SSH_CONFIG") {
+            cmd.arg("-F").arg(config);
+        }
     }
     cmd.arg("-S").arg(control).args([
         "-T",
@@ -355,7 +368,7 @@ fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64
         cmd.arg("-p").arg(port.to_string());
     }
     if let Some(path) = &machine.identity_file {
-        cmd.arg("-i").arg(path);
+        cmd.arg("-oIdentitiesOnly=yes").arg("-i").arg(path);
     }
     if let Some(relay) = &machine.relay
         && let Some(proxy_cmd) = relay_proxy_command(relay)
@@ -832,6 +845,7 @@ impl Connection {
         let routes = machine.all_routes();
         if routes.len() <= 1 {
             let route = routes.into_iter().next().unwrap_or_else(|| ResolvedRoute {
+                independent: machine.ssh_alias.is_some(),
                 id: PRIMARY_ROUTE_ID.to_owned(),
                 label: String::new(),
                 host: machine.host.clone().unwrap_or_default(),
@@ -1572,6 +1586,7 @@ mod ssh_tests {
         use crate::latency::RouteProbe;
 
         let route = |id: &str| ResolvedRoute {
+            independent: false,
             id: id.into(),
             label: id.into(),
             host: "example.invalid".into(),

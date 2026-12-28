@@ -63,7 +63,7 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
                 };
                 let (_, y) = rt.find(key).unwrap();
                 assert!((y - (lights[0][1] + lights[0][3] / 2.0)).abs() <= 1.0);
-                assert!(rt.find("toggle-tools").unwrap().0 < width);
+                assert!(rt.find("open-notifications").unwrap().0 < width);
             } else {
                 assert!(rt.find("close-panel").unwrap().0 < width);
             }
@@ -72,7 +72,7 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
 }
 
 #[test]
-fn closing_an_inactive_tab_from_the_left_keeps_focus_and_enables_consecutive_close() {
+fn closing_an_inactive_tab_from_the_right_keeps_focus_and_enables_consecutive_close() {
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
     state.add_terminal();
@@ -87,12 +87,12 @@ fn closing_an_inactive_tab_from_the_left_keeps_focus_and_enables_consecutive_clo
     let (leading, _) = rt.presented(&format!("tab-leading-{first}")).unwrap();
     let (close, _) = rt.presented(&key).unwrap();
     assert!(
-        close[0] >= tab[0] && close[0] - tab[0] <= 10.0,
-        "expected close button anchored to left edge: tab={tab:?} close={close:?}"
+        close[0] + close[2] <= tab[0] + tab[2] && tab[0] + tab[2] - close[0] - close[2] <= 10.0,
+        "expected close button anchored to right edge: tab={tab:?} close={close:?}"
     );
     assert!(
-        (close[0] - leading[0]).abs() <= 2.0,
-        "expected close button to hover-swap over leading slot: leading={leading:?} close={close:?}"
+        close[0] > leading[0] + leading[2],
+        "status must remain visible beside a separate close target: leading={leading:?} close={close:?}"
     );
     assert!(rt.presented(&format!("tab-divider-{second}")).is_none());
     let first_close_x = close[0];
@@ -107,7 +107,7 @@ fn closing_an_inactive_tab_from_the_left_keeps_focus_and_enables_consecutive_clo
     assert_eq!(rt.state.focused_id(), Some(current));
     assert!(rt.state.tab_drag.is_none());
 
-    // After closing tab #1, tab #2 slides into the exact same left-edge close coordinate.
+    // After closing tab #1, tab #2 slides into the exact same right-edge close coordinate.
     rt.frame(0.6);
     let (second_close, _) = rt.presented(&format!("close-tab-{second}")).unwrap();
     assert!(

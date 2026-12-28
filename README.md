@@ -8,7 +8,7 @@
 
 Retty 使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建，兼顾原生桌面性能与持久化远程开发体验。通过 SSH 连接服务器时，Retty 会自动识别远端平台并部署或复用单文件静态 `retty-daemon`，无需预装 Rust、root 权限或 systemd 服务。
 
-Linux 原生窗口示例：[在线文档站](https://isitlive.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [工作区总览](website/public/images/overview-zh.png) · [文件传输](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
+[在线文档](https://isitlive.github.io/retty/) · [终端与分屏](website/public/images/workspace-zh.png) · [工作区总览](website/public/images/overview-zh.png) · [文件传输](website/public/images/files-zh.png) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
 
 ---
 
@@ -16,10 +16,10 @@ Linux 原生窗口示例：[在线文档站](https://isitlive.github.io/retty/) 
 
 - **关窗不掉线**：会话由本机或远端 `retty-daemon`（协议 `20`）托管，重连自动恢复 Shell、进程、目录、屏幕与滚回历史，不重放初始化命令与未提交输入。
 - **零配置远端部署**：桌面端内置 Linux `x86_64` / `aarch64` 静态 musl daemon，首次连接按 SHA-256 校验上传并原子安装，后续代码变更按构建指纹自动无感升级。
-- **机器 · 工作区 · 分屏**：按机器与项目工作区组织终端；任意已有标签可随时组合为平铺/左右/上下分屏，拆组不中断进程；`⌘ K` / `Ctrl Shift K` 按机器和工作区切换终端。
-- **画布（Canvas）**：选中终端文字或用 `retty view report.md` 在终端旁阅读 Markdown、公式、图表与图片。在画布中编辑副本、写反馈，选择仅填入或发送并回车。
-- **双向文件与剪贴板**：`⌘ V` / `Ctrl Shift V` 直接粘贴截图或文件到远端缓存并插入路径；「文件传输」面板拆分为对称的 **↓ 收文件**（远端只读目录浏览、跨目录多选、粘贴路径拉取）与 **↑ 发文件**（直进拖放区 + 系统多选、多机广播、实时进度与顶栏胶囊），支持小文件优先、离线排队、断点续传、SHA-256 校验与自动保存目录。
-- **按需端口转发与网络共享**：点击远程终端中的 `localhost` / OSC 8 链接自动建立或复用本地转发；支持按机器开关反向 SOCKS 共享本机网络。
+- **机器、工作区与分屏**　点击机器进入主页，按需创建工作区或临时终端。用 `⌘ K` / `Ctrl Shift K` 切换终端。组合或拆开分屏时，终端中的进程继续运行。
+- **双向文件与剪贴板**　从机器行的文件夹浏览、下载和上传文件，在「传输记录」查看进度。文件传输支持暂停、断点续传与 SHA-256 校验。直接使用 `⌘ V` / `Ctrl Shift V` 粘贴截图或文件时，Retty 会上传到远端缓存并插入路径。
+- **延迟、端口转发与网络共享**　点击机器行的延迟值查看历史、添加转发或开启共享。也可直接点击远程终端中的 `localhost` 链接建立或复用本地转发。
+- **画布**　从终端菜单打开，或运行 `retty view report.md` 在终端旁阅读 Markdown、公式、图表与图片。可在副本上编辑并把反馈发回终端。
 - **现代终端协议**：支持 Kitty 键盘协议 / `modifyOtherKeys`（区分 `Shift+Enter` 与 `Enter`）、OSC 8 超链接、OSC 10/11/2031 主题查询、OSC 133 命令块、DEC 2026 同步刷新、DEC 2027 字素簇及 Kitty / iTerm2 / Sixel 内联图片。
 
 ---
@@ -45,7 +45,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 | Linux | `x86_64` / `arm64` | DEB | `tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享） |
 | Windows | `x86_64` | 当前用户 MSI | ZIP | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、文件传输与反向共享仅限 Unix 桌面端 |
 
-- **自动更新**：默认后台检查 GitHub Releases（可在「设置 → 行为」关闭或手动检查），下载前强制校验 SHA-256 摘要，并核对版本与签名。支持命令行 `retty --check-update` 与 `retty --update`。
+- **自动更新**：默认后台检查 GitHub Releases（可在「设置 → 外观 → 更多偏好设置」关闭或手动检查），下载前强制校验 SHA-256 摘要，并核对版本与签名。支持命令行 `retty --check-update` 与 `retty --update`。
 - **签名说明**：macOS 构建默认采用本机临时签名（未公证）；Windows 安装包未做发布者签名。
 
 ---
@@ -59,7 +59,11 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 | 新建工作区 | `⌘ N` | `Ctrl Shift N` |
 | 新建 / 关闭终端 | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `Ctrl Shift W` |
 | 切换标签 | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
-| 组合或调整分屏 | `⌘ D` | `Ctrl Shift D` |
+| 向右 / 向下分屏 | `⌘ D` / `⌘ Shift D` | `Ctrl Shift D` / `Ctrl Alt D` |
+| 选择机器 | `⌘ Shift O` | `Ctrl Shift O` |
+| 展开或收起侧栏 | `⌘ B` | `Ctrl Shift B` |
+| 连接与端口 | `⌘ Shift B` | `Ctrl Alt B` |
+| 通知 / 下一个待处理终端 | `⌘ Shift M` / `⌘ Shift U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | 切换窗格 / 调整分隔线 | `⌘ Shift 方向键` / `⌘ Shift ⌥ 方向键` | `Ctrl Shift 方向键` / `Ctrl Shift Alt 方向键` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
 | 查找历史 / 搜索文件传输 | `⌘ F` | `Ctrl Shift F` |
@@ -73,7 +77,23 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 
 ## 服务器托管与自动化
 
-在「设置 → 服务器」添加主机或从 `~/.ssh/config`（含 `Include`）批量导入别名，点击侧栏「机器」旁的 **+** 即可连接。
+点击侧栏的机器名或用「机器」旁的 **+** 选择服务器。机器主页提供「新建工作区」和「新建临时终端」，也可以回到已有的临时终端。进入机器只建立所需的连接。新建工作区后会保留空白页，直到你明确创建终端。
+
+| 想做的事 | 入口 |
+| --- | --- |
+| 浏览、上传或下载文件 | 托管机器行的文件夹。面板下方的「传输记录」可查收发进度和历史 |
+| 查看延迟、共享本机网络或管理转发 | 点击机器行的信号和毫秒数。更多诊断在「连接详情」 |
+| 编辑服务器 | 右键点击机器名，或打开「设置 → 服务器」 |
+| 查看终端提醒和待收文件 | 右上角的铃铛 |
+| 按状态找终端 | 打开工作区总览，点顶部对应的状态计数 |
+
+### SSH 导入和密钥
+
+在「设置 → 服务器」添加地址或从 `~/.ssh/config` 批量导入。读取本地配置时会处理 `Include`。导入预览默认收起 GitHub、GitLab 等代码托管服务，展开后可以逐项勾选。只保存定义时不会创建工作区或终端。重启后，尚未使用的导入项不会被逐台探测。
+
+- 导入使用具体的 `Host` 别名和 `HostName` 地址，`IdentityFile` 仅提供可选的密钥路径。Retty 用独立的 SSH 通道连接这些新导入的主机。请在服务器详情中填写需要的用户名、端口、跳板与备用通道。已有连接定义保持原有行为。
+- 可在列表下方设默认 SSH 密钥。通道指定的密钥优先，其次是服务器密钥、默认密钥。留空时交给 OpenSSH 选择。配置中只保存路径。
+- 服务器超过 8 台时可按 `/` 搜索名称、别名、地址、用户名和端口，用方向键与回车选择。在多台服务器间切换会保留各自的修改，保存后用于后续连接。
 
 ### Daemon 自动部署与无感升级
 
@@ -110,6 +130,8 @@ printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
 
 ### 双向文件传输
 
+在机器行点文件夹进入只读目录浏览器。下载可直接选择文件，也可按路径拉取。上传和拖放先确认接收机器，文件送到对方的 Retty 收件箱（`~/.retty/inbox/`）。在远程终端粘贴文件则会上传到缓存并插入路径。
+
 ```sh
 # Agent / 远端脚本发文件到桌面（离线自动排队，重连后校验 SHA-256 续传）
 retty send ./report.pdf
@@ -119,8 +141,8 @@ retty send --json -- "实验结果 01.csv" ./chart.png
 retty inbox --json
 ```
 
-- **↓ 收文件（远端 → 本机）**：点击底部「收文件」先选来源机器（离线节点绝不回退读本机），在只读目录浏览器中支持跨目录多选、目录内筛选与多行路径粘贴拉取；支持小文件优先（`<= 16 MiB`）、`全部接收`、无覆盖批量导出与可选「自动保存接收文件」目录（后台复制且保留未读红点）。
-- **↑ 发文件（本机 → 远端）**：点击底部「发文件」直进右侧面板（不强弹阻塞窗口），上方为拖放区（点击唤起系统多选，支持分批拖入/追加），下方同步多选目标机器广播；优先 `rsync`，依次回退 `scp` 与 SSH 直传，单文件上限 4 GiB，支持实时进度/速率/ETA、顶栏进度胶囊、取消、失败重试与已发送路径填入终端。
+- **收文件**　点机器行的文件夹选择远端文件。可以跨目录多选、筛选文件名或粘贴多行路径。接收列表支持暂停、续传、批量导出和自动保存副本。
+- **发文件**　在所选机器的文件面板点「上传」，或把本机文件拖到这里。确认文件和目标机器后发送，单文件上限 4 GiB。点顶栏进度查看任务，点「传输记录」查看已接收和已发送文件。
 - 剪贴板粘贴的图片与远端文件存放在独立缓存目录 `~/.retty/cache/`（上限 8 GiB，超过 24 小时自动清理）；普通多行粘贴保留浮动确认，防止误执行命令。
 
 ### 外部程序状态信号（OSC 7501）

@@ -8,11 +8,13 @@ mod drop;
 #[cfg(unix)]
 mod files;
 mod groups;
+mod home;
 mod input;
 mod layout_audit;
 mod monkey;
 mod network_ui;
 mod scratchpad;
+mod servers;
 mod sessions;
 #[cfg(unix)]
 mod ssh;
@@ -167,4 +169,13 @@ fn drag_divider(rt: &mut Runtime<AppState>, dx: f32) {
     rt.pointer_move(x + dx, y);
     rt.pointer_up(x + dx, y);
     rt.frame(1.0 / 60.0);
+}
+
+fn secondary_click(rt: &mut Runtime<AppState>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("missing control {key}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.2);
 }

@@ -18,9 +18,13 @@ pub enum SettingsTab {
     General,
     Servers,
     Shortcuts,
+    About,
 }
 
+mod servers;
+pub(crate) use servers::{KeyTarget, ServerBrowser, ServerExit};
 pub struct SettingsForm {
+    pub servers: ServerBrowser,
     pub tab: SettingsTab,
     return_to_inbox: bool,
     pub fields: [TextEdit; 1],
@@ -66,7 +70,10 @@ impl DeleteTarget {
                     && state.config.page(id).is_some()
             }
             Self::Machine(id) => {
-                matches!(&state.panel, Panel::Machine(form) if form.id.as_deref() == Some(id))
+                state
+                    .panel
+                    .machine_form()
+                    .is_some_and(|form| form.id.as_deref() == Some(id))
                     && state
                         .config
                         .machine(id)
@@ -181,6 +188,8 @@ pub struct RouteDraft {
 
 /// Adding or editing an SSH machine.
 pub struct MachineForm {
+    pub ssh_alias: Option<String>,
+    pub details: bool,
     /// The machine being edited; `None` adds a new one.
     pub id: Option<String>,
     pub fields: [TextEdit; 7],
@@ -195,6 +204,7 @@ pub struct MachineForm {
 
 /// Editing a work page's definition.
 pub struct PageForm {
+    pub new_on: Option<String>,
     pub page_id: String,
     pub fields: [TextEdit; 4],
     pub error: Option<String>,
@@ -260,8 +270,8 @@ impl AppState {
 
     /// The typed text field for a connection route row in the machine form.
     pub fn route_field(&mut self, row: usize, field: RouteField) -> &mut TextEdit {
-        match &mut self.panel {
-            Panel::Machine(form) => match form.routes.get_mut(row) {
+        match self.panel.machine_form_mut() {
+            Some(form) => match form.routes.get_mut(row) {
                 Some(route) if route.is_relay => match field {
                     RouteField::Label => &mut route.label,
                     RouteField::HostOrServer => &mut route.relay_server,
@@ -281,6 +291,7 @@ impl AppState {
     }
 
     pub fn close_panel(&mut self) {
+        self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
         self.panel = Panel::None;
         self.scratchpad.zoom_target = None;
@@ -302,6 +313,24 @@ impl AppState {
         }
     }
 
+    /// Let the other utility buttons replace a popover directly. Never bypass
+    /// a prompt, retarget a draft, or make the terminal behind it clickable.
+    pub(crate) fn can_switch_utility(&self) -> bool {
+        if !self.tools_open
+            || !matches!(self.panel, Panel::None)
+            || self.confirming_removal()
+            || self.pending_paste.is_some()
+            || self.net_ui.forward_form_open
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.inbox_open() && (self.inbox.actions.is_some() || self.inbox.send_draft.is_some()) {
+            return false;
+        }
+        true
+    }
+
     pub fn connections_open(&self) -> bool {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
     }
@@ -311,7 +340,8 @@ impl AppState {
         if self.inbox_open() && self.inbox.confirming() {
             return true;
         }
-        self.confirm_delete.is_some()
+        matches!(&self.panel,Panel::Settings(f) if f.servers.pending_exit.is_some())
+            || self.confirm_delete.is_some()
             || self.closing.is_some()
             || self.scratchpad.closing_document().is_some()
     }
@@ -324,13 +354,30 @@ impl AppState {
         let target = match &self.panel {
             Panel::Page(form) => Some(DeleteTarget::Page(form.page_id.clone())),
             Panel::PageMenu(id) => Some(DeleteTarget::Page(id.clone())),
-            Panel::Machine(form) => form.id.clone().map(DeleteTarget::Machine),
+            Panel::Machine(_) | Panel::Settings(_) => self
+                .panel
+                .machine_form()
+                .and_then(|f| f.id.clone())
+                .map(DeleteTarget::Machine),
             _ => None,
         };
         self.confirm_delete = target.filter(|target| target.valid(self));
     }
 
     pub(crate) fn confirm_removal(&mut self) {
+        if let Panel::Settings(form) = &mut self.panel
+            && let Some(exit) = form.servers.pending_exit.take()
+        {
+            match exit {
+                ServerExit::Close => self.finish_dismiss_panel(),
+                ServerExit::Enter(id) if self.config.machine(&id).is_some() => {
+                    self.close_panel();
+                    self.connect_machine(&id);
+                }
+                ServerExit::Enter(_) => {}
+            }
+            return;
+        }
         if self.scratchpad.finish_document_close(true) {
             self.focus_canvas_editor();
             return;
@@ -371,6 +418,15 @@ impl AppState {
 
     /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
     pub fn back(&mut self) {
+        if let Panel::Settings(form) = &mut self.panel
+            && form.servers.pending_exit.take().is_some()
+        {
+            return;
+        }
+        if self.tools_open && self.tools_picker {
+            self.tools_picker = false;
+            return;
+        }
         if self.scratchpad.finish_document_close(false) {
             self.focus_canvas_editor();
             return;
@@ -401,7 +457,18 @@ impl AppState {
                 return;
             }
             if self.inbox.fetch_open {
-                self.inbox.fetch_open = false;
+                if self.inbox.path_open {
+                    self.inbox.path_open = false;
+                } else if self.inbox.search_open {
+                    self.inbox.search_open = false;
+                    if let Some(b) = &mut self.inbox.browser {
+                        b.filter = Default::default();
+                    }
+                } else if self.tools_machine.is_some() {
+                    self.close_drawer();
+                } else {
+                    self.inbox.fetch_open = false;
+                }
                 self.inbox.fetch_error = None;
                 return;
             }
@@ -431,6 +498,14 @@ impl AppState {
             return;
         }
         if !matches!(self.panel, Panel::None) {
+            if self.back_in_servers() {
+                return;
+            }
+            if let Panel::Import(form) = &mut self.panel
+                && form.key_options.take().is_some()
+            {
+                return;
+            }
             if let Panel::Settings(form) = &mut self.panel
                 && form.recording_shortcut.is_some()
             {
@@ -471,18 +546,10 @@ impl AppState {
     }
 
     pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
-        if !self.tools_open {
-            self.begin_panel();
-            self.panel = Panel::None;
-            self.focus_form = false;
-            self.tools_open = true;
-        } else {
-            #[cfg(unix)]
-            {
-                self.inbox.actions = None;
-                self.inbox.clear_confirmations();
-            }
-        }
+        self.begin_panel();
+        self.panel = Panel::None;
+        self.focus_form = false;
+        self.tools_open = true;
         self.drawer_tab = tab;
     }
 
@@ -492,44 +559,75 @@ impl AppState {
         }
         self.tools_open = false;
         self.tools_machine = None;
+        self.tools_picker = false;
+        self.net_ui.close_controls();
         #[cfg(unix)]
         {
             self.inbox.actions = None;
+            self.inbox.file_picker_id = self.inbox.file_picker_id.wrapping_add(1);
+            self.inbox.drop_hover = false;
+            self.inbox.drop_host = None;
             self.inbox.clear_confirmations();
         }
         self.focus_requested = true;
     }
 
+    #[cfg(unix)]
+    pub fn machine_files(&mut self, id: &str) {
+        if self.inbox_open() && self.tools_machine.as_deref() == Some(id) {
+            self.close_drawer();
+            return;
+        }
+        self.open_inbox();
+        if self.inbox.send_draft.is_some() {
+            return;
+        }
+        self.tools_machine = Some(id.into());
+        self.inbox.fetch_host = Some(id.into());
+        self.inbox.fetch_open = true;
+        self.browse_remote_dir(id, None);
+    }
+
     pub fn machine_tools(&mut self, id: &str) {
-        self.begin_panel();
-        self.panel = Panel::None;
-        self.focus_form = false;
-        self.tools_open = true;
-        self.drawer_tab = DrawerTab::Connections;
+        if self.connections_open() && self.tools_machine.as_deref() == Some(id) {
+            self.close_drawer();
+            return;
+        }
+        self.select_drawer_tab(DrawerTab::Connections);
         self.tools_machine = Some(id.to_owned());
     }
 
     pub fn toggle_tools(&mut self) {
-        if self.tools_open {
+        if self.connections_open() {
             self.close_drawer();
         } else {
-            self.begin_panel();
-            self.focus_form = false;
-            self.panel = Panel::None;
-            let narrow = self.window_width <= 600.0;
-            if narrow && self.notify_center.unread_count() > 0 {
-                self.drawer_tab = DrawerTab::Notifications;
-            } else {
-                #[cfg(unix)]
-                if self.inbox.unread() + self.inbox.pending() > 0 {
-                    self.drawer_tab = DrawerTab::Inbox;
-                }
-            }
-            self.tools_open = true;
+            let machine = self.current_machine_id().to_owned();
+            self.machine_tools(&machine);
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn open_files(&mut self) {
+        let target = self.current_machine_id().to_owned();
+        if self
+            .config
+            .machine(&target)
+            .is_some_and(|m| !m.is_local() && m.remote_daemon)
+            && self.machine_active(&target)
+        {
+            self.machine_files(&target);
+        } else {
+            self.open_inbox();
         }
     }
 
     pub fn dismiss_panel(&mut self) {
+        if !self.pause_server_exit(ServerExit::Close) {
+            self.finish_dismiss_panel();
+        }
+    }
+
+    fn finish_dismiss_panel(&mut self) {
         self.server_other_tab = None;
         if let Some(parent) = self.settings_parent.take() {
             self.panel = Panel::Settings(parent);
@@ -549,6 +647,7 @@ impl AppState {
     }
 
     pub(crate) fn begin_panel(&mut self) {
+        self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
         self.close_search();
         self.focus_form = true;
@@ -559,6 +658,9 @@ impl AppState {
 
     pub fn submit_form(&mut self) {
         match &self.panel {
+            Panel::Settings(f) if f.tab == SettingsTab::Servers && f.servers.editor.is_some() => {
+                self.save_machine_form();
+            }
             Panel::Settings(_) => {
                 if self.apply_settings_now() {
                     self.dismiss_panel();
@@ -586,14 +688,11 @@ impl AppState {
     pub fn open_inbox(&mut self) {
         #[cfg(unix)]
         {
-            self.begin_panel();
-            self.focus_form = false;
-            self.panel = Panel::None;
-            self.tools_open = true;
-            self.drawer_tab = DrawerTab::Inbox;
+            self.select_drawer_tab(DrawerTab::Inbox);
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
             self.inbox.fetch_open = false;
+            self.inbox.path_open = false;
             self.inbox.fetch_error = None;
             self.inbox.clear_search();
         }
@@ -613,6 +712,7 @@ impl AppState {
                 SettingsTab::Appearance
             },
             return_to_inbox,
+            servers: ServerBrowser::new(&self.config),
             appearance: self.config.appearance.clone(),
             fields: [edit(self.config.font_size.to_string())],
             reduce_motion: self.config.reduce_motion,
@@ -740,17 +840,42 @@ impl AppState {
             .start_install(std::sync::Arc::clone(&self.wake));
     }
 
+    pub fn open_about(&mut self) {
+        self.open_settings();
+        self.settings_tab(SettingsTab::About);
+    }
+
+    pub fn settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_parent.is_some() {
+            self.dismiss_panel();
+        }
+        self.key_picker_id = self.key_picker_id.wrapping_add(1);
+        if let Panel::Settings(f) = &mut self.panel {
+            f.tab = tab;
+            f.recording_shortcut = None;
+            f.shortcut_error = None;
+        }
+        if tab == SettingsTab::Servers {
+            self.ensure_server_editor();
+        }
+        self.focus_form = false;
+        self.font_pickers = Default::default();
+        self.language_picker = Default::default();
+    }
+
     pub fn open_servers_settings(&mut self) {
         self.open_settings();
-        self.focus_form = false;
-        if let Panel::Settings(form) = &mut self.panel {
-            form.tab = SettingsTab::Servers;
-        }
+        self.settings_tab(SettingsTab::Servers);
     }
 
     /// Server management connects directly since settings apply live.
     pub fn connect_from_settings(&mut self, id: &str) {
-        self.apply_settings_now();
+        if !self.apply_settings_now() {
+            return;
+        }
+        if self.active_server_changed() && !self.save_machine_form() {
+            return;
+        }
         self.connect_machine(id);
     }
 
@@ -863,13 +988,12 @@ impl AppState {
         valid
     }
 
-    #[cfg(test)]
     pub fn save_settings(&mut self) -> bool {
-        let ok = self.apply_settings_now();
-        if ok {
-            self.dismiss_panel();
+        if !self.apply_settings_now() || self.pause_server_exit(ServerExit::Close) {
+            return false;
         }
-        ok
+        self.finish_dismiss_panel();
+        true
     }
 
     pub(crate) fn poll_settings_live(&mut self) -> bool {
@@ -939,12 +1063,23 @@ impl AppState {
             form.summary = tr!("import.none").into();
             return;
         }
+        if !form.prepare() {
+            return;
+        }
+        let first = form
+            .rows
+            .iter()
+            .find(|r| r.selected)
+            .map(|r| r.machine.id.clone());
         for row in form.rows.drain(..).filter(|row| row.selected) {
             let mut machine = row.machine;
             machine.remote_daemon = cfg!(unix) && !form.direct;
             self.config.upsert_machine(machine);
         }
         self.dismiss_panel();
+        if let Some(id) = first {
+            self.reveal_saved_server(&id);
+        }
         self.acknowledge(plural!("import.done", count));
         self.save();
     }
@@ -952,9 +1087,16 @@ impl AppState {
     // ---- machines ------------------------------------------------------------------------
 
     pub fn open_machine_form(&mut self, id: Option<&str>) {
-        let machine = id.and_then(|id| self.config.machine(id)).cloned();
-        let form = match machine {
+        let form = Self::make_machine_form(id.and_then(|id| self.config.machine(id)).cloned());
+        self.begin_server_panel();
+        self.panel = Panel::Machine(Box::new(form));
+    }
+
+    fn make_machine_form(machine: Option<Machine>) -> MachineForm {
+        match machine {
             Some(m) => MachineForm {
+                ssh_alias: m.ssh_alias.clone(),
+                details: false,
                 id: Some(m.id.clone()),
                 fields: [
                     edit(m.display_name(&crate::i18n::APP).to_owned()),
@@ -1035,6 +1177,8 @@ impl AppState {
                 error: None,
             },
             None => MachineForm {
+                ssh_alias: None,
+                details: false,
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
                 routes: Vec::new(),
@@ -1045,13 +1189,11 @@ impl AppState {
                 network_share_mode: NetworkShareMode::Auto,
                 error: None,
             },
-        };
-        self.begin_server_panel();
-        self.panel = Panel::Machine(Box::new(form));
+        }
     }
 
     pub fn add_machine_route(&mut self) {
-        if let Panel::Machine(form) = &mut self.panel {
+        if let Some(form) = self.panel.machine_form_mut() {
             if form.routes.len() >= 8 {
                 return;
             }
@@ -1099,8 +1241,8 @@ impl AppState {
     }
 
     pub fn add_machine_relay_route(&mut self) {
-        let exclude = match &self.panel {
-            Panel::Machine(form) => form.id.clone(),
+        let exclude = match self.panel.machine_form() {
+            Some(form) => form.id.clone(),
             _ => return,
         };
         let default_jump = self
@@ -1112,7 +1254,7 @@ impl AppState {
             .as_deref()
             .and_then(|id| self.resolve_jump_relay(id));
 
-        if let Panel::Machine(form) = &mut self.panel {
+        if let Some(form) = self.panel.machine_form_mut() {
             if form.routes.len() >= 8 {
                 return;
             }
@@ -1184,8 +1326,8 @@ impl AppState {
 
     /// Cycles a relay route between configured Jump Servers and Custom Relay mode.
     pub fn cycle_relay_jump_machine(&mut self, index: usize) {
-        let (exclude, current) = match &self.panel {
-            Panel::Machine(form) => match form.routes.get(index) {
+        let (exclude, current) = match self.panel.machine_form() {
+            Some(form) => match form.routes.get(index) {
                 Some(route) if route.is_relay => (form.id.clone(), route.jump_machine_id.clone()),
                 _ => return,
             },
@@ -1202,7 +1344,7 @@ impl AppState {
         let jump_info = next_id
             .as_deref()
             .and_then(|id| self.resolve_jump_relay(id));
-        if let Panel::Machine(form) = &mut self.panel
+        if let Some(form) = self.panel.machine_form_mut()
             && let Some(route) = form.routes.get_mut(index)
         {
             if let (Some(jid), Some((jname, server, token))) = (next_id, jump_info) {
@@ -1221,7 +1363,7 @@ impl AppState {
     }
 
     pub fn regenerate_relay_token(&mut self, index: usize) {
-        if let Panel::Machine(form) = &mut self.panel
+        if let Some(form) = self.panel.machine_form_mut()
             && let Some(route) = form.routes.get_mut(index)
             && route.is_relay
         {
@@ -1231,7 +1373,7 @@ impl AppState {
     }
 
     pub fn copy_relay_command(&mut self, index: usize, tx: &mut rune::Tx) {
-        let Panel::Machine(form) = &mut self.panel else {
+        let Some(form) = self.panel.machine_form_mut() else {
             return;
         };
         let Some(route) = form.routes.get(index) else {
@@ -1254,7 +1396,7 @@ impl AppState {
     }
 
     pub fn remove_machine_route(&mut self, index: usize) {
-        if let Panel::Machine(form) = &mut self.panel
+        if let Some(form) = self.panel.machine_form_mut()
             && index < form.routes.len()
             && (form.id.is_none() || form.routes.len() > 1)
         {
@@ -1264,7 +1406,7 @@ impl AppState {
     }
 
     pub fn move_machine_route(&mut self, index: usize, delta: isize) {
-        if let Panel::Machine(form) = &mut self.panel {
+        if let Some(form) = self.panel.machine_form_mut() {
             let target = index as isize + delta;
             if target >= 0 && (target as usize) < form.routes.len() {
                 form.routes.swap(index, target as usize);
@@ -1273,7 +1415,7 @@ impl AppState {
     }
 
     pub fn set_machine_route_policy(&mut self, policy: RoutePolicy) {
-        if let Panel::Machine(form) = &mut self.panel {
+        if let Some(form) = self.panel.machine_form_mut() {
             form.route_policy = policy;
         }
     }
@@ -1289,14 +1431,15 @@ impl AppState {
     }
 
     pub fn toggle_form_share(&mut self) {
-        if let Panel::Machine(form) = &mut self.panel {
+        if let Some(form) = self.panel.machine_form_mut() {
             form.share_network = !form.share_network;
         }
     }
 
     /// Validates and saves the machine form. Returns whether it was saved.
     pub fn save_machine_form(&mut self) -> bool {
-        let Panel::Machine(form) = &mut self.panel else {
+        let inline = matches!(self.panel, Panel::Settings(_));
+        let Some(form) = self.panel.machine_form_mut() else {
             return false;
         };
         let value = |i: usize| form.fields[i].text.trim().to_owned();
@@ -1366,8 +1509,10 @@ impl AppState {
                     id: crate::config::PRIMARY_ROUTE_ID.to_owned(),
                     label: String::new(),
                     host: quick_host.clone(),
-                    user: address.as_ref().and_then(|m| m.user.clone()),
-                    port: address.as_ref().and_then(|m| m.port),
+                    // The quick address seeds the server defaults below. Only
+                    // values entered on a channel should override later edits.
+                    user: None,
+                    port: None,
                     identity_file: None,
                     proxy_jump: None,
                     relay: None,
@@ -1528,9 +1673,15 @@ impl AppState {
             machine.user =
                 optional(value(2)).or_else(|| address.as_ref().and_then(|m| m.user.clone()));
             machine.port = port.or_else(|| address.as_ref().and_then(|m| m.port));
-            machine.identity_file = optional(value(4))
-                .map(PathBuf::from)
-                .map(|p| expand_home(&p));
+            machine.identity_file = if let Some(raw) = optional(value(4)) {
+                let Some(path) = crate::import::identity_path(&raw) else {
+                    form.error = Some(tr!("machine.badKey").into());
+                    return false;
+                };
+                Some(path)
+            } else {
+                None
+            };
             machine.proxy_jump = first.and_then(|r| r.proxy_jump.clone());
             machine.relay = first.and_then(|r| r.relay.clone());
             machine.routes = parsed_routes;
@@ -1623,11 +1774,11 @@ impl AppState {
             for tab in retry {
                 self.close_terminal(tab);
             }
-            if self.config.active_page().machine_id == id {
-                self.ensure_terminal();
-            }
         }
-        self.dismiss_panel();
+        if !inline {
+            self.dismiss_panel();
+        }
+        self.reveal_saved_server(&id);
         self.save();
         #[cfg(unix)]
         if !cfg!(test) || std::env::var_os("RETTY_TEST_SSH_CONFIG").is_some() {
@@ -1659,14 +1810,20 @@ impl AppState {
         self.net_ui.invalidate_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);
-        let parent = self.settings_parent.take();
-        self.dismiss_panel();
-        let active = self.active_page_id();
-        self.select_page(&active);
-        if let Some(form) = parent {
-            self.panel = Panel::Settings(form);
+        if self.machine_home.as_deref() == Some(id) {
+            self.machine_home = None;
+        }
+        if !matches!(self.panel, Panel::Settings(_)) {
+            self.dismiss_panel();
+        }
+        if let Panel::Settings(form) = &mut self.panel {
+            form.servers.editor = None;
+            form.servers.drafts.remove(id);
+            form.servers.query = Default::default();
+            self.ensure_server_editor();
             self.focus_requested = false;
         }
+        self.save();
     }
 
     /// Turns network sharing on or off for a machine. Applies to terminals opened afterwards.
@@ -1693,6 +1850,17 @@ impl AppState {
 
     // ---- pages ---------------------------------------------------------------------------
 
+    pub fn create_workspace(&mut self) {
+        let host = self.current_machine_id().to_owned();
+        self.begin_panel();
+        self.panel = Panel::Page(Box::new(PageForm {
+            new_on: Some(host),
+            page_id: String::new(),
+            fields: Default::default(),
+            error: None,
+        }));
+    }
+
     pub fn open_page_settings(&mut self, page_id: &str) {
         let Some(page) = self.config.page(page_id).cloned() else {
             return;
@@ -1700,6 +1868,7 @@ impl AppState {
         let env: Vec<String> = page.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         self.begin_panel();
         self.panel = Panel::Page(Box::new(PageForm {
+            new_on: None,
             page_id: page.id.clone(),
             fields: [
                 edit(page.display_name(&crate::i18n::APP).to_owned()),
@@ -1728,11 +1897,19 @@ impl AppState {
             return false;
         }
         let cwd = form.fields[1].text.trim().to_owned();
-        let machine = self
-            .config
-            .page(&form.page_id)
-            .and_then(|p| self.config.machine(&p.machine_id))
-            .unwrap();
+        let Some(machine) = form
+            .new_on
+            .as_deref()
+            .or_else(|| {
+                self.config
+                    .page(&form.page_id)
+                    .map(|p| p.machine_id.as_str())
+            })
+            .and_then(|id| self.config.machine(id))
+        else {
+            form.error = Some(tr!("machine.missing").into());
+            return false;
+        };
         let cwd = if cwd.is_empty() {
             machine.default_cwd()
         } else if machine.is_local() {
@@ -1752,12 +1929,23 @@ impl AppState {
             .filter(|line| !line.trim().is_empty())
             .map(str::to_owned)
             .collect();
-        let page_id = form.page_id.clone();
+        let created = form.new_on.is_some();
+        let page_id = if let Some(id) = &form.new_on {
+            let Some(page) = self.config.new_page(id) else {
+                return false;
+            };
+            page
+        } else {
+            form.page_id.clone()
+        };
         if let Some(page) = self.config.pages.iter_mut().find(|page| page.id == page_id) {
             page.set_name(name);
             page.cwd = cwd;
             page.env = env;
             page.init = init;
+        }
+        if created {
+            self.show_page(&page_id);
         }
         self.panel = Panel::None;
         self.focus_requested = true;
@@ -1952,6 +2140,9 @@ mod tests {
         state.form_field(0).text = "26".into();
         state.connect_from_settings("local");
         assert_eq!(state.config.font_size, 26.0);
+        assert_eq!(state.machine_home.as_deref(), Some("local"));
+        assert!(state.sessions.is_empty());
+        state.add_terminal();
         assert!(state.focused_session().unwrap().alive());
     }
 

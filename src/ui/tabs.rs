@@ -3,9 +3,18 @@ use super::*;
 /// One label per session across tabs, pane headers and the split picker.
 /// Manual names win; automatic duplicates gain only the shortest useful path.
 pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, String> {
+    if state.machine_home.is_some() {
+        return Default::default();
+    }
+    page_titles(state, &state.config.active_page_id)
+}
+
+pub(super) fn page_titles(
+    state: &AppState,
+    page_id: &str,
+) -> std::collections::HashMap<usize, String> {
     use std::hash::{Hash as _, Hasher as _};
-    let page_id = &state.config.active_page_id;
-    let tab_meta = state.current_view().map(|view| &view.tab_meta);
+    let tab_meta = state.pages.get(page_id).map(|view| &view.tab_meta);
     let hash_custom = |sid: usize| -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         tab_meta
@@ -61,7 +70,7 @@ pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, Strin
     }
     let built = crate::tab_title::titles(&entries);
     let mut cache = state.tab_title_cache.borrow_mut();
-    cache.page_id.clone_from(page_id);
+    page_id.clone_into(&mut cache.page_id);
     cache.key = key;
     cache.titles = built.clone();
     built
@@ -97,7 +106,6 @@ fn signal_target(
             let badge = match status {
                 State::Done if seen => None,
                 State::Error if seen => None,
-                State::Working if state.focused_id() == Some(id) => None,
                 State::Working => Some(SignalBadge::Working),
                 State::Done => Some(SignalBadge::Done),
                 State::Error => Some(SignalBadge::Error),
@@ -126,8 +134,8 @@ fn signal_visuals(
     match status {
         SignalBadge::Blocked => (&CIRCLE_HELP, ui.warning, tr!(ui, "program.blocked")),
         SignalBadge::Error => (&ALERT, ui.danger, tr!(ui, "program.error")),
-        SignalBadge::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
-        SignalBadge::Working => unreachable!(),
+        SignalBadge::Done => (&CHECK_CIRCLE, ui.online, tr!(ui, "program.done")),
+        SignalBadge::Working => (&ACTIVITY, working_color(ui), tr!(ui, "program.working")),
     }
 }
 
@@ -143,15 +151,36 @@ pub(super) fn signal(
     Some(signal_icon(ui, status, key))
 }
 
-fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
-    if status == SignalBadge::Working {
-        return spinner(ui, 13., ui.accent)
-            .key(key)
-            .label(tr!(ui, "program.working"))
-            .help(tr!(ui, "program.working"));
-    }
+pub(super) fn idle_icon(ui: &Ui, key: String) -> El {
+    row()
+        .key(key)
+        .size(14., 14.)
+        .center()
+        .label(tr!(ui, "switch.treeIdle"))
+        .help(tr!(ui, "switch.treeIdle"))
+        .child(
+            el().size(10., 10.)
+                .radius(5.)
+                .border(1., ui.faint.alpha(0.78)),
+        )
+}
+
+pub(super) fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
     let (icon, color, label) = signal_visuals(ui, status);
-    symbol(icon, 13., color).key(key).label(label).help(label)
+    let mark = match status {
+        SignalBadge::Blocked if !ui.reduce_motion => {
+            row()
+                .size(14., 14.)
+                .center()
+                .child(el().size(8., 8.).radius(4.).fill(color).cycle(rune::Cycle {
+                    period: 2.8,
+                    ..BREATHE_CYCLE
+                }))
+        }
+        SignalBadge::Working if !ui.reduce_motion => working_indicator(ui, 15.),
+        _ => symbol(icon, 13., color),
+    };
+    mark.key(key).label(label).help(label)
 }
 
 pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
@@ -197,11 +226,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let close = if grouped {
-        tr!(ui, "split.ungroup")
-    } else {
-        tr!(ui, "terminal.close")
-    };
+    let menu_only = grouped || state.tab_group_pinned(id);
     let program_icon = program_icon(&label, grouped);
     let signal = signal_target(state, members.iter().copied());
     let bell = members
@@ -222,17 +247,22 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         }
         Some((dot, member))
     } else if ended {
-        Some((dot(ui.warning).key(format!("tab-status-{id}")), id))
+        Some((
+            symbol(&UNPLUG, 14., ui.faint).key(format!("tab-status-{id}")),
+            id,
+        ))
+    } else if matches!(
+        session.status(),
+        crate::terminal::SessionStatus::Connecting(_)
+    ) {
+        Some((
+            spinner(ui, 14., ui.accent).key(format!("tab-status-{id}")),
+            id,
+        ))
     } else {
         None
     };
-    let slot = row().size(24., 24.).shrink_by(0.).center();
-    let leading = row()
-        .key(format!("tab-leading-{id}"))
-        .size(24., 24.)
-        .center()
-        .inert()
-        .group_opacity(1., 0.);
+    let options = tr!(ui, "terminal.options");
     let activate_id = indicator.as_ref().map_or(id, |(_, target)| *target);
     let resting_icon = if let Some((indicator, _)) = indicator {
         indicator
@@ -246,40 +276,62 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         };
         symbol(program_icon, 14.5, color)
     };
-    let close_button = button(ui, row())
-        .key(format!("close-tab-{id}"))
-        .role("button")
-        .label(close)
-        .help(close)
-        .size(24., 24.)
+    let leading = row()
+        .key(format!("tab-leading-{id}"))
+        .size(20., 22.)
+        .shrink_by(0.)
+        .center();
+    let leading_slot = if active && !menu_only {
+        button(ui, leading)
+            .key(format!("tab-options-{id}"))
+            .radius(5.)
+            .role("button")
+            .label(options)
+            .help(options)
+            .hover_group()
+            .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
+            .child(resting_icon.group_opacity(1., 0.))
+            .child(
+                symbol(&MORE, 15., ui.foreground)
+                    .absolute(2.5, 3.5)
+                    .group_opacity(0., 1.),
+            )
+    } else {
+        leading.inert().child(resting_icon)
+    };
+    let trailing = button(ui, row())
+        .size(18., 20.)
+        .shrink_by(0.)
         .center()
         .radius(5.)
-        .group_opacity(0., 1.)
-        .on_press(move |s: &mut AppState| {
-            if grouped {
-                s.dissolve(id)
-            } else {
-                s.request_close(id)
-            }
-        })
-        .child(symbol(
-            if grouped { &SPLIT } else { &CLOSE },
-            12.5,
-            ui.muted,
-        ));
-    let leading_slot = slot
-        .child(leading.child(resting_icon))
-        .child(close_button.absolute(0., 0.));
+        .role("button")
+        .group_opacity(0., 1.);
+    let trailing = if menu_only {
+        trailing
+            .key(format!("tab-options-{id}"))
+            .label(options)
+            .help(options)
+            .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
+            .child(symbol(&MORE, 14., ui.muted))
+    } else {
+        let close = tr!(ui, "terminal.close");
+        trailing
+            .key(format!("close-tab-{id}"))
+            .label(close)
+            .help(close)
+            .on_press(move |s: &mut AppState| s.request_close(id))
+            .child(symbol(&CLOSE, 13., ui.muted))
+    };
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
         .label(help.clone())
-        .h(32.)
-        .min_w(88.)
+        .h(30.)
+        .min_w(74.)
         .max_w(max_w)
-        .pl(6.)
-        .pr(if active { 5. } else { 10. })
-        .gap(5.)
+        .pl(10.)
+        .pr(2.)
+        .gap(4.)
         .center_y()
         .radius(7.)
         .hover_group()
@@ -300,6 +352,11 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
         .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_terminal_rename(id, tx))
         .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
+        .on_middle_press(move |s: &mut AppState| {
+            if !menu_only {
+                s.request_close(id)
+            }
+        })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             const TAB_REORDER_STEP: f32 = 56.;
             let [window_x, _] = drag.window_point();
@@ -361,14 +418,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             .w_full()
             .h_full()
             .radius(7.)
-            .fill(ui.raised)
-            .child(el().grow(1.))
-            .child(
-                row()
-                    .w_full()
-                    .px(10.)
-                    .child(el().w_full().h(2.).radius(1.).fill(ui.accent.alpha(0.85))),
-            );
+            .fill(ui.foreground.alpha(0.09));
         if !ui.reduce_motion {
             active_bg = active_bg
                 .matched("active-tab-pill")
@@ -418,8 +468,8 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .shrink()
         .min_w(0.)
         .truncate_fade()
-        .font(label_font(12.5, if active { 600. } else { 500. }))
-        .color(if active { ui.foreground } else { ui.body });
+        .font(label_font(13., 570.))
+        .color(if active { ui.foreground } else { ui.muted });
     if let Some(sep) = label.find(" · ") {
         let sep_end = sep + " · ".len();
         if sep > 0 && sep_end < label.len() {
@@ -441,10 +491,19 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     }
     if grouped {
         tab = tab.child(
-            text(format!("+{}", members.len() - 1))
+            row()
                 .key(format!("tab-split-{id}"))
-                .font(label_font(11., 700.))
-                .color(ui.accent),
+                .center()
+                .h(16.)
+                .min_w(16.)
+                .px(3.)
+                .radius(4.)
+                .fill(ui.foreground.alpha(0.09))
+                .child(
+                    text(members.len().to_string())
+                        .font(label_font(10.5, 550.))
+                        .color(ui.muted),
+                ),
         );
     }
     let scratch_unread = state.scratchpad_unread_for_tab(id);
@@ -467,21 +526,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 ),
         );
     }
-    if active {
-        let label = tr!(ui, "terminal.options");
-        tab = tab.child(
-            button(ui, row())
-                .key(format!("tab-options-{id}"))
-                .role("button")
-                .label(label)
-                .help(label)
-                .size(20., 20.)
-                .center()
-                .radius(5.)
-                .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
-                .child(symbol(&DOWN, 12., ui.muted)),
-        );
-    }
+    tab = tab.child(trailing);
     Some(tab)
 }
 
@@ -634,6 +679,19 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         &PIN,
         |state, id, _| state.toggle_terminal_pin(id),
     ));
+    if state.canvas_available(id) {
+        menu = menu.child(menu_item(
+            ui,
+            id,
+            "tab-canvas".into(),
+            tr!(ui, "canvas.title"),
+            &DOCUMENT,
+            |s, id, _| {
+                s.activate_terminal(id);
+                s.toggle_scratchpad()
+            },
+        ));
+    }
     if state.custom_tab_title(id).is_some() {
         menu = menu.child(menu_item(
             ui,
@@ -678,12 +736,11 @@ pub(super) fn tab_bar(
         .h(TITLEBAR_HEIGHT)
         .window_drag()
         .preserve_focus_on_press(true)
-        .pl(12. + chrome.leading)
-        .pr(14. + chrome.trailing)
+        .pl(8. + chrome.leading)
+        .pr(9. + chrome.trailing)
         .center_y()
         .gap(5.)
-        .fill(ui.bg)
-        .border_sides([0., 0., 1., 0.], ui.border);
+        .fill(c(ui.terminal.background));
     if !sidebar {
         bar = bar.child(glyph_button(
             ui,
@@ -695,8 +752,31 @@ pub(super) fn tab_bar(
                 s.save()
             },
         ));
-        let active_machine_id = &state.config.active_page().machine_id;
+        let active_machine_id = state.current_machine_id();
         bar = bar.children(tools::network_badges(ui, state, active_machine_id, false));
+    }
+    if state.machine_home.is_some() {
+        if state
+            .pages
+            .get(&state.config.active_page_id)
+            .and_then(|v| v.active)
+            .is_some()
+        {
+            bar = bar.child(glyph_button(
+                ui,
+                "home-back",
+                tr!(ui, "home.back"),
+                &BACK,
+                |s, _| s.leave_machine_home(),
+            ));
+        }
+        bar = bar.child(
+            text(tr!(ui, "home.caption"))
+                .font(label_font(12.5, 600.))
+                .color(ui.body)
+                .min_w(0.)
+                .truncate_fade(),
+        );
     }
     let mut strip = row()
         .key("tab-strip")
@@ -707,7 +787,7 @@ pub(super) fn tab_bar(
         .h(36.)
         .gap(2.)
         .center_y();
-    let tab_max_w = (width - chrome.leading - chrome.trailing - 170.).clamp(112., 260.);
+    let tab_max_w = (width - chrome.leading - chrome.trailing - 130.).clamp(108., 232.);
     if let Some(view) = state.current_view() {
         let units = view.units();
         let focused = state.focused_id();
@@ -733,13 +813,15 @@ pub(super) fn tab_bar(
     }
     bar = bar
         .child(strip)
-        .child(glyph_button(
-            ui,
-            "add-terminal",
-            tr!(ui, "terminal.add"),
-            &PLUS,
-            |s, _| s.add_terminal(),
-        ))
+        .children(state.machine_home.is_none().then(|| {
+            glyph_button(
+                ui,
+                "add-terminal",
+                tr!(ui, "terminal.add"),
+                &PLUS,
+                |s, _| s.add_terminal(),
+            )
+        }))
         .child(el().grow(1.));
     #[cfg(unix)]
     if let Some(session) = state.focused_session() {
@@ -886,42 +968,7 @@ pub(super) fn tab_bar(
         );
     }
     let avail_w = width - chrome.leading - chrome.trailing;
-    let attention = state.attention_summary();
-    let attention_visible = attention.is_some() && avail_w > 600.;
-    if let Some((priority, count)) = attention
-        && attention_visible
-    {
-        let tint = match priority {
-            0 => ui.warning,
-            1 => ui.danger,
-            _ => ui.accent,
-        };
-        let label = tr!(ui, "notify.attentionJump", count = count);
-        bar = bar.child(
-            button(ui, row())
-                .key("top-attention-jump")
-                .role("button")
-                .label(label.clone())
-                .help(tr!(ui, "notify.attentionJumpHelp"))
-                .h(26.)
-                .px(8.)
-                .gap(5.)
-                .center_y()
-                .radius(7.)
-                .fill(tint.alpha(0.14))
-                .border(1., tint.alpha(0.32))
-                .on_press(|s: &mut AppState| {
-                    s.jump_next_attention();
-                })
-                .child(dot(tint))
-                .child(
-                    text(label)
-                        .font(label_font(11.5, 650.))
-                        .color(tint)
-                        .nowrap(),
-                ),
-        );
-    } else if avail_w > 600. && state.can_return_from_attention() {
+    if avail_w > 480. && state.can_return_from_attention() {
         let label = tr!(ui, "notify.returnPrevious");
         bar = bar.child(
             button(ui, row())
@@ -948,13 +995,15 @@ pub(super) fn tab_bar(
                 ),
         );
     }
-    if state
-        .focused_id()
-        .is_some_and(|id| state.canvas_available(id))
+    if state.scratchpad_open()
+        || state.scratchpad_dock_visible()
+        || state
+            .focused_id()
+            .is_some_and(|id| state.scratchpad_unread_for_tab(id) > 0)
     {
         bar = bar.child(canvas_toggle_button(ui, state));
     }
-    bar.child(tools_toggle_button(ui, state, attention_visible))
+    bar.child(notifications_button(ui, state))
 }
 
 fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
@@ -1012,60 +1061,25 @@ fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
         .children(badge)
 }
 
-fn tools_toggle_button(ui: &Ui, state: &AppState, attention_visible: bool) -> El {
-    let toggle_desc = if cfg!(unix) {
-        tr!(ui, "tools.toggleDrawer")
-    } else {
-        tr!(ui, "tools.toggle")
-    };
+fn notifications_button(ui: &Ui, state: &AppState) -> El {
+    let count = state.notify_center.unread_count() + state.unrecorded_attention().count();
     #[cfg(unix)]
-    let inbox_count = state.inbox.unread() + state.inbox.pending();
-    #[cfg(not(unix))]
-    let inbox_count = 0usize;
-    let total_unread = if attention_visible {
-        inbox_count
-    } else {
-        inbox_count + state.notify_center.unread_count()
-    };
-    let badge = (total_unread > 0).then(|| {
-        row()
-            .key("unread-count")
-            .inert()
-            .min_w(16.)
-            .px(4.)
-            .h(16.)
-            .center()
-            .radius(5.5)
-            .fill(ui.accent.alpha(0.18))
-            .child(
-                text(total_unread.to_string())
-                    .font(label_font(10., 700.))
-                    .color(ui.accent),
-            )
-    });
-    let name = tr!(ui, "tools.button");
-    let label = if total_unread > 0 {
-        format!("{name} · {total_unread}")
-    } else {
-        name.to_owned()
-    };
-    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::ToggleTools);
-    let help = format!("{toggle_desc} ({shortcut})");
-    let active = state.tools_open;
-    let ink = if active || total_unread > 0 {
-        ui.accent
-    } else {
-        ui.body
-    };
+    let count = count + state.inbox.notification_count();
+    let name = tr!(ui, "notify.title");
+    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::OpenNotifications);
+    let active = state.notifications_open();
     button(ui, row())
-        .key("toggle-tools")
+        .key("open-notifications")
+        .modal_exempt(state.can_switch_utility())
         .role("button")
-        .label(label)
-        .help(help)
-        .h(30.)
-        .min_w(30.)
-        .px(if total_unread > 0 { 6. } else { 0. })
-        .gap(4.)
+        .checked(active)
+        .label(if count > 0 {
+            format!("{name} · {count}")
+        } else {
+            name.to_owned()
+        })
+        .help(format!("{name}  {shortcut}"))
+        .size(32., 30.)
         .center()
         .radius(7.)
         .fill(if active {
@@ -1073,9 +1087,35 @@ fn tools_toggle_button(ui: &Ui, state: &AppState, attention_visible: bool) -> El
         } else {
             rune::Color::TRANSPARENT
         })
-        .on_press(|s: &mut AppState| s.toggle_tools())
-        .child(symbol(&PANEL_RIGHT, 17., ink))
-        .children(badge)
+        .on_press(|s: &mut AppState| {
+            if s.notifications_open() {
+                s.close_drawer()
+            } else {
+                s.open_notifications()
+            }
+        })
+        .child(symbol(&BELL, 18., if active { ui.accent } else { ui.body }))
+        .children((count > 0).then(|| {
+            row()
+                .key("unread-count")
+                .inert()
+                .absolute(17., 0.)
+                .min_w(14.)
+                .px(3.)
+                .h(14.)
+                .center()
+                .radius(7.)
+                .fill(ui.accent)
+                .child(
+                    text(if count > 99 {
+                        "99+".to_owned()
+                    } else {
+                        count.to_string()
+                    })
+                    .font(label_font(9.5, 700.))
+                    .color(ui.accent_text),
+                )
+        }))
 }
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
@@ -1137,7 +1177,7 @@ mod tests {
 
             assert_eq!(blk_icon.name, CIRCLE_HELP.name);
             assert_eq!(err_icon.name, ALERT.name);
-            assert_eq!(done_icon.name, CHECK.name);
+            assert_eq!(done_icon.name, CHECK_CIRCLE.name);
 
             assert_eq!(blk_color, ui.warning);
             assert_eq!(err_color, ui.danger);
@@ -1222,7 +1262,7 @@ mod tests {
         state.notify_core.step(
             NotifyEvent::SessionObserved(SessionSignalSnapshot {
                 session_id: 2,
-                page_id: page_id.clone(),
+                page_id: page_id.to_owned(),
                 machine_name: "gpu-box".into(),
                 tab_title: "ssh".into(),
                 activity: SessionActivity::Working,

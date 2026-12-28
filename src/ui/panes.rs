@@ -867,7 +867,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
     let group = state.active_group();
     if let Some(group) = group {
         let focused = group.focus == id;
-        let color = if focused { ui.accent } else { ui.muted };
+        let color = if focused { ui.body } else { ui.muted };
         let compact = pane_w < 140.;
         let mut header = row()
             .key(format!("pane-heading-{id}"))
@@ -877,23 +877,35 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .gap(if compact { 4. } else { 8. })
             .pl(if compact { 6. } else { 16. })
             .pr(if compact { 6. } else { 10. })
-            .fill(ui.foreground.alpha(0.032))
+            .hover_group()
             .border_sides(
                 [0., 0., 1., 0.],
-                if focused { ui.accent } else { ui.hairline },
+                if focused {
+                    ui.accent.alpha(0.4)
+                } else {
+                    ui.hairline
+                },
             )
+            .on_secondary_press(move |s: &mut AppState, _, _| {
+                s.activate_terminal(id);
+                s.open_terminal_menu(id);
+            })
             .on_press(move |s: &mut AppState| {
                 s.focus_terminal_from_dock();
                 s.activate_terminal(id);
             })
             .on_double_press(move |s: &mut AppState| s.toggle_zoom(id));
-        if focused {
-            let indicator = dot(ui.accent).key(format!("pane-focus-{id}"));
-            header = header.child(if ui.reduce_motion {
-                indicator
-            } else {
-                indicator.sequence(rune::Sequence::new(FOCUS))
-            });
+        if pane_w >= 100. {
+            let status = tabs::signal(ui, state, std::iter::once(id), format!("pane-signal-{id}"))
+                .unwrap_or_else(|| tabs::idle_icon(ui, format!("pane-idle-{id}")));
+            let mut indicator = row().size(14., 14.).center().child(status);
+            if focused {
+                indicator = indicator.key(format!("pane-focus-{id}"));
+                if !ui.reduce_motion {
+                    indicator = indicator.sequence(rune::Sequence::new(FOCUS));
+                }
+            }
+            header = header.child(indicator);
         }
         if let Some(title) = ui.titles.get(&id) {
             header = header.child(
@@ -947,7 +959,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                         &OPEN,
                         move |s, _| s.remove_from_split(id),
                     )
-                    .size(24., 24.),
+                    .size(24., 24.)
+                    .group_opacity(if group.zoomed { 1. } else { 0. }, 1.),
                 );
             }
             if group.zoomed || pane_w >= 112. {
@@ -963,7 +976,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                         if group.zoomed { &SHRINK } else { &EXPAND },
                         move |s, _| s.toggle_zoom(id),
                     )
-                    .size(24., 24.),
+                    .size(24., 24.)
+                    .group_opacity(if group.zoomed { 1. } else { 0. }, 1.),
                 );
             }
             if !group.zoomed && visible_len > 1 && pane_w >= 58. {
@@ -975,7 +989,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                         &CLOSE,
                         move |s, _| s.request_close(id),
                     )
-                    .size(24., 24.),
+                    .size(24., 24.)
+                    .group_opacity(if group.zoomed { 1. } else { 0. }, 1.),
                 );
             }
         }
@@ -984,10 +999,10 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                 .child(
                     el().key(format!("pane-focus-bar-{id}"))
                         .inert()
-                        .absolute(0., 32.)
-                        .h(2.)
+                        .absolute(0., 33.)
+                        .h(1.)
                         .w_full()
-                        .fill(ui.accent)
+                        .fill(ui.accent.alpha(0.48))
                         .matched("pane-focus-bar")
                         .matched_in_place()
                         .matched_motion(Spring::snappy(0.22, 0.04)),
@@ -1085,6 +1100,19 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
                 s.focus_requested = true;
             }
         });
+    if let Some(machine) = state
+        .machine_home
+        .as_deref()
+        .and_then(|id| state.config.machine(id))
+    {
+        return panes.child(super::home::view(
+            ui,
+            state,
+            machine,
+            main_width,
+            main_height,
+        ));
+    }
     let visible = state.visible_ids_for(main_width, main_height);
     if let Some(g) = state.active_group().filter(|_| visible.len() > 1) {
         let cols = g.layout.columns(visible.len());

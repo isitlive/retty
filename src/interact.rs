@@ -1015,6 +1015,8 @@ impl AppState {
         let Some(machine) = self.config.machine(host).cloned() else {
             return;
         };
+        self.inbox.fetch_host = Some(host.to_owned());
+        self.inbox.fetch_error = None;
         let initial = path.clone().unwrap_or_else(|| {
             self.focused_id()
                 .filter(|&sid| {
@@ -1075,10 +1077,19 @@ impl AppState {
         if paths.is_empty() {
             return 0;
         }
-        let Some(machine) = self.config.machine(&host).cloned() else {
+        self.pull_browser_paths(&host, paths)
+    }
+
+    #[cfg(unix)]
+    pub fn pull_browser_paths(&mut self, host: &str, paths: Vec<std::path::PathBuf>) -> usize {
+        if !self.inbox.fetch_open || self.inbox.browser.as_ref().is_none_or(|b| b.host != host) {
+            return 0;
+        }
+        let Some(machine) = self.config.machine(host).cloned() else {
             self.warn(tr!("machine.missing"));
             return 0;
         };
+        self.inbox.fetch_error = None;
         let mut queued = 0usize;
         for full in paths {
             let Some(name) = full.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {

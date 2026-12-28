@@ -1,12 +1,5 @@
 use super::*;
 
-fn secondary_click(rt: &mut Runtime<AppState>, key: &str) {
-    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing tab {key}"));
-    rt.secondary_down(x, y);
-    rt.secondary_up(x, y);
-    rt.frame(0.2);
-}
-
 fn has_text(rt: &Runtime<AppState>, expected: &str) -> bool {
     rt.elements()
         .iter()
@@ -534,8 +527,8 @@ fn hovering_a_waiting_signal_exposes_close_while_clicking_tab_focuses_it() {
     assert!(rt.find(&format!("close-tab-{id}")).is_some());
     // Clicking the tab body (away from the hover close button) focuses the waiting terminal.
     let (tx, ty) = rt.find(&format!("terminal-tab-{id}")).unwrap();
-    rt.pointer_down(tx + 36.0, ty);
-    rt.pointer_up(tx + 36.0, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
     rt.frame(0.3);
     assert_eq!(rt.state.focused_id(), Some(id));
     assert!(rt.state.closing.is_none());

@@ -304,7 +304,7 @@ impl AppState {
             let host = self
                 .tools_machine
                 .clone()
-                .unwrap_or_else(|| self.config.active_page().machine_id.clone());
+                .unwrap_or_else(|| self.current_machine_id().to_owned());
             let now = Instant::now();
             if let Some(snap) = self.hosts.share_traffic(&host) {
                 return self
@@ -419,11 +419,23 @@ impl AppState {
         }
         #[cfg(not(unix))]
         let _ = prefer_hosted;
+        let machine = machine.primary_transport();
         let Some(destination) = machine.destination() else {
             return Err(tr!("deploy.destination").to_owned());
         };
+        let mut machine = machine.into_owned();
+        if machine.identity_file.is_none() {
+            machine
+                .identity_file
+                .clone_from(&self.config.default_identity_file);
+        }
         Ok(Arc::new(SshConnector {
             destination,
+            independent: machine.ssh_alias.is_some(),
+            proxy_jump: machine
+                .proxy_jump
+                .clone()
+                .filter(|j| crate::import::valid_proxy_jump(j)),
             port: machine.port,
             identity_file: machine.identity_file.clone(),
             control_path: machine.control_path(),

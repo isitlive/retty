@@ -21,12 +21,14 @@ const BANNER_LINE_LIMIT: usize = 255;
 const BANNER_BYTE_LIMIT: usize = 2 * 1024;
 const BANNER_LINE_COUNT: usize = 9;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const HISTORY_LIMIT: usize = 24;
+pub(crate) const HISTORY_LIMIT: usize = 24;
 const MAX_WORKERS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     Ssh(String, Option<u16>),
+    /// Explicit imported endpoint. Never run config expansion, including Match exec.
+    Direct(String, u16),
     #[cfg(unix)]
     Tunnel(std::path::PathBuf),
     Relay {
@@ -144,6 +146,9 @@ impl Endpoint {
         {
             return None;
         }
+        if machine.ssh_alias.is_some() {
+            return machine.all_routes().first().and_then(Self::route);
+        }
         Some(Self::Ssh(machine.destination()?, machine.port))
     }
 
@@ -160,6 +165,9 @@ impl Endpoint {
             || route.user.as_deref().is_some_and(|u| !valid_user(u))
         {
             return None;
+        }
+        if route.independent {
+            return Some(Self::Direct(route.host.clone(), route.port.unwrap_or(22)));
         }
         Some(Self::Ssh(route.destination(), route.port))
     }
@@ -201,11 +209,13 @@ impl Endpoint {
             }
             machine.port = Some(port);
         }
+        machine.ssh_alias.clone_from(&form.ssh_alias);
         Self::machine(&machine)
     }
 
     fn measure(&self) -> Measurement {
         match self {
+            Self::Direct(host, port) => tcp_measurement(host, *port),
             Self::Ssh(destination, port) => {
                 let Some((host, port)) = ssh_address(destination, *port) else {
                     return Measurement {
@@ -515,7 +525,7 @@ impl Sample {
         self.history.push(measurement.reading, Instant::now());
         self.due = clock
             + match &self.target {
-                Endpoint::Ssh(..) => 30.,
+                Endpoint::Ssh(..) | Endpoint::Direct(..) => 30.,
                 #[cfg(unix)]
                 Endpoint::Tunnel(_) => 10.,
                 Endpoint::Relay { .. } => 20.,
@@ -597,7 +607,7 @@ impl Probes {
             .map(Sample::snapshot)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "tooling")))]
     pub fn insert_for_test(
         &mut self,
         target: Endpoint,
@@ -728,6 +738,10 @@ impl AppState {
                 connecting = true;
             }
         }
+        #[cfg(unix)]
+        if let Some(socket) = self.hosts.socket(&machine.id) {
+            return Some(Endpoint::Tunnel(socket));
+        }
         if connecting {
             return Endpoint::machine(machine);
         }
@@ -735,7 +749,7 @@ impl AppState {
     }
 
     pub(crate) fn status_endpoint(&self) -> Option<Endpoint> {
-        let machine = self.config.machine(&self.config.active_page().machine_id)?;
+        let machine = self.config.machine(self.current_machine_id())?;
         if machine.is_local() {
             return None;
         }
@@ -755,31 +769,57 @@ impl AppState {
         Endpoint::machine(machine)
     }
 
-    pub(crate) fn retry_latency(&mut self) {
-        if let Some(target) = self.status_endpoint() {
-            self.probes.retry(&target);
+    pub(crate) fn connection_endpoint(&self, machine: &Machine) -> Option<Endpoint> {
+        if machine.id == self.current_machine_id() && self.machine_home.is_none() {
+            self.status_endpoint()
+                .or_else(|| self.machine_endpoint(machine))
+        } else {
+            self.machine_endpoint(machine)
         }
-        if self.connections_open() {
-            let machine_id = self
-                .tools_machine
-                .as_deref()
-                .unwrap_or(&self.config.active_page().machine_id);
-            if let Some(machine) = self.config.machine(machine_id).cloned() {
-                if let Some(target) = self.machine_endpoint(&machine) {
-                    self.probes.retry(&target);
-                }
-                if machine.has_multiple_routes() {
-                    for route in machine.all_routes() {
-                        if let Some(target) = Endpoint::route(&route) {
-                            self.probes.retry(&target);
-                        }
-                    }
+    }
+
+    /// The popover can target a different machine from the focused tab.
+    pub(crate) fn extend_connection_targets(&self, targets: &mut Vec<Endpoint>) {
+        if !self.connections_open() {
+            return;
+        }
+        let id = self
+            .tools_machine
+            .as_deref()
+            .unwrap_or_else(|| self.current_machine_id());
+        let Some(machine) = self.config.machine(id) else {
+            return;
+        };
+        let mut include = |endpoint: Endpoint| {
+            if !targets.contains(&endpoint) {
+                targets.push(endpoint);
+            }
+        };
+        if let Some(endpoint) = self.connection_endpoint(machine) {
+            include(endpoint);
+        }
+        if machine.has_multiple_routes() {
+            for route in machine.all_routes() {
+                if let Some(endpoint) = Endpoint::route(&route) {
+                    include(endpoint);
                 }
             }
         }
     }
 
+    pub(crate) fn retry_latency(&mut self) {
+        let mut targets = Vec::new();
+        self.extend_connection_targets(&mut targets);
+        for target in targets {
+            self.probes.retry(&target);
+        }
+    }
+
     pub(crate) fn poll_latency(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+        #[cfg(feature = "tooling")]
+        if crate::is_headless_run() {
+            return false;
+        }
         if self.probes.0.is_empty()
             && matches!(self.panel, Panel::None)
             && self.config.machines.iter().all(Machine::is_local)
@@ -799,52 +839,11 @@ impl AppState {
                 }
             }
         }
-        if self.connections_open() {
-            let machine_id = self
-                .tools_machine
-                .as_deref()
-                .unwrap_or(&self.config.active_page().machine_id);
-            if let Some(machine) = self.config.machine(machine_id) {
-                if let Some(endpoint) = self.machine_endpoint(machine)
-                    && !targets.contains(&endpoint)
-                {
-                    targets.push(endpoint);
-                }
-                if machine.has_multiple_routes() {
-                    for route in machine.all_routes() {
-                        if let Some(endpoint) = Endpoint::route(&route)
-                            && !targets.contains(&endpoint)
-                        {
-                            targets.push(endpoint);
-                        }
-                    }
-                }
-            }
-        }
+        self.extend_connection_targets(&mut targets);
         match &self.panel {
             Panel::Machine(form) => targets.extend(Endpoint::draft(form)),
-            Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Servers => {
-                let mut added = 0usize;
-                for machine in &self.config.machines {
-                    if machine.is_local() {
-                        continue;
-                    }
-                    for route in machine.all_routes() {
-                        if added >= 24 {
-                            break;
-                        }
-                        if let Some(endpoint) = Endpoint::route(&route)
-                            && !targets.contains(&endpoint)
-                        {
-                            targets.push(endpoint);
-                            added += 1;
-                        }
-                    }
-                    if added >= 24 {
-                        break;
-                    }
-                }
-            }
+            // The directory is a local editor. Looking through a large set of
+            // offline servers must never launch SSH or probe arbitrary hosts.
             Panel::ConnectPicker {
                 query,
                 selected,
@@ -874,9 +873,7 @@ impl AppState {
             if m.is_local() || self.machine_active(&m.id) {
                 return false;
             }
-            let label =
-                format!("{} {}", m.name, m.destination().unwrap_or_default()).to_lowercase();
-            terms.split_whitespace().all(|word| label.contains(word))
+            m.matches_server_search(&terms)
         })
     }
 }

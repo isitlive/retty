@@ -82,7 +82,7 @@ const FLOW_WT_CYCLES: [rune::Cycle; 6] = [
 pub(super) const LIST_FALLBACK_WIDTH: f32 = 580.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum StatusBucket {
+pub(super) enum StatusBucket {
     Idle,
     Done,
     Working,
@@ -126,24 +126,43 @@ impl StatusCounts {
         self.blocked + self.error
     }
 
-    fn summary_tooltip(&self) -> String {
-        let mut parts = Vec::new();
-        if self.blocked > 0 {
-            parts.push(format!("{} blocked", self.blocked));
+    fn summary_tooltip(&self, ui: &Ui) -> String {
+        [
+            (StatusBucket::Blocked, self.blocked),
+            (StatusBucket::Error, self.error),
+            (StatusBucket::Working, self.working),
+            (StatusBucket::Done, self.done),
+            (StatusBucket::Idle, self.idle),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(bucket, count)| format!("{} {count}", bucket.label(ui)))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+}
+
+impl StatusBucket {
+    pub(super) fn label(self, ui: &Ui) -> &'static str {
+        match self {
+            Self::Idle => tr!(ui, "switch.treeIdle"),
+            Self::Done => tr!(ui, "program.done"),
+            Self::Working => tr!(ui, "program.working"),
+            Self::Blocked => tr!(ui, "program.blocked"),
+            Self::Error => tr!(ui, "program.error"),
         }
-        if self.error > 0 {
-            parts.push(format!("{} error", self.error));
-        }
-        if self.working > 0 {
-            parts.push(format!("{} working", self.working));
-        }
-        if self.done > 0 {
-            parts.push(format!("{} done", self.done));
-        }
-        if self.idle > 0 {
-            parts.push(format!("{} idle", self.idle));
-        }
-        parts.join(" · ")
+    }
+
+    pub(super) fn icon(self, ui: &Ui, key: String) -> El {
+        use tabs::SignalBadge;
+        let signal = match self {
+            Self::Idle => return tabs::idle_icon(ui, key),
+            Self::Done => SignalBadge::Done,
+            Self::Working => SignalBadge::Working,
+            Self::Blocked => SignalBadge::Blocked,
+            Self::Error => SignalBadge::Error,
+        };
+        tabs::signal_icon(ui, signal, key)
     }
 }
 
@@ -157,15 +176,6 @@ fn attention_color(ui: &Ui, counts: StatusCounts) -> rune::Color {
     } else {
         ui.warning
     }
-}
-
-#[derive(Default, Clone, Copy)]
-pub(super) struct OverviewStats {
-    pub machines: usize,
-    pub total: usize,
-    pub working: usize,
-    pub attention: usize,
-    pub idle: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -253,10 +263,21 @@ struct MachineBranch {
 pub(super) struct TreeModel {
     branches: Vec<MachineBranch>,
     pub nav: Vec<NavNode>,
-    pub attention_nodes: Vec<usize>,
-    pub working_nodes: Vec<usize>,
     pub default_selected: usize,
-    pub stats: OverviewStats,
+}
+
+impl TreeModel {
+    pub(super) fn machine_count(&self) -> usize {
+        self.branches.len()
+    }
+
+    pub(super) fn states(&self) -> impl Iterator<Item = (usize, StatusBucket)> + '_ {
+        self.branches
+            .iter()
+            .flat_map(|host| &host.pages)
+            .flat_map(|page| &page.terminals)
+            .map(|leaf| (leaf.nav_idx, leaf.state_kind.bucket()))
+    }
 }
 
 pub(super) struct BuiltCanvas {
@@ -367,11 +388,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     let mut machine_nav_indices = Vec::new();
     let mut page_nav_indices = Vec::new();
     let mut leaf_nav_indices = Vec::new();
-    let mut attention_nodes = Vec::new();
-    let mut working_nodes = Vec::new();
     let mut default_selected = None;
     let mut active_page_nav = None;
-    let mut stats = OverviewStats::default();
 
     for machine in &state.config.machines {
         let mut active_pages = Vec::new();
@@ -402,25 +420,10 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             continue;
         }
 
-        let connecting = !machine.is_local()
-            && state.sessions.iter().any(|s| {
-                matches!(s.status(), SessionStatus::Connecting(_))
-                    && state
-                        .config
-                        .page(&s.page_id)
-                        .is_some_and(|p| p.machine_id == machine.id)
-            });
-
-        let machine_target = active_pages
-            .iter()
-            .find(|(page, _, _)| page.is_root())
-            .or_else(|| active_pages.first())
-            .map(|(page, _, _)| Target::Page(page.id.clone()))
-            .expect("machine has active pages");
-
+        let connecting = !machine.is_local() && state.machine_presence(&machine.id).connecting;
         let m_nav_idx = nav.len();
         nav.push(NavNode {
-            target: machine_target,
+            target: Target::Machine(machine.id.clone()),
             parent: None,
             first_child: None,
             prev_same_level: None,
@@ -532,16 +535,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 });
                 first_leaf_nav.get_or_insert(t_nav_idx);
                 leaf_nav_indices.push(t_nav_idx);
-                match state_kind {
-                    TerminalState::Blocked
-                    | TerminalState::Bell
-                    | TerminalState::Error
-                    | TerminalState::Stopped => attention_nodes.push(t_nav_idx),
-                    TerminalState::Working | TerminalState::Connecting => {
-                        working_nodes.push(t_nav_idx)
-                    }
-                    TerminalState::Done | TerminalState::Idle => {}
-                }
                 if focused {
                     default_selected = Some(t_nav_idx);
                 }
@@ -571,11 +564,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
         }
 
         nav[m_nav_idx].first_child = first_child_nav;
-        stats.total += machine_counts.total();
-        stats.working += machine_counts.working;
-        stats.attention += machine_counts.attention();
-        stats.idle += machine_counts.done + machine_counts.idle;
-
         branches.push(MachineBranch {
             nav_idx: m_nav_idx,
             id: machine.id.clone(),
@@ -591,15 +579,11 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     link_siblings(&mut nav, &page_nav_indices);
     link_siblings(&mut nav, &leaf_nav_indices);
 
-    stats.machines = branches.len();
     let default_selected = default_selected.or(active_page_nav).unwrap_or(0);
     TreeModel {
         branches,
         nav,
-        attention_nodes,
-        working_nodes,
         default_selected,
-        stats,
     }
 }
 
@@ -626,7 +610,7 @@ fn node_surface_colors(ui: &Ui, selected: bool) -> (rune::Color, rune::Color) {
     let fill = if selected {
         ui.raised
     } else {
-        ui.raised.alpha(if ui.dark { 0.72 } else { 0.96 })
+        ui.raised.alpha(if ui.dark { 0.42 } else { 0.96 })
     };
     let border = if selected {
         rune::Color::TRANSPARENT
@@ -643,7 +627,7 @@ fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
             .radius(2.5)
             .fill(attention_color(ui, page.counts))
     } else if page.counts.working > 0 {
-        spinner(ui, 11., ui.foreground)
+        working_indicator(ui, 12.)
     } else {
         el().size(5., 5.).radius(2.5).fill(ui.faint.alpha(0.35))
     };
@@ -652,7 +636,7 @@ fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
         .shrink_by(0.)
         .size(14., 14.)
         .center()
-        .help(page.counts.summary_tooltip())
+        .help(page.counts.summary_tooltip(ui))
         .child(indicator)
 }
 
@@ -696,50 +680,32 @@ fn machine_card(
             .color(ui.foreground),
     );
 
-    let mut meta = row().w_full().center_y().gap(7.).child(
-        text(summary.clone())
-            .min_w(0.)
-            .shrink()
-            .truncate_fade()
-            .font(label_font(11., 400.).mono())
-            .color(ui.muted),
-    );
-    if counts.attention() > 0 {
-        meta = meta.child(
-            text(tr!(
-                ui,
-                "switch.treeStatAttention",
-                count = counts.attention()
-            ))
-            .font(label_font(11., 600.).mono())
-            .color(attention_color(ui, counts))
-            .nowrap(),
-        );
-    } else if counts.working > 0 {
-        meta = meta.child(
-            text(tr!(ui, "switch.treeStatWorking", count = counts.working))
-                .font(label_font(11., 400.).mono())
-                .color(ui.foreground)
-                .nowrap(),
-        );
-    }
-
+    let meta = text(summary.clone())
+        .w_full()
+        .min_w(0.)
+        .truncate_fade()
+        .font(label_font(11.5, 450.))
+        .color(ui.muted);
     let (fill, border) = node_surface_colors(ui, selected);
     button(ui, col())
         .key(format!("switch-item-{}", branch.nav_idx))
         .role("button")
         .label(format!("{} {}", branch.name, summary))
-        .help(format!("{}\n{}", branch.tooltip, counts.summary_tooltip()))
+        .help(format!(
+            "{}\n{}",
+            branch.tooltip,
+            counts.summary_tooltip(ui)
+        ))
         .w_full()
         .h_full()
         .px(16.)
-        .center_y()
+        .center()
         .gap(3.)
         .radius(8.)
         .clip_rounded(8.)
         .fill(fill)
         .border(1.0, border)
-        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .opacity(if dimmed { 0.85 } else { 1.0 })
         .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header)
@@ -772,13 +738,13 @@ fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: T
         .w_full()
         .h_full()
         .px(16.)
-        .center_y()
+        .center()
         .gap(2.)
         .radius(8.)
         .clip_rounded(8.)
         .fill(fill)
         .border(1.0, border)
-        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .opacity(if dimmed { 0.85 } else { 1.0 })
         .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header)
@@ -789,7 +755,7 @@ fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: T
                 .truncate_fade()
                 .font(label_font(11., 400.).mono())
                 .color(ui.faint)
-                .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip())),
+                .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip(ui))),
         )
 }
 
@@ -799,67 +765,11 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
     let bucket = leaf.state_kind.bucket();
     let is_attention = bucket_is_attention(bucket);
 
-    let status_el = match leaf.state_kind {
-        TerminalState::Blocked | TerminalState::Bell => row()
-            .key(state_key)
-            .role("text")
-            .label(label)
-            .help(label)
-            .shrink_by(0.)
-            .center_y()
-            .gap(6.)
-            .child(attn_signal_dot(ui, ui.warning, true))
-            .child(
-                text(label)
-                    .font(label_font(11.5, 600.).mono())
-                    .color(ui.warning)
-                    .nowrap(),
-            ),
-        TerminalState::Error | TerminalState::Stopped => row()
-            .key(state_key)
-            .role("text")
-            .label(label)
-            .help(label)
-            .shrink_by(0.)
-            .center_y()
-            .gap(6.)
-            .child(attn_signal_dot(ui, ui.danger, false))
-            .child(
-                text(label)
-                    .font(label_font(11.5, 600.).mono())
-                    .color(ui.danger)
-                    .nowrap(),
-            ),
-        TerminalState::Working | TerminalState::Connecting => row()
-            .key(state_key)
-            .role("text")
-            .label(label)
-            .help(label)
-            .shrink_by(0.)
-            .center_y()
-            .gap(6.)
-            .child(spinner(ui, 12., ui.foreground))
-            .child(
-                text(label)
-                    .font(label_font(11.5, 400.).mono())
-                    .color(ui.foreground)
-                    .nowrap(),
-            ),
-        TerminalState::Done | TerminalState::Idle => row()
-            .key(state_key)
-            .role("text")
-            .label(label)
-            .help(label)
-            .shrink_by(0.)
-            .center_y()
-            .child(
-                text(label)
-                    .font(label_font(11.5, 400.).mono())
-                    .color(ui.faint)
-                    .nowrap(),
-            ),
-    };
-
+    let status_el = bucket
+        .icon(ui, state_key)
+        .label(label)
+        .help(label)
+        .shrink_by(0.);
     let header = row()
         .w_full()
         .center_y()
@@ -897,13 +807,13 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
         .w_full()
         .h_full()
         .px(16.)
-        .center_y()
+        .center()
         .gap(2.)
         .radius(8.)
         .clip_rounded(8.)
         .fill(fill)
         .border(1.0, border)
-        .opacity(if dimmed { 0.44 } else { 1.0 })
+        .opacity(if dimmed { 0.85 } else { 1.0 })
         .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header);
@@ -1270,13 +1180,13 @@ pub(super) fn canvas(
             .absolute(b.x, b.y)
             .size(b.w, b.h)
             .radius(8.)
-            .fill(ui.foreground.alpha(if ui.dark { 0.05 } else { 0.04 }))
+            .fill(ui.accent.alpha(0.08))
             .border(
                 1.,
                 if is_attn {
                     ui.warning.alpha(0.62)
                 } else {
-                    ui.foreground.alpha(if ui.dark { 0.24 } else { 0.30 })
+                    ui.accent.alpha(0.88)
                 },
             );
         if ui.dark {
@@ -1297,6 +1207,22 @@ pub(super) fn canvas(
         graph = graph.child(focus_ring);
     }
 
+    let column_title = |width, icon, title| {
+        row()
+            .w(width)
+            .shrink_by(0.)
+            .center_y()
+            .px(2.)
+            .gap(7.)
+            .child(symbol(icon, 15., ui.accent))
+            .child(
+                text(title)
+                    .font(label_font(12., 600.))
+                    .color(ui.body)
+                    .min_w(0.)
+                    .truncate_fade(),
+            )
+    };
     let canvas_el = col()
         .key("overview-tree-canvas")
         .w(content_w)
@@ -1312,35 +1238,23 @@ pub(super) fn canvas(
                 .px(pad_x)
                 .pt(8.)
                 .center_y()
-                .child(
-                    text(tr!(ui, "switch.treeMachine"))
-                        .w(machine_w)
-                        .shrink_by(0.)
-                        .px(2.)
-                        .truncate_fade()
-                        .font(label_font(11., 400.).mono())
-                        .color(ui.faint),
-                )
+                .child(column_title(
+                    machine_w,
+                    &SERVER,
+                    tr!(ui, "switch.treeMachine"),
+                ))
                 .child(el().w(col_gap).shrink_by(0.))
-                .child(
-                    text(tr!(ui, "switch.treeConfig"))
-                        .w(page_w)
-                        .shrink_by(0.)
-                        .px(2.)
-                        .truncate_fade()
-                        .font(label_font(11., 400.).mono())
-                        .color(ui.faint),
-                )
+                .child(column_title(
+                    page_w,
+                    &FOLDER_OPEN,
+                    tr!(ui, "switch.treeConfig"),
+                ))
                 .child(el().w(col_gap).shrink_by(0.))
-                .child(
-                    text(tr!(ui, "switch.treeTerminal"))
-                        .w(terminal_w)
-                        .shrink_by(0.)
-                        .px(2.)
-                        .truncate_fade()
-                        .font(label_font(11., 400.).mono())
-                        .color(ui.faint),
-                ),
+                .child(column_title(
+                    terminal_w,
+                    &PROMPT,
+                    tr!(ui, "switch.treeTerminal"),
+                )),
         )
         .child(graph);
 

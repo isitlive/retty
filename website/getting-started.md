@@ -51,7 +51,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # 安装指定版本
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.1.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.2.0
 
 # 卸载 Retty.app 与 CLI 软链（不删除配置、文件传输记录或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -74,8 +74,8 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
-  sha256sum -c retty_2.1.0_amd64.deb.sha256
-  sudo apt install ./retty_2.1.0_amd64.deb
+  sha256sum -c retty_2.2.0_amd64.deb.sha256
+  sudo apt install ./retty_2.2.0_amd64.deb
   ```
 - **通用发行版（`.tar.gz`）**：
   ```bash
@@ -95,11 +95,11 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 PowerShell 校验 SHA-256：
 
 ```powershell
-Get-FileHash .\Retty-2.1.0-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-2.2.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info 自动更新
-Retty 默认在后台检查 GitHub Releases（可在 **设置 → 行为** 中关闭或手动检查），下载更新前强制核验 SHA-256 摘要、版本号与签名。也支持命令行直接检查和更新：
+Retty 默认在后台检查 GitHub Releases（可在 **设置 → 外观 → 更多偏好设置** 中关闭或手动检查），下载更新前强制核验 SHA-256 摘要、版本号与签名。也支持命令行直接检查和更新：
 ```bash
 retty --check-update
 retty --update
@@ -130,8 +130,8 @@ cd retty
 ## 第一次使用
 
 1. **打开本机终端**。启动后即可输入命令。按 `⌘ T` 或 `Ctrl Shift T` 新建标签。
-2. **连接服务器**。点击「机器」旁的 `+`，添加服务器或导入 SSH 配置。填好地址后选「保存并连接」。已有服务器时，使用同一入口搜索离线主机。也可到「设置 → 服务器」管理连接。
-3. **打开工作区总览**。按 `⌘ K` 或 `Ctrl Shift K`，选中目标终端后按回车。按 `⌘ D` 或 `Ctrl Shift D` 可以将已有标签组合为分屏。
+2. **进入机器**　点「机器」旁的 `+` 添加或查找服务器。点击机器名进入主页，选择「新建工作区」或「新建临时终端」。从 SSH 配置导入时，在「设置 → 服务器」确认地址、用户名、端口与密钥。
+3. **切换终端**　按 `⌘ K` 或 `Ctrl Shift K` 打开总览，选中终端后按回车。按 `⌘ D` 或 `Ctrl Shift D` 向右分屏。
 4. **打开画布**。按 `⇧ ⌘ E` 或 `Ctrl Shift E`。在 macOS 或 Linux 的托管终端中，试着运行下面的命令。也可以选中终端文字，右键发送到画布。
 
 ```sh

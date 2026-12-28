@@ -132,39 +132,8 @@ fn spec() -> AppSpec<AppState> {
     }
 }
 
-/// Named starting states for `retty --snap out.png --scene NAME` previews.
-type Scene = (&'static str, fn(&mut AppState));
-
-const SCENES: &[Scene] = &[
-    ("split", |state| state.open_right()),
-    ("pages", |state| {
-        let machine = state.config.active_page().machine_id.clone();
-        state.new_page(&machine);
-        state.new_page(&machine);
-    }),
-    ("tools", |state| {
-        let mut machine = config::Machine::ssh("GPU", "gpu.example.com");
-        machine.share_network = true;
-        state.config.upsert_machine(machine);
-        state.tools_open = true;
-    }),
-    ("machine", |state| state.open_machine_form(None)),
-    ("settings", |state| state.open_settings()),
-    #[cfg(unix)]
-    ("inbox", |state| state.open_inbox()),
-    ("import", |state| {
-        let mut form = import::ImportForm {
-            input: rune::TextEdit::new(
-                "dev@build.local:2222
-ssh gpu-01
-ops@staging",
-            ),
-            ..Default::default()
-        };
-        form.parse(&state.config);
-        state.panel = app::Panel::Import(Box::new(form));
-    }),
-];
+mod scenes;
+use scenes::SCENES;
 
 /// `retty --daemon [--socket PATH]` runs the session daemon instead of the window.
 #[cfg(unix)]
@@ -264,13 +233,13 @@ fn main() {
             println!("       retty --update                   download, verify and apply updates");
             #[cfg(unix)]
             println!("       retty --daemon [--socket PATH]   run the session daemon");
-            #[cfg(not(unix))]
             println!(
-                "       retty --snap out.png --scene split|pages|tools|settings|machine|import"
-            );
-            #[cfg(unix)]
-            println!(
-                "       retty --snap out.png --scene split|pages|tools|settings|machine|import|inbox"
+                "       retty --snap out.png --scene {}",
+                SCENES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join("|")
             );
             #[cfg(unix)]
             println!("Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_NO_DAEMON=1");

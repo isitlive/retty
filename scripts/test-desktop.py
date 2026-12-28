@@ -73,7 +73,7 @@ class Desktop:
         for down in (1, 0):
             self.test.XTestFakeButtonEvent(self.display, 1, down, 0)
         self.x.XFlush(self.display)
-        time.sleep(0.35 if os.environ.get("CI") else 0.2)
+        time.sleep(0.48 if os.environ.get("CI") else 0.3)
 
     def type_text(self, value):
         for key in value:
@@ -83,7 +83,7 @@ class Desktop:
         self.x.XCloseDisplay(self.display)
 
     def capture(self, name):
-        time.sleep(0.55)
+        time.sleep(0.85 if os.environ.get("CI") else 0.6)
         if directory := os.environ.get("RETTY_TEST_SCREENSHOTS"):
             from PIL import ImageGrab
             path = Path(directory)
@@ -117,7 +117,22 @@ def prepare_ssh(tmp, env):
     wrapper = tmp / "bin"
     wrapper.mkdir()
     ssh = wrapper / "ssh"
-    ssh.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$RETTY_TEST_SSH_CONFIG" "$@"\n')
+    # Independent imports supply -F none. Trust only this test sshd even in
+    # that mode, without overriding the application's address, port or key.
+    ssh.write_text("""#!/bin/sh
+case "$1" in
+    -F)
+        # The production connection bypasses the imported ProxyCommand. Apply
+        # the fixture's bandwidth cap at the transport boundary instead.
+        if [ "$2" = none ] && [ "$RETTY_TEST_SLOW_LINK" = 1 ]; then
+            set -- -o"ProxyCommand=python3 -u $(dirname "$RETTY_TEST_SSH_CONFIG")/link.py %p" "$@"
+        fi
+        ;;
+    *) set -- -F "$RETTY_TEST_SSH_CONFIG" "$@" ;;
+esac
+exec /usr/bin/ssh -oGlobalKnownHostsFile=/dev/null -oStrictHostKeyChecking=yes \
+    -oUserKnownHostsFile="$(dirname "$RETTY_TEST_SSH_CONFIG")/known_hosts" "$@"
+""")
     ssh.chmod(0o700)
     env["PATH"] = f"{wrapper}:{env['PATH']}"
     env.pop("RETTY_DAEMON_DIR", None)
@@ -125,7 +140,8 @@ def prepare_ssh(tmp, env):
     # negated pattern should become a connection destination.
     conf = tmp / ".ssh"
     conf.mkdir(mode=0o700)
-    (conf / "config").write_text(f'Include "{ssh_config}"\nHost * !blocked\n')
+    (conf / "config").write_text(
+        f'Include "{ssh_config}"\nHost * !blocked\nHost github.com gitlab.com\n')
     return home
 
 
@@ -138,29 +154,57 @@ def remote_delivery(ui, home, config, env):
 
     assert not path.exists()
     ui.keys("Control_L", "comma")
-    time.sleep(0.35)
-    ui.click(640, 156)  # Servers
-    ui.click(533, 204)  # Import SSH config
+    ui.capture("before-servers")
+    ui.click(326, 28)  # Servers
+    ui.capture("servers")
+    ui.click(975, 111)  # Import SSH config
     ui.capture("import")
-    ui.click(417, 441)  # Exclude retty-transfer, the separate slow-link fixture.
-    ui.click(836, 644)  # Import only retty-test, without connecting.
+    ui.click(115, 401)  # Exclude the separate retty-transfer fixture.
+    ui.click(1112, 339)  # Inspect the first entry's identity hints.
+    ui.capture("key-picker")
+    ui.click(991, 407)  # Choose the temporary test key explicitly.
+    ui.capture("key-selected")
+    ui.click(1143, 766)
+    ui.capture("imported")
     wait_for(lambda: len(workspace()["machines"]) == 2, "import selected SSH alias")
     settings = workspace()
-    remote = next(m for m in settings["machines"] if m.get("host") == "retty-test")
-    assert remote["remote_daemon"]
+    remote = next(m for m in settings["machines"] if m.get("ssh_alias") == "retty-test")
+    assert remote["host"] == "127.0.0.1" and remote["remote_daemon"]
+    assert remote["port"] is None and remote["user"] is None
+    assert Path(remote["identity_file"]) == home.parent / "key"
     assert not any(p["machine_id"] == remote["id"] for p in settings["pages"])
     assert not path.exists(), "import must not trigger installation"
-    ui.capture("imported")
+    # Set Retty's own port. The imported config only supplied the address
+    # and a key suggestion, never its connection policy or ProxyCommand.
+    port = next(line.split()[1] for line in (home.parent / "client").read_text().splitlines()
+                if line.strip().startswith("Port "))
+    ui.click(1100, 350)
+    ui.keys("Control_L", "a")
+    ui.type_text(port)
+    ui.capture("channel")
+    ui.keys("Return")
+    wait_for(lambda: workspace()["machines"][1].get("routes", [{}])[0].get("port") == int(port),
+             "save Retty channel")
     ui.keys("Escape")
     ui.capture("inactive-server")
-    ui.click(189, 143)  # + opens saved destinations, without adding a server
+    ui.click(210, 74)  # + opens saved destinations, without adding a server.
     time.sleep(0.3)
     ui.type_text("retty test")
     ui.capture("switch-server")
     assert not path.exists(), "search must not start SSH"
     ui.keys("Return")
+    wait_for(path.is_socket, "deploy packaged daemon", seconds=30)
+    ui.capture("machine-home")
+    assert workspace()["active_page_id"] == settings["active_page_id"]
+    assert not request(path, "list")["sessions"], "entering a server must not create a PTY"
+    ui.click(205, 159)
+    ui.capture("machine-network")
+    ui.click(155, 159)
+    ui.capture("machine-files")
+    assert not request(path, "list")["sessions"], "utilities must not create a PTY"
+    ui.keys("Escape")
+    ui.click(892, 426)  # Explicit temporary terminal
     wait_for(lambda: workspace()["active_page_id"] != settings["active_page_id"], "connect machine")
-    wait_for(path.is_socket, "deploy packaged daemon")
     sessions = wait_for(lambda: request(path, "list")["sessions"], "remote shell")
     assert len(sessions) == 1
     session = sessions[0]["id"]
@@ -195,7 +239,8 @@ def remote_delivery(ui, home, config, env):
         assert (home / item["name"]).read_bytes() == local.read_bytes()
     wait_for(lambda: not request(path, "outbox", watch=False)["files"], "remote receipt ACK")
     assert len(list((config / "inbox").glob("*/files/features.bin"))) == 2
-    ui.keys("Control_L", "Shift_L", "i")
+    ui.click(1255, 22)  # Bell → transfer history
+    ui.click(1080, 126)
     ui.capture("remote-inbox")
     ui.keys("Control_L", "Shift_L", "f")
     for name in "result":
@@ -204,13 +249,13 @@ def remote_delivery(ui, home, config, env):
     result = next(item for item in sent if item["name"] == "result.csv")
     marker = config / "inbox" / result["id"] / "read"
     assert not marker.exists(), "searching must not open the file"
-    ui.click(1180, 714)  # Mark the filtered result without opening it.
+    ui.click(550, 655)  # Mark the filtered result without opening it.
     wait_for(marker.exists, "mark remote search result read")
     for item in sent:
         if item["id"] != result["id"]:
             assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
     ui.capture("remote-read")
-    ui.click(1238, 41)  # Close inbox, not the underlying session.
+    ui.click(623, 82)  # Close inbox, not the underlying session.
     if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
         # Under a reproducible bandwidth cap there is enough time to
         # exercise the progress row using real pointer clicks.
@@ -225,11 +270,10 @@ def remote_delivery(ui, home, config, env):
         marker = folder / "paused"
         local = folder / "files" / name
         wait_for(lambda: part.exists() and part.stat().st_size > 524288, "partial download")
-        ui.keys("Control_L", "Shift_L", "i")
-        ui.capture("receiving")
-        ui.click(1186, 89)  # Pending only
         ui.capture("pending")
-        ui.click(1211, 157)  # Pause
+        ui.click(1200, 22)  # Active transfer → Received
+        ui.capture("receiving")
+        ui.click(595, 194)  # Pause the active row.
         wait_for(marker.exists, "pause marker")
         ui.capture("paused")
         before = part.stat()
@@ -237,7 +281,7 @@ def remote_delivery(ui, home, config, env):
         assert request(path, "outbox", watch=False)["files"] == [queued]
         time.sleep(0.35)
         assert part.stat().st_size == before.st_size
-        ui.click(1211, 157)  # Continue
+        ui.click(550, 194)  # Continue
         wait_for(local.is_file, "resume", seconds=24)
         assert local.stat().st_ino == before.st_ino and local.read_bytes() == payload
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "final ACK")
@@ -257,6 +301,7 @@ def run(tmp):
     config = tmp / "config"
     path = runtime / "retty" / "daemon.sock"
     env = dict(os.environ, HOME=str(tmp), SHELL="/bin/sh", XDG_RUNTIME_DIR=str(runtime),
+               LP_NUM_THREADS="4",
                LANGUAGE="en_US",
                RETTY_CONFIG_DIR=str(config), PATH=f"{build}:{os.environ['PATH']}")
     for name in ("RETTY_NO_DAEMON", "RETTY_SOCKET", "RETTY_CLI", "WAYLAND_DISPLAY",
@@ -314,13 +359,15 @@ def run(tmp):
         assert len(sessions()) == 1
         ui.keys("Escape")
         time.sleep(0.3)
-        ui.keys("Control_L", "Shift_L", "d")
-        ui.capture("split-picker")
-        assert len(sessions()) == 1, "opening the picker must not create a shell"
-        ui.click(465, 494)  # Stage one additional terminal
-        ui.capture("split-proposal")
+        # The active tab's leading icon opens the split actions. Opening or
+        # cancelling the menu must not create a shell. The shortcut is explicit.
+        ui.click(274, 22)
+        ui.capture("split-menu")
+        assert len(sessions()) == 1, "opening the menu must not create a shell"
+        ui.keys("Escape")
+        time.sleep(0.25)
         assert len(sessions()) == 1
-        ui.keys("Return")
+        ui.keys("Control_L", "Shift_L", "d")
         wait_for(lambda: len(sessions()) == 2, "split shell")
         ui.capture("split")
         split_rows = sessions()[0]["size"]["rows"]
@@ -332,12 +379,12 @@ def run(tmp):
         # Centers in the 1280 × 800 Xvfb window. The language selector is
         # right aligned and changes width with the selected translation.
         def select_language(language):
-            ui.click(942, 583)
-            ui.click(850, {"system": 615, "zh-CN": 645, "en": 675}[language])
+            ui.click(594, 592)
+            ui.click(551, {"system": 624, "zh-CN": 654, "en": 684}[language])
 
         def preview_light_teal():
-            ui.click(640, 270)
-            ui.click(850, 357)
+            ui.click(374, 210)
+            ui.click(492, 296)
 
         original = preferences()
         ui.keys("Control_L", "comma")
@@ -345,22 +392,30 @@ def run(tmp):
         select_language("zh-CN")
         preview_light_teal()
         ui.capture("appearance-preview")
+        # Appearance choices apply immediately. Escape dismisses the panel
+        # and discards an invalid edit without rolling back valid choices.
+        live = preferences()["appearance"]
+        assert live["language"] == "zh-CN" and live["theme"] == "light" and live["accent"] == "teal", live
+        ui.click(558, 486)
+        ui.keys("Control_L", "a")
+        ui.type_text("x")
         ui.keys("Escape")
         ui.capture("appearance-cancel")
-        assert preferences()["appearance"] == original["appearance"]
+        assert preferences()["appearance"] == live
+        assert preferences()["font_size"] == original["font_size"]
 
         # Exercise actual text input, popup focus and Enter handling before changing
         # language. Nothing typed into the picker may reach either remote PTY.
         ui.keys("Control_L", "comma")
         time.sleep(0.35)
         select_language("en")
-        ui.click(760, 408)
+        ui.click(501, 432)
         time.sleep(0.2)
         ui.type_text("system mono")
         time.sleep(0.15)
         ui.keys("Return")
         time.sleep(0.25)
-        ui.click(918, 408)
+        ui.click(558, 486)
         ui.keys("Control_L", "a")
         time.sleep(0.1)
         ui.type_text("18")
@@ -369,7 +424,7 @@ def run(tmp):
         time.sleep(0.5 if os.environ.get("CI") else 0.2)
         preview_light_teal()
         ui.capture("appearance-edited")
-        ui.click(940, 693)  # Save
+        ui.click(1250, 28)  # Close
         wait_for(lambda: preferences()["font_size"] == 18, "save font size")
         saved = preferences()["appearance"]
         assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
@@ -389,9 +444,9 @@ def run(tmp):
         assert all(s["size"]["rows"] < split_rows for s in sessions())
         ui.keys("Control_L", "comma")
         ui.capture("appearance-restored")
-        ui.click(370, 693)  # Reset only visual choices
+        ui.click(1095, 114)  # Reset only visual choices
         select_language("system")
-        ui.click(940, 693)
+        ui.click(1250, 28)
         wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
         assert preferences()["font_size"] == original["font_size"]
         wait_for(lambda: all(s["size"]["rows"] == split_rows for s in sessions()), "restore PTY rows")
@@ -417,7 +472,7 @@ def run(tmp):
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "receipt ACK")
         ui.keys("Control_L", "Shift_L", "i")
         ui.capture("inbox")
-        ui.click(940, 762)
+        ui.click(310, 705)
         ui.capture("send")
         ui.keys("Escape")
         time.sleep(0.3)
@@ -437,12 +492,12 @@ def run(tmp):
                 ui.keys(name)
             ui.capture("image-find")
             assert not (receipt / "read").exists()
-            ui.click(1180, 714)  # Mark the one search result, leaving the other receipts unread.
+            ui.click(550, 655)  # Mark the one search result, leaving the other receipts unread.
             wait_for((receipt / "read").exists, "mark received PNG read")
             for item in sent:
                 assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
             ui.capture("image-read")
-            ui.click(1238, 41)
+            ui.click(623, 82)
         else:
             ui.keys("Escape")
         ui.keys("Control_L", "Shift_L", "w")

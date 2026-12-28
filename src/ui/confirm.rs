@@ -8,6 +8,15 @@ struct Prompt {
 }
 
 fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
+    if let Panel::Settings(f) = &state.panel
+        && f.servers.pending_exit.is_some()
+    {
+        return Some(Prompt {
+            title: tr!(ui, "servers.discardTitle").into(),
+            message: tr!(ui, "servers.discardHelp").into(),
+            action: tr!(ui, "servers.discard"),
+        });
+    }
     if let Some(document) = state.scratchpad.closing_document() {
         return Some(Prompt {
             title: tr!(ui, "canvas.discardTitle", name = document.title),

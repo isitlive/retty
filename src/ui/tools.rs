@@ -1,4 +1,5 @@
 use super::*;
+use crate::latency::HISTORY_LIMIT;
 
 fn forward_label(ui: &Ui, mapping: &retty_net::forward::Mapping) -> String {
     let host = &mapping.remote_host;
@@ -28,25 +29,47 @@ pub(super) fn network_badges(ui: &Ui, state: &AppState, host: &str, sidebar: boo
         count += 1;
         details.push(forward_label(ui, mapping));
     }
-    if details.is_empty() {
+    let machine = state.config.machine(host)?;
+    let endpoint = state.machine_endpoint(machine);
+    let remote = !machine.is_local() && (endpoint.is_some() || state.machine_active(host));
+    if details.is_empty() && !remote {
         return None;
     }
-
-    let key = if sidebar {
+    let key = if details.is_empty() {
+        format!("latency-{host}")
+    } else if sidebar {
         format!("network-{host}")
     } else {
         format!("status-network-{host}")
     };
+    let reading = endpoint.as_ref().and_then(|ep| state.probes.get(ep));
+    if remote {
+        details.insert(0, tr!(ui, "sidebar.latency").to_owned());
+    }
+    let selected = state.connections_open()
+        && state
+            .tools_machine
+            .as_deref()
+            .unwrap_or(state.current_machine_id())
+            == host;
     let host = host.to_owned();
     let help = details.join("\n");
     let mut group = button(ui, row())
         .key(key.clone())
         .role("button")
+        .checked(selected)
+        .modal_exempt(state.can_switch_utility())
+        .fill(if selected {
+            ui.accent.alpha(0.14)
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .label(format!("{} · {help}", tr!(ui, "sidebar.connections")))
         .help(help)
         .h(26.)
-        .px(5.)
-        .gap(9.)
+        .px(4.)
+        .shrink_by(0.)
+        .gap(4.)
         .center_y()
         .radius(6.)
         .on_press(move |s: &mut AppState| s.machine_tools(&host));
@@ -66,6 +89,30 @@ pub(super) fn network_badges(ui: &Ui, state: &AppState, host: &str, sidebar: boo
                         .font(label_font(11.5, 550.).mono())
                         .color(ui.body),
                 ),
+        );
+    }
+    if remote {
+        use crate::latency::Reading;
+        let (rtt, tint) = match reading {
+            Some(Reading::Timed(d)) => (
+                latency_duration(d),
+                if d.as_millis() >= 200 {
+                    ui.warning
+                } else {
+                    ui.online
+                },
+            ),
+            Some(Reading::TimedOut | Reading::Unreachable) => ("—".to_owned(), ui.danger),
+            _ => ("…".to_owned(), ui.muted),
+        };
+        if shared.is_none() && count == 0 {
+            group = group.child(symbol(&BARS, 12., tint));
+        }
+        group = group.child(
+            text(rtt)
+                .font(label_font(11.5, 550.))
+                .color(ui.body)
+                .single_line(),
         );
     }
     Some(group)
@@ -92,7 +139,7 @@ fn history_marks(
 ) -> Vec<HistoryMark> {
     use crate::latency::Reading;
     let count = history.len();
-    let slot = width / 24.;
+    let slot = width / HISTORY_LIMIT as f32;
     let start = width - count as f32 * slot;
     let plot_height = height - 12.;
     let maximum = history
@@ -152,7 +199,7 @@ fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
         }
     }
     if let (Some(min), Some(max)) = (min, max)
-        && count > 0
+        && count > 1
     {
         let avg = sum / count;
         tr!(
@@ -167,24 +214,24 @@ fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
     }
 }
 
-fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
+fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<(El, String)> {
     use crate::latency::Reading;
     if snapshot.history.is_empty() {
         return None;
     }
     let summary = latency_summary(ui, &snapshot.history);
     let history = snapshot.history.clone();
-    let count = history.len().min(24);
+    let padding = HISTORY_LIMIT.saturating_sub(history.len());
     let mut overlay = row()
         .key("latency-history-slots")
         .absolute(0., 0.)
         .w_full()
         .h_full();
-    if count < 24 {
+    if padding > 0 {
         overlay = overlay.child(
             el().key("latency-bar-pad")
                 .flex_basis(0.)
-                .grow((24 - count) as f32)
+                .grow(padding as f32)
                 .h_full()
                 .help(summary.clone()),
         );
@@ -208,37 +255,62 @@ fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
                 .help(tip),
         );
     }
-    let accent = ui.accent;
+    let accent = ui.online;
     let warning = ui.warning;
     let danger = ui.danger;
     let faint = ui.faint;
     let baseline = ui.hairline;
-    let surface = ui.field_bg;
-    Some(
+    let surface = ui.panel_bg;
+    Some((
         el().key("latency-history")
             .role("img")
-            .label(format!("{} · {summary}", tr!(ui, "latency.history")))
+            .label(tr!(ui, "latency.history"))
             .w_full()
-            .h(30.)
+            .h(if ui.panel.short { 34. } else { 60. })
             .fill(surface)
             .radius(6.)
             .shape_with(move |[width, height], _| {
-                let mut shape = rune::Shape::new().rect([0., height - 7., width, 1.], baseline);
+                let floor = height - 7.;
+                let mut shape = rune::Shape::new().rect([0., floor, width, 1.], baseline);
+                for i in 0..(width / 8.) as usize {
+                    shape = shape.rect([i as f32 * 8., floor * 0.5, 3., 1.], baseline);
+                }
+                let mut previous: Option<[f32; 2]> = None;
                 for mark in history_marks(&history, width, height) {
-                    shape = match mark.reading {
-                        Reading::Timed(_) => {
-                            shape.rounded_rect_corners(mark.rect, [2., 2., 0., 0.], accent)
+                    if matches!(mark.reading, Reading::Timed(_)) {
+                        let [x, y, w, _] = mark.rect;
+                        let point = [x + w * 0.5, y];
+                        if let Some([px, py]) = previous {
+                            shape = shape
+                                .fill(
+                                    vec![[px, floor], [px, py], point, [point[0], floor]],
+                                    accent.alpha(0.1),
+                                )
+                                .stroke(vec![[px, py], point], 1.65, accent);
+                        } else {
+                            shape = shape.rounded_rect([point[0] - 2., y - 2., 4., 4.], 2., accent);
                         }
-                        Reading::TimedOut => shape.rect(mark.rect, warning),
-                        Reading::Unreachable => shape.rect(mark.rect, danger),
-                        Reading::Unknown => shape.rect(mark.rect, faint),
-                        Reading::Pending => shape,
-                    };
+                        previous = Some(point);
+                    } else {
+                        previous = None;
+                        let tint = match mark.reading {
+                            Reading::TimedOut => warning,
+                            Reading::Unreachable => danger,
+                            _ => faint,
+                        };
+                        shape = shape.rect(mark.rect, tint);
+                    }
+                }
+                if let Some([x, y]) = previous {
+                    shape = shape
+                        .rounded_rect([x - 4., y - 4., 8., 8.], 4., surface)
+                        .rounded_rect([x - 3., y - 3., 6., 6.], 3., accent);
                 }
                 shape
             })
             .child(overlay),
-    )
+        summary,
+    ))
 }
 
 fn latency_badge_info(
@@ -263,8 +335,8 @@ fn latency_badge_info(
     };
     let stats = snapshot.statistics;
     let service = match (endpoint, snapshot.service) {
-        (Endpoint::Ssh(..), Service::Ssh) => tr!(ui, "latency.sshService"),
-        (Endpoint::Ssh(..), Service::Other) => tr!(ui, "latency.nonSsh"),
+        (Endpoint::Ssh(..) | Endpoint::Direct(..), Service::Ssh) => tr!(ui, "latency.sshService"),
+        (Endpoint::Ssh(..) | Endpoint::Direct(..), Service::Other) => tr!(ui, "latency.nonSsh"),
         #[cfg(unix)]
         (Endpoint::Tunnel(_), Service::Tunnel) => tr!(ui, "latency.tunnelService"),
         (Endpoint::Relay { .. }, Service::Ssh) => tr!(ui, "latency.relayService"),
@@ -561,20 +633,15 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
 }
 
 fn connections_body(ui: &Ui, state: &AppState) -> El {
-    let page = state.config.active_page();
-    let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
+    let machine_id = state
+        .tools_machine
+        .as_deref()
+        .unwrap_or(state.current_machine_id());
     let machine = state.config.machine(machine_id);
-    let current = machine_id == page.machine_id;
+    #[cfg(unix)]
+    let current = machine_id == state.current_machine_id() && state.machine_home.is_none();
     let online = state.machine_active(machine_id);
-    let endpoint = machine.filter(|m| !m.is_local()).and_then(|m| {
-        if current {
-            state
-                .status_endpoint()
-                .or_else(|| state.machine_endpoint(m))
-        } else {
-            state.machine_endpoint(m)
-        }
-    });
+    let endpoint = machine.and_then(|m| state.connection_endpoint(m));
     let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
     let badge = endpoint
         .as_ref()
@@ -584,141 +651,98 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     let mut connection = col()
         .key("connection-card")
         .w_full()
-        .px(14.)
-        .py(12.)
-        .radius(12.)
-        .fill(ui.field_bg)
-        .gap(10.);
+        .gap(if ui.panel.short { 4. } else { 8. });
     if let Some(machine) = machine {
-        let id = machine.id.clone();
-        let dot_color = match snapshot.as_ref().map(|s| s.reading) {
-            Some(crate::latency::Reading::TimedOut | crate::latency::Reading::Unreachable) => {
-                ui.danger
-            }
-            Some(crate::latency::Reading::Timed(d))
-                if d.as_millis() >= 200
-                    || snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.service == crate::latency::Service::Other) =>
-            {
-                ui.warning
-            }
-            _ if online || machine.is_local() => ui.online,
-            _ => ui.faint,
-        };
-        let mut name_help = Vec::new();
-        if let Some(mut dest) = machine.destination() {
-            if let Some(port) = machine.port {
-                dest.push_str(&format!(":{port}"));
-            }
-            name_help.push(dest);
-        }
-        let status = if current {
-            state.daemon_label()
-        } else if online {
-            #[cfg(unix)]
-            {
-                state
-                    .hosts
-                    .label(machine_id)
-                    .unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
-            }
-            #[cfg(not(unix))]
-            {
-                tr!(ui, "session.connected").to_owned()
-            }
-        } else {
-            tr!(ui, "session.disconnected").to_owned()
-        };
-        if !status.is_empty() {
-            name_help.push(status);
-        }
-        let mut head = row()
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .child(dot(dot_color))
-            .child(
-                text(machine.display_name(ui.messages).to_owned())
-                    .font(label_font(14., 650.))
-                    .color(ui.foreground)
-                    .help(name_help.join("\n"))
-                    .min_w(0.)
-                    .shrink()
-                    .truncate_fade(),
-            );
         let has_history = snapshot.as_ref().is_some_and(|s| !s.history.is_empty());
         let link_degraded = badge.as_ref().is_some_and(|(_, _, _, w)| w.is_some())
             || matches!(
                 snapshot.as_ref().map(|s| s.reading),
                 Some(crate::latency::Reading::TimedOut | crate::latency::Reading::Unreachable)
             )
-            || matches!(
-                snapshot.as_ref().map(|s| s.reading),
-                Some(crate::latency::Reading::Timed(d)) if d.as_millis() >= 200
-            );
-        if let Some((rtt, color, tip, _)) = &badge {
-            if has_history {
-                let lat_host = machine.id.clone();
-                let lat_tip = format!("{tip}\n{}", tr!(ui, "latency.toggleHistory"));
-                head = head.child(
-                    button(ui, row())
-                        .key("tools-card-latency")
-                        .role("button")
-                        .label(lat_tip.clone())
-                        .help(lat_tip)
-                        .h(22.)
-                        .px(5.)
-                        .center_y()
-                        .radius(5.)
-                        .on_press(move |s: &mut AppState| {
-                            if !s.net_ui.latency_expanded.remove(&lat_host) {
-                                s.net_ui.latency_expanded.insert(lat_host.clone());
-                            }
-                        })
-                        .child(
-                            text(rtt.clone())
-                                .font(label_font(12., 550.).mono())
-                                .color(*color),
-                        ),
-                );
-            } else {
-                head = head.child(
-                    text(rtt.clone())
-                        .key("tools-card-latency")
-                        .font(label_font(12., 550.).mono())
-                        .color(*color)
-                        .help(tip.clone()),
-                );
+            || matches!(snapshot.as_ref().map(|s|s.reading),Some(crate::latency::Reading::Timed(d)) if d.as_millis()>=200);
+        let expanded = link_degraded || !state.net_ui.history_collapsed;
+        if endpoint.is_some() {
+            let (value, color, tip) = match &badge {
+                Some((value, color, tip, _)) => (value.clone(), *color, tip.clone()),
+                None => (
+                    "…".to_string(),
+                    ui.muted,
+                    tr!(ui, "latency.pending").to_owned(),
+                ),
+            };
+            let unit = value.ends_with(" ms");
+            let amount = value.strip_suffix(" ms").unwrap_or(&value).to_owned();
+            let mut reading = row()
+                .key("tools-card-latency")
+                .center_y()
+                .gap(6.)
+                .px(3.)
+                .h(if ui.panel.short { 30. } else { 37. })
+                .radius(6.)
+                .help(tip.clone())
+                .label(tip)
+                .min_w(0.)
+                .child(
+                    text(amount)
+                        .font(label_font(
+                            if !unit {
+                                19.
+                            } else if ui.panel.short {
+                                22.
+                            } else {
+                                28.
+                            },
+                            620.,
+                        ))
+                        .color(if link_degraded { color } else { ui.foreground })
+                        .truncate_fade()
+                        .min_w(0.),
+                )
+                .children(unit.then(|| {
+                    text("ms")
+                        .font(label_font(12., 500.).mono())
+                        .color(ui.muted)
+                        .pt(7.)
+                }));
+            if has_history && !link_degraded {
+                reading = button(ui, reading)
+                    .role("button")
+                    .checked(expanded)
+                    .on_press(|s: &mut AppState| {
+                        s.net_ui.history_collapsed = !s.net_ui.history_collapsed
+                    })
+                    .child(symbol(if expanded { &UP } else { &DOWN }, 12., ui.muted));
             }
-        }
-        head = head.child(el().grow(1.)).child(
-            glyph_button(
-                ui,
-                "tools-machine",
-                tr!(ui, "machine.edit"),
-                &EDIT,
-                move |s, _| s.open_machine_form(Some(&id)),
-            )
-            .size(24., 24.),
-        );
-        connection = connection.child(head);
-        if current && let Some(session) = state.focused_session() {
-            let shell = &session.shell_name;
-            let detail = machine
-                .destination()
-                .map_or_else(|| shell.to_owned(), |dest| format!("{dest} · {shell}"));
             connection = connection.child(
-                text(detail)
-                    .key("tools-session-detail")
-                    .font(label_font(11.5, 500.).mono())
-                    .color(ui.muted)
-                    .min_w(0.)
+                row()
+                    .center_y()
                     .w_full()
-                    .truncate_fade(),
+                    .gap(6.)
+                    .child(reading)
+                    .child(el().grow(1.))
+                    .child(
+                        text(plural!(
+                            ui,
+                            "tools.rtt",
+                            snapshot.as_ref().map_or(0, |s| s.history.len())
+                        ))
+                        .min_w(0.)
+                        .truncate_fade()
+                        .font(label_font(11., 480.))
+                        .color(ui.muted),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            "latency-retry",
+                            tr!(ui, "latency.retry"),
+                            &RESTORE_TAB,
+                            |s, _| s.retry_latency(),
+                        )
+                        .size(26., 26.),
+                    ),
             );
         }
-
         if let Some(summary) = state.daemon_summary(&machine.id)
             && (!summary.up_to_date || summary.upgrading)
         {
@@ -776,11 +800,17 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             }
             connection = connection.child(daemon_row);
         }
-        if (link_degraded || state.net_ui.latency_expanded.contains(&machine.id))
+        if expanded
             && let Some(snap) = snapshot.as_ref()
-            && let Some(history) = latency_history(ui, snap)
+            && let Some((history, summary)) = latency_history(ui, snap)
         {
-            connection = connection.child(history);
+            connection = connection.child(history).child(
+                text(summary)
+                    .font(label_font(11., 450.))
+                    .color(ui.muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
         }
         if let Some((_, color, _, Some(warning))) = &badge {
             connection = connection.child(
@@ -808,117 +838,72 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     }
     #[cfg(unix)]
     if current
+        && state.net_ui.details_open
         && let Some(session) = state.focused_session()
         && let Some(details) = session_details(ui, session)
     {
         connection = connection.child(details);
     }
 
-    let mut actions = row().w_full().center_y().gap(6.).flex_wrap();
-    let mut has_actions = false;
-    if endpoint.is_some() {
-        has_actions = true;
-        actions = actions.child(el().grow(1.)).child(
-            glyph_button(
-                ui,
-                "latency-retry",
-                tr!(ui, "latency.retry"),
-                &RESTORE_TAB,
-                |s, _| s.retry_latency(),
-            )
-            .size(24., 24.),
-        );
-        #[cfg(unix)]
-        if let Some(id) = state
+    #[cfg(unix)]
+    if state.net_ui.details_open
+        && current
+        && endpoint.is_some()
+        && let Some(id) = state
             .focused_session()
             .filter(|s| s.daemon().is_some() && s.alive())
             .map(|s| s.id)
-        {
-            actions = actions.child(
-                glyph_button(
-                    ui,
-                    "copy-link-stats",
-                    tr!(ui, "diagnosis.copyStats"),
-                    &COPY,
-                    move |state: &mut AppState, tx: &mut Tx| {
-                        if let Some(stats) = state
-                            .focused_session()
-                            .filter(|s| s.id == id)
-                            .and_then(|s| s.daemon())
-                            .and_then(|d| d.pacing_snapshot())
-                        {
-                            tx.copy(stats.summary());
-                            state.acknowledge(tr!("diagnosis.copied"));
-                        }
-                    },
-                )
-                .size(24., 24.),
-            );
-        }
+    {
+        connection = connection.child(
+            glyph_button(
+                ui,
+                "copy-link-stats",
+                tr!(ui, "diagnosis.copyStats"),
+                &COPY,
+                move |state: &mut AppState, tx: &mut Tx| {
+                    if let Some(stats) = state
+                        .focused_session()
+                        .filter(|s| s.id == id)
+                        .and_then(|s| s.daemon())
+                        .and_then(|d| d.pacing_snapshot())
+                    {
+                        tx.copy(stats.summary());
+                        state.acknowledge(tr!("diagnosis.copied"));
+                    }
+                },
+            )
+            .size(24., 24.),
+        );
     }
-    if has_actions {
-        connection = connection.child(actions);
-    }
-    let mut forwards = col().w_full().gap(8.0).child(
+    let mut forwards = col().w_full().gap(8.).child(
         row()
             .w_full()
             .center_y()
-            .gap(6.)
+            .gap(9.)
+            .child(symbol(&PORT_FORWARD, 16., ui.muted))
             .child(
                 text(tr!(ui, "tools.forwards"))
-                    .font(label_font(12., 650.))
-                    .color(ui.muted)
+                    .font(label_font(13., 610.))
+                    .color(ui.foreground)
                     .min_w(0.)
                     .grow(1.),
             )
-            .child(
-                button(ui, row())
-                    .key("tools-add-forward-toggle")
-                    .role("button")
-                    .label(tr!(ui, "tools.addForward"))
-                    .h(24.)
-                    .px(8.)
-                    .gap(4.)
-                    .center_y()
-                    .radius(6.)
-                    .fill(if state.net_ui.forward_form_open {
-                        ui.accent.alpha(0.16)
-                    } else {
-                        ui.field_bg
-                    })
-                    .border(
-                        1.,
-                        if state.net_ui.forward_form_open {
-                            ui.accent.alpha(0.45)
-                        } else {
-                            ui.border
-                        },
-                    )
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.toggle_manual_forward_form();
-                        if s.net_ui.forward_form_open {
-                            tx.focus("tools-forward-remote", false);
-                        }
-                    })
-                    .child(symbol(
-                        &PLUS,
-                        12.,
-                        if state.net_ui.forward_form_open {
-                            ui.accent
-                        } else {
-                            ui.body
-                        },
-                    ))
-                    .child(
-                        text(tr!(ui, "tools.addForward"))
-                            .font(label_font(11.5, 600.))
-                            .color(if state.net_ui.forward_form_open {
-                                ui.accent
-                            } else {
-                                ui.body
-                            }),
-                    ),
-            ),
+            .child(glyph_button(
+                ui,
+                "tools-add-forward-toggle",
+                tr!(ui, "tools.addForward"),
+                if state.net_ui.forward_form_open {
+                    &MINUS
+                } else {
+                    &PLUS
+                },
+                |s, tx| {
+                    s.toggle_manual_forward_form();
+                    if s.net_ui.forward_form_open {
+                        tx.focus("tools-forward-remote", false);
+                    }
+                },
+            )),
     );
     if state.net_ui.forward_form_open {
         let submit_mid = machine_id.to_owned();
@@ -1037,7 +1022,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         .iter()
         .filter(|m| m.machine_id == machine_id)
         .collect();
-    if mappings.is_empty() {
+    if mappings.is_empty() && state.net_ui.forward_form_open {
         forwards = forwards.child(
             text(if cfg!(target_os = "macos") {
                 tr!(ui, "tools.forwardMac")
@@ -1185,14 +1170,39 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         } else {
             tr!(ui, "tools.unshared").into()
         };
-        let mut block = col().w_full().gap(8.).child(forms::switch(
-            ui,
-            "toggle-share",
-            tr!(ui, "machine.share"),
-            &description,
-            machine.share_network,
-            move |s, _| s.toggle_share(&id),
-        ));
+        let mut block = col().w_full().gap(8.).child(
+            row()
+                .w_full()
+                .gap(9.)
+                .pt(1.)
+                .child(el().pt(6.).child(symbol(
+                    &GLOBE,
+                    16.,
+                    if machine.share_network {
+                        ui.online
+                    } else {
+                        ui.muted
+                    },
+                )))
+                .child(
+                    forms::switch(
+                        ui,
+                        "toggle-share",
+                        tr!(ui, "machine.share"),
+                        if ui.panel.height < 404. && !machine.share_network {
+                            ""
+                        } else {
+                            &description
+                        },
+                        machine.share_network,
+                        move |s, _| s.toggle_share(&id),
+                    )
+                    .help(description)
+                    .grow(1.)
+                    .flex_basis(0.)
+                    .min_w(0.),
+                ),
+        );
         if machine.share_network
             && let Some(card) = super::tools_network::helper_status_card(ui, state, machine, online)
         {
@@ -1218,226 +1228,109 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .wrap_anywhere(),
             )
     };
-    let terminal_network = machine
-        .filter(|m| !m.is_local())
-        .and_then(|m| super::tools_network::terminals_network_section(ui, state, m));
-    let traffic = machine
-        .filter(|m| !m.is_local())
-        .and_then(|_| super::tools_network::traffic_section(ui, state, machine_id));
+    let mut scroll = col()
+        .key("tool-scroll")
+        .scroll(rune::ScrollSpec::default())
+        .min_h(0.)
+        .grow(1.)
+        .w_full()
+        .py(if ui.panel.short { 6. } else { 12. })
+        .gap(if ui.panel.short { 6. } else { 13. });
+    let divider = || el().w_full().h(1.).fill(ui.hairline);
+    if endpoint.is_some()
+        || machine.is_some_and(|m| m.has_multiple_routes())
+        || state.net_ui.details_open
+    {
+        scroll = scroll.child(connection).child(divider());
+    }
+    #[cfg(unix)]
+    {
+        scroll = scroll.child(sharing).child(divider());
+    }
+    #[cfg(not(unix))]
+    let _ = sharing;
+    scroll = scroll.child(forwards);
+    if let Some(m) = machine.filter(|m| !m.is_local()) {
+        let actions = row()
+            .w_full()
+            .center_y()
+            .gap(5.)
+            .child(
+                button(ui, row())
+                    .key("network-details")
+                    .role("button")
+                    .label(tr!(ui, "tools.details"))
+                    .checked(state.net_ui.details_open)
+                    .h(30.)
+                    .px(5.)
+                    .center_y()
+                    .radius(6.)
+                    .gap(6.)
+                    .on_press(|s: &mut AppState| s.net_ui.details_open = !s.net_ui.details_open)
+                    .child(symbol(
+                        if state.net_ui.details_open {
+                            &UP
+                        } else {
+                            &DOWN
+                        },
+                        13.,
+                        ui.muted,
+                    ))
+                    .child(
+                        text(tr!(ui, "tools.details"))
+                            .font(label_font(12., 500.))
+                            .color(ui.muted),
+                    ),
+            )
+            .child(el().grow(1.));
+        #[cfg(unix)]
+        let actions = if online && m.remote_daemon {
+            let id = m.id.clone();
+            actions.child(
+                button(ui, row())
+                    .key("tools-disconnect")
+                    .role("button")
+                    .label(tr!(ui, "host.detach"))
+                    .help(tr!(ui, "host.detachHelp"))
+                    .h(30.)
+                    .gap(6.)
+                    .px(6.)
+                    .center_y()
+                    .radius(6.)
+                    .on_press(move |s: &mut AppState| {
+                        s.close_drawer();
+                        s.detach_host(&id);
+                    })
+                    .child(symbol(&UNPLUG, 15., ui.danger))
+                    .child(
+                        text(tr!(ui, "host.detach"))
+                            .font(label_font(12., 530.))
+                            .color(ui.danger),
+                    ),
+            )
+        } else {
+            actions
+        };
+        scroll = scroll.child(divider()).child(actions);
+        if state.net_ui.details_open {
+            scroll = scroll.children(super::tools_network::traffic_section(ui, state, machine_id));
+        }
+        // Only stale terminals yield this section. Keep actionable warnings visible.
+        scroll = scroll.children(super::tools_network::terminals_network_section(
+            ui, state, m,
+        ));
+    }
     col()
         .key("tools")
         .w_full()
         .min_h(0.)
         .grow(1.)
-        .px(20.)
-        .child(
-            col()
-                .key("tool-scroll")
-                .scroll(rune::ScrollSpec::default())
-                .min_h(0.)
-                .grow(1.)
-                .w_full()
-                .pb(18.)
-                .gap(17.)
-                .child(connection)
-                .children(cfg!(unix).then_some(sharing))
-                .child(forwards)
-                .children(traffic)
-                .children(terminal_network),
-        )
+        .px(if ui.panel.width < 600. { 12. } else { 18. })
+        .child(scroll)
 }
 
-fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
-    use crate::app::DrawerTab;
-    #[cfg(unix)]
-    let inbox_count = state.inbox.unread() + state.inbox.pending();
-    let notify_count = state.notify_center.unread_count();
-    let mut group = row()
-        .key("drawer-tabs")
-        .grow(1.)
-        .min_w(0.)
-        .h(34.)
-        .center_y()
-        .gap(2.)
-        .px(3.)
-        .fill(ui.field_bg)
-        .radius(9.);
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut tabs: Vec<(
-        &'static str,
-        &'static rune::Icon,
-        &'static str,
-        DrawerTab,
-        usize,
-        &'static str,
-    )> = vec![
-        (
-            "drawer-tab-connections",
-            &LINK,
-            tr!(ui, "tools.tabConnections"),
-            DrawerTab::Connections,
-            0usize,
-            "",
-        ),
-        (
-            "drawer-tab-notifications",
-            &BELL,
-            tr!(ui, "notify.title"),
-            DrawerTab::Notifications,
-            notify_count,
-            "drawer-notifications-count",
-        ),
-    ];
-    #[cfg(unix)]
-    tabs.push((
-        "drawer-tab-inbox",
-        &INBOX,
-        tr!(ui, "inbox.title"),
-        DrawerTab::Inbox,
-        inbox_count,
-        "drawer-inbox-count",
-    ));
-    // Reserve space for counts and the search button. Size each segment
-    // from its label so a short name can give room to a longer neighbor.
-    let icons = tabs.len() < 3
-        || tabs
-            .iter()
-            .all(|(_, _, label, ..)| label.chars().count() < 6);
-    for (key, icon, label, choice, badge, badge_key) in tabs {
-        let selected = state.drawer_tab == choice;
-        let mut tab = button(ui, row())
-            .key(key)
-            .role("tab")
-            .label(label)
-            .help(label)
-            .checked(selected)
-            .focusable(true)
-            .h(28.)
-            .grow(1.)
-            .min_w(0.)
-            .px(4.)
-            .gap(4.)
-            .center()
-            .radius(7.)
-            .fill(if selected && ui.reduce_motion {
-                ui.raised
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut AppState| s.select_drawer_tab(choice));
-        if selected && !ui.reduce_motion {
-            tab = tab.child(
-                el().key(format!("{key}-pill"))
-                    .inert()
-                    .absolute(0., 0.)
-                    .w_full()
-                    .h_full()
-                    .radius(7.)
-                    .fill(ui.raised)
-                    .matched("drawer-tab-pill")
-                    .matched_in_place()
-                    .matched_motion(Spring::snappy(0.22, 0.04)),
-            );
-        }
-        if icons {
-            tab = tab.child(symbol(
-                icon,
-                14.,
-                if selected { ui.accent } else { ui.muted },
-            ));
-        }
-        tab = tab.child(
-            text(label)
-                .key(format!("{key}-label"))
-                .font(label_font(12., if selected { 650. } else { 550. }))
-                .color(if selected { ui.foreground } else { ui.muted })
-                .truncate_fade(),
-        );
-        if badge > 0 {
-            tab = tab.child(
-                row()
-                    .key(badge_key)
-                    .inert()
-                    .min_w(17.)
-                    .px(4.5)
-                    .h(17.)
-                    .center()
-                    .radius(5.5)
-                    .fill(ui.accent.alpha(0.18))
-                    .child(
-                        text(if badge > 99 {
-                            "99+".to_owned()
-                        } else {
-                            badge.to_string()
-                        })
-                        .font(label_font(10.5, 700.))
-                        .color(ui.accent),
-                    ),
-            );
-        }
-        group = group.child(tab);
-    }
-    group
-}
-
-pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
-    let mut header = row()
-        .key("panel-heading")
-        .w_full()
-        .h(34.)
-        .px(18.)
-        .center_y()
-        .gap(8.)
-        .window_drag()
-        .preserve_focus_on_press(true)
-        .child(drawer_tabs(ui, state));
-    #[cfg(unix)]
-    if state.inbox_open()
-        && state.inbox.send_draft.is_none()
-        && !state.inbox.fetch_open
-        && state.inbox.filter != crate::inbox::Filter::Servers
-    {
-        header = header.child(glyph_button(
-            ui,
-            "inbox-search-toggle",
-            tr!(ui, "inbox.search"),
-            &FIND,
-            |s, tx| {
-                s.inbox.search_open = !s.inbox.search_open;
-                if s.inbox.search_open {
-                    tx.focus("inbox-find", false)
-                } else {
-                    s.inbox.clear_search()
-                }
-            },
-        ));
-    }
-    header = header.child(glyph_button(
-        ui,
-        "close-panel",
-        tr!(ui, "form.close"),
-        &CLOSE,
-        |s, _| s.close_drawer(),
-    ));
-
-    let content = match state.drawer_tab {
-        crate::app::DrawerTab::Connections => connections_body(ui, state),
-        crate::app::DrawerTab::Notifications => super::notifications::body(ui, state),
-        #[cfg(unix)]
-        crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
-    };
-    #[cfg(not(unix))]
-    let _ = overlays;
-
-    col()
-        .key("right-drawer")
-        .w_full()
-        .h_full()
-        .pt(if ui.panel.short { 8. } else { 15. })
-        .gap(if ui.panel.short { 8. } else { 12. })
-        .child(header)
-        .child(content)
-}
+mod popover;
+pub(super) use popover::drawer_view;
 
 #[cfg(test)]
 mod tests {

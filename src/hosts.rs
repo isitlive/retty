@@ -333,6 +333,27 @@ impl Hosts {
         f(guard.as_ref()?)
     }
 
+    #[cfg(any(test, feature = "tooling"))]
+    pub(crate) fn preview_connected(&mut self, id: &str) {
+        // Exercise the normal connected UI without starting a daemon or transport.
+        let host = Host::new(false);
+        *host.published.lock().unwrap() = Some(PublishedHost {
+            control: PathBuf::new(),
+            socket: PathBuf::new(),
+            remote_helper_path: PathBuf::new(),
+            description: String::new(),
+            home: "/home/alice".into(),
+            route_id: crate::config::PRIMARY_ROUTE_ID.into(),
+            route_label: String::new(),
+            daemon_build: None,
+            daemon_pid: None,
+            daemon_protocol: None,
+            platform_os: "linux",
+            platform_arch: "x86_64",
+        });
+        self.entries.insert(id.to_owned(), host);
+    }
+
     pub fn connected(&self, host: &str) -> bool {
         self.published(host, |_| Some(())).is_some()
     }
@@ -658,7 +679,7 @@ impl AppState {
         let Some(page) = self.config.page(&page_id).cloned() else {
             return;
         };
-        let Some(machine) = self.config.machine(&page.machine_id).cloned() else {
+        let Some(machine) = self.config.connection_machine(&page.machine_id) else {
             return;
         };
         let host = machine.id.clone();
@@ -721,10 +742,17 @@ impl AppState {
 
     /// Connect one explicitly selected server while staying in the inbox.
     pub fn sync_inbox(&mut self, host: &str) {
-        let Some(machine) = self.config.machine(host).cloned() else {
+        if !self.inbox.watching(host) {
+            self.connect_control(host);
+        }
+    }
+
+    /// Connect the daemon for a machine's home, network and files without creating a PTY.
+    pub(crate) fn connect_control(&mut self, host: &str) {
+        let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
-        if self.inbox.watching(host) || machine.is_local() || !machine.remote_daemon {
+        if machine.is_local() || !machine.remote_daemon {
             return;
         }
         let source = self
@@ -770,7 +798,7 @@ impl AppState {
     /// exact same running `retty-daemon`, pre-attaches all active terminals, and swaps
     /// atomically without closing any tab or dropping scrollback.
     pub fn switch_route(&mut self, host: &str, route_id: &str) {
-        let Some(machine) = self.config.machine(host).cloned() else {
+        let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
         if machine.is_local() {
@@ -964,7 +992,7 @@ impl AppState {
         jump_machine_id: &str,
         relay: &crate::config::RelayRoute,
     ) {
-        let Some(jump_machine) = self.config.machine(jump_machine_id).cloned() else {
+        let Some(jump_machine) = self.config.connection_machine(jump_machine_id) else {
             return;
         };
         if jump_machine.is_local() || !jump_machine.remote_daemon || !relay.is_valid() {
@@ -1145,9 +1173,8 @@ impl AppState {
         }
     }
 
-    /// Probes every configured hosted-remote server in the background on startup
-    /// for an already-running `retty-daemon`, reattaching saved tabs and adopting
-    /// unclaimed running sessions without stealing focus or warning on offline hosts.
+    /// Recover existing hosted sessions without stealing focus. A bulk SSH import
+    /// alone is not permission to contact every alias at the next launch.
     pub fn discover_remote_daemons(&mut self) {
         const MAX_WORKERS: usize = 4;
 
@@ -1156,7 +1183,8 @@ impl AppState {
             .machines
             .iter()
             .filter(|m| !m.is_local() && m.remote_daemon && m.destination().is_some())
-            .cloned()
+            .filter(|m| m.ssh_alias.is_none() || self.config.pages_of(&m.id).next().is_some())
+            .map(|m| self.config.effective_machine(m))
             .collect();
         if candidates.is_empty() {
             return;
@@ -1280,8 +1308,7 @@ impl AppState {
     fn reconcile_connected_host(&mut self, host: &str, source: Shared) {
         let Some(machine) = self
             .config
-            .machine(host)
-            .cloned()
+            .connection_machine(host)
             .filter(|m| !m.is_local() && m.remote_daemon)
         else {
             return;
@@ -1323,8 +1350,7 @@ impl AppState {
     fn apply_discovered(&mut self, host: &str, discovered: Discovered) {
         let Some(machine) = self
             .config
-            .machine(host)
-            .cloned()
+            .connection_machine(host)
             .filter(|m| !m.is_local() && m.remote_daemon)
         else {
             return;
@@ -1471,9 +1497,11 @@ impl AppState {
                                     },
                                 );
                             }
-                            Err(error) => {
-                                self.warn(tr!("host.inbox", name = machine_name, error = error))
-                            }
+                            Err(error) => self.warn(tr!(
+                                "host.connectError",
+                                name = machine_name,
+                                error = error
+                            )),
                         }
                     }
                 }

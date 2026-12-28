@@ -2,18 +2,20 @@ use super::*;
 use crate::scratchpad::{ArtifactViewMode, CanvasLayout};
 
 #[test]
-fn canvas_toggle_button_dock_full_and_close_flow() {
+fn canvas_menu_dock_full_and_close_flow() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
     let tab_id = rt.state.focused_id().unwrap();
 
-    // Always available in tab bar without any Settings opt-in.
-    assert!(rt.find("toggle-canvas").is_some());
+    // No idle toolbar slot. The tab menu and keyboard still open existing documents.
+    assert!(rt.find("toggle-canvas").is_none());
     assert!(rt.find("tab-scratchpad-dock").is_none());
     assert!(rt.find("tab-scratchpad-layer").is_none());
 
-    // Clicking toggle-canvas opens Docked split view by default.
-    press_button(&mut rt, "toggle-canvas");
+    // The menu opens Docked split view by default.
+    let active = rt.state.focused_id().unwrap();
+    secondary_click(&mut rt, &format!("terminal-tab-{active}"));
+    press_button(&mut rt, "tab-canvas");
     rt.frame(0.2);
     assert_eq!(rt.state.scratchpad.layout(tab_id), CanvasLayout::Docked);
     assert!(rt.find("tab-scratchpad-dock").is_some());
@@ -198,7 +200,9 @@ fn exited_shell_keeps_canvas_accessible_and_requires_confirmation_to_discard() {
     assert!(rt.find("keep-terminal").is_none());
     press_button(&mut rt, "confirm-cancel");
     rt.frame(0.2);
-    press_button(&mut rt, "toggle-canvas");
+    let active = rt.state.focused_id().unwrap();
+    secondary_click(&mut rt, &format!("terminal-tab-{active}"));
+    press_button(&mut rt, "tab-canvas");
     rt.frame(0.2);
     assert_eq!(
         rt.state.scratchpad.canvas(id).composer.edit.text,
@@ -414,7 +418,9 @@ fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
     let before = rt.state.session(id).unwrap().input_version();
-    press_button(&mut rt, "toggle-canvas");
+    let active = rt.state.focused_id().unwrap();
+    secondary_click(&mut rt, &format!("terminal-tab-{active}"));
+    press_button(&mut rt, "tab-canvas");
     rt.frame(0.2);
     type_text(&mut rt, "abc");
     rt.ime(rune::Ime::Preedit("zhong".into(), None, Vec::new()));
@@ -434,7 +440,13 @@ fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
     assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "abc中d");
     rt.key(Key::Escape.into());
     rt.frame(0.1);
-    rt.set_viewport((914., 600.), 1.);
+    rt.set_viewport(
+        (
+            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(914.) - 1.,
+            600.,
+        ),
+        1.,
+    );
     for _ in 0..3 {
         rt.frame(0.1);
     }
@@ -443,7 +455,13 @@ fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
     assert_eq!(rt.state.scratchpad.layout(id), CanvasLayout::Docked);
     type_text(&mut rt, "e");
     rt.frame(0.1);
-    rt.set_viewport((915., 600.), 1.);
+    rt.set_viewport(
+        (
+            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(915.),
+            600.,
+        ),
+        1.,
+    );
     for _ in 0..3 {
         rt.frame(0.1);
     }
@@ -463,7 +481,9 @@ fn canvas_toolbar_is_reachable_without_stealing_tab_from_markdown_indentation() 
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
     let before = rt.state.session(id).unwrap().input_version();
-    press_button(&mut rt, "toggle-canvas");
+    let active = rt.state.focused_id().unwrap();
+    secondary_click(&mut rt, &format!("terminal-tab-{active}"));
+    press_button(&mut rt, "tab-canvas");
     rt.frame(0.2);
     rt.key(Key::Tab.into());
     rt.frame(0.1);
@@ -487,7 +507,13 @@ fn canvas_toolbar_is_reachable_without_stealing_tab_from_markdown_indentation() 
 #[test]
 fn terminal_find_stays_inside_the_left_pane_at_both_canvas_divider_limits() {
     let mut rt = runtime(state_with_terminal());
-    rt.set_viewport((915., 580.), 1.);
+    rt.set_viewport(
+        (
+            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(915.),
+            580.,
+        ),
+        1.,
+    );
     rt.frame(0.);
     rt.update(|s, _| s.open_scratchpad());
     rt.frame(0.3);
