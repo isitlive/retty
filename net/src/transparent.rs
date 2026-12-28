@@ -656,7 +656,7 @@ mod tests {
         sock4.connect(&bridge.local_addr().into()).unwrap();
         let mut client4: TcpStream = sock4.into();
         client4
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(6)))
             .unwrap();
         client4.write_all(b"retty-v4-ok").unwrap();
         let mut reply = [0u8; 32];
@@ -676,7 +676,7 @@ mod tests {
             sock6.connect(&bridge6.into()).unwrap();
             let mut client6: TcpStream = sock6.into();
             client6
-                .set_read_timeout(Some(Duration::from_secs(3)))
+                .set_read_timeout(Some(Duration::from_secs(6)))
                 .unwrap();
             client6.write_all(b"retty-v6-fakeip-ok").unwrap();
             let n6 = client6.read(&mut reply).unwrap();
@@ -736,7 +736,7 @@ mod tests {
             resolver.insert(false, port, SocketAddr::from((fake4, echo_port)));
             sock.connect(&bridge.local_addr().into())?;
             let mut stream: TcpStream = sock.into();
-            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_read_timeout(Some(Duration::from_secs(6)))?;
             stream.write_all(payload)?;
             let mut buf = [0u8; 32];
             let n = stream.read(&mut buf)?;

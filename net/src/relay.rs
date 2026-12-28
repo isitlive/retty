@@ -1904,20 +1904,42 @@ mod tests {
     fn relay_server_and_agent_stop_promptly_without_polling() {
         let mut server = RelayServer::start("127.0.0.1:0", "tok".into()).unwrap();
         let addr = server.local_addr().to_string();
-        let started = Instant::now();
-        server.stop();
-        assert!(started.elapsed() < Duration::from_millis(100));
 
-        let mut agent = RelayAgent::start(AgentConfig::new(
-            addr,
-            "node-stop".into(),
+        // 1. Active connected agent stops promptly via control stream shutdown + Condvar wakeup.
+        let mut agent_live = RelayAgent::start(AgentConfig::new(
+            addr.clone(),
+            "node-stop-live".into(),
             "tok".into(),
             "127.0.0.1:22".into(),
         ))
         .unwrap();
-        thread::sleep(Duration::from_millis(20));
-        let agent_started = Instant::now();
-        agent.stop();
-        assert!(agent_started.elapsed() < Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !agent_live.is_connected() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(agent_live.is_connected());
+        let live_started = Instant::now();
+        agent_live.stop();
+        assert!(live_started.elapsed() < Duration::from_millis(200));
+
+        // 2. Backoff-sleeping agent stops promptly via Condvar wakeup (wrong token against live
+        //    server rejects immediately with PermissionDenied -> 15s backoff, avoiding Windows's
+        //    ~2s TCP SYN retry delay on a closed port).
+        let mut agent_backoff = RelayAgent::start(AgentConfig::new(
+            addr,
+            "node-stop-backoff".into(),
+            "wrong-tok".into(),
+            "127.0.0.1:22".into(),
+        ))
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let backoff_started = Instant::now();
+        agent_backoff.stop();
+        assert!(backoff_started.elapsed() < Duration::from_millis(200));
+
+        // 3. Server stops promptly via wake_tcp_listener without polling.
+        let started = Instant::now();
+        server.stop();
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

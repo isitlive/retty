@@ -846,7 +846,7 @@ const FOCUS: &[rune::Beat] = &[
     rune::Beat::new(0.21),
 ];
 
-fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
+fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, pane_w: f32) -> El {
     let mut wrap = col()
         .key(format!("surface-{id}"))
         .min_h(0.)
@@ -868,14 +868,15 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     if let Some(group) = group {
         let focused = group.focus == id;
         let color = if focused { ui.accent } else { ui.muted };
+        let compact = pane_w < 140.;
         let mut header = row()
             .key(format!("pane-heading-{id}"))
             .h(34.)
             .w_full()
             .center_y()
-            .gap(8.)
-            .pl(16.)
-            .pr(10.)
+            .gap(if compact { 4. } else { 8. })
+            .pl(if compact { 6. } else { 16. })
+            .pr(if compact { 6. } else { 10. })
             .fill(ui.foreground.alpha(0.032))
             .border_sides(
                 [0., 0., 1., 0.],
@@ -904,7 +905,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .color(color),
             );
         }
-        if state.visible_ids().len() == 1 {
+        if visible_len == 1 {
             let index = group.members.iter().position(|&m| m == id).unwrap_or(0);
             let n = group.members.len();
             let prev = group.members[(index + n - 1) % n];
@@ -936,11 +937,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .size(24., 24.),
                 );
         }
-        if group.zoomed || state.visible_ids().len() > 1 {
-            let visible_len = state.visible_ids().len();
-            let cols = group.layout.columns(visible_len).max(1) as f32;
-            let approx_pane_w = state.main_width / cols;
-            if !group.zoomed && visible_len > 1 && approx_pane_w >= 210. {
+        if group.zoomed || visible_len > 1 {
+            if !group.zoomed && visible_len > 1 && pane_w >= 210. {
                 header = header.child(
                     glyph_button(
                         ui,
@@ -952,21 +950,23 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .size(24., 24.),
                 );
             }
-            header = header.child(
-                glyph_button(
-                    ui,
-                    format!("pane-zoom-{id}"),
-                    if group.zoomed {
-                        tr!(ui, "split.restore")
-                    } else {
-                        tr!(ui, "split.zoom")
-                    },
-                    if group.zoomed { &SHRINK } else { &EXPAND },
-                    move |s, _| s.toggle_zoom(id),
-                )
-                .size(24., 24.),
-            );
-            if !group.zoomed && visible_len > 1 {
+            if group.zoomed || pane_w >= 112. {
+                header = header.child(
+                    glyph_button(
+                        ui,
+                        format!("pane-zoom-{id}"),
+                        if group.zoomed {
+                            tr!(ui, "split.restore")
+                        } else {
+                            tr!(ui, "split.zoom")
+                        },
+                        if group.zoomed { &SHRINK } else { &EXPAND },
+                        move |s, _| s.toggle_zoom(id),
+                    )
+                    .size(24., 24.),
+                );
+            }
+            if !group.zoomed && visible_len > 1 && pane_w >= 58. {
                 header = header.child(
                     glyph_button(
                         ui,
@@ -1069,7 +1069,7 @@ fn divider(ui: &Ui, divider: Divider) -> El {
         .child(rule.fill(ui.border))
 }
 
-pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
+pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height: f32) -> El {
     let mut panes = row()
         .key("panes")
         .motion(Spring::NONE)
@@ -1085,23 +1085,20 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
                 s.focus_requested = true;
             }
         });
-    let visible = state.visible_ids();
+    let visible = state.visible_ids_for(main_width, main_height);
     if let Some(g) = state.active_group().filter(|_| visible.len() > 1) {
         let cols = g.layout.columns(visible.len());
-        let avail_w = (ui.panel.width
-            - if state.sidebar_open {
-                sidebar_width(ui.panel.width)
-            } else {
-                0.
-            }
-            - cols.saturating_sub(1) as f32)
-            .max(0.);
+        let avail_w = (main_width - cols.saturating_sub(1) as f32).max(0.);
         let col_min_w = if cols > 1 {
             crate::split::MIN_WIDTH.min((avail_w / cols as f32).floor().max(0.))
         } else {
             0.
         };
-        let avail_h = (ui.panel.height - TITLEBAR_HEIGHT).max(0.);
+        let avail_h = main_height.max(0.);
+        let total_col_weight: f32 = (0..cols)
+            .map(|i| g.sizes.weight(Axis::Columns, i) as f32)
+            .sum::<f32>()
+            .max(1e-6);
         for (i, range) in g.layout.ranges(visible.len()).enumerate() {
             if i > 0 {
                 panes = panes.child(divider(
@@ -1112,6 +1109,9 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
                     },
                 ))
             }
+            let col_w = (avail_w * (g.sizes.weight(Axis::Columns, i) as f32 / total_col_weight))
+                .max(col_min_w)
+                .min(avail_w);
             let mut column = col()
                 .key(format!("column-{i}"))
                 .motion(Spring::NONE)
@@ -1137,7 +1137,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
                     ))
                 }
                 column = column.child(
-                    pane(ui, state, slot, visible[slot])
+                    pane(ui, state, slot, visible[slot], visible.len(), col_w)
                         .min_h(min_height)
                         .grow(g.sizes.weight(Axis::Rows(i), j) as f32),
                 );
@@ -1146,7 +1146,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
         }
         panes
     } else if let Some(&id) = visible.first() {
-        panes.child(pane(ui, state, 0, id))
+        panes.child(pane(ui, state, 0, id, visible.len(), main_width))
     } else {
         panes.child(empty_page(ui))
     }

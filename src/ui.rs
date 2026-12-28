@@ -553,19 +553,26 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let toast_over_panel = overlay.is_some();
     let tab_scratchpad = scratchpad::view(ui, state, bar_width, &mut overlays);
     let dock_visible = state.scratchpad_dock_visible();
-    let panes = panes::workspace(ui, state);
-    let panes = if tab_scratchpad.is_some() {
-        panes.inert()
-    } else {
-        panes
-    };
-    let main = if dock_visible && let Some(focused_id) = state.focused_id() {
+    let dock_split = if dock_visible && let Some(focused_id) = state.focused_id() {
         let ratio = state.scratchpad.dock_ratio(focused_id);
         // The divider takes one layout pixel. Use the same clamped widths
         // for the two panes and their absolute-positioned overlays.
         let available = (bar_width - 1.).max(0.);
         let dock_width = (available * ratio).clamp(280., (available - 260.).max(280.));
-        let terminal_width = available - dock_width;
+        let terminal_width = (available - dock_width).max(0.);
+        Some((focused_id, dock_width, terminal_width))
+    } else {
+        None
+    };
+    let main_width = dock_split.map_or(bar_width, |(_, _, terminal_width)| terminal_width);
+    let main_height = (ui.panel.height - TITLEBAR_HEIGHT).max(0.);
+    let panes = panes::workspace(ui, state, main_width, main_height);
+    let panes = if tab_scratchpad.is_some() {
+        panes.inert()
+    } else {
+        panes
+    };
+    let main = if let Some((focused_id, dock_width, terminal_width)) = dock_split {
         let docked_pad = scratchpad::docked_view(ui, state, dock_width, &mut overlays);
         let left_terminal = col()
             .key("main")

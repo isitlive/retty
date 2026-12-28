@@ -64,9 +64,13 @@ impl PageView {
 }
 
 impl AppState {
-    pub fn visible_ids(&self) -> &[usize] {
+    pub fn visible_ids_for(&self, width: f32, height: f32) -> &[usize] {
         self.current_view()
-            .map_or(&[], |v| v.visible_ids(self.main_width, self.main_height))
+            .map_or(&[], |v| v.visible_ids(width, height))
+    }
+
+    pub fn visible_ids(&self) -> &[usize] {
+        self.visible_ids_for(self.main_width, self.main_height)
     }
 
     pub fn focused_slot(&self) -> usize {
