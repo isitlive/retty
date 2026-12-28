@@ -1,0 +1,83 @@
+name: macOS fallback rescue
+
+on:
+  workflow_run:
+    workflows: ['Desktop installers']
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: macos-fallback-rescue-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  rescue:
+    name: Dispatch Intel macOS fallback when ARM64 runner acquisition aborts
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify skipped fallback and dispatch macos-15-intel release build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "Ignoring non-semver ref: $TAG"
+              exit 0
+              ;;
+          esac
+
+          # Confirm the ref is an actual git tag pointing to this run's SHA.
+          tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq 'if .object.type == "commit" then .object.sha else "" end' 2>/dev/null || true)"
+          if [[ -z "$tag_sha" ]]; then
+            # Dereference annotated tags.
+            obj_url="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.url // ""' 2>/dev/null || true)"
+            if [[ -n "$obj_url" ]]; then
+              tag_sha="$(gh api "$obj_url" --jq '.object.sha // ""' 2>/dev/null || true)"
+            fi
+          fi
+          if [[ "$tag_sha" != "$HEAD_SHA" ]]; then
+            echo "Tag $TAG points to '${tag_sha:-none}', not '$HEAD_SHA'; skipping."
+            exit 0
+          fi
+
+          jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=50")"
+          musl_res="$(jq -r '.jobs[] | select(.name == "Build static Linux musl payloads (once)") | .conclusion' <<< "$jobs_json" | head -n 1)"
+          macos_res="$(jq -r '.jobs[] | select(.name == "macos (arm64 + x86_64 cross)") | .conclusion' <<< "$jobs_json" | head -n 1)"
+          fallback_res="$(jq -r '.jobs[] | select(.name == "macos fallback (x86_64 runner -> arm64 cross)") | .conclusion' <<< "$jobs_json" | head -n 1)"
+          echo "Jobs in run ${RUN_ID}: musl=${musl_res}, macos=${macos_res}, fallback=${fallback_res}"
+
+          # Only rescue when Linux payloads succeeded, primary ARM64 macOS failed/cancelled,
+          # and GitHub's runner broker skipped the in-workflow macos-x86-fallback job.
+          if [[ "$musl_res" != "success" || "$macos_res" == "success" || "$fallback_res" != "skipped" ]]; then
+            echo "Fallback already ran or failure was not a skipped macOS fallback; skipping rescue."
+            exit 0
+          fi
+
+          # Avoid duplicate dispatches for the same commit SHA.
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/desktop-packages.yml/runs?event=workflow_dispatch&per_page=10" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"${HEAD_SHA}\" and (.status != \"completed\" or .conclusion == \"success\"))] | length")"
+          if [[ "${existing:-0}" -gt 0 ]]; then
+            echo "A workflow_dispatch Desktop installers run already exists for ${HEAD_SHA}; skipping."
+            exit 0
+          fi
+
+          echo "Dispatching macos-15-intel fallback build for release ${TAG}..."
+          gh workflow run desktop-packages.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$TAG" \
+            -f macos_runner=macos-15-intel \
+            -f publish_release=true \
+            -f release_tag="$TAG"

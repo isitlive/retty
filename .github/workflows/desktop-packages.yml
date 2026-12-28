@@ -171,7 +171,7 @@ jobs:
     if: >-
       always() &&
       needs.linux-payloads.result == 'success' &&
-      (needs.macos.result == 'failure' || needs.macos.result == 'cancelled') &&
+      needs.macos.result != 'success' &&
       (inputs.macos_runner || 'macos-latest') != 'macos-15-intel'
     runs-on: macos-15-intel
     timeout-minutes: 75
@@ -403,6 +403,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/release/* --clobber
+            case "$tag" in
+              *-*) ;;
+              *) gh release edit "$tag" --latest ;;
+            esac
           elif [ "$REF_TYPE" = "tag" ] || gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/$tag" >/dev/null 2>&1; then
             # Existing git tag: omit --target, which triggers GitHub's workflow-scope
             # check (HTTP 403 for GITHUB_TOKEN) whenever .github/workflows/ changed
@@ -427,7 +431,10 @@ jobs:
   update-homebrew-tap:
     name: Update Homebrew Tap Cask
     needs: release
-    if: startsWith(needs.release.outputs.release_tag, 'v')
+    if: >-
+      always() &&
+      needs.release.result == 'success' &&
+      startsWith(needs.release.outputs.release_tag, 'v')
     runs-on: ubuntu-22.04
     permissions:
       contents: read
