@@ -1392,7 +1392,11 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
         .preserve_focus_on_press(true)
         .child(drawer_tabs(ui, state));
     #[cfg(unix)]
-    if state.inbox_open() && state.inbox.filter != crate::inbox::Filter::Servers {
+    if state.inbox_open()
+        && state.inbox.send_draft.is_none()
+        && !state.inbox.fetch_open
+        && state.inbox.filter != crate::inbox::Filter::Servers
+    {
         header = header.child(glyph_button(
             ui,
             "inbox-search-toggle",

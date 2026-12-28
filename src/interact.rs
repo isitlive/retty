@@ -1065,14 +1065,14 @@ impl AppState {
 
     #[cfg(unix)]
     pub fn pull_selected_remote_files(&mut self) -> usize {
-        let Some((host, dir, names)) = self.inbox.browser.as_mut().map(|b| {
-            let mut names: Vec<String> = b.selected.drain().collect();
-            names.sort();
-            (b.host.clone(), b.path.clone(), names)
+        let Some((host, paths)) = self.inbox.browser.as_mut().map(|b| {
+            let mut paths: Vec<std::path::PathBuf> = b.selected.drain().collect();
+            paths.sort();
+            (b.host.clone(), paths)
         }) else {
             return 0;
         };
-        if names.is_empty() {
+        if paths.is_empty() {
             return 0;
         }
         let Some(machine) = self.config.machine(&host).cloned() else {
@@ -1080,8 +1080,10 @@ impl AppState {
             return 0;
         };
         let mut queued = 0usize;
-        for name in names {
-            let full = dir.join(&name);
+        for full in paths {
+            let Some(name) = full.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
             let raw = full.to_string_lossy().into_owned();
             match self.spawn_file_send(&machine, raw.clone(), name, &raw) {
                 Ok(()) => queued += 1,
@@ -1093,6 +1095,7 @@ impl AppState {
         }
         if queued > 0 && self.inbox.fetch_error.is_none() {
             self.inbox.fetch_open = false;
+            self.inbox.select(crate::inbox::Filter::All);
         }
         queued
     }
@@ -1179,6 +1182,7 @@ impl AppState {
         if any_ok && self.inbox.fetch_error.is_none() {
             self.inbox.fetch_path = TextEdit::new("");
             self.inbox.fetch_open = false;
+            self.inbox.select(crate::inbox::Filter::All);
         }
         any_ok
     }

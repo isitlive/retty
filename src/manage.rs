@@ -396,6 +396,19 @@ impl AppState {
             {
                 return;
             }
+            if self.inbox.send_draft.is_some() {
+                self.inbox.send_draft = None;
+                return;
+            }
+            if self.inbox.fetch_open {
+                self.inbox.fetch_open = false;
+                self.inbox.fetch_error = None;
+                return;
+            }
+            if !self.inbox.selected.is_empty() {
+                self.inbox.clear_selected();
+                return;
+            }
             if self.inbox.filter == crate::inbox::Filter::Servers {
                 self.inbox.select(self.inbox.previous);
                 return;
@@ -403,11 +416,6 @@ impl AppState {
             if self.inbox.search_open {
                 self.inbox.search_open = false;
                 self.inbox.clear_search();
-                return;
-            }
-            if self.inbox.fetch_open {
-                self.inbox.fetch_open = false;
-                self.inbox.fetch_error = None;
                 return;
             }
             self.close_drawer();

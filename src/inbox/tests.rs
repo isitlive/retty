@@ -945,3 +945,94 @@ fn auto_save_dir_exports_completed_receipt_without_clearing_unread() {
     assert_eq!(inbox.entries[0].phase, Phase::Received);
     assert!(inbox.confirmation.is_some());
 }
+
+#[test]
+fn received_and_sent_badges_are_strictly_separated_by_direction() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    inbox.entries.push(Entry {
+        phase: Phase::Waiting,
+        unread: false,
+        record: Record {
+            host: "host".into(),
+            machine: "srv".into(),
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: "in.bin".into(),
+                bytes: 100,
+                sha256: "d".repeat(64),
+                created_at: 1,
+            },
+            received_at: None,
+        },
+    });
+    inbox.sent.push(Dispatch {
+        id: TransferId::new_v4(),
+        name: "out.bin".into(),
+        machine: "srv".into(),
+        status: Delivery::Sending {
+            sent: 10,
+            total: 100,
+        },
+        time: 1,
+        host: "host".into(),
+        bytes: 100,
+        source: None,
+        cancel: None,
+        speed: None,
+    });
+    assert_eq!(inbox.incoming_pending(), 1);
+    assert_eq!(inbox.uploading_count(), 1);
+    assert_eq!(inbox.pending(), 2);
+}
+
+#[test]
+fn small_files_sort_ahead_of_large_files_in_upload_batch() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    let large = f.temp.path().join("weights.bin");
+    let small = f.temp.path().join("script.sh");
+    let large_file = File::create(&large).unwrap();
+    large_file.set_len(SMALL_FILE_BYTES + 1).unwrap();
+    drop(large_file);
+    fs::write(&small, b"echo hi\n").unwrap();
+
+    inbox
+        .send_files_with_meta("local", "local", None, vec![large, small])
+        .unwrap();
+    assert_eq!(inbox.sent.len(), 2);
+    assert_eq!(inbox.sent[0].name, "script.sh");
+    assert_eq!(inbox.sent[1].name, "weights.bin");
+}
+
+#[test]
+fn remote_browser_preserves_cross_directory_selection_on_same_host_and_clears_on_host_switch() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    let req1 = inbox.begin_browse("forgets", PathBuf::from("/home/hw/reports"));
+    let report = PathBuf::from("/home/hw/reports/eval.md");
+    inbox
+        .browser
+        .as_mut()
+        .unwrap()
+        .selected
+        .insert(report.clone());
+
+    let req2 = inbox.begin_browse("forgets", PathBuf::from("/home/hw/logs"));
+    assert_ne!(req1, req2);
+    assert!(inbox.browser.as_ref().unwrap().selected.contains(&report));
+    inbox.sender("", Arc::default()).emit(Event::DirListed {
+        request_id: req2,
+        host: "forgets".into(),
+        result: Ok(retty_daemon::DirListing {
+            path: PathBuf::from("/home/hw/logs"),
+            parent: Some(PathBuf::from("/home/hw")),
+            entries: Vec::new(),
+        }),
+    });
+    assert!(inbox.poll(false, &mut None));
+    assert!(inbox.browser.as_ref().unwrap().selected.contains(&report));
+
+    inbox.begin_browse("lager", PathBuf::from("/home/hw"));
+    assert!(inbox.browser.as_ref().unwrap().selected.is_empty());
+}

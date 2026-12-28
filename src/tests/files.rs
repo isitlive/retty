@@ -769,18 +769,88 @@ fn remote_browser_disconnected_host_never_lists_local_disk_and_local_multi_selec
                 },
             ],
             selected: HashSet::new(),
+            filter: rune::TextEdit::new(""),
             loading: false,
             error: None,
             request_id: 99,
         });
     });
     rt.frame(0.4);
+    assert!(rt.find("pull-sheet").is_some());
     assert!(rt.find("inbox-remote-browser").is_some());
-    assert!(rt.find("inbox-remote-pull-selected").is_none());
+    assert!(rt.find("inbox-remote-pull-selected").is_some());
     press_button(&mut rt, "remote-file-1");
     rt.frame(0.2);
     press_button(&mut rt, "remote-file-2");
     rt.frame(0.2);
-    assert!(rt.find("inbox-remote-pull-selected").is_some());
-    assert_eq!(rt.state.inbox.browser.as_ref().unwrap().selected.len(), 2);
+    let sel = &rt.state.inbox.browser.as_ref().unwrap().selected;
+    assert_eq!(sel.len(), 2);
+    assert!(sel.contains(&PathBuf::from("/tmp/a.txt")));
+    assert!(sel.contains(&PathBuf::from("/tmp/b.txt")));
+
+    rt.update(|s, _| {
+        s.inbox.browser.as_mut().unwrap().filter = rune::TextEdit::new("b.txt");
+    });
+    rt.frame(0.2);
+    assert!(rt.find("remote-file-1").is_none());
+    assert!(rt.find("remote-file-2").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn send_button_opens_dropzone_without_dialog_and_escape_unwinds_layers() {
+    use retty_daemon::TransferId;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("notes.md");
+    std::fs::write(&sample, b"hello").unwrap();
+
+    let mut state = state_with_terminal();
+    state.inbox.root = tmp.path().join("receipts");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.open_inbox());
+    rt.frame(0.4);
+    press_button(&mut rt, "inbox-send");
+    rt.frame(0.4);
+    assert!(rt.find("send-draft-sheet").is_some());
+    assert!(rt.find("send-dropzone").is_some());
+    assert!(rt.find("send-target-local").is_some());
+
+    rt.update(|s, _| s.stage_files_for_send(vec![sample], None));
+    rt.frame(0.2);
+    assert!(rt.find("staged-file-0").is_some());
+    assert!(rt.find("send-dropzone").is_none());
+
+    press_button(&mut rt, "staged-remove-0");
+    rt.frame(0.2);
+    assert!(rt.find("send-draft-sheet").is_some());
+    assert!(rt.find("send-dropzone").is_some());
+
+    // Escape unwinds send_draft -> pull_sheet -> selection -> drawer.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.inbox.send_draft.is_none());
+    assert!(rt.state.inbox_open());
+
+    rt.update(|s, _| s.inbox.fetch_open = true);
+    rt.frame(0.2);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(!rt.state.inbox.fetch_open);
+    assert!(rt.state.inbox_open());
+
+    rt.update(|s, _| {
+        s.inbox.selected.insert(TransferId::new_v4());
+    });
+    rt.frame(0.2);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.inbox.selected.is_empty());
+    assert!(rt.state.inbox_open());
+
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.4);
+    assert!(!rt.state.tools_open);
 }

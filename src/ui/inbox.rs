@@ -669,7 +669,8 @@ fn filters(ui: &Ui, state: &AppState) -> El {
         .px(3.)
         .fill(ui.field_bg)
         .radius(9.);
-    let recv_count = inbox.unread() + inbox.pending();
+    let recv_count = inbox.unread() + inbox.incoming_pending();
+    let sent_count = inbox.uploading_count();
     for (id, label, choice) in [
         (
             "inbox-all",
@@ -680,7 +681,15 @@ fn filters(ui: &Ui, state: &AppState) -> El {
             },
             Filter::All,
         ),
-        ("inbox-sent", tr!(ui, "inbox.sent").to_owned(), Filter::Sent),
+        (
+            "inbox-sent",
+            if sent_count == 0 {
+                tr!(ui, "inbox.sent").to_owned()
+            } else {
+                format!("{} {sent_count}", tr!(ui, "inbox.sent"))
+            },
+            Filter::Sent,
+        ),
     ] {
         let selected = inbox.filter == choice;
         let mut tab = button(ui, row())
@@ -1037,59 +1046,140 @@ fn list(ui: &Ui, state: &AppState) -> El {
 }
 
 fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -> El {
-    let mut file_list = col().w_full().gap(4.);
-    for (idx, file) in draft.files.iter().enumerate() {
-        let path = file.path.clone();
-        file_list = file_list.child(
-            row()
-                .key(format!("staged-file-{idx}"))
+    let drop_hover = state.inbox.drop_hover;
+    let mut file_section = col().w_full().gap(6.).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(
+                text(tr!(ui, "upload.filesSection"))
+                    .font(label_font(11.5, 600.))
+                    .color(ui.muted)
+                    .grow(1.),
+            )
+            .children((!draft.files.is_empty()).then(|| {
+                text(draft.files.len().to_string())
+                    .font(label_font(11., 600.).mono())
+                    .color(ui.faint)
+            })),
+    );
+    if draft.files.is_empty() {
+        file_section = file_section.child(
+            button(ui, col())
+                .key("send-dropzone")
+                .role("button")
+                .label(tr!(ui, "upload.dropzoneTitle"))
                 .w_full()
-                .h(42.)
-                .px(8.)
-                .gap(8.)
-                .center_y()
-                .radius(7.)
-                .fill(ui.field_bg)
-                .child(symbol(&DOCUMENT, 16., ui.muted))
+                .h(104.)
+                .px(14.)
+                .gap(5.)
+                .center()
+                .radius(8.)
+                .fill(if drop_hover {
+                    ui.accent.alpha(0.12)
+                } else {
+                    ui.field_bg
+                })
+                .border(1., if drop_hover { ui.accent } else { ui.border })
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.pick_files_to_send(None, tx);
+                })
+                .child(symbol(
+                    &UPLOAD,
+                    18.,
+                    if drop_hover { ui.accent } else { ui.muted },
+                ))
                 .child(
-                    col()
-                        .min_w(0.)
-                        .grow(1.)
-                        .gap(1.)
-                        .child(
-                            text(file.name.clone())
-                                .font(label_font(12.5, 600.))
-                                .color(ui.foreground)
-                                .w_full()
-                                .truncate_fade(),
-                        )
-                        .child(
-                            text(size(file.bytes))
-                                .font(label_font(11., 450.).mono())
-                                .color(ui.muted),
-                        ),
+                    text(tr!(ui, "upload.dropzoneTitle"))
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground),
                 )
                 .child(
-                    glyph_button(
-                        ui,
-                        format!("staged-remove-{idx}"),
-                        tr!(ui, "file.cancel"),
-                        &CLOSE,
-                        move |s, _| {
-                            if let Some(d) = &mut s.inbox.send_draft {
-                                d.files.retain(|f| f.path != path);
-                                if d.files.is_empty() {
-                                    s.inbox.send_draft = None;
-                                }
-                            }
-                        },
+                    text(tr!(ui, "upload.dropzoneSub"))
+                        .font(label_font(11., 450.))
+                        .color(ui.faint),
+                ),
+        );
+    } else {
+        for (idx, file) in draft.files.iter().enumerate() {
+            let path = file.path.clone();
+            file_section = file_section.child(
+                row()
+                    .key(format!("staged-file-{idx}"))
+                    .w_full()
+                    .h(42.)
+                    .px(8.)
+                    .gap(8.)
+                    .center_y()
+                    .radius(7.)
+                    .fill(ui.field_bg)
+                    .child(symbol(&DOCUMENT, 16., ui.muted))
+                    .child(
+                        col()
+                            .min_w(0.)
+                            .grow(1.)
+                            .gap(1.)
+                            .child(
+                                text(file.name.clone())
+                                    .font(label_font(12.5, 600.))
+                                    .color(ui.foreground)
+                                    .w_full()
+                                    .truncate_fade(),
+                            )
+                            .child(
+                                text(size(file.bytes))
+                                    .font(label_font(11., 450.).mono())
+                                    .color(ui.muted),
+                            ),
                     )
-                    .size(24., 24.),
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("staged-remove-{idx}"),
+                            tr!(ui, "file.cancel"),
+                            &CLOSE,
+                            move |s, _| {
+                                if let Some(d) = &mut s.inbox.send_draft {
+                                    d.files.retain(|f| f.path != path);
+                                }
+                            },
+                        )
+                        .size(24., 24.),
+                    ),
+            );
+        }
+        file_section = file_section.child(
+            button(ui, row())
+                .key("send-draft-add")
+                .role("button")
+                .label(tr!(ui, "upload.addFiles"))
+                .w_full()
+                .h(34.)
+                .px(10.)
+                .center()
+                .radius(7.)
+                .fill(if drop_hover {
+                    ui.accent.alpha(0.12)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .border(1., if drop_hover { ui.accent } else { ui.border })
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.pick_files_to_send(None, tx);
+                })
+                .child(
+                    text(tr!(ui, "upload.addMoreStrip"))
+                        .font(label_font(11.5, 500.))
+                        .color(if drop_hover { ui.accent } else { ui.muted }),
                 ),
         );
     }
 
-    let mut targets_list = col().w_full().gap(4.);
+    let mut targets_list = col().w_full().gap(5.).child(
+        text(tr!(ui, "upload.selectTargets"))
+            .font(label_font(11.5, 600.))
+            .color(ui.muted),
+    );
     let active_id = &state.config.active_page().machine_id;
     let mut machines: Vec<_> = state
         .config
@@ -1184,6 +1274,18 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
     }
 
     let can_submit = !draft.files.is_empty() && selected_connected > 0;
+    let submit_label = if draft.files.is_empty() {
+        tr!(ui, "upload.needFiles").to_owned()
+    } else if selected_connected == 0 {
+        tr!(ui, "upload.needTargets").to_owned()
+    } else {
+        tr!(
+            ui,
+            "upload.sendFilesToMachines",
+            files = draft.files.len(),
+            machines = selected_connected
+        )
+    };
     let body = col()
         .key("send-draft-sheet")
         .w_full()
@@ -1193,7 +1295,6 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
         .gap(12.)
         .child(
             row()
-                .h(30.)
                 .w_full()
                 .gap(7.)
                 .center_y()
@@ -1205,21 +1306,22 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                     |s, _| s.inbox.send_draft = None,
                 ))
                 .child(
-                    text(tr!(ui, "upload.selectTargets"))
-                        .font(label_font(14., 650.))
-                        .color(ui.foreground)
-                        .grow(1.),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        "send-draft-add",
-                        tr!(ui, "upload.addFiles"),
-                        false,
-                        |s, tx| s.pick_files_to_send(None, tx),
-                    )
-                    .h(26.)
-                    .px(9.),
+                    col()
+                        .min_w(0.)
+                        .grow(1.)
+                        .gap(1.)
+                        .child(
+                            text(tr!(ui, "inbox.send"))
+                                .font(label_font(14., 650.))
+                                .color(ui.foreground),
+                        )
+                        .child(
+                            text(tr!(ui, "upload.sendSubtitle"))
+                                .font(label_font(11., 450.))
+                                .color(ui.faint)
+                                .w_full()
+                                .truncate_fade(),
+                        ),
                 ),
         )
         .child(
@@ -1229,7 +1331,7 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                 .grow(1.)
                 .gap(12.)
                 .scroll(rune::ScrollSpec::default())
-                .child(file_list)
+                .child(file_section)
                 .child(el().w_full().h(1.).fill(ui.hairline))
                 .child(targets_list),
         );
@@ -1242,13 +1344,9 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
         .border_sides([1., 0., 0., 0.], ui.hairline)
         .fill(ui.raised)
         .child(
-            text_button(
-                ui,
-                "send-draft-submit",
-                tr!(ui, "upload.sendToCount", count = selected_connected),
-                can_submit,
-                |s, _| s.commit_send_draft(),
-            )
+            text_button(ui, "send-draft-submit", submit_label, can_submit, |s, _| {
+                s.commit_send_draft();
+            })
             .w_full()
             .h(34.)
             .disabled(!can_submit),
@@ -1269,6 +1367,515 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
         .child(footer)
 }
 
+fn pull_sheet_view(ui: &Ui, state: &AppState) -> El {
+    let inbox = &state.inbox;
+    let active_id = &state.config.active_page().machine_id;
+    let mut machines: Vec<_> = state
+        .config
+        .machines
+        .iter()
+        .filter(|m| m.is_local() || m.remote_daemon)
+        .collect();
+    machines.sort_by_key(|m| {
+        (
+            !(m.is_local() || state.hosts.connected(&m.id)),
+            &m.id != active_id,
+        )
+    });
+    let selected_host = inbox
+        .browser
+        .as_ref()
+        .map(|b| b.host.clone())
+        .or_else(|| inbox.fetch_host.clone())
+        .unwrap_or_else(|| active_fetch_host(state));
+    let mut source_chips = row().w_full().gap(6.).flex_wrap();
+    for machine in machines {
+        let id = machine.id.clone();
+        let name = machine.display_name(ui.messages).to_owned();
+        let online = machine.is_local() || state.hosts.connected(&id);
+        let active = id == selected_host;
+        let pick_id = id.clone();
+        source_chips = source_chips.child(
+            button(ui, row())
+                .key(format!("pull-source-{id}"))
+                .role("button")
+                .label(name.clone())
+                .checked(active)
+                .h(30.)
+                .px(9.)
+                .gap(6.)
+                .center_y()
+                .radius(7.)
+                .fill(if active {
+                    ui.accent.alpha(0.14)
+                } else {
+                    ui.field_bg
+                })
+                .border(1., if active { ui.accent } else { ui.border })
+                .on_press(move |s: &mut AppState| {
+                    s.inbox.fetch_host = Some(pick_id.clone());
+                    s.inbox.fetch_error = None;
+                    s.browse_remote_dir(&pick_id, None);
+                })
+                .child(dot(if online { ui.online } else { ui.faint }))
+                .child(
+                    text(name)
+                        .font(label_font(12., if active { 650. } else { 500. }))
+                        .color(if online || active {
+                            ui.foreground
+                        } else {
+                            ui.muted
+                        })
+                        .nowrap(),
+                ),
+        );
+    }
+
+    let selected_count = inbox.browser.as_ref().map_or(0, |b| b.selected.len());
+    let browser_has_error = inbox.browser.as_ref().is_some_and(|b| b.error.is_some());
+    let browser_ready = inbox
+        .browser
+        .as_ref()
+        .is_some_and(|b| !b.loading && b.error.is_none());
+
+    let mut files_head = row().w_full().center_y().gap(6.).child(
+        text(tr!(ui, "inbox.pullFilesLabel"))
+            .font(label_font(11.5, 600.))
+            .color(ui.muted)
+            .grow(1.),
+    );
+    if selected_count > 0 {
+        files_head = files_head.child(
+            text_button(
+                ui,
+                "pull-clear-selected",
+                tr!(ui, "inbox.pullClearSelected", count = selected_count),
+                false,
+                |s, _| {
+                    if let Some(b) = &mut s.inbox.browser {
+                        b.selected.clear();
+                    }
+                },
+            )
+            .h(22.)
+            .px(7.),
+        );
+    }
+
+    let quick_path_row = row()
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .child(
+            text_input(&inbox.fetch_path, field_font().mono())
+                .key("inbox-fetch-input")
+                .label(tr!(ui, "inbox.fetch"))
+                .placeholder(tr!(ui, "inbox.fetchHint"), ui.muted)
+                .single_line()
+                .min_w(0.)
+                .grow(1.)
+                .h(30.)
+                .px(9.)
+                .py(5.)
+                .radius(6.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .color(ui.foreground)
+                .on_edit(|s: &mut AppState| &mut s.inbox.fetch_path)
+                .on_submit(|s: &mut AppState, _: &mut Tx| {
+                    s.submit_inbox_fetch();
+                })
+                .on_escape(|s: &mut AppState, _: &mut Tx| {
+                    s.inbox.fetch_open = false;
+                    s.inbox.fetch_error = None;
+                }),
+        )
+        .child(
+            text_button(
+                ui,
+                "inbox-fetch-submit",
+                tr!(ui, "inbox.fetchSubmit"),
+                false,
+                |s, _| {
+                    s.submit_inbox_fetch();
+                },
+            )
+            .h(30.)
+            .px(10.),
+        );
+
+    let mut files_section = col()
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .gap(8.)
+        .child(files_head)
+        .child(quick_path_row);
+    if let Some(err) = &inbox.fetch_error {
+        files_section = files_section.child(
+            text(err.clone())
+                .key("inbox-fetch-error")
+                .font(label_font(11.5, 500.))
+                .color(ui.warning)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    if browser_ready && let Some(browser) = &inbox.browser {
+        files_section = files_section.child(
+            text_input(&browser.filter, field_font())
+                .key("remote-browser-filter")
+                .label(tr!(ui, "inbox.pullFilterHint"))
+                .placeholder(tr!(ui, "inbox.pullFilterHint"), ui.muted)
+                .single_line()
+                .w_full()
+                .h(28.)
+                .px(9.)
+                .py(4.)
+                .radius(6.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .color(ui.foreground)
+                .on_edit(|s: &mut AppState| &mut s.inbox.browser.as_mut().unwrap().filter),
+        );
+    }
+
+    let mut dir_box = col()
+        .key("inbox-remote-browser")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .radius(8.)
+        .fill(ui.field_bg)
+        .border(1., ui.border);
+
+    if let Some(browser) = &inbox.browser {
+        let b_host = browser.host.clone();
+        let cur_dir = browser.path.clone();
+        let is_disconnected_remote = state
+            .config
+            .machine(&b_host)
+            .is_some_and(|m| !m.is_local() && m.remote_daemon && !state.hosts.connected(&b_host));
+        dir_box = dir_box.child(
+            row()
+                .w_full()
+                .h(28.)
+                .px(9.)
+                .gap(6.)
+                .center_y()
+                .fill(ui.raised)
+                .border_sides([0., 0., 1., 0.], ui.hairline)
+                .child(symbol(&FOLDER_OPEN, 12., ui.faint))
+                .child(
+                    text(cur_dir.to_string_lossy().into_owned())
+                        .font(label_font(10.5, 500.).mono())
+                        .color(ui.faint)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                ),
+        );
+        let mut dir_scroll = col()
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .gap(2.)
+            .px(6.)
+            .py(6.)
+            .scroll(rune::ScrollSpec::default());
+        if browser.loading {
+            dir_scroll = dir_scroll.child(
+                row()
+                    .w_full()
+                    .h(64.)
+                    .gap(8.)
+                    .center()
+                    .child(spinner(ui, 13., ui.accent))
+                    .child(
+                        text(tr!(ui, "inbox.browserLoading"))
+                            .font(label_font(11.5, 500.))
+                            .color(ui.muted),
+                    ),
+            );
+        } else if let Some(err) = &browser.error {
+            let mut err_col = col()
+                .w_full()
+                .grow(1.)
+                .px(12.)
+                .py(24.)
+                .gap(10.)
+                .center()
+                .child(
+                    text(err.clone())
+                        .font(label_font(12., 500.))
+                        .color(ui.warning)
+                        .wrap_anywhere(),
+                );
+            if is_disconnected_remote {
+                err_col = err_col.child(sync_button(
+                    ui,
+                    state,
+                    b_host.clone(),
+                    format!("sync-pull-{b_host}"),
+                ));
+            }
+            dir_scroll = dir_scroll.child(err_col);
+        } else {
+            if let Some(parent) = browser.parent.clone() {
+                let h = b_host.clone();
+                dir_scroll = dir_scroll.child(
+                    button(ui, row())
+                        .key("remote-dir-up")
+                        .role("button")
+                        .label(tr!(ui, "inbox.browserParent"))
+                        .w_full()
+                        .h(28.)
+                        .px(6.)
+                        .gap(6.)
+                        .center_y()
+                        .radius(5.)
+                        .on_press(move |s: &mut AppState| {
+                            s.browse_remote_dir(&h, Some(parent.clone()));
+                        })
+                        .child(symbol(&BACK, 12., ui.muted))
+                        .child(
+                            text("..")
+                                .font(label_font(11.5, 600.).mono())
+                                .color(ui.body),
+                        ),
+                );
+            }
+            let filter_q = browser.filter.text.trim().to_lowercase();
+            let mut shown = 0usize;
+            for (idx, entry) in browser.entries.iter().enumerate() {
+                if !filter_q.is_empty() && !entry.name.to_lowercase().contains(&filter_q) {
+                    continue;
+                }
+                shown += 1;
+                if entry.is_dir {
+                    let next = cur_dir.join(&entry.name);
+                    let h = b_host.clone();
+                    dir_scroll = dir_scroll.child(
+                        button(ui, row())
+                            .key(format!("remote-dir-{idx}"))
+                            .role("button")
+                            .label(entry.name.clone())
+                            .w_full()
+                            .h(29.)
+                            .px(6.)
+                            .gap(6.)
+                            .center_y()
+                            .radius(5.)
+                            .on_press(move |s: &mut AppState| {
+                                s.browse_remote_dir(&h, Some(next.clone()));
+                            })
+                            .child(symbol(&FOLDER_OPEN, 13., ui.accent))
+                            .child(
+                                text(entry.name.clone())
+                                    .font(label_font(11.5, 600.).mono())
+                                    .color(ui.foreground)
+                                    .grow(1.)
+                                    .min_w(0.)
+                                    .truncate_fade(),
+                            ),
+                    );
+                } else {
+                    let name = entry.name.clone();
+                    let full_path = cur_dir.join(&name);
+                    let picked = browser.selected.contains(&full_path);
+                    let toggle_path = full_path.clone();
+                    dir_scroll = dir_scroll.child(
+                        button(ui, row())
+                            .key(format!("remote-file-{idx}"))
+                            .role("checkbox")
+                            .checked(picked)
+                            .label(name.clone())
+                            .w_full()
+                            .h(29.)
+                            .px(6.)
+                            .gap(6.)
+                            .center_y()
+                            .radius(5.)
+                            .fill(if picked {
+                                ui.accent.alpha(0.14)
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .on_press(move |s: &mut AppState| {
+                                if let Some(b) = &mut s.inbox.browser
+                                    && !b.selected.remove(&toggle_path)
+                                {
+                                    b.selected.insert(toggle_path.clone());
+                                }
+                            })
+                            .child(
+                                row()
+                                    .size(15., 15.)
+                                    .shrink_by(0.)
+                                    .center()
+                                    .radius(3.)
+                                    .border(1., if picked { ui.accent } else { ui.border })
+                                    .fill(if picked {
+                                        ui.accent
+                                    } else {
+                                        rune::Color::TRANSPARENT
+                                    })
+                                    .children(picked.then(|| symbol(&CHECK, 10., ui.accent_text))),
+                            )
+                            .child(
+                                text(name)
+                                    .font(label_font(11.5, 450.).mono())
+                                    .color(ui.foreground)
+                                    .grow(1.)
+                                    .min_w(0.)
+                                    .truncate_fade(),
+                            )
+                            .child(
+                                text(size(entry.bytes))
+                                    .font(label_font(10.5, 450.).mono())
+                                    .color(ui.faint)
+                                    .nowrap(),
+                            ),
+                    );
+                }
+            }
+            if shown == 0 {
+                dir_scroll = dir_scroll.child(
+                    row().w_full().h(64.).center().child(
+                        text(if filter_q.is_empty() {
+                            tr!(ui, "inbox.browserEmpty")
+                        } else {
+                            tr!(ui, "inbox.noMatches")
+                        })
+                        .font(label_font(11.5, 500.))
+                        .color(ui.faint),
+                    ),
+                );
+            }
+        }
+        dir_box = dir_box.child(dir_scroll);
+    }
+
+    files_section = files_section.child(dir_box);
+
+    let can_pull = selected_count > 0 && !browser_has_error;
+    let pull_label = if selected_count > 0 {
+        tr!(ui, "inbox.pullSubmitCount", count = selected_count)
+    } else {
+        tr!(ui, "inbox.pullSubmitEmpty").to_owned()
+    };
+
+    let body = col()
+        .key("pull-sheet")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(18.)
+        .gap(10.)
+        .child(
+            row()
+                .w_full()
+                .gap(7.)
+                .center_y()
+                .child(glyph_button(
+                    ui,
+                    "pull-sheet-cancel",
+                    tr!(ui, "inbox.back"),
+                    &BACK,
+                    |s, _| {
+                        s.inbox.fetch_open = false;
+                        s.inbox.fetch_error = None;
+                    },
+                ))
+                .child(
+                    col()
+                        .min_w(0.)
+                        .grow(1.)
+                        .gap(1.)
+                        .child(
+                            text(tr!(ui, "inbox.fetch"))
+                                .font(label_font(14., 650.))
+                                .color(ui.foreground),
+                        )
+                        .child(
+                            text(tr!(ui, "inbox.pullSubtitle"))
+                                .font(label_font(11., 450.))
+                                .color(ui.faint)
+                                .w_full()
+                                .truncate_fade(),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.)
+                .child(
+                    text(tr!(ui, "inbox.pullSourceLabel"))
+                        .font(label_font(11.5, 600.))
+                        .color(ui.muted),
+                )
+                .child(source_chips),
+        )
+        .child(el().w_full().h(1.).fill(ui.hairline))
+        .child(files_section);
+
+    let footer = row()
+        .w_full()
+        .h(56.)
+        .px(18.)
+        .center_y()
+        .border_sides([1., 0., 0., 0.], ui.hairline)
+        .fill(ui.raised)
+        .child(
+            text_button(
+                ui,
+                "inbox-remote-pull-selected",
+                pull_label,
+                can_pull,
+                |s, _| {
+                    s.pull_selected_remote_files();
+                },
+            )
+            .w_full()
+            .h(34.)
+            .disabled(!can_pull),
+        );
+
+    let mut panel = col()
+        .key("inbox-panel")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .accepts_drag(|_s: &AppState, paths| crate::file_drop::acceptable_paths(paths))
+        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.inbox.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+            s.inbox.drop_hover = false;
+            s.stage_files_for_send(files.to_vec(), None);
+        })
+        .child(body)
+        .child(footer);
+    if inbox.drop_hover {
+        panel = panel.child(
+            row().inert().absolute(0., 12.).w_full().px(12.).child(
+                row()
+                    .w_full()
+                    .h(34.)
+                    .center()
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .border(1., ui.accent)
+                    .child(
+                        text(tr!(ui, "inbox.dropToSend"))
+                            .font(label_font(12., 600.))
+                            .color(ui.accent),
+                    ),
+            ),
+        );
+    }
+    panel
+}
+
 pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let inbox = &state.inbox;
     if let Some(menu) = confirm::file(ui, state).or_else(|| actions::menu(ui, state)) {
@@ -1276,6 +1883,9 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     }
     if let Some(draft) = &inbox.send_draft {
         return send_draft_view(ui, state, draft);
+    }
+    if inbox.fetch_open {
+        return pull_sheet_view(ui, state);
     }
     let sending = inbox.filter == Filter::Servers;
     let mut page = col()
@@ -1417,320 +2027,6 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         );
     }
     if !sending {
-        if inbox.fetch_open {
-            let candidates: Vec<(String, String)> = state
-                .config
-                .machines
-                .iter()
-                .filter(|m| m.is_local() || (m.remote_daemon && state.hosts.connected(&m.id)))
-                .map(|m| (m.id.clone(), m.display_name(ui.messages).to_owned()))
-                .collect();
-            let active_host_id = state
-                .inbox
-                .fetch_host
-                .as_ref()
-                .filter(|id| candidates.iter().any(|(cid, _)| cid == *id))
-                .cloned()
-                .or_else(|| {
-                    let cur = &state.config.active_page().machine_id;
-                    candidates
-                        .iter()
-                        .find(|(cid, _)| {
-                            cid == cur && state.config.machine(cid).is_some_and(|m| !m.is_local())
-                        })
-                        .or_else(|| {
-                            candidates.iter().find(|(cid, _)| {
-                                state.config.machine(cid).is_some_and(|m| !m.is_local())
-                            })
-                        })
-                        .or_else(|| candidates.first())
-                        .map(|(cid, _)| cid.clone())
-                });
-            let active_host_label = active_host_id
-                .as_deref()
-                .and_then(|id| candidates.iter().find(|(cid, _)| cid == id))
-                .map(|(_, label)| label.clone())
-                .unwrap_or_else(|| tr!(ui, "machine.local").to_owned());
-            let next_host_id = active_host_id.as_deref().and_then(|cur| {
-                let idx = candidates.iter().position(|(cid, _)| cid == cur)?;
-                (candidates.len() > 1).then(|| candidates[(idx + 1) % candidates.len()].0.clone())
-            });
-            let host_pill = button(ui, row())
-                .key("inbox-fetch-host")
-                .role("button")
-                .label(active_host_label.clone())
-                .help(tr!(ui, "inbox.fetchHostHint"))
-                .h(32.)
-                .max_w(118.)
-                .px(8.)
-                .gap(4.)
-                .center_y()
-                .radius(6.)
-                .fill(ui.raised)
-                .border(1., ui.border)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(next) = next_host_id.clone() {
-                        s.inbox.fetch_host = Some(next.clone());
-                        s.browse_remote_dir(&next, None);
-                    }
-                })
-                .child(symbol(&SERVER, 12., ui.muted))
-                .child(
-                    text(active_host_label)
-                        .font(label_font(11.5, 600.))
-                        .color(ui.foreground)
-                        .min_w(0.)
-                        .truncate_fade(),
-                );
-            let mut fetch_bar = col()
-                .key("inbox-fetch-bar")
-                .w_full()
-                .px(14.)
-                .py(10.)
-                .gap(7.)
-                .fill(ui.field_bg)
-                .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.08))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .center_y()
-                        .child(host_pill)
-                        .child(
-                            text_input(&inbox.fetch_path, field_font().mono())
-                                .key("inbox-fetch-input")
-                                .label(tr!(ui, "inbox.fetch"))
-                                .placeholder(tr!(ui, "inbox.fetchHint"), ui.muted)
-                                .single_line()
-                                .min_w(0.)
-                                .grow(1.)
-                                .h(32.)
-                                .px(9.)
-                                .py(6.)
-                                .radius(6.)
-                                .fill(ui.raised)
-                                .border(1., ui.border)
-                                .color(ui.foreground)
-                                .on_edit(|s: &mut AppState| &mut s.inbox.fetch_path)
-                                .on_submit(|s: &mut AppState, _: &mut Tx| {
-                                    s.submit_inbox_fetch();
-                                })
-                                .on_escape(|s: &mut AppState, _: &mut Tx| {
-                                    s.inbox.fetch_open = false;
-                                    s.inbox.fetch_error = None;
-                                }),
-                        )
-                        .child(
-                            text_button(
-                                ui,
-                                "inbox-fetch-submit",
-                                tr!(ui, "inbox.fetchSubmit"),
-                                true,
-                                |s, _| {
-                                    s.submit_inbox_fetch();
-                                },
-                            )
-                            .h(32.)
-                            .px(10.),
-                        ),
-                );
-            if let Some(browser) = &inbox.browser {
-                let b_host = browser.host.clone();
-                let cur_dir = browser.path.clone();
-                let mut dir_scroll = col()
-                    .key("inbox-remote-browser")
-                    .w_full()
-                    .h(184.)
-                    .gap(2.)
-                    .px(6.)
-                    .py(6.)
-                    .radius(7.)
-                    .fill(ui.raised)
-                    .border(1., ui.border)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(
-                        text(cur_dir.to_string_lossy().into_owned())
-                            .font(label_font(10.5, 500.).mono())
-                            .color(ui.faint)
-                            .px(4.)
-                            .w_full()
-                            .truncate_fade(),
-                    );
-                if let Some(parent) = browser.parent.clone() {
-                    let h = b_host.clone();
-                    dir_scroll = dir_scroll.child(
-                        button(ui, row())
-                            .key("remote-dir-up")
-                            .role("button")
-                            .label(tr!(ui, "inbox.browserParent"))
-                            .w_full()
-                            .h(28.)
-                            .px(6.)
-                            .gap(6.)
-                            .center_y()
-                            .radius(5.)
-                            .on_press(move |s: &mut AppState| {
-                                s.browse_remote_dir(&h, Some(parent.clone()));
-                            })
-                            .child(symbol(&BACK, 12., ui.muted))
-                            .child(
-                                text("..")
-                                    .font(label_font(11.5, 600.).mono())
-                                    .color(ui.body),
-                            ),
-                    );
-                }
-                if browser.loading {
-                    dir_scroll = dir_scroll.child(
-                        row()
-                            .w_full()
-                            .h(48.)
-                            .gap(8.)
-                            .center()
-                            .child(spinner(ui, 13., ui.accent))
-                            .child(
-                                text(tr!(ui, "inbox.browserLoading"))
-                                    .font(label_font(11.5, 500.))
-                                    .color(ui.muted),
-                            ),
-                    );
-                } else if let Some(err) = &browser.error {
-                    dir_scroll = dir_scroll.child(
-                        text(err.clone())
-                            .font(label_font(11.5, 500.))
-                            .color(ui.warning)
-                            .px(6.)
-                            .wrap_anywhere(),
-                    );
-                } else if browser.entries.is_empty() {
-                    dir_scroll = dir_scroll.child(
-                        row().w_full().h(48.).center().child(
-                            text(tr!(ui, "inbox.browserEmpty"))
-                                .font(label_font(11.5, 500.))
-                                .color(ui.faint),
-                        ),
-                    );
-                } else {
-                    for (idx, entry) in browser.entries.iter().enumerate() {
-                        if entry.is_dir {
-                            let next = cur_dir.join(&entry.name);
-                            let h = b_host.clone();
-                            dir_scroll = dir_scroll.child(
-                                button(ui, row())
-                                    .key(format!("remote-dir-{idx}"))
-                                    .role("button")
-                                    .label(entry.name.clone())
-                                    .w_full()
-                                    .h(28.)
-                                    .px(6.)
-                                    .gap(6.)
-                                    .center_y()
-                                    .radius(5.)
-                                    .on_press(move |s: &mut AppState| {
-                                        s.browse_remote_dir(&h, Some(next.clone()));
-                                    })
-                                    .child(symbol(&FOLDER_OPEN, 13., ui.accent))
-                                    .child(
-                                        text(entry.name.clone())
-                                            .font(label_font(11.5, 600.).mono())
-                                            .color(ui.foreground)
-                                            .grow(1.)
-                                            .min_w(0.)
-                                            .truncate_fade(),
-                                    ),
-                            );
-                        } else {
-                            let name = entry.name.clone();
-                            let picked = browser.selected.contains(&name);
-                            let toggle_name = name.clone();
-                            dir_scroll = dir_scroll.child(
-                                button(ui, row())
-                                    .key(format!("remote-file-{idx}"))
-                                    .role("checkbox")
-                                    .checked(picked)
-                                    .label(name.clone())
-                                    .w_full()
-                                    .h(28.)
-                                    .px(6.)
-                                    .gap(6.)
-                                    .center_y()
-                                    .radius(5.)
-                                    .fill(if picked {
-                                        ui.accent.alpha(0.14)
-                                    } else {
-                                        rune::Color::TRANSPARENT
-                                    })
-                                    .on_press(move |s: &mut AppState| {
-                                        if let Some(b) = &mut s.inbox.browser
-                                            && !b.selected.remove(&toggle_name)
-                                        {
-                                            b.selected.insert(toggle_name.clone());
-                                        }
-                                    })
-                                    .child(
-                                        row()
-                                            .size(15., 15.)
-                                            .shrink_by(0.)
-                                            .center()
-                                            .radius(3.)
-                                            .border(1., if picked { ui.accent } else { ui.border })
-                                            .fill(if picked {
-                                                ui.accent
-                                            } else {
-                                                rune::Color::TRANSPARENT
-                                            })
-                                            .children(
-                                                picked.then(|| symbol(&CHECK, 10., ui.accent_text)),
-                                            ),
-                                    )
-                                    .child(
-                                        text(name)
-                                            .font(label_font(11.5, 450.).mono())
-                                            .color(ui.foreground)
-                                            .grow(1.)
-                                            .min_w(0.)
-                                            .truncate_fade(),
-                                    )
-                                    .child(
-                                        text(size(entry.bytes))
-                                            .font(label_font(10.5, 450.).mono())
-                                            .color(ui.faint)
-                                            .nowrap(),
-                                    ),
-                            );
-                        }
-                    }
-                }
-                fetch_bar = fetch_bar.child(dir_scroll);
-                if !browser.selected.is_empty() {
-                    let count = browser.selected.len();
-                    fetch_bar = fetch_bar.child(
-                        text_button(
-                            ui,
-                            "inbox-remote-pull-selected",
-                            tr!(ui, "inbox.browserPullSelected", count = count),
-                            true,
-                            |s, _| {
-                                s.pull_selected_remote_files();
-                            },
-                        )
-                        .w_full()
-                        .h(30.),
-                    );
-                }
-            }
-            if let Some(err) = &inbox.fetch_error {
-                fetch_bar = fetch_bar.child(
-                    text(err.clone())
-                        .key("inbox-fetch-error")
-                        .font(label_font(11.5, 500.))
-                        .color(ui.warning)
-                        .w_full()
-                        .wrap_anywhere(),
-                );
-            }
-            body = body.child(fetch_bar);
-        }
         let has_remote_daemon = state
             .config
             .machines
@@ -1740,29 +2036,60 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         let mut footer = row()
             .h(if ui.panel.short { 48. } else { 58. })
             .w_full()
-            .px(14.)
+            .px(12.)
             .center_y()
             .gap(6.)
             .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.075))
             .fill(ui.raised)
             .child(
                 button(ui, row())
+                    .key("inbox-fetch-toggle")
+                    .role("button")
+                    .label(tr!(ui, "inbox.fetch"))
+                    .px(8.)
+                    .h(32.)
+                    .gap(5.)
+                    .center_y()
+                    .radius(7.)
+                    .fill(ui.panel_bg)
+                    .border(1., ui.border)
+                    .on_press(move |s: &mut AppState, _: &mut Tx| {
+                        let host = fetch_default_host.clone();
+                        s.inbox.send_draft = None;
+                        s.inbox.fetch_open = true;
+                        s.inbox.fetch_error = None;
+                        s.inbox.fetch_host = Some(host.clone());
+                        s.browse_remote_dir(&host, None);
+                    })
+                    .child(symbol(&IMPORT, 13.5, ui.muted))
+                    .child(
+                        text(tr!(ui, "inbox.fetch"))
+                            .color(ui.foreground)
+                            .font(label_font(12., 600.))
+                            .nowrap(),
+                    ),
+            )
+            .child(
+                button(ui, row())
                     .key("inbox-send")
                     .role("button")
                     .label(tr!(ui, "inbox.send"))
                     .px(8.)
-                    .h(34.)
-                    .gap(7.)
+                    .h(32.)
+                    .gap(5.)
                     .center_y()
                     .radius(7.)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.pick_files_to_send(None, tx);
+                    .fill(ui.panel_bg)
+                    .border(1., ui.border)
+                    .on_press(|s: &mut AppState, _: &mut Tx| {
+                        s.open_send_draft(None);
                     })
-                    .child(symbol(&SEND, 15., ui.muted))
+                    .child(symbol(&UPLOAD, 13.5, ui.muted))
                     .child(
                         text(tr!(ui, "inbox.send"))
-                            .color(ui.body)
-                            .font(label_font(12., 600.)),
+                            .color(ui.foreground)
+                            .font(label_font(12., 600.))
+                            .nowrap(),
                     ),
             )
             .children(has_remote_daemon.then(|| {
@@ -1773,27 +2100,8 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     &SERVER,
                     |s, _| s.inbox.select(Filter::Servers),
                 )
-                .size(30., 30.)
+                .size(28., 28.)
             }))
-            .child(
-                glyph_button(
-                    ui,
-                    "inbox-fetch-toggle",
-                    tr!(ui, "inbox.fetch"),
-                    &IMPORT,
-                    move |s, tx| {
-                        s.inbox.fetch_open = !s.inbox.fetch_open;
-                        s.inbox.fetch_error = None;
-                        if s.inbox.fetch_open {
-                            let host = fetch_default_host.clone();
-                            s.inbox.fetch_host = Some(host.clone());
-                            s.browse_remote_dir(&host, None);
-                            tx.focus("inbox-fetch-input", false);
-                        }
-                    },
-                )
-                .size(30., 30.),
-            )
             .child(el().grow(1.));
         type ClearAction = (&'static str, fn(&mut AppState));
         let clear_action: Option<ClearAction> = match inbox.filter {

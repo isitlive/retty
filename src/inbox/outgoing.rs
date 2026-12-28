@@ -118,6 +118,27 @@ impl AppState {
         );
     }
 
+    /// Opens the right-drawer Send sheet directly without forcing a blocking
+    /// file picker dialog. Users can drop files, pick files in batches, or
+    /// toggle target machines in either order.
+    pub fn open_send_draft(&mut self, preselect_host: Option<String>) {
+        self.inbox.fetch_open = false;
+        self.inbox.fetch_error = None;
+        let connected = self.connected_send_hosts();
+        let active_id = self.config.active_page().machine_id.clone();
+        let draft = self.inbox.send_draft.get_or_insert_with(SendDraft::default);
+        if draft.targets.is_empty() {
+            if let Some(host) = preselect_host.filter(|h| connected.contains(h)) {
+                draft.targets.insert(host);
+            } else if connected.contains(&active_id) {
+                draft.targets.insert(active_id);
+            } else if let Some(first) = connected.first() {
+                draft.targets.insert(first.clone());
+            }
+        }
+        self.open_inbox();
+    }
+
     /// Validates regular local files and populates/extends `send_draft`, opening the
     /// Inbox drawer directly to the target-selection sheet.
     pub fn stage_files_for_send(&mut self, paths: Vec<PathBuf>, preselect_host: Option<String>) {
@@ -186,6 +207,8 @@ impl AppState {
         if too_many {
             self.warn(tr!("upload.tooMany"));
         }
+        self.inbox.fetch_open = false;
+        self.inbox.fetch_error = None;
         self.open_inbox();
     }
 
@@ -393,8 +416,7 @@ impl Inbox {
         if files.len() > 256 {
             return Err(tr!("upload.tooMany").into());
         }
-        let mut jobs = Vec::new();
-        let mut pending = Vec::new();
+        let mut items = Vec::new();
         for path in files {
             let name = path
                 .file_name()
@@ -408,20 +430,25 @@ impl Inbox {
                 .map_or(0, |m| m.len());
             let id = TransferId::new_v4();
             let cancel = crate::upload::Cancellation::default();
-            pending.push(Dispatch {
-                id,
-                name: name.clone(),
-                machine: machine.to_owned(),
-                status: Delivery::Sending { sent: 0, total },
-                time: disk::now(),
-                host: host_id.to_owned(),
-                bytes: total,
-                source: Some(path.clone()),
-                cancel: Some(cancel.clone()),
-                speed: None,
-            });
-            jobs.push((id, name, path, total, cancel));
+            items.push((
+                Dispatch {
+                    id,
+                    name: name.clone(),
+                    machine: machine.to_owned(),
+                    status: Delivery::Sending { sent: 0, total },
+                    time: disk::now(),
+                    host: host_id.to_owned(),
+                    bytes: total,
+                    source: Some(path.clone()),
+                    cancel: Some(cancel.clone()),
+                    speed: None,
+                },
+                (id, name, path, total, cancel),
+            ));
         }
+        // Small files jump ahead of large uploads, matching download scheduling.
+        items.sort_by_key(|(dispatch, _)| dispatch.bytes > SMALL_FILE_BYTES);
+        let (pending, jobs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
         let sender = self.sender("", Arc::default());
         std::thread::Builder::new()
             .name("retty-delivery".into())

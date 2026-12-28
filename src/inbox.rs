@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub const AUTO_BYTES: u64 = 128 * 1024 * 1024;
 pub const PAGE_SIZE: usize = 40;
 const AUTO_TOTAL: u64 = 1024 * 1024 * 1024;
-const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StagingPull {
@@ -42,7 +42,8 @@ pub struct RemoteBrowser {
     pub path: PathBuf,
     pub parent: Option<PathBuf>,
     pub entries: Vec<retty_daemon::DirEntryInfo>,
-    pub selected: HashSet<String>,
+    pub selected: HashSet<PathBuf>,
+    pub filter: rune::TextEdit,
     pub loading: bool,
     pub error: Option<String>,
     pub request_id: u64,
@@ -521,17 +522,23 @@ impl Inbox {
         self.entries.iter().filter(|e| e.unread).count()
     }
 
-    pub fn pending(&self) -> usize {
+    pub fn incoming_pending(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.phase != Phase::Received)
+            .count()
+            + self.staging_pulls.len()
+    }
+
+    pub fn uploading_count(&self) -> usize {
         self.sent
             .iter()
             .filter(|e| matches!(e.status, Delivery::Sending { .. }))
             .count()
-            + self
-                .entries
-                .iter()
-                .filter(|e| e.phase != Phase::Received)
-                .count()
-            + self.staging_pulls.len()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.uploading_count() + self.incoming_pending()
     }
 
     pub fn has_active_transfer(&self) -> bool {
@@ -595,12 +602,19 @@ impl Inbox {
     pub fn begin_browse(&mut self, host: &str, initial_path: PathBuf) -> u64 {
         let request_id = self.next_browse_id;
         self.next_browse_id += 1;
+        let selected = self
+            .browser
+            .as_mut()
+            .filter(|b| b.host == host)
+            .map(|b| std::mem::take(&mut b.selected))
+            .unwrap_or_default();
         self.browser = Some(RemoteBrowser {
             host: host.to_owned(),
             path: initial_path,
             parent: None,
             entries: Vec::new(),
-            selected: HashSet::new(),
+            selected,
+            filter: rune::TextEdit::new(""),
             loading: true,
             error: None,
             request_id,
@@ -1082,7 +1096,7 @@ impl Inbox {
                             browser.path = listing.path;
                             browser.parent = listing.parent;
                             browser.entries = listing.entries;
-                            browser.selected.clear();
+                            browser.filter = rune::TextEdit::new("");
                             browser.error = None;
                         }
                         Err(err) => {
