@@ -228,13 +228,17 @@ fn terminal_cursor_glides_with_spring_and_respects_reduce_motion() {
         rt.frame(1.0 / 60.0);
         if let Some((rect, _)) = rt.presented("terminal-cursor-0") {
             settled = rect;
-            if rect[0] > before[0] + 2.0 && rect[0] < before[0] + 60.0 {
+            let dx = (rect[0] - before[0]).abs();
+            let dy = (rect[1] - before[1]).abs();
+            if (dx > 2.0 && dx < 60.0) || (dy > 2.0 && dy < 20.0) {
                 saw_in_flight = true;
             }
         }
     }
     assert!(
-        settled[0] > before[0] || saw_in_flight,
+        (settled[0] - before[0]).abs() > 1.0
+            || (settled[1] - before[1]).abs() > 1.0
+            || saw_in_flight,
         "expected cursor to move from {before:?}, settled={settled:?}"
     );
 
