@@ -53,7 +53,7 @@ Retty enforces risk-tiered guardrails across CI and nightly pipelines:
 
 - **Core & contract suites**: `core/src/contracts.rs`, `src/tests/contracts.rs`, and `daemon/tests/contracts.rs` cover the 4 control-plane state machines, virtual-clock boundaries, sibling isolation, and corruption immunity, plus static checks for core purity, UI purity, single-writer whitelists, and zero vendor hardcoding.
 - **Operator fuzzing**: continuous `cargo-fuzz` targets under `fuzz/` for VT parsing, proxy/relay, protocol frame decoding, and inline graphics.
-- **Mechanical ratchets**: CI enforces the large-file line-count ratchet (`file-lines-ratchet.py`) and Skill/CLI version parity (`check_skill_version.py`).
+- **Version parity gate**: CI enforces Skill/CLI version parity (`check_skill_version.py`).
 - **Real platform seams & headless UI audit**: isolated Linux loopback OpenSSH + Xvfb suites, headless layout and monkey geometry audits, and native Windows Win32 `SendInput` + ConPTY tests.
 
 ---

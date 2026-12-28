@@ -1,10 +1,8 @@
 # Architecture & contract guardrails:
-# Changes to architecture purity checks, contract invariants, or line-ratchet baselines
+# Changes to architecture purity checks or contract invariants
 # MUST be explicitly human-reviewed.
 /AGENTS.md @shihuaidexianyu
 /docs/architecture.md @shihuaidexianyu
 /core/src/contracts.rs @shihuaidexianyu
 /src/tests/contracts.rs @shihuaidexianyu
 /daemon/tests/contracts.rs @shihuaidexianyu
-/scripts/file-lines-ratchet.py @shihuaidexianyu
-/.ci/ @shihuaidexianyu

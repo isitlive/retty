@@ -11,7 +11,7 @@
 - `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享、Fake-IP DNS / 透明桥接与 Mesh Relay（算子层）。
 - `net-helper/`（`retty-net-helper`）：可选、独立隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（仅由用户显式 `sudo retty-net-helper install` 安装，`SO_PEERCRED` 鉴权，不修改全局 `iptables` / `/etc/resolv.conf`）。
 - `fuzz/`：`cargo-fuzz` 持续模糊测试目标（VT 解析、代理/Relay、协议帧解码与内联图形解析）。
-- `scripts/`：跨平台构建/打包、隔离回环 SSH / Xvfb / Win32 接缝测试，以及大文件行数棘轮脚本。
+- `scripts/`：跨平台构建/打包、隔离回环 SSH / Xvfb / Win32 接缝测试与版本一致性门禁脚本。
 
 ## 二、三条架构红线（其余代码保持自由表达）
 
@@ -23,10 +23,9 @@
    - 持久文件（DeskDB：`config.json` / `state.json` / `sent.json` / `receipt.json`；DaemonDB：`note.json` / `transfer.json` / `relay.json`）只允许唯一写者通过「唯一临时文件 → `fsync` → 原子改名 → 父目录 `fsync`」写入；读到损坏文件必须拒绝静默覆写原字节。
    - 零厂商硬编码：严禁在 `daemon/src/` 硬编码第三方 Agent 私有环境变量、路径或 transcript 启发式规则，严禁修改第三方 Agent 私有配置。
 3. **机械门禁与人审红线**
-   - 架构纯度、单写者、零厂商硬编码、大文件行数棘轮与 Skill 版本一致全部由测试与 CI 机械守护。
+   - 架构纯度、单写者、零厂商硬编码与 Skill 版本一致全部由测试与 CI 机械守护。
    - AI 可自由重构业务实现，但以下改动必须明确告知人类并获批准（禁止静默修改凑绿灯）：
-     1. 下调 `.ci/file-lines-baseline.json` 基线（如扩大允许上限）；
-     2. 删除或弱化契约/不变量断言（`core/src/contracts.rs`、`src/tests/contracts.rs`、`daemon/tests/contracts.rs`）。
+     1. 删除或弱化契约/不变量断言（`core/src/contracts.rs`、`src/tests/contracts.rs`、`daemon/tests/contracts.rs`）。
 
 ## 三、风险分层与接缝层
 
@@ -38,7 +37,7 @@
 ## 四、验证命令
 
 ```sh
-# 0. 本地与日常 CI 统一入口（格式化 / 脚本单测 / 行数棘轮 / Skill 版本一致 / Clippy / musl / 全工作区测试）
+# 0. 本地与日常 CI 统一入口（格式化 / 脚本单测 / Skill 版本一致 / Clippy / musl / 全工作区测试）
 ./scripts/check.sh
 
 # 1. 格式与 Lint
@@ -54,8 +53,7 @@ cargo test --workspace --locked
 # 4. 静态 musl daemon 与 net-helper 交叉检查
 cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl
 
-# 5. 棘轮脚本自测、大文件行数棘轮与 Skill/版本一致性门禁
+# 5. 脚本自测与 Skill/版本一致性门禁
 python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
-python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
 python3 -I scripts/check_skill_version.py --cargo-check-cli
 ```

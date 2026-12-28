@@ -53,7 +53,7 @@ Retty 按风险分层守护架构边界与关键路径，在每次 CI 与夜间�
 
 - **纯核与契约回归**：`core/src/contracts.rs`、`src/tests/contracts.rs`、`daemon/tests/contracts.rs` 覆盖 4 大控制面状态机、虚拟时钟边界、兄弟会话零串扰与损坏免疫，同时校验纯核零 I/O、UI 零副作用、单写者白名单与 Daemon 零厂商硬编码。
 - **算子层模糊测试**：`fuzz/` 持续对 VT 解析、代理/Relay、协议帧解码与内联图片解析执行 `cargo-fuzz`。
-- **机械门禁与棘轮**：CI 强制执行大文件行数棘轮（`file-lines-ratchet.py`）与 Skill / CLI 版本一致性校验（`check_skill_version.py`）。
+- **版本一致性门禁**：CI 强制执行 Skill / CLI 版本一致性校验（`check_skill_version.py`）。
 - **真实平台接缝与无头 UI 审计**：Linux 隔离回环 OpenSSH + Xvfb 套件、无头布局与 Monkey 几何审计，以及 Windows 原生 Win32 `SendInput` + ConPTY 自动化测试。
 
 ---
