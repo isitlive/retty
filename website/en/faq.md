@@ -22,7 +22,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ### How does the Windows build differ from macOS and Linux?
 
-Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH sessions, pages, split panes, custom shortcuts, modern terminal protocols, and auto-updates. Because `retty-daemon`, Unix domain sockets, and OpenSSH ControlMaster rely on Unix primitives, **managed daemons, bidirectional Inbox, and reverse network sharing are currently Unix desktop only**.
+Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH sessions, pages, split panes, custom shortcuts, modern terminal protocols, and auto-updates. Because `retty-daemon`, Unix domain sockets, and OpenSSH ControlMaster rely on Unix primitives, **managed daemons, bidirectional Files transfers, and reverse network sharing are currently Unix desktop only**.
 
 ### Does updating Retty terminate my background shells?
 
@@ -107,7 +107,7 @@ Canvas uses a file for long text, explicit file mode, or line breaks when the ru
 
 ### Where is the original file?
 
-Send the file with `retty send -- FILE`. Check `retty outbox --json` on the sender and **Transfers** on the desktop. To find files sent in the other direction, use `retty inbox --json` on the receiving machine.
+Send the file with `retty send -- FILE`. Check `retty outbox --json` on the sender and **Files → Received** on the desktop (or click **Receive files** to browse remote folders directly). To find files sent in the other direction, use `retty inbox --json` on the receiving machine.
 
 ### Where are caches and configs stored?
 

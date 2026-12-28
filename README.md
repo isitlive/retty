@@ -8,17 +8,17 @@
 
 Retty 使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建，兼顾原生桌面性能与持久化远程开发体验。通过 SSH 连接服务器时，Retty 会自动识别远端平台并部署或复用单文件静态 `retty-daemon`，无需预装 Rust、root 权限或 systemd 服务。
 
-Linux 原生窗口示例：[在线文档站](https://isitlive.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [工作区总览](website/public/images/overview-zh.png) · [收发箱](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
+Linux 原生窗口示例：[在线文档站](https://isitlive.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [工作区总览](website/public/images/overview-zh.png) · [文件传输](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
 
 ---
 
 ## 核心特性
 
-- **关窗不掉线**：会话由本机或远端 `retty-daemon`（协议 `19`）托管，重连自动恢复 Shell、进程、目录、屏幕与滚回历史，不重放初始化命令与未提交输入。
+- **关窗不掉线**：会话由本机或远端 `retty-daemon`（协议 `20`）托管，重连自动恢复 Shell、进程、目录、屏幕与滚回历史，不重放初始化命令与未提交输入。
 - **零配置远端部署**：桌面端内置 Linux `x86_64` / `aarch64` 静态 musl daemon，首次连接按 SHA-256 校验上传并原子安装，后续代码变更按构建指纹自动无感升级。
 - **机器 · 工作区 · 分屏**：按机器与项目工作区组织终端；任意已有标签可随时组合为平铺/左右/上下分屏，拆组不中断进程；`⌘ K` / `Ctrl Shift K` 按机器和工作区切换终端。
 - **画布（Canvas）**：选中终端文字或用 `retty view report.md` 在终端旁阅读 Markdown、公式、图表与图片。在画布中编辑副本、写反馈，选择仅填入或发送并回车。
-- **双向文件与剪贴板**：`⌘ V` / `Ctrl Shift V` 直接粘贴截图或文件到远端缓存并插入路径；收发箱支持离线排队、断点续传、SHA-256 校验与 `retty send` / `retty inbox` CLI。
+- **双向文件与剪贴板**：`⌘ V` / `Ctrl Shift V` 直接粘贴截图或文件到远端缓存并插入路径；「文件传输」面板拆分为对称的 **↓ 收文件**（远端只读目录浏览、跨目录多选、粘贴路径拉取）与 **↑ 发文件**（直进拖放区 + 系统多选、多机广播、实时进度与顶栏胶囊），支持小文件优先、离线排队、断点续传、SHA-256 校验与自动保存目录。
 - **按需端口转发与网络共享**：点击远程终端中的 `localhost` / OSC 8 链接自动建立或复用本地转发；支持按机器开关反向 SOCKS 共享本机网络。
 - **现代终端协议**：支持 Kitty 键盘协议 / `modifyOtherKeys`（区分 `Shift+Enter` 与 `Enter`）、OSC 8 超链接、OSC 10/11/2031 主题查询、OSC 133 命令块、DEC 2026 同步刷新、DEC 2027 字素簇及 Kitty / iTerm2 / Sixel 内联图片。
 
@@ -41,9 +41,9 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |
 | --- | --- | --- | --- | --- |
-| macOS | Apple Silicon (`arm64`) / Intel (`x86_64`) | DMG | `tar.gz` | 完整功能（本机与远端托管、画布、收发箱、转发/共享） |
-| Linux | `x86_64` / `arm64` | DEB | `tar.gz` | 完整功能（本机与远端托管、画布、收发箱、转发/共享） |
-| Windows | `x86_64` | 当前用户 MSI | ZIP | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、收发箱与反向共享仅限 Unix 桌面端 |
+| macOS | Apple Silicon (`arm64`) / Intel (`x86_64`) | DMG | `tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享） |
+| Linux | `x86_64` / `arm64` | DEB | `tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享） |
+| Windows | `x86_64` | 当前用户 MSI | ZIP | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、文件传输与反向共享仅限 Unix 桌面端 |
 
 - **自动更新**：默认后台检查 GitHub Releases（可在「设置 → 行为」关闭或手动检查），下载前强制校验 SHA-256 摘要，并核对版本与签名。支持命令行 `retty --check-update` 与 `retty --update`。
 - **签名说明**：macOS 构建默认采用本机临时签名（未公证）；Windows 安装包未做发布者签名。
@@ -62,11 +62,11 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 | 组合或调整分屏 | `⌘ D` | `Ctrl Shift D` |
 | 切换窗格 / 调整分隔线 | `⌘ Shift 方向键` / `⌘ Shift ⌥ 方向键` | `Ctrl Shift 方向键` / `Ctrl Shift Alt 方向键` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
-| 查找历史 / 搜索收发箱 | `⌘ F` | `Ctrl Shift F` |
+| 查找历史 / 搜索文件传输 | `⌘ F` | `Ctrl Shift F` |
 | 打开 / 收起画布 | `⌘ Shift E` | `Ctrl Shift E` |
 | 全屏 / 并排切换 | `⌥ ⌘ E` | `Ctrl Alt E` |
 | 画布发送并回车 / 仅填入 | `⌘ Enter` / `⌘ Shift Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| 打开收发箱（Unix） | `⌘ Shift I` | `Ctrl Shift I` |
+| 打开文件传输（Unix） | `⌘ Shift I` | `Ctrl Shift I` |
 | 命令块导航 / 复制命令或输出（OSC 133） | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |
 
 ---
@@ -84,7 +84,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 | 未安装或 socket 失效 | 上传匹配架构的静态 daemon，校验 SHA-256 后原子安装并启动 |
 | 当前构建已在运行 | 直接复用，不重复上传 |
 | 旧构建空闲（无活跃终端/传输） | 原子替换后平滑切换为新进程 |
-| 协议 7–19 旧构建仍有活跃终端、传输空闲 | 立即切换主控核心进程；新标签用新版 PTY 进程，旧标签继续沿用原进程保留现场 |
+| 协议 7–20 旧构建仍有活跃终端、传输空闲 | 立即切换主控核心进程；新标签用新版 PTY 进程，旧标签继续沿用原进程保留现场 |
 | 协议不兼容且仍有活跃任务 | 保持原进程并提示，不强杀用户任务 |
 
 - **断线重连**：意外断线按 `1 / 2 / 5 / 10 / 30 / 60s` 退避重挂原会话；主动断开、认证失败或主机密钥错误会停止重试。
@@ -106,9 +106,9 @@ printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
 
 - 选择「仅填入」可在终端内检查内容。选择「发送并回车」会将内容提交给当前程序，在 Shell 中可能直接执行命令。
 - 超过 2048 个 UTF-8 字节、指定「作为文件」，或程序未启用括号粘贴且文本含换行时，终端收到文件路径。上传中切换标签会取消这次投递。已填入的内容会留在原终端，待发的回车会取消。
-- 收起画布会保留当前标签里的编辑。结束会话或退出应用前请另存重要内容。详细步骤见[画布与文件收发箱](website/agents/index.md)。
+- 收起画布会保留当前标签里的编辑。结束会话或退出应用前请另存重要内容。详细步骤见[画布与文件传输](website/agents/index.md)。
 
-### 双向文件收发箱
+### 双向文件传输
 
 ```sh
 # Agent / 远端脚本发文件到桌面（离线自动排队，重连后校验 SHA-256 续传）
@@ -119,7 +119,8 @@ retty send --json -- "实验结果 01.csv" ./chart.png
 retty inbox --json
 ```
 
-- 桌面发件支持在「工具 → 收发箱」选择机器与文件（优先 `rsync`，依次回退 `scp` 与 SSH 直传，单文件上限 4 GiB，不自动打开或执行收到的文件）。
+- **↓ 收文件（远端 → 本机）**：点击底部「收文件」先选来源机器（离线节点绝不回退读本机），在只读目录浏览器中支持跨目录多选、目录内筛选与多行路径粘贴拉取；支持小文件优先（`<= 16 MiB`）、`全部接收`、无覆盖批量导出与可选「自动保存接收文件」目录（后台复制且保留未读红点）。
+- **↑ 发文件（本机 → 远端）**：点击底部「发文件」直进右侧面板（不强弹阻塞窗口），上方为拖放区（点击唤起系统多选，支持分批拖入/追加），下方同步多选目标机器广播；优先 `rsync`，依次回退 `scp` 与 SSH 直传，单文件上限 4 GiB，支持实时进度/速率/ETA、顶栏进度胶囊、取消、失败重试与已发送路径填入终端。
 - 剪贴板粘贴的图片与远端文件存放在独立缓存目录 `~/.retty/cache/`（上限 8 GiB，超过 24 小时自动清理）；普通多行粘贴保留浮动确认，防止误执行命令。
 
 ### 外部程序状态信号（OSC 7501）

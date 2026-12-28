@@ -10,7 +10,7 @@ Retty keeps decisions about reconnects, paste delivery, and recovery in `retty-c
 | --- | --- | --- |
 | `core/` (`retty-core`) | 4 synchronous control-plane state machines (`HostLifecycleCore`, `PasteUploadCore`, `NotifyCore`, `RecoveryCore`) | All platforms; **zero I/O, zero threads, zero wall clock (`Instant::now`/`SystemTime::now`), zero UI/daemon deps** |
 | `src/` (`retty`) | Rune desktop UI, Shell adapters executing `Effect`s, Canvas, Inbox, updater | macOS / Linux / Windows (Windows: local ConPTY + standard SSH) |
-| `daemon/` (`retty-daemon`) | Protocol 19, `pty-holder`, Canvas documents, file transfers, cache and CLI | Unix hosts, including supported Linux hosts reached over SSH |
+| `daemon/` (`retty-daemon`) | Protocol 20 (`HostMux`, `ViewportGrid`, `SCM_RIGHTS` handoff, read-only `ListDir`), `pty-holder`, Canvas documents, file transfers, cache and CLI | Unix hosts, including supported Linux hosts reached over SSH |
 | `vt/` (`retty-vt`) | UI-free VT100/ANSI/OSC parser, soft-wrap reflow, DEC 2026/2027 | All platforms |
 | `net/` (`retty-net`) | URL classification, on-demand SSH forwarding, reverse mixed proxy, Fake-IP DNS / transparent bridge, Mesh Relay | All platforms; **`#![forbid(unsafe_code)]`** |
 | `net-helper/` (`retty-net-helper`) | Optional isolated Linux cgroup v2 eBPF transparent network helper | Linux (opt-in `sudo retty-net-helper install`, `SO_PEERCRED` auth) |

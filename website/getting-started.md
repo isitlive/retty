@@ -4,9 +4,9 @@ Retty 为 **macOS（Apple Silicon / Intel）**、**Linux（`x86_64` / `arm64`）
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |
 | --- | --- | --- | --- | --- |
-| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | 完整功能（本机与远端托管、画布、收发箱、转发/共享、Mesh） |
+| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享、Mesh） |
 | **Linux** | `x86_64` / `arm64` | `retty_<ver>_<amd64\|arm64>.deb` | `retty-linux-<arch>.tar.gz` | 完整功能 + 可选 `retty-net-helper` Linux cgroup v2 eBPF 透明桥接 |
-| **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、收发箱与反向共享仅限 Unix 桌面端 |
+| **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、文件传输与反向共享仅限 Unix 桌面端 |
 
 ---
 
@@ -53,7 +53,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-
 # 安装指定版本
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.1.0
 
-# 卸载 Retty.app 与 CLI 软链（不删除配置、收发箱或后台 daemon）
+# 卸载 Retty.app 与 CLI 软链（不删除配置、文件传输记录或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
 ```
 
@@ -138,7 +138,7 @@ cd retty
 printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
 ```
 
-选「仅填入」可以在终端检查反馈，选「发送并回车」会提交给当前程序。请先确认程序和目标标签。接下来可按[画布与文件收发箱](/agents/)的示例取回报告。
+选「仅填入」可以在终端检查反馈，选「发送并回车」会提交给当前程序。请先确认程序和目标标签。接下来可按[画布与文件传输](/agents/)的示例取回报告。
 
 ---
 
@@ -163,5 +163,5 @@ printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
 | 查找历史 / 上下匹配项 | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
 | 打开或收起画布 / 切换全屏与并排 | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
 | 画布发送并回车 / 仅填入 | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| 打开收发箱（Unix） | `⇧ ⌘ I` | `Ctrl Shift I` |
+| 打开文件传输（Unix） | `⇧ ⌘ I` | `Ctrl Shift I` |
 | 命令块导航 / 复制命令或输出（OSC 133） | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

@@ -18,7 +18,7 @@
 | 历史 | `src/history.rs` 在独立通道合并滚动请求。查找和跨屏复制使用历史查询。按帧修订号过滤迟到的实时画面。前台终端订阅间隔为 16 ms，后台为 1 s。 |
 | 文件发送 | `daemon/src/cli.rs` 和 `daemon/src/transfer.rs` 在服务器校验输入、保存文件快照、计算摘要并通知订阅者。`send --json` 适合在 Agent 脚本中使用。 |
 | 桌面收件 | `src/inbox.rs` 异步处理队列、暂停、续传、校验和回执。`src/inbox/launch.rs` 检查已接收的本机副本后交给默认应用或文件管理器。收件和查询本身都不会打开文件。 |
-| 桌面发件 | `src/inbox/outgoing.rs` 打开多选文件对话框并把目标绑定到选择时的连接。`src/upload.rs` 按 rsync、scp、SSH 标准输入的顺序发送。`daemon/src/cache.rs` 校验后发布，Agent 用 `retty inbox --json` 读取目标路径。 |
+| 桌面发件 | `src/inbox/outgoing.rs` 提供直进拖放区与系统多选（可分批追加、小文件 `<= 16 MiB` 优先、多机广播）。`src/upload.rs` 按 rsync、scp、SSH 标准输入的顺序发送并上报实时进度/速率/ETA。`daemon/src/cache.rs` 校验后发布，Agent 用 `retty inbox --json` 读取目标路径。 |
 | 网络 | [网络模块](../net/README.md)按机器、目标主机和端口复用映射。托管与普通 SSH 都等待真实转发结果后再显示网络标记。点击可打开对应机器的管理面板，复制、打开、固定或关闭映射。 |
 
 ## 验证路径

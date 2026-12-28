@@ -1,4 +1,4 @@
-# Canvas and the file inbox
+# Canvas and file transfers
 
 Read a report alongside the program that produced it, then draft a reply. If you used **Scratchpad** in an earlier version, look for **Canvas** (画布). Shell scripts and CLI agents can use the same commands without registration or changes to their configuration.
 
@@ -56,11 +56,11 @@ retty send -- "$demo/report.md"
 retty outbox --json
 ```
 
-Open the desktop inbox with `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` and save a copy. The file is the original you named in the command. It may already have left the outbox by the time you check.
+Open **Files** on the desktop with `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` under **Received** and save a copy (or enable the auto-save folder in **Settings** to keep a collision-free copy automatically while leaving the item unread). You can also click **Receive files** at the bottom of the drawer to pick a source machine, filter or multi-select across folders, or paste multi-line paths (`<= 16 MiB` small files jump ahead).
 
 ## Send a file from the desktop to a host
 
-Choose **Send & receive** in Transfers. Click the send icon next to the target machine, then choose a file. Run `retty inbox --json` in a managed terminal on that host to list files received from the desktop. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
+Click **Send files** at the bottom of **Files** (or drag local files into the drawer) to open the Send sheet directly with no blocking modal picker. Drop files or click the dropzone to multi-select across folders, toggle one or more online target machines in either order, and broadcast with live progress, top-bar pill, small-file-first ordering, cancel, retry, and shell-quoted terminal insertion. Run `retty inbox --json` in a managed terminal on that host to list files received from the desktop. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
 
 ## Signal a task that needs attention
 

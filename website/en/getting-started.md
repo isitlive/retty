@@ -4,9 +4,9 @@ Retty ships native installers and portable archives for **macOS (`arm64` / `x86_
 
 | Platform | Architecture | Installer | Portable | Support scope |
 | --- | --- | --- | --- | --- |
-| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | Full feature set (local & remote daemons, Canvas, Transfers, forwarding/sharing, Mesh) |
+| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | Full feature set (local & remote daemons, Canvas, Files, forwarding/sharing, Mesh) |
 | **Linux** | `x86_64` / `arm64` | `retty_<ver>_<amd64\|arm64>.deb` | `retty-linux-<arch>.tar.gz` | Full feature set + optional `retty-net-helper` Linux cgroup v2 eBPF bridge |
-| **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; managed daemon, Inbox, and reverse sharing are Unix desktop only |
+| **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; managed daemon, Files, and reverse sharing are Unix desktop only |
 
 ---
 
@@ -157,5 +157,5 @@ You can search and rebind app actions and check for conflicts in **Settings → 
 | Find / next & previous match | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
 | Open or close Canvas / switch full and side by side | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
 | Canvas send with Enter / fill only | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| Open Transfers / Inbox (Unix) | `⇧ ⌘ I` | `Ctrl Shift I` |
+| Open Files (Unix) | `⇧ ⌘ I` | `Ctrl Shift I` |
 | Command blocks: jump / copy command or output | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

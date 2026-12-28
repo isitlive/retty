@@ -22,7 +22,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ### Windows 版和 macOS / Linux 版的功能差异是什么？
 
-Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远程连接、多页面/分屏、快捷键自定义、现代终端协议与自动更新。由于 `retty-daemon`、Unix 域套接字与 OpenSSH ControlMaster 依赖 Unix 语义，**本机/远端托管 daemon、双向文件收发箱与反向网络共享目前仅限 macOS 和 Linux 桌面端**。
+Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远程连接、多页面/分屏、快捷键自定义、现代终端协议与自动更新。由于 `retty-daemon`、Unix 域套接字与 OpenSSH ControlMaster 依赖 Unix 语义，**本机/远端托管 daemon、双向文件传输与反向网络共享目前仅限 macOS 和 Linux 桌面端**。
 
 ### 更新 Retty 会杀掉我后台正在运行的 Shell 吗？
 
@@ -97,7 +97,7 @@ sudo pacman -S clang linux-api-headers bpf
 
 ### 报告没有自动打开怎么办？
 
-在目标托管终端运行 `retty context --json`，确认 `in_retty` 与 `daemon_connected` 都为 `true`，再核对 `session_id`。找不到命令时可试用 `"$RETTY_CLI" context --json`。程序需要通过 `retty view` 主动提交文档，详见[画布与文件收发箱](/agents/)。
+在目标托管终端运行 `retty context --json`，确认 `in_retty` 与 `daemon_connected` 都为 `true`，再核对 `session_id`。找不到命令时可试用 `"$RETTY_CLI" context --json`。程序需要通过 `retty view` 主动提交文档，详见[画布与文件传输](/agents/)。
 
 如果当时正在编辑，新文档会在后台打开。点顶部文档数量查看列表。若 16 份文档都已修改，请先处理并关闭其中一份，再查看等待中的报告。
 
@@ -107,7 +107,7 @@ sudo pacman -S clang linux-api-headers bpf
 
 ### 原文件去了哪里？
 
-使用 `retty send -- 文件名` 发送后，用 `retty outbox --json` 检查待发队列，在桌面收发箱中查看已接收的文件。如果文件从桌面发往另一台机器，请在接收机器上运行 `retty inbox --json`。
+使用 `retty send -- 文件名` 发送后，用 `retty outbox --json` 检查待发队列，在桌面「文件传输 → 已接收」中查看文件（或点底部「收文件」主动浏览远端目录拉取）。如果文件从桌面发往另一台机器，请在接收机器上运行 `retty inbox --json`。
 
 ### 如何清理缓存或重置配置？
 

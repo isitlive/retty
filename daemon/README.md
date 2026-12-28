@@ -105,7 +105,7 @@ impl ShutdownHandle {
 
 ## 协议
 
-当前协议版本是 `19`。托管终端中的 `retty view` 向指定会话提交文档副本。程序通过 `retty context --json` 查询会话标识和服务可用性，使用方式见[画布与文件收发箱](../website/agents/index.md)。
+当前协议版本是 `20`。托管终端中的 `retty view` 向指定会话提交文档副本。程序通过 `retty context --json` 查询会话标识和服务可用性，使用方式见[画布与文件传输](../website/agents/index.md)。
 
 协议 9 为创建会话增加可选的 `colors`，通过 `palette` 更新后续查询所用的颜色。数组依次包含前景、背景、光标和 16 个 ANSI 色值，均为 RGB 整数。历史查询可选 `logical`，默认仍按物理行返回。旧 PTY 进程继续存活期间跳过这些扩展。见[终端兼容性](../docs/terminal-compatibility.md)。
 
@@ -113,7 +113,9 @@ impl ShutdownHandle {
 
 协议 8 在 `Frame` 中增加可选的 `links` 字段，用于保留 OSC 8 的 HTTP(S) 地址、可见行号和列区间。旧版本缺少此字段时，客户端仍可从显示文本中识别普通网址。
 
-每条控制消息是 1 字节帧格式版本号（JSON 为 1，二进制 `Input` 帧为 `0x82`）、4 字节大端长度和消息体。接收端先检查版本和长度再读取消息体：JSON 请求上限 300 KiB，二进制 `Input` 为 16 字节 `SessionId` + 最多 64 KiB 原始字节，响应上限 16 MiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 18）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+每条控制消息是 1 字节帧格式版本号（JSON 为 1，二进制 `Input` 帧为 `0x82`）、4 字节大端长度和消息体。接收端先检查版本和长度再读取消息体：JSON 请求上限 300 KiB，二进制 `Input` 为 16 字节 `SessionId` + 最多 64 KiB 原始字节，响应上限 16 MiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 20）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+
+协议 20 新增 `HostMux` 单连接多路复用、`ViewportGrid` 二进制脏行帧编码、`SCM_RIGHTS` 热接管 FD 移交、`CachePut` 流式缓存写入、`DialTcp`、`ProbeHelper`、`ReconfigureNetwork` 与只读 `ListDir` 目录浏览 RPC（目录优先排序、最多扫描 4096 项后截断为 512 项）。
 
 协议 18 新增 `observe { id, delta: true }` 增量行级 VT 差分帧（`Frame.incremental = true` 时省略未变化的 OSC 52 `clipboard` 载荷）、二进制 `Input` 帧（`0x82`），以及 `pty-holder` 零拷贝透传转发。
 
@@ -140,6 +142,7 @@ impl ShutdownHandle {
 | `outbox { watch }` | 返回 `files` 列表。开启 `watch` 后，连接保留，队列变动会推送新的列表。 |
 | `fetch { id, offset, paced? }` | 返回 `queued` 和元数据，随后传输从 `offset` 到文件末尾的字节。设置 `paced` 时按接收端授予的字节数发送。 |
 | `received { id, sha256 }` | 摘要匹配时移除队列副本并返回 `ack`。重复确认已经移除的 ID 仍返回 `ack`。 |
+| `list_dir { path? }` | 只读返回 `dir { path, parent, entries }`（目录优先、最多扫描 4096 项并截断为 512 项）；禁止在 `holder` 私有 socket 调用。 |
 
 任何请求失败时返回 `error { code, message }`，`code` 为 `not_found`、`invalid_input`、`invalid_data`、`broken_pipe`、`busy` 或 `other`。桌面控制连接可按顺序发送最多四个尚未确认的请求，响应与请求保持相同顺序，JSON 无法解析时返回错误并保留连接，版本或长度不合法时断开连接。挂接连接上客户端只能发送 `interval`，EOF 或其他任何消息都会结束订阅。
 
