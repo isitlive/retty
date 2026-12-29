@@ -164,6 +164,7 @@ impl AppState {
 
     /// Plays a calm attention chime for non-PTY interrupts (incoming files, transfer failures,
     /// and Agent tool pushes via `retty view`), honoring user sound/scope preferences and rate limit.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn play_attention_chime(&mut self, kind: AlertKind, clock: f64) {
         if !self.config.notify_sound || !self.config.notify_scope.allows(kind) {
             return;
