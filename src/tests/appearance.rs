@@ -31,14 +31,16 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     let mut rt = runtime(state);
     settle(&mut rt, 0.0);
     let id = rt.state.focused_id();
-    press_button(&mut rt, "settings");
+    press_button(&mut rt, "quick-switch");
+    settle(&mut rt, 0.5);
+    press_button(&mut rt, "control-tab-settings");
     settle(&mut rt, 1.0);
     assert!(contains(&rt, "Settings"));
     press_button(&mut rt, "language-trigger");
     settle(&mut rt, 1.55);
     press_button(&mut rt, "language-option-zh-CN");
     settle(&mut rt, 2.0);
-    assert!(contains(&rt, "终端字体") && contains(&rt, "笔记本"));
+    assert!(contains(&rt, "终端字体"));
     press_button(&mut rt, "theme-light");
     settle(&mut rt, 3.0);
     assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xfefefe));

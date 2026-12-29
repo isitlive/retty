@@ -14,8 +14,9 @@ pub(super) const SCENES: &[Scene] = &[
     ("tools", |state| {
         let mut machine = config::Machine::ssh("GPU", "gpu.example.com");
         machine.share_network = true;
+        let id = machine.id.clone();
         state.config.upsert_machine(machine);
-        state.tools_open = true;
+        state.inspect_machine_in_overview(&id);
     }),
     ("home", |state| state.connect_machine("local")),
     ("overview", |state| state.open_switcher()),
@@ -297,7 +298,6 @@ mod workspace {
             1,
         );
         s.config.active_page_id = page;
-        s.sidebar_open = true;
         host
     }
 
@@ -452,7 +452,6 @@ mod workspace {
         let host = setup(s);
         s.open_inbox();
         s.hosts.preview_connected(&host);
-        s.tools_machine = Some(host.clone());
         s.inbox.fetch_host = Some(host.clone());
         s.inbox.fetch_open = true;
         let entries = [

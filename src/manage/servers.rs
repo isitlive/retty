@@ -6,6 +6,7 @@ use rune::{Key, KeyEvent};
 pub(crate) enum ServerExit {
     Close,
     Enter(String),
+    ControlTab(crate::app::OverviewTab),
 }
 
 #[derive(Default)]

@@ -34,17 +34,14 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
         rt.set_titlebar_inset(inset);
         let scenes: &[&str] = if cfg!(unix) {
             &[
-                "open", "closed", "tools", "settings", "machine", "import", "inbox",
+                "work", "tools", "overview", "settings", "machine", "import", "inbox",
             ]
         } else {
-            &["open", "closed", "tools", "settings", "machine", "import"]
+            &["work", "tools", "overview", "settings", "machine", "import"]
         };
         for &scene in scenes {
             rt.update(|s, _| {
                 s.close_panel();
-                s.sidebar_open = scene == "open";
-                s.tools_open = scene == "tools";
-                s.drawer_tab = app::DrawerTab::Connections;
                 s.warn("Notice");
                 if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == scene) {
                     init(s)
@@ -55,15 +52,13 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
                 rt.frame(time);
                 check_controls(&rt, width, inset + 4.0, 0.0);
             }
-            if matches!(scene, "open" | "closed" | "tools") {
-                let key = if scene == "open" {
-                    "collapse-sidebar"
-                } else {
-                    "expand-sidebar"
-                };
-                let (_, y) = rt.find(key).unwrap();
+            if scene == "work" {
+                let (_, y) = rt.find("quick-switch").unwrap();
                 assert!((y - (lights[0][1] + lights[0][3] / 2.0)).abs() <= 1.0);
-                assert!(rt.find("open-notifications").unwrap().0 < width);
+                assert!(rt.find("sidebar").is_none());
+                assert!(rt.find("open-notifications").is_none());
+                assert!(rt.find("expand-sidebar").is_none());
+                assert!(rt.find("collapse-sidebar").is_none());
             } else {
                 assert!(rt.find("close-panel").unwrap().0 < width);
             }
@@ -150,62 +145,71 @@ fn inactive_tabs_show_subtle_dividers_and_relax_title_width() {
 
 #[cfg(unix)]
 #[test]
-fn sidebar_connecting_dot_does_not_stretch_across_machine_row() {
-    let mut state = state_with_terminal();
-    state.sidebar_open = true;
-    let id = state.focused_id().unwrap();
-    let mut rt = runtime(state);
-    rt.frame(0.0);
-    rt.frame(0.6);
-
-    let check = |snap: &rune::SnapshotFrame, phase: &str, step: usize| -> bool {
-        let mut saw_dot = false;
-        for cmd in &snap.snapshot.commands {
-            if let rune::PaintCommand::Fill { shape, color, .. } = cmd
-                && shape.rect[0] < ui::SIDEBAR_WIDTH
-                && color.r > 0.7
-                && color.g > 0.4
-                && color.b < 0.35
-                && color.a > 0.01
-            {
-                saw_dot = true;
-                assert!(
-                    shape.rect[2] <= 6.5 && shape.rect[3] <= 6.5,
-                    "sidebar connecting dot stretched into a bar ({phase} frame {step}): {:?} color={color:?}",
-                    shape.rect
-                );
-            }
-        }
-        saw_dot
-    };
-
-    rt.update(|s, tx| {
-        tx.animated();
-        s.session_mut(id)
-            .unwrap()
-            .disconnect(crate::terminal::SessionStatus::Connecting(
-                "Connecting".into(),
-            ));
-    });
-    let mut saw_connecting_dot = false;
-    for step in 1..=12 {
-        let snap = rt.frame_snapshot(1.0 / 60.0);
-        saw_connecting_dot |= check(&snap, "connecting", step);
-    }
-    assert!(
-        saw_connecting_dot,
-        "expected connecting dot in sidebar while session is connecting"
+fn work_mode_card_geometry_and_readonly_machine_status_stay_pure() {
+    let mut cfg = local_config();
+    let mut remote = config::Machine::ssh("GPU", "gpu.example.invalid");
+    remote.share_network = true;
+    remote.network_share_mode = config::NetworkShareMode::Env;
+    let host = remote.id.clone();
+    let page = config::WorkPage::new("train", &remote);
+    let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
+    cfg.upsert_machine(remote);
+    cfg.pages.push(page);
+    let mut state = AppState::with_config(cfg);
+    let s1 =
+        terminal::TerminalSession::pending(1, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    state.sessions.push(s1);
+    state.next_id = 2;
+    let view = state.pages.entry(page_id).or_default();
+    view.tabs = vec![1];
+    view.active = Some(1);
+    state.hosts.preview_connected(&host);
+    state.hosts.set_shared_port_for_test(&host, 21000, true);
+    let ep = state
+        .machine_endpoint(state.config.machine(&host).unwrap())
+        .unwrap();
+    state.probes.insert_for_test(
+        ep,
+        latency::Service::Tunnel,
+        vec![latency::Observation {
+            at: std::time::Instant::now(),
+            reading: latency::Reading::Timed(Duration::from_millis(12)),
+        }],
     );
 
-    rt.update(|s, tx| {
-        tx.animated();
-        s.add_terminal();
-        s.close_terminal(id);
-    });
-    for step in 1..=12 {
-        let snap = rt.frame_snapshot(1.0 / 60.0);
-        check(&snap, "connected", step);
-    }
+    let mut rt = runtime(state);
+    rt.set_viewport((1024.0, 640.0), 1.0);
+    rt.frame(0.0);
+    rt.frame(0.3);
+
+    // Work Mode has no sidebar, no bell, no 560x580 modal; terminal sits in a padded card.
+    assert!(rt.find("sidebar").is_none());
+    assert!(rt.find("open-notifications").is_none());
+    assert!(rt.find("drawer").is_none());
+    assert!(rt.find("quick-switch").is_some());
+    let (card, _) = rt.presented("surface-1").expect("card surface rendered");
+    assert!(card[0] >= 7.5 && card[0] + card[2] <= 1024.0 - 7.5);
+
+    // Work-mode machine status pill is strictly read-only and non-clickable.
+    let status_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("work-machine-status"))
+        .expect("read-only machine status telemetry rendered");
+    assert_ne!(status_el.role, "button");
+    assert!(!status_el.focusable);
+    assert!(rt.find("work-status-net-mode").is_some());
+    assert!(rt.find("work-status-latency").is_some());
+    let (sx, sy) = rt.find("work-machine-status").unwrap();
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.2);
+    assert!(
+        matches!(rt.state.panel, app::Panel::None),
+        "clicking read-only work-mode status must never open Control Mode"
+    );
 }
 
 #[cfg(unix)]

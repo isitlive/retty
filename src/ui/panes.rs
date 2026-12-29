@@ -802,6 +802,9 @@ pub(super) fn empty_page(ui: &Ui) -> El {
         .grow(1.0)
         .center()
         .gap(12.0)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .border(1., card_border(ui, false))
         .fill(c(ui.terminal.background))
         .focusable(true)
         .child(
@@ -816,6 +819,16 @@ pub(super) fn empty_page(ui: &Ui) -> El {
             true,
             |s: &mut AppState, _: &mut Tx| s.add_terminal(),
         ))
+}
+
+const SPLIT_GAP: f32 = 8.0;
+
+fn card_border(ui: &Ui, focused_split: bool) -> rune::Color {
+    if focused_split {
+        ui.accent.alpha(if ui.dark { 0.48 } else { 0.58 })
+    } else {
+        ui.foreground.alpha(if ui.dark { 0.085 } else { 0.10 })
+    }
 }
 
 // These short, finite sequences only paint non-interactive decorations. The terminal
@@ -847,13 +860,17 @@ const FOCUS: &[rune::Beat] = &[
 ];
 
 fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, pane_w: f32) -> El {
+    let group = state.active_group();
+    let focused_split = group.is_some_and(|g| visible_len > 1 && g.focus == id);
     let mut wrap = col()
         .key(format!("surface-{id}"))
         .min_h(0.)
         .min_w(0.)
         .flex_basis(0.)
         .grow(1.)
-        .clip_rounded(0.)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .border(1., card_border(ui, focused_split))
         .motion(Spring::NONE)
         .fill(c(ui.terminal.background));
     #[cfg(unix)]
@@ -864,7 +881,6 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .on_drop_files(move |s: &mut AppState, files, _: &mut Tx| s.drop_files(id, files))
             .drop_feedback(|_: &AppState, _| rune::DropFeedback::copy());
     }
-    let group = state.active_group();
     if let Some(group) = group {
         let focused = group.focus == id;
         let color = if focused { ui.body } else { ui.muted };
@@ -1029,6 +1045,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .absolute(0., 0.)
             .w_full()
             .h_full()
+            .radius(CARD_RADIUS)
             .fill(ui.accent.alpha(0.06))
             .border(2., ui.accent)
             .border_dash(8., 5.);
@@ -1043,8 +1060,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .w_full()
             .min_h(0.)
             .grow(1.)
-            .px(6.)
-            .py(4.)
+            .px(8.)
+            .py(6.)
             .motion(Spring::NONE)
             .on_press(move |s: &mut AppState| {
                 s.focus_terminal_from_dock();
@@ -1059,19 +1076,20 @@ use crate::split::{Axis, Divider};
 fn divider(ui: &Ui, divider: Divider) -> El {
     let vertical = divider.vertical();
     let area = if vertical {
-        el().w(9.).mx(-4.).h_full()
+        el().w(SPLIT_GAP).h_full().shrink_by(0.)
     } else {
-        el().h(9.).my(-4.).w_full()
+        el().h(SPLIT_GAP).w_full().shrink_by(0.)
     };
     let rule = if vertical {
-        el().w(1.).h_full()
+        el().w(2.).h(32.).radius(1.)
     } else {
-        el().h(1.).w_full()
+        el().h(2.).w(32.).radius(1.)
     };
     area.key(divider.key())
         .motion(Spring::NONE)
         .center()
-        .hover(ui.accent.alpha(0.16))
+        .radius(4.)
+        .hover(ui.accent.alpha(0.14))
         .press(ui.accent.alpha(0.22))
         .cursor(if vertical {
             rune::Cursor::ResizeColumn
@@ -1081,7 +1099,7 @@ fn divider(ui: &Ui, divider: Divider) -> El {
         .preserve_focus_on_press(true)
         .help(tr!(ui, "split.resize"))
         .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| s.resize_split(divider, drag))
-        .child(rule.fill(ui.border))
+        .child(rule.fill(ui.foreground.alpha(0.14)))
 }
 
 pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height: f32) -> El {
@@ -1116,7 +1134,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
     let visible = state.visible_ids_for(main_width, main_height);
     if let Some(g) = state.active_group().filter(|_| visible.len() > 1) {
         let cols = g.layout.columns(visible.len());
-        let avail_w = (main_width - cols.saturating_sub(1) as f32).max(0.);
+        let avail_w = (main_width - cols.saturating_sub(1) as f32 * SPLIT_GAP).max(0.);
         let col_min_w = if cols > 1 {
             crate::split::MIN_WIDTH.min((avail_w / cols as f32).floor().max(0.))
         } else {
@@ -1148,7 +1166,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
                 .flex_basis(0.)
                 .grow(g.sizes.weight(Axis::Columns, i) as f32);
             let rows = range.len();
-            let row_avail_h = (avail_h - rows.saturating_sub(1) as f32).max(0.);
+            let row_avail_h = (avail_h - rows.saturating_sub(1) as f32 * SPLIT_GAP).max(0.);
             let min_height = if rows > 1 {
                 crate::split::MIN_HEIGHT.min((row_avail_h / rows as f32).floor().max(0.))
             } else {

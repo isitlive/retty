@@ -19,8 +19,8 @@ impl AppState {
             .cloned()
             .collect();
         state.collapsed.sort();
-        state.sidebar_open = Some(self.sidebar_open);
-        // Drawers and popovers are transient. Never steal focus on launch.
+        // Keep legacy fields inert for backward-compatible state.json migration.
+        state.sidebar_open = None;
         state.tools_open = false;
         state.pages.retain(|id, _| self.config.page(id).is_some());
         let daemon_id = |id: Option<usize>| {
@@ -127,7 +127,6 @@ impl AppState {
             return;
         };
         let saved = persistence.initial.clone();
-        self.sidebar_open = saved.sidebar_open.unwrap_or(true);
         self.collapsed.extend(saved.collapsed);
         let infos = match link.as_ref().map(DaemonLink::sessions) {
             Some(Ok(infos)) => infos,

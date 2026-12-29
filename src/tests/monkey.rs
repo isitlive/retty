@@ -512,7 +512,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                     }
                 }
                 4 => {
-                    rt.state.sidebar_open = !rt.state.sidebar_open;
+                    rt.state.open_notifications();
                 }
                 5 => {
                     rt.state.toggle_tools();

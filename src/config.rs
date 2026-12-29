@@ -756,7 +756,7 @@ impl AppConfig {
             if machine.unified_routes && machine.routes.is_empty() {
                 machine.unified_routes = false;
             }
-            if machine.network_share_mode != NetworkShareMode::Auto {
+            if machine.network_share_mode == NetworkShareMode::Tun {
                 machine.network_share_mode = NetworkShareMode::Auto;
             }
         }

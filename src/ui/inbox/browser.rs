@@ -211,13 +211,13 @@ pub(super) fn pull_sheet_view(ui: &Ui, state: &AppState) -> El {
         );
     }
     let mut content = col()
-        .key("inbox-panel")
+        .key("inbox-browser-body")
         .w_full()
         .min_h(0.)
         .grow(1.)
-        .pt(6.)
-        .px(13.)
-        .gap(6.)
+        .pt(8.)
+        .px(18.)
+        .gap(8.)
         .border(
             1.,
             if inbox.drop_hover {

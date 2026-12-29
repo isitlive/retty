@@ -1376,6 +1376,156 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
 mod browser;
 use browser::pull_sheet_view;
 
+/// Flat, directly visible top switcher between transfer history and each connected
+/// hosted machine's remote directory browser (no hidden dropdown).
+fn source_strip(ui: &Ui, state: &AppState) -> El {
+    let inbox = &state.inbox;
+    let in_browser = inbox.fetch_open;
+    let active_host = inbox.browser.as_ref().map(|b| b.host.as_str());
+    let wide = ui.panel.width >= 680.;
+
+    let mut pills = row()
+        .key("inbox-source-pills")
+        .min_w(0.)
+        .grow(1.)
+        .h(34.)
+        .gap(6.)
+        .center_y()
+        .scroll_x()
+        .scroll_fade(rune::ScrollFade::feather(12.))
+        .child(
+            button(ui, row())
+                .key("inbox-mode-history")
+                .role("tab")
+                .checked(!in_browser)
+                .label(tr!(ui, "inbox.history"))
+                .shrink_by(0.)
+                .h(30.)
+                .px(10.)
+                .gap(6.)
+                .center_y()
+                .radius(7.)
+                .fill(if !in_browser {
+                    ui.accent.alpha(if ui.dark { 0.18 } else { 0.12 })
+                } else {
+                    ui.field_bg
+                })
+                .border(
+                    1.,
+                    if !in_browser {
+                        ui.accent.alpha(0.45)
+                    } else {
+                        ui.hairline
+                    },
+                )
+                .on_press(|s: &mut AppState| {
+                    s.inbox.fetch_open = false;
+                    s.inbox.path_open = false;
+                    s.inbox.fetch_error = None;
+                    if s.inbox.filter == Filter::Servers {
+                        s.inbox.select(Filter::All);
+                    }
+                })
+                .child(symbol(
+                    &INBOX,
+                    14.,
+                    if !in_browser { ui.accent } else { ui.muted },
+                ))
+                .child(
+                    text(tr!(ui, "inbox.history"))
+                        .font(label_font(12.5, if !in_browser { 620. } else { 520. }))
+                        .color(if !in_browser { ui.foreground } else { ui.body })
+                        .nowrap(),
+                ),
+        );
+
+    for machine in state
+        .config
+        .machines
+        .iter()
+        .filter(|m| m.is_local() || (m.remote_daemon && state.hosts.connected(&m.id)))
+    {
+        let id = machine.id.clone();
+        let name = machine.display_name(ui.messages).to_owned();
+        let active = in_browser && active_host == Some(id.as_str());
+        let icon = if machine.is_local() { &LAPTOP } else { &SERVER };
+        pills = pills.child(
+            button(ui, row())
+                .key(format!("inbox-browse-{id}"))
+                .role("tab")
+                .checked(active)
+                .label(name.clone())
+                .help(tr!(ui, "control.browseMachineFiles", name = &name))
+                .shrink_by(0.)
+                .h(30.)
+                .px(10.)
+                .gap(6.)
+                .center_y()
+                .radius(7.)
+                .fill(if active {
+                    ui.accent.alpha(if ui.dark { 0.18 } else { 0.12 })
+                } else {
+                    ui.field_bg
+                })
+                .border(
+                    1.,
+                    if active {
+                        ui.accent.alpha(0.45)
+                    } else {
+                        ui.hairline
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.machine_files(&id))
+                .child(dot(ui.online).shrink_by(0.))
+                .child(symbol(icon, 13.5, if active { ui.accent } else { ui.muted }).shrink_by(0.))
+                .child(
+                    text(name)
+                        .font(label_font(12.5, if active { 620. } else { 520. }))
+                        .color(if active { ui.foreground } else { ui.body })
+                        .nowrap(),
+                ),
+        );
+    }
+
+    let send_btn = if wide {
+        button(ui, row())
+            .key("inbox-send")
+            .role("button")
+            .label(tr!(ui, "inbox.send"))
+            .shrink_by(0.)
+            .h(30.)
+            .px(10.)
+            .gap(6.)
+            .center_y()
+            .radius(7.)
+            .fill(ui.accent.alpha(0.14))
+            .on_press(|s: &mut AppState| s.open_send_draft(None))
+            .child(symbol(&UPLOAD, 14., ui.accent))
+            .child(
+                text(tr!(ui, "inbox.send"))
+                    .font(label_font(12.5, 600.))
+                    .color(ui.accent)
+                    .nowrap(),
+            )
+    } else {
+        glyph_button(ui, "inbox-send", tr!(ui, "inbox.send"), &UPLOAD, |s, _| {
+            s.open_send_draft(None);
+        })
+    };
+
+    row()
+        .key("inbox-source-strip")
+        .w_full()
+        .h(46.)
+        .px(18.)
+        .gap(10.)
+        .center_y()
+        .shrink_by(0.)
+        .border_sides([0., 0., 1., 0.], ui.hairline)
+        .child(pills)
+        .child(send_btn)
+}
+
 pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let inbox = &state.inbox;
     if let Some(menu) = confirm::file(ui, state).or_else(|| actions::menu(ui, state)) {
@@ -1385,7 +1535,13 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         return send_draft_view(ui, state, draft);
     }
     if inbox.fetch_open {
-        return pull_sheet_view(ui, state);
+        return col()
+            .key("inbox-panel")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .child(source_strip(ui, state))
+            .child(pull_sheet_view(ui, state));
     }
     let sending = inbox.filter == Filter::Servers;
     let mut page = col()
@@ -1394,6 +1550,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         .min_h(0.)
         .grow(1.)
         .px(18.)
+        .pt(10.)
         .gap(if ui.panel.short { 8. } else { 12. });
     if sending {
         page = page.child(send_header(ui));
@@ -1507,6 +1664,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             s.inbox.drop_hover = false;
             s.stage_files_for_send(files.to_vec(), None);
         })
+        .children((!sending).then(|| source_strip(ui, state)))
         .child(page.child(list(ui, state)));
     if inbox.drop_hover {
         body = body.child(
@@ -1534,9 +1692,9 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             .any(|m| !m.is_local() && m.remote_daemon);
         let fetch_default_host = active_fetch_host(state);
         let mut footer = row()
-            .h(if ui.panel.short { 48. } else { 58. })
+            .h(if ui.panel.short { 48. } else { 54. })
             .w_full()
-            .px(12.)
+            .px(18.)
             .center_y()
             .gap(6.)
             .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.075))
@@ -1553,15 +1711,6 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     s.inbox.fetch_error = None;
                     s.inbox.fetch_host = Some(host.clone());
                     s.browse_remote_dir(&host, None);
-                },
-            ))
-            .child(glyph_button(
-                ui,
-                "inbox-send",
-                tr!(ui, "inbox.send"),
-                &UPLOAD,
-                |s, _| {
-                    s.open_send_draft(None);
                 },
             ))
             .children(has_remote_daemon.then(|| {

@@ -536,24 +536,6 @@ fn header_bar(
         );
     }
 
-    if narrow && state.sidebar_open {
-        right = right.child(
-            glyph_button(
-                ui,
-                "canvas-hide-sidebar",
-                tr!(ui, "sidebar.collapse"),
-                &SIDE,
-                |s, _| {
-                    s.sidebar_open = false;
-                    s.save();
-                },
-            )
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(1.5, 1., ui.accent)
-            .size(26., 26.),
-        );
-    }
     right = right
         .child(
             glyph_button(
@@ -1449,8 +1431,13 @@ fn canvas_surface(
         ));
     }
 
+    let card_border = ui.foreground.alpha(if ui.dark { 0.085 } else { 0.10 });
+    let surface = surface
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .border(1., card_border);
     if docked {
-        surface.border_sides([0., 0., 0., 1.], ui.border)
+        surface
     } else {
         surface.absolute(0., 0.)
     }

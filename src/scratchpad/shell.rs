@@ -13,12 +13,7 @@ use crate::core::paste_guard::{PasteGuard, PasteSessionSnapshot, newline_can_sub
 
 impl AppState {
     pub(crate) fn canvas_narrow_viewport(&self) -> bool {
-        let sidebar = if self.sidebar_open {
-            crate::ui::sidebar_width(self.window_width)
-        } else {
-            0.0
-        };
-        let workspace_width = (self.window_width - sidebar).max(0.0);
+        let workspace_width = self.window_width.max(0.0);
         workspace_width > 0.0 && workspace_width < DOCK_MIN_WIDTH
     }
 

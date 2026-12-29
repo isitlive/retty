@@ -152,12 +152,15 @@ impl AppState {
             "inbox" => self.open_inbox(),
             "settings" => self.open_settings(),
             "help" => self.open_settings(),
-            "tools" => self.select_drawer_tab(crate::app::DrawerTab::Connections),
+            "tools" => {
+                let host = self.current_machine_id().to_owned();
+                self.inspect_machine_in_overview(&host);
+            }
             _ => {
                 if let Some(id) = action.strip_prefix("server:")
                     && self.config.machine(id).is_some()
                 {
-                    self.machine_tools(id);
+                    self.inspect_machine_in_overview(id);
                 }
             }
         }
@@ -297,13 +300,16 @@ mod tests {
         {
             rt.update(|s, tx| s.tray_action("inbox", tx));
             assert!(rt.state.inbox_open());
+            rt.state.close_panel();
         }
         rt.update(|s, tx| s.tray_action("tools", tx));
         assert!(rt.state.connections_open());
+        rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("notifications", tx));
         assert!(rt.state.notifications_open());
+        rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("switcher", tx));
-        assert!(matches!(rt.state.panel, Panel::Overview { .. }));
+        assert!(rt.state.overview_graph_open());
         rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("new_terminal", tx));
         assert_eq!(Summary::read(&rt.state).terminals, 2);

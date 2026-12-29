@@ -123,12 +123,10 @@ impl AppState {
         );
     }
 
-    /// Opens the right-drawer Send sheet directly without forcing a blocking
+    /// Opens the Send sheet inside Control Mode → Files without forcing a blocking
     /// file picker dialog. Users can drop files, pick files in batches, or
     /// toggle target machines in either order.
     pub fn open_send_draft(&mut self, preselect_host: Option<String>) {
-        let keep_anchor = self.inbox_open();
-        let saved_machine = keep_anchor.then(|| self.tools_machine.clone()).flatten();
         self.inbox.fetch_open = false;
         self.inbox.fetch_error = None;
         let connected = self.connected_send_hosts();
@@ -148,24 +146,20 @@ impl AppState {
             }
         }
         self.open_inbox();
-        self.tools_machine = saved_machine;
     }
 
     /// Validates regular local files and populates/extends `send_draft`, opening the
-    /// Inbox drawer directly to the target-selection sheet.
+    /// Files tab directly to the target-selection sheet.
     pub fn stage_files_for_send(&mut self, paths: Vec<PathBuf>, preselect_host: Option<String>) {
         if paths.is_empty() {
             return;
         }
-        let keep_anchor = self.inbox_open();
-        let saved_machine = keep_anchor.then(|| self.tools_machine.clone()).flatten();
         if let Some(host) = preselect_host.as_ref()
             && let Some(draft) = self.inbox.send_draft.as_ref()
             && !draft.files.is_empty()
             && (draft.targets.len() != 1 || !draft.targets.contains(host))
         {
             self.open_inbox();
-            self.tools_machine = saved_machine;
             self.warn(tr!("upload.finishDraft"));
             return;
         }
@@ -238,7 +232,6 @@ impl AppState {
         self.inbox.fetch_open = false;
         self.inbox.fetch_error = None;
         self.open_inbox();
-        self.tools_machine = saved_machine;
     }
 
     /// Stages verified received receipts into `send_draft` to forward from one machine

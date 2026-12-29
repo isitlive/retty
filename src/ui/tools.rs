@@ -16,105 +16,103 @@ fn forward_label(ui: &Ui, mapping: &retty_net::forward::Mapping) -> String {
     )
 }
 
-/// Only show confirmed channels. A reverse SOCKS listener is separate from
-/// the number of local ports forwarding to this machine.
-pub(super) fn network_badges(ui: &Ui, state: &AppState, host: &str, sidebar: bool) -> Option<El> {
-    let shared = state.shared_port(host);
-    let mut details = Vec::new();
-    if let Some(port) = shared {
-        details.push(tr!(ui, "sidebar.reverse", port = port));
-    }
-    let mut count = 0;
-    for mapping in ui.mappings.iter().filter(|m| m.machine_id == host) {
-        count += 1;
-        details.push(forward_label(ui, mapping));
-    }
-    let machine = state.config.machine(host)?;
-    let endpoint = state.machine_endpoint(machine);
-    let remote = !machine.is_local() && (endpoint.is_some() || state.machine_active(host));
-    if details.is_empty() && !remote {
-        return None;
-    }
-    let key = if details.is_empty() {
-        format!("latency-{host}")
-    } else if sidebar {
-        format!("network-{host}")
+#[cfg(unix)]
+pub(super) fn network_mode_segmented(
+    ui: &Ui,
+    machine: &crate::config::Machine,
+    key_prefix: &str,
+    compact: bool,
+) -> El {
+    use crate::config::NetworkShareMode;
+    let id = machine.id.clone();
+    let active_idx = if !machine.share_network {
+        0usize
+    } else if machine.network_share_mode == NetworkShareMode::Env {
+        1
     } else {
-        format!("status-network-{host}")
+        2
     };
-    let reading = endpoint.as_ref().and_then(|ep| state.probes.get(ep));
-    if remote {
-        details.insert(0, tr!(ui, "sidebar.latency").to_owned());
-    }
-    let selected = state.connections_open()
-        && state
-            .tools_machine
-            .as_deref()
-            .unwrap_or(state.current_machine_id())
-            == host;
-    let host = host.to_owned();
-    let help = details.join("\n");
-    let mut group = button(ui, row())
-        .key(key.clone())
-        .role("button")
-        .checked(selected)
-        .fill(if selected {
-            ui.accent.alpha(0.14)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .label(format!("{} · {help}", tr!(ui, "sidebar.connections")))
-        .help(help)
-        .h(26.)
-        .px(4.)
-        .shrink_by(0.)
-        .gap(4.)
+    let h = if compact { 28. } else { 32. };
+    let btn_h = if compact { 24. } else { 26. };
+    let font_size = if compact { 11.5 } else { 12. };
+    let mut bar = row()
+        .key(format!("{key_prefix}-group"))
+        .role("radiogroup")
+        .label(tr!(ui, "machine.share"))
+        .w_full()
+        .h(h)
+        .px(2.)
+        .gap(2.)
         .center_y()
-        .radius(6.)
-        .on_press(move |s: &mut AppState| s.machine_tools(&host));
-    if shared.is_some() {
-        group = group.child(symbol(&GLOBE, 15., ui.online).key(format!("{key}-share")));
-    }
-    if count > 0 {
-        group = group.child(
-            row()
-                .key(format!("{key}-forwards"))
-                .center_y()
-                .gap(3.)
-                .child(symbol(&PORT_FORWARD, 16., ui.accent))
+        .radius(7.)
+        .fill(ui.field_bg)
+        .border(1., ui.hairline);
+    for (idx, suffix, label, share, mode) in [
+        (
+            0usize,
+            "off",
+            tr!(ui, "control.netModeOff"),
+            false,
+            NetworkShareMode::Auto,
+        ),
+        (
+            1,
+            "env",
+            tr!(ui, "control.netModeEnv"),
+            true,
+            NetworkShareMode::Env,
+        ),
+        (
+            2,
+            "auto",
+            tr!(ui, "control.netModeAuto"),
+            true,
+            NetworkShareMode::Auto,
+        ),
+    ] {
+        let selected = active_idx == idx;
+        let host = id.clone();
+        bar = bar.child(
+            button(ui, row())
+                .key(format!("{key_prefix}-{suffix}"))
+                .role("radio")
+                .checked(selected)
+                .label(label)
+                .help(label)
+                .h(btn_h)
+                .px(4.)
+                .flex_basis(0.)
+                .grow(1.)
+                .min_w(0.)
+                .center()
+                .radius(5.)
+                .fill(if selected {
+                    if idx == 0 {
+                        ui.raised
+                    } else {
+                        ui.accent.alpha(if ui.dark { 0.20 } else { 0.14 })
+                    }
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState| {
+                    s.set_machine_network_mode(&host, share, mode);
+                })
                 .child(
-                    text(count.to_string())
-                        .key(format!("{key}-count"))
-                        .font(label_font(11.5, 550.).mono())
-                        .color(ui.body),
+                    text(label)
+                        .font(label_font(font_size, if selected { 620. } else { 500. }))
+                        .color(if selected {
+                            if idx == 0 { ui.foreground } else { ui.accent }
+                        } else {
+                            ui.muted
+                        })
+                        .min_w(0.)
+                        .shrink()
+                        .truncate_fade(),
                 ),
         );
     }
-    if remote {
-        use crate::latency::Reading;
-        let (rtt, tint) = match reading {
-            Some(Reading::Timed(d)) => (
-                latency_duration(d),
-                if d.as_millis() >= 200 {
-                    ui.warning
-                } else {
-                    ui.online
-                },
-            ),
-            Some(Reading::TimedOut | Reading::Unreachable) => ("—".to_owned(), ui.danger),
-            _ => ("…".to_owned(), ui.muted),
-        };
-        if shared.is_none() && count == 0 {
-            group = group.child(symbol(&BARS, 12., tint));
-        }
-        group = group.child(
-            text(rtt)
-                .font(label_font(11.5, 550.))
-                .color(ui.body)
-                .single_line(),
-        );
-    }
-    Some(group)
+    bar
 }
 
 fn idle_label(ui: &Ui, seconds: u64) -> String {
@@ -677,11 +675,7 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
     section
 }
 
-fn connections_body(ui: &Ui, state: &AppState) -> El {
-    let machine_id = state
-        .tools_machine
-        .as_deref()
-        .unwrap_or(state.current_machine_id());
+fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
     let machine = state.config.machine(machine_id);
     #[cfg(unix)]
     let current = machine_id == state.current_machine_id() && state.machine_home.is_none();
@@ -1247,7 +1241,6 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     }
 
     let sharing = if let Some(machine) = machine.filter(|m| !m.is_local()) {
-        let id = machine.id.clone();
         let description = if let Some(port) = state.shared_port(machine_id) {
             tr!(ui, "tools.shared", port = port)
         } else if machine.share_network {
@@ -1255,44 +1248,53 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         } else {
             tr!(ui, "tools.unshared").into()
         };
-        let mut block = col().w_full().gap(8.).child(
-            row()
-                .w_full()
-                .gap(9.)
-                .pt(1.)
-                .child(el().pt(6.).child(symbol(
-                    &GLOBE,
-                    16.,
-                    if machine.share_network {
-                        ui.online
-                    } else {
-                        ui.muted
-                    },
-                )))
-                .child(
-                    forms::switch(
-                        ui,
-                        "toggle-share",
-                        tr!(ui, "machine.share"),
-                        if ui.panel.height < 404. && !machine.share_network {
-                            ""
+        #[cfg(unix)]
+        let mut block = col()
+            .w_full()
+            .gap(8.)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.)
+                    .child(symbol(
+                        &GLOBE,
+                        16.,
+                        if machine.share_network {
+                            ui.online
                         } else {
-                            &description
+                            ui.muted
                         },
-                        machine.share_network,
-                        move |s, _| s.toggle_share(&id),
-                    )
-                    .help(description)
-                    .grow(1.)
-                    .flex_basis(0.)
-                    .min_w(0.),
-                ),
-        );
+                    ))
+                    .child(
+                        text(tr!(ui, "machine.share"))
+                            .font(label_font(13., 610.))
+                            .color(ui.foreground)
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate_fade(),
+                    ),
+            )
+            .child(network_mode_segmented(ui, machine, "detail-net", false))
+            .child(
+                text(description)
+                    .font(label_font(12., 480.))
+                    .color(ui.muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
+        #[cfg(unix)]
         if machine.share_network
+            && machine.network_share_mode == crate::config::NetworkShareMode::Auto
             && let Some(card) = super::tools_network::helper_status_card(ui, state, machine, online)
         {
             block = block.child(card);
         }
+        #[cfg(not(unix))]
+        let block = {
+            let _ = description;
+            el()
+        };
         block
     } else {
         row()
@@ -1383,7 +1385,13 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .center_y()
                     .radius(6.)
                     .on_press(move |s: &mut AppState| {
-                        s.close_drawer();
+                        if let Panel::Overview {
+                            inspect_machine, ..
+                        } = &mut s.panel
+                        {
+                            *inspect_machine = None;
+                        }
+                        s.net_ui.close_controls();
                         s.detach_host(&id);
                     })
                     .child(symbol(&UNPLUG, 15., ui.danger))
@@ -1414,8 +1422,163 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         .child(scroll)
 }
 
-mod popover;
-pub(super) use popover::drawer_view;
+/// Docked right-hand machine details sidebar rendered inside Control Mode → Overview.
+/// On narrow viewports (`full_width == true`), replaces the graph pane with a Back header.
+pub(super) fn machine_detail_panel(
+    ui: &Ui,
+    state: &AppState,
+    machine_id: &str,
+    full_width: bool,
+) -> El {
+    let machine = state.config.machine(machine_id);
+    let name = machine
+        .map(|m| m.display_name(ui.messages).to_owned())
+        .unwrap_or_else(|| machine_id.to_owned());
+    let destination = machine
+        .and_then(|m| {
+            m.destination().map(|mut d| {
+                if let Some(port) = m.port {
+                    d.push_str(&format!(":{port}"));
+                }
+                d
+            })
+        })
+        .unwrap_or_else(|| tr!(ui, "tools.title").to_owned());
+    let presence = state.machine_presence(machine_id);
+    let online = machine.is_some_and(crate::config::Machine::is_local) || presence.connected;
+    let is_local = machine.is_some_and(crate::config::Machine::is_local);
+    let edit_id = machine_id.to_owned();
+
+    let mut identity_help = destination.clone();
+    if machine_id == state.current_machine_id() && state.machine_home.is_none() {
+        identity_help.push_str(&format!("\n{}", state.daemon_label()));
+    } else {
+        #[cfg(unix)]
+        if let Some(status) = state.hosts.label(machine_id) {
+            identity_help.push_str(&format!("\n{status}"));
+        }
+    }
+    #[cfg(unix)]
+    if let Some(route) = state.hosts.route_label(machine_id)
+        && !route.is_empty()
+    {
+        identity_help.push_str(&format!("\n{route}"));
+    }
+
+    let mut header = row()
+        .key("detail-panel-header")
+        .w_full()
+        .h(54.)
+        .px(14.)
+        .gap(8.)
+        .center_y()
+        .shrink_by(0.)
+        .border_sides([0., 0., 1., 0.], ui.hairline);
+    if full_width {
+        header = header.child(glyph_button(
+            ui,
+            "detail-panel-back",
+            tr!(ui, "control.backToGraph"),
+            &BACK,
+            |s, _| {
+                if let Panel::Overview {
+                    inspect_machine, ..
+                } = &mut s.panel
+                {
+                    *inspect_machine = None;
+                }
+                s.net_ui.close_controls();
+            },
+        ));
+    }
+    header = header
+        .child(
+            el().size(22., 22.)
+                .shrink_by(0.)
+                .child(symbol(
+                    if is_local { &LAPTOP } else { &SERVER },
+                    20.,
+                    ui.body,
+                ))
+                .child(
+                    dot(if online {
+                        ui.online
+                    } else if presence.connecting {
+                        ui.warning
+                    } else {
+                        ui.faint
+                    })
+                    .absolute(12., 12.)
+                    .size(10., 10.)
+                    .radius(5.)
+                    .border(1.5, ui.panel_bg),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(2.)
+                .help(identity_help)
+                .child(
+                    text(name)
+                        .font(label_font(14., 640.))
+                        .color(ui.foreground)
+                        .w_full()
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
+                .child(
+                    text(destination)
+                        .key("tools-session-detail")
+                        .font(label_font(12., 450.).mono())
+                        .color(ui.muted)
+                        .w_full()
+                        .min_w(0.)
+                        .truncate_fade(),
+                ),
+        )
+        .child(glyph_button(
+            ui,
+            "tools-machine",
+            tr!(ui, "machine.edit"),
+            &SLIDERS,
+            move |s, _| s.edit_server(&edit_id),
+        ))
+        .child(glyph_button(
+            ui,
+            "detail-panel-close",
+            tr!(ui, "control.closeDetails"),
+            &CLOSE,
+            |s, _| {
+                if let Panel::Overview {
+                    inspect_machine, ..
+                } = &mut s.panel
+                {
+                    *inspect_machine = None;
+                }
+                s.net_ui.close_controls();
+            },
+        ));
+
+    let mut panel = col()
+        .key("overview-machine-detail")
+        .h_full()
+        .min_h(0.)
+        .fill(ui.panel_bg)
+        .child(header)
+        .child(connections_body(ui, state, machine_id));
+    if full_width {
+        panel = panel.w_full().grow(1.).min_w(0.);
+    } else {
+        let w = if ui.panel.width >= 1200. { 384. } else { 340. };
+        panel = panel
+            .w(w)
+            .shrink_by(0.)
+            .border_sides([0., 0., 0., 1.], ui.border);
+    }
+    panel
+}
 
 #[cfg(test)]
 mod tests {

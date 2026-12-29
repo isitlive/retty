@@ -1488,6 +1488,9 @@ impl AppState {
                         let machine_name = machine.name.clone();
                         match result {
                             Ok(socket) => {
+                                let probe_helper = machine.share_network
+                                    && machine.network_share_mode
+                                        == crate::config::NetworkShareMode::Auto;
                                 let identity = self.remote_host_identity(&host, socket);
                                 self.apply_host_lifecycle(
                                     crate::core::host_lifecycle::HostEvent::Attach {
@@ -1496,6 +1499,9 @@ impl AppState {
                                         identity,
                                     },
                                 );
+                                if probe_helper {
+                                    self.probe_net_helper(&host);
+                                }
                             }
                             Err(error) => self.warn(tr!(
                                 "host.connectError",

@@ -104,16 +104,15 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     runtime.state.new_page("local");
     runtime.frame(0.01);
     let page = runtime.state.active_page_id();
-    let key = format!("page-{page}");
-    let (x, y) = runtime.find(&key).unwrap();
-    runtime.pointer_down(x, y);
-    runtime.pointer_up(x, y);
-    runtime.pointer_down(x, y);
-    runtime.pointer_up(x, y);
+    runtime.update(|s, _| s.open_switcher());
+    runtime.frame(0.2);
+    press_button(&mut runtime, &format!("overview-page-more-{page}"));
+    runtime.frame(0.2);
+    press_button(&mut runtime, &format!("rename-{page}"));
     runtime.frame(0.1);
     assert!(
         runtime.state.renaming.is_some(),
-        "double click starts renaming"
+        "menu rename starts inline renaming"
     );
     runtime.frame(0.2);
     type_text(&mut runtime, "Build");
@@ -121,6 +120,8 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     runtime.frame(0.3);
     assert!(runtime.state.renaming.is_none());
     assert_eq!(runtime.state.config.page(&page).unwrap().name, "Build");
+    runtime.update(|s, _| s.close_panel());
+    runtime.frame(0.2);
 
     // Drag the second tab down onto the right half.
     runtime.state.add_terminal();
@@ -148,7 +149,9 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
 fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
-    press_button(&mut rt, "settings");
+    press_button(&mut rt, "quick-switch");
+    rt.frame(0.2);
+    press_button(&mut rt, "control-tab-settings");
     rt.frame(0.4);
     press_button(&mut rt, "servers-tab");
     rt.frame(0.9);
@@ -166,8 +169,9 @@ fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.9);
     assert!(matches!(rt.state.panel, app::Panel::None));
-    press_button(&mut rt, "settings");
+    press_button(&mut rt, "quick-switch");
     rt.frame(0.2);
+    press_button(&mut rt, "control-tab-settings");
     rt.frame(0.2);
     type_text(&mut rt, "16");
     rt.frame(0.2);
@@ -196,7 +200,9 @@ fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
 fn narrow_settings_and_import_are_reachable_and_isolated() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
-    press_button(&mut rt, "settings");
+    press_button(&mut rt, "quick-switch");
+    rt.frame(0.3);
+    press_button(&mut rt, "control-tab-settings");
     rt.frame(0.7);
     assert!(rt.find("general-tab").is_some());
     assert!(rt.find(app::PRIMARY_PANE).is_some());
@@ -252,7 +258,7 @@ fn divider_resizes_both_grids_and_stays_usable_at_extremes() {
     rt.frame(0.4);
     rt.frame(1.0);
     let cols = rt.state.grid[0].1;
-    drag_divider(&mut rt, 110.0);
+    drag_divider(&mut rt, 130.0);
     rt.frame(1.5);
     rt.frame(2.0);
     let split = rt
@@ -262,7 +268,7 @@ fn divider_resizes_both_grids_and_stays_usable_at_extremes() {
         .sizes
         .weight(split::Axis::Columns, 0)
         / 20;
-    assert!((59..=62).contains(&split));
+    assert!((58..=63).contains(&split), "split={split}");
     assert!(rt.state.grid[0].1 > cols + 8, "{:?}", rt.state.grid);
     assert!(rt.state.grid[1].1 < cols - 8);
     drag_divider(&mut rt, -720.0);
@@ -294,7 +300,7 @@ fn narrow_split_keeps_keyboard_focus_and_restores_hidden_tab() {
     rt.state.open_right();
     let right = rt.state.focused_id().unwrap();
     rt.frame(0.5);
-    rt.set_viewport((580.0, 500.0), 1.0);
+    rt.set_viewport((400.0, 500.0), 1.0);
     rt.frame(1.0);
     rt.frame(1.6);
     assert_eq!(rt.state.visible_ids(), &[right]);
@@ -443,11 +449,15 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.frame(0.5);
-    assert!(rt.find("connect-machine").is_some());
     assert!(rt.find(&machine_key).is_none());
     assert!(rt.find("toggle-inactive").is_none());
     assert!(rt.find(&page_key).is_none());
-    press_button(&mut rt, "connect-machine");
+    press_button(&mut rt, "quick-switch");
+    rt.frame(0.6);
+    assert!(rt.find("overview-connect-machine").is_some());
+    assert!(rt.find(&format!("overview-machine-{machine_id}")).is_none());
+    assert!(rt.find(&remote_page_key).is_none());
+    press_button(&mut rt, "overview-connect-machine");
     rt.frame(0.8);
     assert!(rt.find("switch-item-0").is_some());
     assert!(rt.find("add-machine").is_some());
@@ -478,7 +488,7 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     assert_eq!(rt.state.focused_id(), Some(first));
     assert!(!screen(&rt.state).contains("gpu model research@studio.invalid"));
 
-    press_button(&mut rt, "connect-machine");
+    rt.update(|s, _| s.open_connection_picker());
     rt.frame(3.);
     type_text(&mut rt, "gpu");
     rt.frame(3.4);
@@ -491,7 +501,8 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
 }
 
 #[test]
-fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter() {
+fn overview_tree_shows_local_and_connected_machines_with_network_controls_and_no_forward_url_clutter()
+ {
     use crate::network_state::{
         CachedTerminalNet, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
         TerminalNetRequested, TerminalNetworkInfo,
@@ -560,13 +571,21 @@ fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter()
     rt.state.open_switcher();
     rt.frame(0.2);
 
-    assert!(rt.find("overview-machine-local").is_none());
+    // Local machine (even with 0 terminals) and active remote machine appear on the graph;
+    // offline remote stays collapsed in the offline shelf until connected.
+    assert!(rt.find("overview-machine-local").is_some());
     assert!(rt.find(&format!("overview-machine-{offline_id}")).is_none());
+    assert!(rt.find("saved-machines-toggle").is_some());
     assert!(rt.find(&format!("overview-machine-{prod_id}")).is_some());
     assert!(rt.find(&format!("overview-page-{prod_page_id}")).is_some());
     assert!(rt.find(&format!("overview-terminal-{sid}")).is_some());
     assert!(rt.find("overview-status-strip").is_some());
-    assert!(rt.find(&format!("overview-net-{prod_id}")).is_none());
+    #[cfg(unix)]
+    {
+        assert!(rt.find(&format!("overview-net-{prod_id}-off")).is_some());
+        assert!(rt.find(&format!("overview-net-{prod_id}-env")).is_some());
+        assert!(rt.find(&format!("overview-net-{prod_id}-auto")).is_some());
+    }
     assert!(rt.find(&format!("overview-forward-{fwd_id}")).is_none());
     let overlay_rect = rt.presented("overlay").unwrap().0;
     let dialog_rect = rt.presented("dialog").unwrap().0;
@@ -628,8 +647,8 @@ fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter()
         "route badge must not clutter overview: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|t| t.contains("eBPF")),
-        "terminal network badge must not clutter overview: {texts:?}"
+        !texts.iter().any(|t| t.contains("18432")),
+        "terminal upstream port must not clutter overview: {texts:?}"
     );
     rt.state.forwards.shutdown();
 }
@@ -769,23 +788,10 @@ fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
     rt.frame(1.);
     assert!(rt.find(&format!("tab-signal-{id}")).is_some());
     assert!(rt.find("notice").is_none());
-    rt.state.connect_machine("local");
-    rt.frame(1.5);
-    rt.frame(1.9);
-    assert!(rt.find(&format!("page-signal-{page}")).is_some());
     rt.key(Key::Command('k').into());
     rt.frame(0.25);
     rt.frame(0.4);
     assert!(rt.find(&format!("overview-signal-{page}")).is_some());
-    rt.key(Key::Escape.into());
-    rt.frame(0.4);
-    press_button(&mut rt, "machine-toggle-local");
-    rt.frame(2.3);
-    rt.frame(2.8);
-    assert!(rt.find("machine-signal-local").is_some());
-    assert_eq!(rt.state.machine_home.as_deref(), Some("local"));
-    assert_eq!(rt.state.active_page_id(), page);
-    assert!(rt.state.focused_id().is_none());
     rt.state
         .session(id)
         .unwrap()
@@ -796,12 +802,11 @@ fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
         .program_signal()
         .is_none()));
     rt.frame(3.4);
-    assert!(rt.find("machine-signal-local").is_none());
     assert!(rt.find("notice").is_none());
 }
 
 #[test]
-fn sidebar_delete_confirms_the_chosen_page_without_switching_to_it() {
+fn overview_delete_confirms_the_chosen_page_without_switching_to_it() {
     let mut state = state_with_terminal();
     state.new_page("local");
     let target = state.active_page_id();
@@ -811,9 +816,10 @@ fn sidebar_delete_confirms_the_chosen_page_without_switching_to_it() {
     let active_tab = state.focused_id().unwrap();
     let mut rt = runtime(state);
     rt.frame(0.);
+    rt.update(|s, _| s.open_switcher());
     rt.frame(0.4);
     for cancel in [true, false] {
-        press_button(&mut rt, &format!("menu-page-{target}"));
+        press_button(&mut rt, &format!("overview-page-more-{target}"));
         rt.frame(0.4);
         press_button(&mut rt, &format!("page-delete-{target}"));
         rt.frame(0.4);
@@ -830,7 +836,7 @@ fn sidebar_delete_confirms_the_chosen_page_without_switching_to_it() {
             press_button(&mut rt, "confirm-remove");
         }
         rt.frame(0.4);
-        assert!(matches!(rt.state.panel, app::Panel::None));
+        assert!(rt.state.overview_graph_open());
         assert_eq!(rt.state.config.page(&target).is_some(), cancel);
         assert_eq!(rt.state.session(target_tab).is_some(), cancel);
         assert_eq!(rt.state.active_page_id(), active);
@@ -1107,10 +1113,9 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     rt.state.dismiss_panel();
     rt.frame(0.8);
 
-    // Open the tools drawer for this multi-channel machine and toggle route policy live.
+    // Open the docked details panel for this multi-channel machine and toggle route policy live.
     rt.update(|s, _| {
-        s.tools_machine = Some(host_id.clone());
-        s.tools_open = true;
+        s.inspect_machine_in_overview(&host_id);
     });
     rt.frame(1.0);
     rt.frame(1.2);
@@ -1192,10 +1197,9 @@ fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     assert_eq!(saved_relay.node, "office-gpu");
     assert_eq!(saved_relay.token, token);
 
-    // Tools drawer probes the relay route end-to-end and shows live RTT.
+    // Docked details panel probes the relay route end-to-end and shows live RTT.
     rt.update(|s, _| {
-        s.tools_machine = Some(host_id.clone());
-        s.tools_open = true;
+        s.inspect_machine_in_overview(&host_id);
     });
     let endpoint = Endpoint::Relay {
         server: relay_addr,
@@ -1338,10 +1342,11 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // A single bell remains in the same place, whether or not there is a live alert.
+    // Work Mode top bar removes the bell button and carries the single global unread badge on the mode switch.
     assert!(rt.find("toggle-tools").is_none());
-    assert!(rt.find("open-notifications").is_some());
+    assert!(rt.find("open-notifications").is_none());
     assert!(rt.find("top-attention-jump").is_none());
+    assert!(rt.find("quick-switch").is_some());
     assert!(rt.find("unread-count").is_some());
 
     #[cfg(unix)]
@@ -1365,27 +1370,29 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         rt.frame(0.1);
     }
 
-    press_button(&mut rt, "open-notifications");
+    press_button(&mut rt, "quick-switch");
+    rt.frame(10.1);
+    press_button(&mut rt, "control-tab-notifications");
     rt.frame(10.2);
-    assert!(rt.find("drawer-tab-notifications").is_some());
+    assert!(rt.find("control-tab-graph").is_some());
+    assert!(rt.find("control-tab-notifications").is_some());
     #[cfg(unix)]
-    assert!(rt.find("drawer-tab-inbox").is_some());
-    assert!(rt.find("drawer-tab-connections").is_some());
+    assert!(rt.find("control-tab-inbox").is_some());
+    assert!(rt.find("control-tab-settings").is_some());
     assert!(rt.find("notify-mark-all-read").is_some());
     rt.frame(10.3);
     assert!(rt.state.notifications_open());
     assert!(rt.find("notifications-drawer").is_some());
 
-    // Switching tabs stays in the same centered Blackboard modal.
-    press_button(&mut rt, "drawer-tab-connections");
+    // Switching peer tabs stays in the unified full-screen Control Mode.
+    press_button(&mut rt, "control-tab-graph");
     rt.frame(10.35);
-    assert!(rt.state.connections_open());
-    assert!(rt.state.drawer_centered());
-    press_button(&mut rt, "drawer-tab-notifications");
+    assert!(rt.state.overview_graph_open());
+    press_button(&mut rt, "control-tab-notifications");
     rt.frame(10.4);
     assert!(rt.state.notifications_open());
 
-    // Clicking the notification for `second` focuses that session, marks it read, and closes drawer.
+    // Clicking the notification for `second` focuses that session, marks it read, and returns to Work Mode.
     let second_record_id = rt
         .state
         .notify_center
@@ -1401,7 +1408,7 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     press_button(&mut rt, &format!("notify-item-{second_record_id}"));
     rt.frame(10.6);
     assert_eq!(rt.state.focused_id(), Some(second));
-    assert!(!rt.state.tools_open);
+    assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(rt.state.notify_center.unread_count(), 4);
 
     // Mark all remaining read, then clear all notifications.
@@ -1524,7 +1531,7 @@ fn notification_center_unifies_read_and_clear_across_files_and_live_signals_with
     assert_eq!(rt.state.notification_bell_count(), 5);
     assert_eq!(rt.state.notification_unread_total(), 4);
 
-    press_button(&mut rt, "open-notifications");
+    rt.update(|s, _| s.open_notifications());
     rt.frame(0.2);
     assert!(rt.find("notify-mark-all-read").is_some());
     assert!(rt.find("notify-clear").is_some());
@@ -1634,7 +1641,6 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     use crate::shortcuts::{KeyBinding, ShortcutAction, ShortcutKey};
 
     let mut rt = runtime(state_with_terminal());
-    rt.state.sidebar_open = true;
     rt.frame(0.0);
 
     // Open Settings -> Shortcuts.
@@ -1643,28 +1649,26 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     press_button(&mut rt, "shortcuts-tab");
     rt.frame(0.3);
 
-    // Scroll to ToggleSidebar if needed and click its keybind button to start recording.
+    // Scroll to QuickSwitch if needed and click its keybind button to start recording.
     if let Some((sx, sy)) = rt.find("settings-scroll-Shortcuts") {
         rt.wheel(sx, sy, -260.0);
         rt.frame(0.35);
     }
-    assert!(rt.find("shortcut-bind-toggle_sidebar").is_some());
-    press_button(&mut rt, "shortcut-bind-toggle_sidebar");
+    assert!(rt.find("shortcut-bind-quick_switch").is_some());
+    press_button(&mut rt, "shortcut-bind-quick_switch");
     rt.frame(0.4);
 
     // Bare character without modifier is rejected with an inline error.
     rt.key(KeyEvent::from(Key::Text("a".into())));
     rt.frame(0.45);
     if let app::Panel::Settings(form) = &rt.state.panel {
-        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::QuickSwitch));
         assert!(form.shortcut_error.is_some());
     } else {
         panic!("expected settings panel");
     }
 
     // Bare Ctrl+C is rejected to protect terminal SIGINT.
-    // On macOS, bare Ctrl+C arrives as Key::Text("c") + Mods::CTRL (without Cmd);
-    // off macOS, Ctrl is the primary modifier so it arrives as Key::Command('c') + CTRL|CMD.
     let ctrl_c = if cfg!(target_os = "macos") {
         KeyEvent {
             key: Key::Text("c".into()),
@@ -1679,7 +1683,7 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     rt.key(ctrl_c);
     rt.frame(0.5);
     if let app::Panel::Settings(form) = &rt.state.panel {
-        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::QuickSwitch));
         assert!(form.shortcut_error.is_some());
     }
 
@@ -1697,7 +1701,7 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     });
     rt.frame(0.55);
     if let app::Panel::Settings(form) = &rt.state.panel {
-        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::QuickSwitch));
         assert!(form.shortcut_error.is_some());
     }
 
@@ -1710,15 +1714,15 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
         assert!(form.shortcut_error.is_none());
     }
 
-    // Record F2 for ToggleSidebar and save Settings.
-    press_button(&mut rt, "shortcut-bind-toggle_sidebar");
+    // Record F2 for QuickSwitch and save Settings.
+    press_button(&mut rt, "shortcut-bind-quick_switch");
     rt.frame(0.65);
     rt.key(KeyEvent::from(Key::Function(2)));
     rt.frame(0.7);
     if let app::Panel::Settings(form) = &rt.state.panel {
         assert!(form.recording_shortcut.is_none());
         assert_eq!(
-            form.shortcuts.get(&ShortcutAction::ToggleSidebar).copied(),
+            form.shortcuts.get(&ShortcutAction::QuickSwitch).copied(),
             Some(KeyBinding::new(
                 false,
                 false,
@@ -1728,26 +1732,29 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
             ))
         );
     }
-    assert!(rt.find("shortcut-reset-toggle_sidebar").is_some());
+    assert!(rt.find("shortcut-reset-quick_switch").is_some());
     assert!(rt.state.save_settings());
     rt.frame(0.8);
 
-    // Old default no longer toggles sidebar; F2 now toggles sidebar!
-    assert!(rt.state.sidebar_open);
-    rt.key(KeyEvent::from(Key::Command('b')));
+    // Old default no longer toggles Control Mode; F2 now toggles Control Mode!
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    rt.key(KeyEvent::from(Key::Command('k')));
     rt.frame(0.9);
     assert!(
-        rt.state.sidebar_open,
+        matches!(rt.state.panel, app::Panel::None),
         "old default must not trigger overridden shortcut"
     );
 
     rt.key(KeyEvent::from(Key::Function(2)));
     rt.frame(1.0);
-    assert!(!rt.state.sidebar_open, "custom F2 must toggle sidebar");
+    assert!(
+        rt.state.overview_graph_open(),
+        "custom F2 must open Control Mode"
+    );
 
     rt.key(KeyEvent::from(Key::Function(2)));
     rt.frame(1.1);
-    assert!(rt.state.sidebar_open);
+    assert!(matches!(rt.state.panel, app::Panel::None));
 
     // Reset all shortcuts restores defaults cleanly.
     rt.state.open_settings();
@@ -1762,9 +1769,9 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     rt.frame(1.3);
     assert!(rt.state.config.shortcuts.is_empty());
 
-    rt.key(KeyEvent::from(Key::Command('b')));
+    rt.key(KeyEvent::from(Key::Command('k')));
     rt.frame(1.4);
-    assert!(!rt.state.sidebar_open);
+    assert!(rt.state.overview_graph_open());
 }
 
 #[test]
@@ -1910,7 +1917,7 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
         }));
         rt.frame(0.2);
         rt.frame(0.2);
-        press_button(&mut rt, "open-notifications");
+        rt.update(|s, _| s.open_notifications());
         rt.frame(0.2);
         assert!(rt.find("top-attention-jump").is_some());
         press_button(&mut rt, "top-attention-jump");
@@ -1929,8 +1936,9 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
 
-    secondary_click(&mut rt, "machine-open-local");
-    press_button(&mut rt, "machine-tools-local");
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+    press_button(&mut rt, "overview-machine-details-local");
     rt.frame(0.2);
     assert!(rt.find("tools-add-forward-toggle").is_some());
     press_button(&mut rt, "tools-add-forward-toggle");
@@ -1982,7 +1990,9 @@ fn add_server_save_and_connect_and_offline_sidebar() {
         .clone();
     assert_eq!(rt.state.config.active_page().machine_id, "local");
 
-    // Offline server appears under the collapsible bottom sidebar section (collapsed by default).
+    // Offline server appears under the collapsible offline shelf in Control Mode (collapsed by default).
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
     assert!(rt.find("saved-machines-toggle").is_some());
     assert!(rt.find(&format!("saved-machine-{gpu_a}")).is_none());
     press_button(&mut rt, "saved-machines-toggle");
@@ -2189,16 +2199,15 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // 1. Connections drawer no longer duplicates Detach / Kill buttons (#77).
+    // 1. Connections detail panel keeps host lifecycle actions clean.
     rt.update(|s, _| {
-        s.tools_open = true;
-        s.drawer_tab = app::DrawerTab::Connections;
+        s.inspect_machine_in_overview(&host_id);
     });
     rt.frame(0.2);
     assert!(rt.find("tools-machine").is_some());
     assert!(rt.find("host-connect").is_none());
     assert!(rt.find("host-kill").is_none());
-    rt.update(|s, _| s.tools_open = false);
+    rt.update(|s, _| s.close_panel());
     rt.frame(0.5);
     rt.frame(0.5);
 
@@ -2263,23 +2272,23 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert!(rt.state.notify_core.active_alerts().is_empty());
     assert!(rt.state.notify_center.records().is_empty());
 
-    // Detached host stays visible in the left sidebar with direct Reattach / Kill menu actions,
-    // and the right-hand Connections drawer stays free of duplicate host lifecycle buttons.
+    // Detached host stays visible on the Control Mode Overview graph with direct Reattach / Kill menu actions.
     rt.update(|s, _| {
-        s.tools_open = true;
-        s.drawer_tab = app::DrawerTab::Connections;
+        s.inspect_machine_in_overview(&host_id);
     });
     rt.frame(0.2);
     assert!(rt.find("tools-machine").is_some());
     assert!(rt.find("host-connect").is_none());
     assert!(rt.find("host-kill").is_none());
-    rt.update(|s, _| s.tools_open = false);
-    rt.frame(0.5);
-    rt.frame(0.5);
+    press_button(&mut rt, "detail-panel-close");
+    rt.frame(0.4);
     assert!(rt.find("tools-machine").is_none());
-    assert!(rt.find(&format!("machine-{host_id}")).is_some());
-    assert!(rt.find(&format!("menu-machine-{host_id}")).is_none());
-    secondary_click(&mut rt, &format!("machine-open-{host_id}"));
+    assert!(rt.find(&format!("overview-machine-{host_id}")).is_some());
+    assert!(
+        rt.find(&format!("overview-machine-reattach-{host_id}"))
+            .is_some()
+    );
+    press_button(&mut rt, &format!("overview-machine-more-{host_id}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("machine-attach-{host_id}")).is_some());
     assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
@@ -2343,9 +2352,13 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.state.apply_notify_effects_for_test(fx_new);
     assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
 
+    rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
-    assert!(rt.find(&format!("menu-machine-{host_id}")).is_none());
-    secondary_click(&mut rt, &format!("machine-open-{host_id}"));
+    assert!(
+        rt.find(&format!("overview-machine-more-{host_id}"))
+            .is_some()
+    );
+    press_button(&mut rt, &format!("overview-machine-more-{host_id}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
     assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
@@ -2633,7 +2646,7 @@ fn idle_drawers_do_not_report_changed_on_repeated_polls() {
     rt.update(|s, tx| {
         assert!(!s.poll_tools_and_network(5.0, tx));
         assert!(!s.poll_tools_and_network(6.5, tx));
-        s.select_drawer_tab(crate::app::DrawerTab::Connections);
+        s.inspect_machine_in_overview("local");
         // First tick at a 1s boundary with no host traffic still reports no visible change.
         assert!(!s.poll_tools_and_network(8.0, tx));
         assert!(!s.poll_tools_and_network(9.5, tx));
@@ -2701,9 +2714,8 @@ fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_a
 }
 
 #[test]
-fn settings_drawer_sidebar_and_overview_open_opaque_without_fade_in() {
+fn control_mode_and_settings_open_opaque_without_fade_in() {
     let mut rt = runtime(state_with_terminal());
-    rt.state.sidebar_open = false;
     rt.frame(0.1);
 
     rt.update(|s, _| s.open_settings());
@@ -2724,14 +2736,14 @@ fn settings_drawer_sidebar_and_overview_open_opaque_without_fade_in() {
     rt.update(|s, _| s.toggle_tools());
     rt.frame(0.016);
     let tools = rt.elements();
-    let drawer = tools
+    let overview_detail = tools
         .iter()
-        .find(|e| e.key.as_deref() == Some("drawer") && !e.exiting)
-        .expect("drawer must render");
+        .find(|e| e.key.as_deref() == Some("dialog") && !e.exiting)
+        .expect("control mode detail must render");
     assert!(
-        drawer.opacity > 0.99,
-        "drawer must open opaque, got opacity={}",
-        drawer.opacity
+        overview_detail.opacity > 0.99,
+        "control mode detail must open opaque, got opacity={}",
+        overview_detail.opacity
     );
     rt.update(|s, _| s.toggle_tools());
     rt.frame(0.25);
@@ -2749,20 +2761,6 @@ fn settings_drawer_sidebar_and_overview_open_opaque_without_fade_in() {
         overview_dialog.opacity
     );
     rt.update(|s, _| s.close_panel());
-    rt.frame(0.25);
-
-    rt.update(|s, _| s.sidebar_open = true);
-    rt.frame(0.016);
-    let elements = rt.elements();
-    let sidebar = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("sidebar") && !e.exiting)
-        .expect("sidebar must render");
-    assert!(
-        sidebar.opacity > 0.99,
-        "sidebar must open opaque, got opacity={}",
-        sidebar.opacity
-    );
 }
 
 #[test]
@@ -2890,56 +2888,42 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     rt.set_viewport((1280., 800.), 1.);
     rt.frame(0.0);
 
-    // 1. Opening Connections opens in the unified centered Blackboard modal (`560px`).
-    rt.update(|s, _| s.machine_tools(&machine_id));
+    // 1. Opening machine details opens full-screen Control Mode with docked right machine detail panel.
+    rt.update(|s, _| s.inspect_machine_in_overview(&machine_id));
     rt.frame(0.3);
     rt.frame(0.8);
-    let (conn_rect, _) = rt.presented("drawer").unwrap();
-    let conn_cx = conn_rect[0] + conn_rect[2] * 0.5;
+    assert!(rt.find("overview-machine-detail").is_some());
+    let (overlay_rect, _) = rt.presented("dialog").unwrap();
     assert!(
-        (conn_cx - 640.0).abs() < 2.0 && (conn_rect[2] - 560.0).abs() < 2.0,
-        "connections tab must open in the centered 560px Blackboard modal: {conn_rect:?}"
+        (overlay_rect[2] - 1280.0).abs() < 2.0,
+        "Control Mode must span full window width: {overlay_rect:?}"
     );
 
-    // 2. Switching to Attention (`drawer-tab-notifications`) stays dead-center at matching width.
-    press_button(&mut rt, "drawer-tab-notifications");
+    // 2. Switching to Activity (`control-tab-notifications`) stays in full-screen Control Mode.
+    press_button(&mut rt, "control-tab-notifications");
     rt.frame(1.1);
     rt.frame(1.8);
     assert!(rt.state.notifications_open());
-    assert!(rt.state.tools_machine.is_none());
-    let (notify_rect, _) = rt.presented("drawer").unwrap();
-    let notify_cx = notify_rect[0] + notify_rect[2] * 0.5;
-    let notify_cy = notify_rect[1] + notify_rect[3] * 0.5;
-    assert!(
-        (notify_cx - 640.0).abs() < 2.0
-            && (notify_cy - 400.0).abs() < 2.0
-            && (notify_rect[2] - 560.0).abs() < 2.0,
-        "attention modal must stay centered at 560px in viewport: {notify_rect:?}"
-    );
+    assert!(rt.state.inspected_machine().is_none());
 
-    // 3. Clicking Transfers inside Attention switches in place at the exact same center X & width.
+    // 3. Clicking Transfers inside Activity switches cleanly to Control Mode -> Files.
     press_button(&mut rt, "notification-transfers");
     rt.frame(2.1);
     rt.frame(2.8);
     assert!(rt.state.inbox_open());
-    let (inbox_rect, _) = rt.presented("drawer").unwrap();
-    let inbox_cx = inbox_rect[0] + inbox_rect[2] * 0.5;
-    assert!(
-        (inbox_cx - 640.0).abs() < 2.0 && (inbox_rect[2] - notify_rect[2]).abs() < 2.0,
-        "inbox tab must stay centered at matching width: notify={notify_rect:?} inbox={inbox_rect:?}"
-    );
+    assert!(rt.find("inbox-source-strip").is_some());
 
-    // 3b. Opening remote file browser inside centered Inbox stays centered and never jumps left.
-    press_button(&mut rt, "inbox-fetch-toggle");
+    // 3b. Opening remote file browser inside Files works via flat strip and returns cleanly to history.
+    press_button(&mut rt, "inbox-browse-local");
     rt.frame(2.9);
     rt.frame(3.0);
     assert!(rt.state.inbox.fetch_open);
-    assert!(rt.state.drawer_centered());
-    press_button(&mut rt, "inbox-history");
+    press_button(&mut rt, "inbox-mode-history");
     rt.frame(3.05);
+    assert!(!rt.state.inbox.fetch_open);
 
-    // 4. Switching back via top tab bar returns cleanly to Attention in the same centered modal.
-    press_button(&mut rt, "drawer-tab-notifications");
+    // 4. Switching back via top tab bar returns cleanly to Activity in Control Mode.
+    press_button(&mut rt, "control-tab-notifications");
     rt.frame(3.1);
     rt.frame(3.8);
     assert!(rt.state.notifications_open());

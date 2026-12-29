@@ -199,7 +199,6 @@ pub struct AppState {
     #[cfg(unix)]
     pub(crate) close_probes:
         HashMap<usize, (crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
-    pub sidebar_open: bool,
     pub saved_machines_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
@@ -255,11 +254,6 @@ pub struct AppState {
     pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
     pub(crate) focus_form: bool,
     pub(crate) key_picker_id: u64,
-    /// Only one utility popover can own keyboard focus.
-    pub tools_open: bool,
-    pub drawer_tab: DrawerTab,
-    pub tools_machine: Option<String>,
-    pub tools_picker: bool,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
     pub forward_urls: HashMap<u64, String>,
@@ -394,30 +388,38 @@ pub(crate) struct MachinePresence {
     pub connecting: bool,
 }
 
-/// Which utility is presented, independently of the terminal layout.
+/// Sub-views hosted inside the full-screen Control Mode overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DrawerTab {
+pub enum OverviewTab {
     #[default]
-    Connections,
+    Graph,
     Notifications,
     #[cfg(unix)]
     Inbox,
 }
 
-/// Mutually exclusive forms and popovers.
+/// Anchored context menu opened on a machine or workspace card inside Overview Graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverviewMenu {
+    Machine(String),
+    Page(String),
+}
+
+/// Mutually exclusive forms, control-mode surfaces, and popovers.
 pub enum Panel {
     None,
     Overview {
+        tab: OverviewTab,
         selected: Option<usize>,
         last_child: HashMap<usize, usize>,
+        inspect_machine: Option<String>,
+        menu: Option<OverviewMenu>,
     },
     ConnectPicker {
         query: Box<TextEdit>,
         selected_for: String,
         selected: usize,
     },
-    MachineMenu(String),
-    PageMenu(String),
     CommandMenu {
         id: usize,
         x: f32,
@@ -497,7 +499,6 @@ impl AppState {
         state.restore();
         #[cfg(not(unix))]
         if let Some(storage) = &state.persistence {
-            state.sidebar_open = storage.initial.sidebar_open.unwrap_or(true);
             state
                 .collapsed
                 .extend(storage.initial.collapsed.iter().cloned());
@@ -624,7 +625,6 @@ impl AppState {
             closing: None,
             #[cfg(unix)]
             close_probes: HashMap::new(),
-            sidebar_open: true,
             saved_machines_open: false,
             collapsed: HashSet::new(),
             window_width: 1280.0,
@@ -663,10 +663,6 @@ impl AppState {
             server_other_tab: None,
             focus_form: false,
             key_picker_id: 0,
-            tools_open: false,
-            drawer_tab: DrawerTab::Connections,
-            tools_machine: None,
-            tools_picker: false,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
             tab_drag: None,
@@ -1169,6 +1165,7 @@ impl AppState {
         self.focused_id().and_then(|id| self.session(id))
     }
 
+    #[cfg(test)]
     pub fn terminal_count(&self, page_id: &str) -> usize {
         self.pages.get(page_id).map_or(0, |view| view.tabs.len())
     }
@@ -1261,7 +1258,6 @@ impl AppState {
             || self.scratchpad.closing_document().is_some()
             || self.pending_paste.is_some()
             || !matches!(self.panel, Panel::None)
-            || self.tools_open
             || self.search.is_some()
             || self.renaming.is_some()
             || self.tab_renaming.is_some()
@@ -1286,9 +1282,6 @@ impl AppState {
             self.inbox.clear_confirmations();
             self.close_probes.clear();
         }
-        self.tools_open = false;
-        self.tools_machine = None;
-        self.tools_picker = false;
         self.net_ui.close_controls();
         self.pending_paste = None;
         self.confirm_delete = None;
@@ -1760,7 +1753,6 @@ impl AppState {
             }
             #[cfg(unix)]
             if matches!(self.panel, Panel::None)
-                && !self.tools_open
                 && let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal)
             {
                 self.signals_seen.insert(id, seq);
@@ -1844,10 +1836,12 @@ impl AppState {
                     tx.focus("quick-query", false);
                     tx.scroll_into_view(format!("switch-item-{selected}"));
                 }
-                Panel::Overview { selected, .. } => {
-                    tx.focus("quick-switcher", false);
-                    if let Some(sel) = selected {
-                        tx.scroll_into_view(format!("switch-item-{sel}"));
+                Panel::Overview { tab, selected, .. } => {
+                    if *tab == OverviewTab::Graph {
+                        tx.focus("quick-switcher", false);
+                        if let Some(sel) = selected {
+                            tx.scroll_into_view(format!("switch-item-{sel}"));
+                        }
                     }
                 }
                 _ => {
@@ -1876,7 +1870,6 @@ impl AppState {
                 && matches!(self.panel, Panel::None)
                 && self.search.is_none()
                 && !self.confirming_removal()
-                && !self.tools_open
             {
                 if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
                     let source = self.focused_id().is_some_and(|id| {
@@ -1895,12 +1888,6 @@ impl AppState {
                 if let Some(id) = self.focused_id() {
                     tx.scroll_into_view(format!("terminal-tab-{id}"));
                 }
-                let page = self.config.active_page();
-                tx.scroll_into_view(if page.is_root() {
-                    format!("machine-open-{}", page.machine_id)
-                } else {
-                    format!("page-{}", page.id)
-                });
                 changed = true;
             }
         } else if active_tab_titles_changed

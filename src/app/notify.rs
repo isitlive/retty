@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use rune::Tx;
 
-use super::{AppState, DrawerTab};
+use super::{AppState, OverviewTab, Panel};
 use crate::core::notify::{
     AlertKind, NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
 };
@@ -127,7 +127,7 @@ impl AppState {
             self.focus_notification_target(session_id, &page_id);
         }
         if self.notifications_open() {
-            self.close_drawer();
+            self.close_panel();
         }
     }
 
@@ -194,13 +194,17 @@ impl AppState {
 
     pub fn open_notifications(&mut self) {
         self.prune_zombie_notifications();
-        self.tools_machine = None;
-        self.tools_picker = false;
-        self.select_drawer_tab(DrawerTab::Notifications);
+        self.open_control_tab(OverviewTab::Notifications);
     }
 
     pub fn notifications_open(&self) -> bool {
-        self.tools_open && matches!(self.drawer_tab, DrawerTab::Notifications)
+        matches!(
+            &self.panel,
+            Panel::Overview {
+                tab: OverviewTab::Notifications,
+                ..
+            }
+        )
     }
 
     fn session_attention_kind(
@@ -363,7 +367,6 @@ impl AppState {
         if !matches!(self.panel, crate::app::Panel::None) {
             self.close_panel();
         }
-        self.close_drawer();
         self.focus_notification_target(target_id, &page_id);
         true
     }

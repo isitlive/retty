@@ -6,7 +6,6 @@ impl AppState {
     pub(crate) fn accepts_file_drop(&self, id: usize, paths: &[PathBuf]) -> bool {
         if self.closing.is_some()
             || !matches!(self.panel, Panel::None)
-            || self.tools_open
             || self.search.is_some()
             || self.renaming.is_some()
             || self.tab_renaming.is_some()

@@ -165,15 +165,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
         ),
         // View menu
         item(
-            tr!(@get lang, "sidebar.toggle"),
-            "view-sidebar",
-            Some(view),
-            |s, _| {
-                s.sidebar_open = !s.sidebar_open;
-                s.save();
-            },
-        ),
-        item(
             tr!(@get lang, "tools.toggle"),
             "view-tools",
             Some(view),

@@ -14,15 +14,6 @@ macro_rules! line {
         };
     };
 }
-#[cfg(unix)]
-line!(
-    FILES,
-    r#"<path d="M4 17H3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l3 3h9a2 2 0 0 1 2 2v3M10 14h11l-3-3M21 19H10l3 3"/>"#
-);
-line!(
-    BARS,
-    r#"<path d="M4 19v-2.5M9.3 19v-7M14.6 19V8M20 19V4" stroke-width="2.6"/>"#
-);
 line!(
     LAPTOP,
     r#"<rect x="4" y="3" width="16" height="13" rx="2"/><path d="m4 16-2 3a1 1 0 0 0 1 1h18a1 1 0 0 0 1-1l-2-3"/>"#

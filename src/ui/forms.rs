@@ -797,7 +797,11 @@ fn add_server_surface(
     let margin = ((ui.panel.width - max) * 0.5).max(if compact { 20. } else { 36. });
     let mut root = col().key("section-server-form").w_full().h_full();
     if nested {
-        root = root.child(settings::header(ui, crate::manage::SettingsTab::Servers));
+        root = root.child(settings::header(
+            ui,
+            state,
+            crate::manage::SettingsTab::Servers,
+        ));
     }
     let mut top = row()
         .w_full()
@@ -873,9 +877,8 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
     let (title, content, save, error, delete) = match &state.panel {
         Panel::None => return None,
         Panel::Overview { .. } | Panel::ConnectPicker { .. } => {
-            return Some(super::switcher::view(ui, state));
+            return Some(super::switcher::view(ui, state, overlays));
         }
-        Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
         Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
         Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),
         Panel::Machine(form) => {

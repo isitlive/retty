@@ -91,15 +91,20 @@ fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() 
     assert!(rt.find("pane-net-badge-0").is_none());
     assert!(rt.find("session-net-stale-0").is_none());
 
-    // Opening Connections drawer omits the helper card while offline, and omits
-    // Auto/Env radio clutter or an empty/healthy per-terminal status card.
+    // Opening Connections detail panel omits the helper card while offline,
+    // exposes the unified 3-state network mode segmented control, and omits
+    // an empty/healthy per-terminal stale-proxy card.
     rt.update(|s, _| s.open_network_details_for_pane(id1));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.tools_open);
-    assert_eq!(rt.state.drawer_tab, app::DrawerTab::Connections);
+    assert!(rt.state.connections_open());
+    assert!(rt.find("overview-machine-detail").is_some());
     assert!(rt.find("tools-net-helper-card").is_none());
-    assert!(rt.find("tools-net-mode-auto").is_none());
-    assert!(rt.find("tools-net-mode-env").is_none());
+    #[cfg(unix)]
+    {
+        assert!(rt.find("detail-net-off").is_some());
+        assert!(rt.find("detail-net-env").is_some());
+        assert!(rt.find("detail-net-auto").is_some());
+    }
     assert!(rt.find("tools-net-scope-notice").is_none());
 }
 
@@ -404,4 +409,34 @@ fn connection_details_traffic_card_renders_without_truncation_or_layout_violatio
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_auto_to_env_hides_helper_hint_and_persists_through_config_repair() {
+    let (mut state, host, _page_id, _id1, _id2) = remote_state_with_two_terminals();
+    state.hosts.preview_connected(&host);
+    state.net_ui.helper.entry(host.clone()).or_default().status = HelperDeployStatus::Missing;
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+
+    // Online remote in Auto mode with missing helper displays the compact 1-line helper hint.
+    assert!(rt.find(&format!("overview-helper-hint-{host}")).is_some());
+    assert!(rt.find(&format!("overview-helper-action-{host}")).is_some());
+
+    // One-click downgrade to Env immediately hides the helper hint, resets helper state to Idle,
+    // and survives AppConfig::repair() without reverting back to Auto.
+    press_button(&mut rt, &format!("overview-net-{host}-env"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.helper_status(&host), HelperDeployStatus::Idle);
+    assert!(rt.find(&format!("overview-helper-hint-{host}")).is_none());
+    let mut repaired = rt.state.config.clone();
+    repaired.repair();
+    assert_eq!(
+        repaired.machine(&host).unwrap().network_share_mode,
+        NetworkShareMode::Env
+    );
 }

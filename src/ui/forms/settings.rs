@@ -564,18 +564,6 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .color(ui.foreground)
                 .mb(4.),
         )
-        .child(switch(
-            ui,
-            "setting-sidebar",
-            tr!(ui, "settings.sidebar"),
-            "",
-            state.sidebar_open,
-            |s, _| {
-                s.sidebar_open = !s.sidebar_open;
-                s.save();
-            },
-        ))
-        .child(divider(ui))
         .child(motion(ui, form))
         .child(divider(ui))
         .child(switch(

@@ -297,7 +297,7 @@ impl AppState {
         if self.preedit.is_empty() && !self.ime_cancelled {
             self.ime_owner = None;
         }
-        if self.tools_open || !matches!(self.panel, Panel::None) {
+        if !matches!(self.panel, Panel::None) {
             return false;
         }
         // Reserve the standard context-menu keys instead of encoding them into
@@ -554,10 +554,6 @@ impl AppState {
             }
             ShortcutAction::SplitRight => self.split_right(),
             ShortcutAction::SplitDown => self.split_down(),
-            ShortcutAction::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
-                self.save();
-            }
             ShortcutAction::ToggleTools => self.toggle_tools(),
             ShortcutAction::Find => self.open_search(tx),
             ShortcutAction::FindNext => self.search_step(true),
@@ -614,8 +610,11 @@ impl AppState {
         if self.record_shortcut_event(event) {
             return true;
         }
-        if self.tools_open {
+        if matches!(self.panel, Panel::Overview { .. }) {
             use crate::shortcuts::ShortcutAction;
+            if self.renaming.is_some() {
+                return false;
+            }
             if event.key == Key::Escape || event.is_command('w') {
                 self.back();
                 return true;
@@ -625,8 +624,8 @@ impl AppState {
                 event,
                 &[
                     ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::QuickSwitch,
                     ShortcutAction::ToggleTools,
-                    ShortcutAction::ToggleSidebar,
                     ShortcutAction::OpenNotifications,
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
@@ -637,20 +636,20 @@ impl AppState {
             ) {
                 match action {
                     ShortcutAction::ToggleScratchpad => {
-                        self.close_drawer();
+                        self.close_panel();
                         return self.dispatch_shortcut(action, tx);
                     }
-                    ShortcutAction::ToggleSidebar => {
-                        self.close_drawer();
+                    ShortcutAction::QuickSwitch if self.overview_graph_open() => {
+                        self.close_panel();
                         return true;
                     }
                     ShortcutAction::OpenNotifications if self.notifications_open() => {
-                        self.close_drawer();
+                        self.close_panel();
                         return true;
                     }
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox if self.inbox_open() => {
-                        self.close_drawer();
+                        self.close_panel();
                         return true;
                     }
                     _ => return self.dispatch_shortcut(action, tx),
@@ -698,6 +697,40 @@ impl AppState {
                 )
             {
                 self.close_panel();
+            } else if matches!(self.panel, Panel::Settings(_))
+                && !tx.text_focused()
+                && let Some(action) = crate::shortcuts::match_action(
+                    &self.config.shortcuts,
+                    event,
+                    &[
+                        crate::shortcuts::ShortcutAction::QuickSwitch,
+                        crate::shortcuts::ShortcutAction::OpenNotifications,
+                        #[cfg(unix)]
+                        crate::shortcuts::ShortcutAction::OpenInbox,
+                        crate::shortcuts::ShortcutAction::ToggleTools,
+                    ],
+                )
+            {
+                match action {
+                    crate::shortcuts::ShortcutAction::QuickSwitch => {
+                        self.switch_control_tab(OverviewTab::Graph);
+                    }
+                    crate::shortcuts::ShortcutAction::OpenNotifications => {
+                        self.switch_control_tab(OverviewTab::Notifications);
+                    }
+                    #[cfg(unix)]
+                    crate::shortcuts::ShortcutAction::OpenInbox => {
+                        self.switch_control_tab(OverviewTab::Inbox);
+                    }
+                    crate::shortcuts::ShortcutAction::ToggleTools => {
+                        self.switch_control_tab(OverviewTab::Graph);
+                        if self.overview_graph_open() {
+                            let host = self.current_machine_id().to_owned();
+                            self.inspect_machine_in_overview(&host);
+                        }
+                    }
+                    _ => {}
+                }
             } else if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
                 self.dismiss_panel();
             } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
@@ -778,7 +811,6 @@ impl AppState {
                     ShortcutAction::ToggleScratchpad,
                     ShortcutAction::Find,
                     ShortcutAction::AddTerminal,
-                    ShortcutAction::ToggleSidebar,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::OpenSettings,
                     ShortcutAction::QuickSwitch,
@@ -838,7 +870,6 @@ impl AppState {
                     ShortcutAction::NewPage,
                     ShortcutAction::SplitRight,
                     ShortcutAction::SplitDown,
-                    ShortcutAction::ToggleSidebar,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::Find,
                     ShortcutAction::FindNext,

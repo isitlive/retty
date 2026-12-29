@@ -38,7 +38,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.9);
     assert_eq!(terminal, rt.state.focused_id());
-    assert!(!rt.state.tools_open);
+    assert!(!rt.state.inbox_open());
     assert!(matches!(rt.state.panel, app::Panel::None));
 }
 
@@ -83,13 +83,14 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
             },
         });
     }
-    state.sidebar_open = false;
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert!(rt.find("quick-inbox").is_none());
     assert!(rt.find("unread-count").is_some());
-    press_button(&mut rt, "open-notifications");
-    rt.frame(0.4);
+    press_button(&mut rt, "quick-switch");
+    rt.frame(0.3);
+    press_button(&mut rt, "control-tab-notifications");
+    rt.frame(0.3);
     press_button(&mut rt, "notification-transfers");
     rt.frame(0.5);
     rt.frame(0.5);
@@ -635,7 +636,6 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
     let tmp = tempfile::tempdir().unwrap();
     let mut state = state_with_terminal();
     state.inbox.root = tmp.path().join("receipts");
-    state.tools_open = false;
 
     let retryable_id = TransferId::new_v4();
     let non_retryable_id = TransferId::new_v4();
@@ -688,7 +688,7 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
         2,
         "only the two failed uploads"
     );
-    press_button(&mut rt, "open-notifications");
+    rt.update(|s, _| s.open_notifications());
     rt.frame(0.4);
     press_button(&mut rt, "notification-transfers");
     rt.frame(0.4);
@@ -706,7 +706,7 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
 
     // Adding an active download switches click target to Filter::All.
     rt.update(|s, _| {
-        s.tools_open = false;
+        s.close_panel();
         s.inbox.entries.push(Entry {
             phase: Phase::Receiving(25),
             unread: false,
@@ -868,5 +868,5 @@ fn send_button_opens_dropzone_without_dialog_and_escape_unwinds_layers() {
 
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.4);
-    assert!(!rt.state.tools_open);
+    assert!(matches!(rt.state.panel, app::Panel::None));
 }

@@ -109,7 +109,7 @@ fn server_search_keyboard_reveals_the_selected_row_and_never_saves_a_sibling() {
 #[test]
 fn large_offline_lists_render_visible_rows_and_use_the_same_search_as_settings() {
     let mut rt = directory(500);
-    rt.update(|s, _| s.dismiss_panel());
+    rt.update(|s, _| s.open_switcher());
     rt.frame(0.4);
     press_button(&mut rt, "saved-machines-toggle");
     rt.frame(0.4);
@@ -122,7 +122,7 @@ fn large_offline_lists_render_visible_rows_and_use_the_same_search_as_settings()
     };
     assert!((1..60).contains(&mounted(&rt, "saved-machine-node-")));
     rt.update(|_, tx| {
-        tx.scroll_center_unless_visible_in_instant("machines", "saved-machine-node-500")
+        tx.scroll_center_unless_visible_in_instant("offline-rows", "saved-machine-node-500")
     });
     rt.frame(0.4);
     rt.frame(0.4);
@@ -280,6 +280,39 @@ fn unsaved_server_drafts_survive_tabs_and_require_explicit_discard() {
         "Cluster 001"
     );
     assert!(rt.state.sessions.is_empty());
+}
+
+#[test]
+fn switching_control_mode_tab_with_unsaved_server_drafts_prompts_and_honors_choice() {
+    let mut rt = directory(3);
+    rt.update(|s, _| {
+        *s.server_field(0) = TextEdit::new("Edited draft");
+    });
+    rt.frame(0.2);
+
+    // Switching from Settings to Control Mode -> Graph pauses on discard confirmation.
+    press_button(&mut rt, "control-tab-graph");
+    rt.frame(0.3);
+    assert!(rt.find("remove-prompt").is_some());
+    assert!(matches!(rt.state.panel, Panel::Settings(_)));
+
+    // Canceling keeps the draft and stays in Settings.
+    rt.key(Key::Escape.into());
+    rt.frame(0.3);
+    assert!(rt.find("remove-prompt").is_none());
+    assert!(matches!(rt.state.panel, Panel::Settings(_)));
+    assert_eq!(rt.state.server_field(0).text, "Edited draft");
+
+    // Confirming discards the draft and lands cleanly on Control Mode -> Graph.
+    press_button(&mut rt, "control-tab-graph");
+    rt.frame(0.3);
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.3);
+    assert!(rt.state.overview_graph_open());
+    assert_eq!(
+        rt.state.config.machine("node-1").unwrap().name,
+        "Cluster 001"
+    );
 }
 
 #[cfg(unix)]

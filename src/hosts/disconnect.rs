@@ -11,9 +11,7 @@ impl AppState {
     pub fn request_kill_host(&mut self, host: &str) {
         if matches!(
             &self.panel,
-            crate::app::Panel::MachineMenu(_)
-                | crate::app::Panel::Overview { .. }
-                | crate::app::Panel::ConnectPicker { .. }
+            crate::app::Panel::Overview { .. } | crate::app::Panel::ConnectPicker { .. }
         ) {
             self.close_panel();
         }

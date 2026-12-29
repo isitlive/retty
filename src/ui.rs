@@ -12,7 +12,6 @@ mod inbox;
 mod notifications;
 mod panes;
 mod scratchpad;
-mod sidebar;
 mod switcher;
 mod tabs;
 mod theme;
@@ -22,10 +21,8 @@ mod tools_network;
 use forms::panel;
 use icons::*;
 use panes::search_bar;
-use sidebar::sidebar;
 use tabs::{link_preview, tab_bar};
 use theme::Ui;
-use tools::drawer_view;
 
 use rune::tok::type_;
 use rune::{
@@ -113,19 +110,14 @@ fn button(ui: &Ui, node: El) -> El {
     }
 }
 
-pub const SIDEBAR_WIDTH: f32 = 246.0;
 const TITLEBAR_HEIGHT: f32 = 44.0;
-pub fn sidebar_width(width: f32) -> f32 {
-    if width < 840. {
-        200.
-    } else if width < 1100. {
-        222.
-    } else {
-        SIDEBAR_WIDTH
-    }
-}
+const CARD_PAD_X: f32 = 8.0;
+const CARD_PAD_TOP: f32 = 2.0;
+const CARD_PAD_BOTTOM: f32 = 8.0;
+const CARD_RADIUS: f32 = 12.0;
+const DOCK_GAP: f32 = 8.0;
 const LIGHT_PADDING: f32 = (TITLEBAR_HEIGHT - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
-/// AppKit keeps its native buttons. The tab row and sidebar share their centre line.
+/// AppKit keeps its native buttons. The Work Mode tab row and Control Mode header share their centre line.
 pub const CHROME: rune::Chrome = rune::Chrome {
     traffic_lights: Some((LIGHT_PADDING, LIGHT_PADDING)),
     drag_regions: true,
@@ -294,63 +286,29 @@ fn floating(ui: &Ui, node: El, radius: f32) -> El {
         })
 }
 
-fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
+fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     let panel = ui.panel;
-    let centered_drawer = drawer && state.drawer_centered();
-    let centered = !drawer || centered_drawer;
-    let margin = if !drawer || (centered_drawer && panel.width >= 760.) {
-        18.
-    } else {
-        9.
-    };
-    // Centered modals sit dead-center on normal windows and center within the
-    // workspace pane on narrow windows with an open sidebar so they stay clear of it.
-    let mut w = width.min(panel.width - 2. * margin);
-    let side_w = if state.sidebar_open {
-        sidebar_width(panel.width)
-    } else {
-        0.
-    };
-    if centered_drawer && state.sidebar_open && (panel.width - w) * 0.5 < side_w + margin {
-        let room = (panel.width - side_w - 2. * margin).max(302.);
-        w = w.min(room);
-    }
-    let x = if centered {
-        let window_center_x = ((panel.width - w) * 0.5).max(margin);
-        if centered_drawer && state.sidebar_open && window_center_x < side_w + margin {
-            (side_w + ((panel.width - side_w - w) * 0.5).max(margin)).min(panel.width - margin - w)
-        } else {
-            window_center_x
-        }
-    } else if state.sidebar_open && side_w + w + 2. * margin <= panel.width {
-        side_w + 7.
-    } else {
-        margin
-    };
+    let margin = 18.;
+    let w = width.min((panel.width - 2. * margin).max(1.));
+    let x = ((panel.width - w) * 0.5).max(margin);
     let controls =
         x < panel.chrome.leading + 5. || x + w > panel.width - panel.chrome.trailing - 5.;
-    let top = if !centered {
-        TITLEBAR_HEIGHT + if ui.panel.short { 6. } else { 12. }
-    } else if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
+    let top = if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
         42.
     } else {
         margin
     };
-    let h = height.min(panel.height - margin - top);
-    let y = if !centered {
-        top
-    } else {
-        ((panel.height - h) * 0.5).max(top)
-    };
+    let h = height.min((panel.height - margin - top).max(1.));
+    let y = ((panel.height - h) * 0.5).max(top);
     let card = floating(
         ui,
         col()
-            .key(if drawer { "drawer" } else { "dialog" })
+            .key("dialog")
             .absolute(x, y)
             .size(w, h)
             .modal(true, |s: &mut AppState| s.back())
             .child(body),
-        if centered { 15. } else { 13. },
+        15.,
     );
     let scrim = el()
         .key("scrim")
@@ -358,27 +316,17 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
         .absolute(0., 0.)
         .w_full()
         .h_full()
-        .fill(c(0x050615).alpha(if centered {
-            if ui.dark { 0.42 } else { 0.22 }
-        } else if panel.width < 620. {
-            0.2
-        } else {
-            0.
-        }));
+        .fill(c(0x050615).alpha(if ui.dark { 0.42 } else { 0.22 }));
     col()
         .key("overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
-        .child(if centered {
-            present_solid(state, card, 0., 6.)
-        } else {
-            present_solid(state, card, 0., -5.)
-        })
+        .child(present_solid(state, card, 0., 6.))
 }
 
 fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
-    layer(ui, state, body, width, height, false)
+    layer(ui, state, body, width, height)
 }
 
 /// Full-window opaque overlay matching the entire application window surface.
@@ -415,14 +363,6 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     kit.c.border_base = ui.foreground.alpha(0.11);
     kit.c.border_strong = ui.foreground.alpha(0.18);
     kit
-}
-
-fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    // Keep a uniform frame across all three Blackboard tabs (`Notifications`, `Inbox`,
-    // `Connections`) so switching tabs never makes the top tab bar jump vertically.
-    const BLACKBOARD_WIDTH: f32 = 560.;
-    const BLACKBOARD_HEIGHT: f32 = 580.;
-    layer(ui, state, body, BLACKBOARD_WIDTH, BLACKBOARD_HEIGHT, true)
 }
 
 // Transient messages never participate in layout, hit testing or focus.
@@ -528,47 +468,36 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.reduced_motion(theme.reduce_motion);
     cx.help_look(rune::HelpLook::system(theme.dark).on_focus(true));
     let ui = &theme;
-    let sidebar_visible = state.sidebar_open;
-    let bar_width = width
-        - if sidebar_visible {
-            sidebar_width(width)
-        } else {
-            0.
-        };
-    if sidebar_visible {
-        chrome.leading = 0.
-    }
+    let bar_width = width;
     let mut overlays = Vec::new();
     let overlay = if let Some(prompt) = confirm::view(ui, state) {
         Some(prompt)
-    } else if state.tools_open && matches!(state.panel, Panel::None) {
-        Some(drawer(ui, state, drawer_view(ui, state, &mut overlays)))
     } else {
         panel(ui, state, &mut overlays)
     };
     let toast_over_panel = overlay.is_some();
-    let tab_scratchpad = scratchpad::view(ui, state, bar_width, &mut overlays);
+    let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
+    let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
+    let tab_scratchpad = scratchpad::view(ui, state, inner_w, &mut overlays);
     let dock_visible = state.scratchpad_dock_visible();
     let dock_split = if dock_visible && let Some(focused_id) = state.focused_id() {
         let ratio = state.scratchpad.dock_ratio(focused_id);
-        // The divider takes one layout pixel. Use the same clamped widths
-        // for the two panes and their absolute-positioned overlays.
-        let available = (bar_width - 1.).max(0.);
+        let available = (inner_w - DOCK_GAP).max(0.);
         let dock_width = (available * ratio).clamp(280., (available - 260.).max(280.));
         let terminal_width = (available - dock_width).max(0.);
         Some((focused_id, dock_width, terminal_width))
     } else {
         None
     };
-    let main_width = dock_split.map_or(bar_width, |(_, _, terminal_width)| terminal_width);
-    let main_height = (ui.panel.height - TITLEBAR_HEIGHT).max(0.);
+    let main_width = dock_split.map_or(inner_w, |(_, _, terminal_width)| terminal_width);
+    let main_height = inner_h;
     let panes = panes::workspace(ui, state, main_width, main_height);
     let panes = if tab_scratchpad.is_some() {
         panes.inert()
     } else {
         panes
     };
-    let main = if let Some((focused_id, dock_width, terminal_width)) = dock_split {
+    let main_content = if let Some((focused_id, dock_width, terminal_width)) = dock_split {
         let docked_pad = scratchpad::docked_view(ui, state, dock_width, &mut overlays);
         let left_terminal = col()
             .key("main")
@@ -578,18 +507,18 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.)
             .h_full()
             .motion(Spring::NONE)
-            .fill(c(ui.terminal.background))
             .child(panes)
             .children(link_preview(ui, state))
             .children(search_bar(ui, state, terminal_width));
         let divider = el()
             .key("scratchpad-dock-divider")
-            .w(9.)
-            .mx(-4.)
+            .w(DOCK_GAP)
             .h_full()
+            .shrink_by(0.)
             .motion(Spring::NONE)
             .center()
-            .hover(ui.accent.alpha(0.16))
+            .radius(4.)
+            .hover(ui.accent.alpha(0.14))
             .press(ui.accent.alpha(0.22))
             .cursor(rune::Cursor::ResizeColumn)
             .preserve_focus_on_press(true)
@@ -600,7 +529,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                     s.scratchpad.set_dock_ratio(focused_id, next);
                 }
             })
-            .child(el().w(1.).h_full().fill(ui.border));
+            .child(el().w(2.).h(32.).radius(1.).fill(ui.foreground.alpha(0.14)));
         let right_dock = col()
             .w(dock_width)
             .shrink_by(0.)
@@ -627,29 +556,37 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_w(0.)
             .w_full()
             .motion(Spring::NONE)
-            .fill(c(ui.terminal.background))
             .child(panes)
             .children(link_preview(ui, state))
-            .children(search_bar(ui, state, bar_width))
+            .children(search_bar(ui, state, inner_w))
             .children(tab_scratchpad)
     };
+    let main = col()
+        .key("work-stage")
+        .grow(1.)
+        .min_h(0.)
+        .min_w(0.)
+        .w_full()
+        .px(CARD_PAD_X)
+        .pt(CARD_PAD_TOP)
+        .pb(CARD_PAD_BOTTOM)
+        .fill(ui.bg)
+        .motion(Spring::NONE)
+        .child(main_content);
     let workspace = col()
         .key("workspace")
         .min_w(0.)
         .grow(1.)
         .h_full()
         .motion(Spring::NONE)
-        .child(tab_bar(ui, state, sidebar_visible, chrome, bar_width))
+        .child(tab_bar(ui, state, chrome, bar_width))
         .child(main);
-    let mut layout = row()
+    let layout = row()
         .key("layout")
         .w_full()
         .min_h(0.)
         .flex_basis(0.)
         .grow(1.);
-    if sidebar_visible {
-        layout = layout.child(sidebar(ui, state));
-    }
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {

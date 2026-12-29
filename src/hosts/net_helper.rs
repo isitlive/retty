@@ -240,7 +240,11 @@ impl AppState {
         let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
-        if machine.is_local() || !machine.remote_daemon || !machine.share_network {
+        if machine.is_local()
+            || !machine.remote_daemon
+            || !machine.share_network
+            || machine.network_share_mode != NetworkShareMode::Auto
+        {
             return;
         }
         let Some(source) = self.hosts.entries.get(host).cloned() else {
@@ -304,7 +308,11 @@ impl AppState {
         let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
-        if machine.is_local() || !machine.remote_daemon || !machine.share_network {
+        if machine.is_local()
+            || !machine.remote_daemon
+            || !machine.share_network
+            || machine.network_share_mode != NetworkShareMode::Auto
+        {
             return;
         }
         let Some(source) = self.hosts.entries.get(host).cloned() else {

@@ -179,7 +179,7 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
         .iter()
         .any(|e| e.phase == Phase::Waiting)));
     assert_eq!(rt.state.inbox.unread(), 1);
-    press_button(&mut rt, "open-notifications");
+    rt.update(|s, _| s.open_notifications());
     rt.frame(0.3);
     press_button(&mut rt, "notification-transfers");
     rt.frame(0.3);
@@ -293,12 +293,10 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         matches!(s.probes.get(&key), Some(crate::latency::Reading::Timed(_)))
     }));
     assert!(rt.find("status-bar").is_none());
-    assert!(rt.find(&format!("machine-dot-{host}")).is_some());
+    assert!(rt.find("work-machine-status").is_some());
     assert!(rt.find("tools-latency").is_none());
     assert!(rt.find("toggle-tools").is_none());
-    assert!(rt.find(&format!("latency-{host}")).is_some());
-    assert!(rt.find(&format!("files-{host}")).is_some());
-    assert!(rt.find(&format!("menu-machine-{host}")).is_none());
+    assert!(rt.find("open-notifications").is_none());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();
@@ -396,18 +394,18 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         rt.state.shared_port(&host),
         Some(retty_net::share::default_share_port(&host))
     );
-    press_button(&mut rt, &badge);
+    rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(2.2);
     rt.frame(2.7);
     assert!(rt.find("tools").is_some());
-    press_button(&mut rt, "toggle-share");
+    press_button(&mut rt, "detail-net-off");
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
     rt.frame(3.0);
-    assert!(rt.find(&badge).is_none());
-    assert!(rt.find(&format!("status-{badge}")).is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(3.1);
     rt.key(Key::Escape.into());
     rt.frame(3.2);
-    assert!(!rt.state.tools_open);
+    assert!(matches!(rt.state.panel, app::Panel::None));
     // A real ssh -W channel must reach the service through the same master
     // even though the remote port is already in use on this loopback host.
     use std::io::{Read, Write};
@@ -438,7 +436,7 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     rt.frame(4.1);
     let requests = rt.take_url_requests();
     assert_eq!(requests.len(), 1);
-    assert!(rt.find(&format!("{badge}-forwards")).is_some());
+    assert!(rt.find("work-status-forwards").is_some());
     let mapped = rt.state.forwards.list()[0].local_port;
     assert_ne!(mapped, port);
     assert_eq!(
@@ -455,17 +453,16 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert_eq!(&buf, b"service");
     service.join().unwrap();
 
-    // Both channels remain identifiable when the sidebar is hidden.
+    // Both channels remain visible in the read-only Work Mode telemetry bar.
     rt.state.toggle_share(&host);
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
-    rt.update(|s, _| s.sidebar_open = false);
     rt.frame(5.0);
-    assert!(rt.find(&badge).is_none());
-    assert!(rt.find(&format!("status-{badge}-share")).is_some());
-    press_button(&mut rt, &format!("status-{badge}-forwards"));
+    assert!(rt.find("work-status-net-mode").is_some());
+    assert!(rt.find("work-status-forwards").is_some());
+    rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(5.5);
-    assert_eq!(rt.state.tools_machine.as_deref(), Some(host.as_str()));
-    rt.state.toggle_tools();
+    assert_eq!(rt.state.inspected_machine(), Some(host.as_str()));
+    rt.state.close_panel();
     rt.state.toggle_share(&host);
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
 
@@ -892,7 +889,7 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
         screen(&rt.state)
     );
     assert!(rt.state.shared_port(&id).is_none());
-    assert!(rt.find(&format!("network-{id}")).is_none());
+    assert!(rt.find("work-status-net-mode").is_none());
     assert!(rt.state.focused_session().unwrap().alive());
     assert!(rt.state.notice.is_some());
     // The master can accept forwarding requests before sshd has handed the PTY to
@@ -923,7 +920,7 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
         rt.state.notice
     );
     rt.frame(2.);
-    assert!(rt.find(&format!("network-{id}")).is_some());
+    assert!(rt.find("work-status-net-mode").is_some());
     // Negotiate SOCKS5 locally, without contacting any destination.
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -1437,10 +1434,9 @@ fn loopback_ssh_multi_route_failover_and_seamless_live_switch() {
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
     let expected_share_port = rt.state.shared_port(&host);
 
-    // Open tools drawer and trigger Make-Before-Break live route switch to "内网直连".
+    // Open machine details panel and trigger Make-Before-Break live route switch to "内网直连".
     rt.update(|s, _| {
-        s.tools_machine = Some(host.clone());
-        s.tools_open = true;
+        s.inspect_machine_in_overview(&host);
     });
     rt.frame(0.5);
     rt.frame(0.8);
@@ -1843,11 +1839,7 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     assert_eq!(rt.state.sessions.len(), 1);
     assert_eq!(rt.state.machine_home.as_deref(), Some(host.as_str()));
     assert!(client.list().unwrap().is_empty());
-    for _ in 0..2 {
-        press_button(&mut rt, &format!("machine-open-{host}"));
-        rt.frame(0.2);
-    }
-    press_button(&mut rt, &format!("files-{host}"));
+    rt.update(|s, _| s.machine_files(&host));
     assert!(wait(&mut rt, |s| s
         .inbox
         .browser
@@ -1859,10 +1851,10 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     assert!(rt.find("remote-upload").is_some());
     press_button(&mut rt, "close-panel");
     rt.frame(0.3);
-    press_button(&mut rt, &format!("latency-{host}"));
+    rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(0.3);
     assert!(rt.state.connections_open());
-    assert!(rt.find("toggle-share").is_some());
+    assert!(rt.find("detail-net-auto").is_some());
     press_button(&mut rt, "close-panel");
     rt.frame(0.3);
     assert!(client.list().unwrap().is_empty());

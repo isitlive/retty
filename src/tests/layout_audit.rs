@@ -727,22 +727,14 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             );
             rt.set_titlebar_inset(ui::CHROME.titlebar_inset());
 
-            // 1. Base workspace with sidebar open and collapsed.
-            rt.state.sidebar_open = true;
+            // 1. Base minimalist card Work Mode.
             assert_clean_frame(
                 &mut rt,
-                &format!("workspace-sidebar-open(theme={theme:?},dark={dark})"),
+                &format!("work-mode(theme={theme:?},dark={dark})"),
                 (w, h),
             );
 
-            rt.state.sidebar_open = false;
-            assert_clean_frame(
-                &mut rt,
-                &format!("workspace-sidebar-closed(theme={theme:?},dark={dark})"),
-                (w, h),
-            );
-
-            // 2. Split panes + search bar.
+            // 2. Split panes (side-by-side cards) + search bar.
             rt.state.open_right();
             assert_clean_frame(
                 &mut rt,
@@ -757,15 +749,34 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             );
             rt.state.close_search();
 
-            // 3. Tools / Connections drawer.
-            rt.state.tools_open = true;
-            rt.state.drawer_tab = app::DrawerTab::Connections;
+            // 3. Control Mode: Overview graph, offline shelf expanded, docked details, and Activity.
+            rt.state.open_switcher();
             assert_clean_frame(
                 &mut rt,
-                &format!("tools-connections(theme={theme:?},dark={dark})"),
+                &format!("control-overview(theme={theme:?},dark={dark})"),
                 (w, h),
             );
-            rt.state.tools_open = false;
+            rt.state.saved_machines_open = true;
+            assert_clean_frame(
+                &mut rt,
+                &format!("control-overview-offline(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
+            rt.state.saved_machines_open = false;
+            let inspect_id = rt.state.current_machine_id().to_owned();
+            rt.state.inspect_machine_in_overview(&inspect_id);
+            assert_clean_frame(
+                &mut rt,
+                &format!("control-overview-detail(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
+            rt.state.open_notifications();
+            assert_clean_frame(
+                &mut rt,
+                &format!("control-notifications(theme={theme:?},dark={dark})"),
+                (w, h),
+            );
+            rt.state.close_panel();
 
             // 4. Settings dialog (all tabs).
             rt.state.open_settings();
@@ -902,14 +913,7 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
             cfg.appearance.theme = theme;
             cfg.reduce_motion = true;
             let mut state = AppState::with_config(cfg);
-            if (w - 960.0).abs() < 1.0 {
-                state.sidebar_open = false;
-            }
-            let expect_dock_when_requested = w - if state.sidebar_open {
-                ui::sidebar_width(w)
-            } else {
-                0.0
-            } >= 720.0;
+            let expect_dock_when_requested = w >= crate::scratchpad::DOCK_MIN_WIDTH;
             state.add_terminal();
             let tab_id = state.focused_id().unwrap();
             state.scratchpad.push_artifact(

@@ -66,43 +66,21 @@ fn about(ui: &Ui) -> El {
         )
 }
 
-pub(in crate::ui::forms) fn header(ui: &Ui, current: SettingsTab) -> El {
+pub(in crate::ui::forms) fn header(ui: &Ui, state: &AppState, current: SettingsTab) -> El {
     let chrome = ui.panel.chrome;
     let width = ui.panel.width - chrome.leading - chrome.trailing;
     let compact = width < 680.;
-    let mut bar = row()
-        .key("panel-heading")
-        .w_full()
-        .h(56.)
-        .shrink_by(0.)
-        .center_y()
-        .window_drag()
-        .preserve_focus_on_press(true)
-        .pl(chrome.leading + if compact { 10. } else { 26. })
-        .pr(chrome.trailing + 14.)
-        .gap(if compact { 6. } else { 14. })
-        .border_sides([0., 0., 1., 0.], ui.border);
-    if !compact {
-        bar = bar.child(
-            row()
-                .center_y()
-                .gap(10.)
-                .pr(14.)
-                .child(symbol(&SETTINGS, 17., ui.accent))
-                .child(
-                    text(tr!(ui, "settings.title"))
-                        .font(label_font(15., 650.))
-                        .color(ui.foreground),
-                ),
-        );
-    }
     let mut nav = row()
         .key("settings-tabs")
         .role("group")
         .label(tr!(ui, "settings.tabs"))
-        .min_w(0.)
-        .gap(if compact { 3. } else { 17. })
-        .h_full();
+        .w_full()
+        .h(42.)
+        .shrink_by(0.)
+        .px(if compact { 12. } else { 26. })
+        .gap(if compact { 4. } else { 14. })
+        .center_y()
+        .border_sides([0., 0., 1., 0.], ui.hairline);
     for (key, label, tab, icon) in [
         (
             "appearance-tab",
@@ -138,63 +116,43 @@ pub(in crate::ui::forms) fn header(ui: &Ui, current: SettingsTab) -> El {
             .checked(active)
             .label(label)
             .help(label)
-            .h_full()
-            .px(if compact { 7. } else { 9. })
-            .gap(7.)
+            .h(30.)
+            .px(if compact { 8. } else { 10. })
+            .gap(6.)
             .center()
+            .radius(7.)
             .min_w(0.)
+            .fill(if active {
+                ui.accent.alpha(if ui.dark { 0.14 } else { 0.10 })
+            } else {
+                rune::Color::TRANSPARENT
+            })
             .on_press(move |s: &mut AppState| s.settings_tab(tab));
         if !compact || width < 388. {
-            item = item.child(symbol(icon, 15., tone).key(format!("{key}-icon")));
+            item = item.child(symbol(icon, 14., tone).key(format!("{key}-icon")));
         }
         if width >= 388. {
             item = item.child(
                 text(label)
                     .key(format!("{key}-label"))
-                    .font(label_font(13., if active { 630. } else { 530. }))
-                    .color(tone)
+                    .font(label_font(12.5, if active { 630. } else { 520. }))
+                    .color(if active { ui.accent } else { ui.body })
                     .min_w(0.)
                     .truncate_fade(),
             );
         }
-        if active {
-            let mut underline = el()
-                .key(format!("{key}-line"))
-                .inert()
-                .absolute(0., 53.)
-                .h(2.)
-                .w_full()
-                .fill(tone);
-            if !ui.reduce_motion {
-                underline = underline
-                    .matched("settings-line")
-                    .matched_in_place()
-                    .matched_motion(Spring::snappy(0.19, 0.02));
-            }
-            item = item.child(underline);
-        }
         nav = nav.child(item);
     }
-    bar.child(nav)
-        .child(el().grow(1.))
-        .children((!compact).then(|| {
-            text("Esc")
-                .font(label_font(12., 460.).mono())
-                .color(ui.muted)
-        }))
-        .child(glyph_button(
+    col()
+        .w_full()
+        .shrink_by(0.)
+        .child(super::super::super::switcher::control_header(
             ui,
-            "close-panel",
-            tr!(ui, "form.close"),
-            &CLOSE,
-            |s, _| {
-                if s.settings_parent.is_some() {
-                    s.dismiss_panel();
-                } else {
-                    s.save_settings();
-                }
-            },
+            state,
+            super::super::super::switcher::ControlTab::Settings,
+            Vec::new(),
         ))
+        .child(nav)
 }
 
 pub(in crate::ui::forms) fn surface(
@@ -207,7 +165,7 @@ pub(in crate::ui::forms) fn surface(
         .key("section-settings")
         .w_full()
         .h_full()
-        .child(header(ui, form.tab));
+        .child(header(ui, state, form.tab));
     if let Some(err) = form.error.as_ref() {
         root = root.child(
             hint(ui, err.clone())

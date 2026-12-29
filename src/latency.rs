@@ -778,15 +778,11 @@ impl AppState {
         }
     }
 
-    /// The popover can target a different machine from the focused tab.
+    /// The docked machine detail panel in Control Mode can target any machine.
     pub(crate) fn extend_connection_targets(&self, targets: &mut Vec<Endpoint>) {
-        if !self.connections_open() {
+        let Some(id) = self.inspected_machine() else {
             return;
-        }
-        let id = self
-            .tools_machine
-            .as_deref()
-            .unwrap_or_else(|| self.current_machine_id());
+        };
         let Some(machine) = self.config.machine(id) else {
             return;
         };
@@ -828,14 +824,23 @@ impl AppState {
         }
         let mut targets = Vec::new();
         targets.extend(self.status_endpoint());
-        if self.sidebar_open {
+        if self.overview_graph_open() {
             for machine in &self.config.machines {
-                if !machine.is_local()
-                    && self.machine_active(&machine.id)
-                    && let Some(endpoint) = self.machine_endpoint(machine)
-                    && !targets.contains(&endpoint)
-                {
-                    targets.push(endpoint);
+                if !machine.is_local() && self.machine_active(&machine.id) {
+                    if let Some(endpoint) = self.machine_endpoint(machine)
+                        && !targets.contains(&endpoint)
+                    {
+                        targets.push(endpoint);
+                    }
+                    if machine.has_multiple_routes() {
+                        for route in machine.all_routes() {
+                            if let Some(endpoint) = Endpoint::route(&route)
+                                && !targets.contains(&endpoint)
+                            {
+                                targets.push(endpoint);
+                            }
+                        }
+                    }
                 }
             }
         }

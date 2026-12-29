@@ -364,8 +364,7 @@ fn daemon_note_delivery_auto_opens_focused_and_badges_background_with_lightbox()
 
 #[test]
 fn docked_canvas_never_oscillates_at_mid_width_or_narrow_viewport() {
-    let mut state = state_with_terminal();
-    state.sidebar_open = false;
+    let state = state_with_terminal();
     let mut rt = runtime(state);
     rt.set_viewport((960.0, 640.0), 1.0);
     rt.frame(0.0);
@@ -440,13 +439,7 @@ fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
     assert_eq!(rt.state.scratchpad.canvas(id).composer.edit.text, "abc中d");
     rt.key(Key::Escape.into());
     rt.frame(0.1);
-    rt.set_viewport(
-        (
-            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(914.) - 1.,
-            600.,
-        ),
-        1.,
-    );
+    rt.set_viewport((crate::scratchpad::DOCK_MIN_WIDTH - 1., 600.), 1.);
     for _ in 0..3 {
         rt.frame(0.1);
     }
@@ -455,13 +448,7 @@ fn canvas_focus_tracks_the_visible_editor_across_clicks_escape_and_resizes() {
     assert_eq!(rt.state.scratchpad.layout(id), CanvasLayout::Docked);
     type_text(&mut rt, "e");
     rt.frame(0.1);
-    rt.set_viewport(
-        (
-            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(915.),
-            600.,
-        ),
-        1.,
-    );
+    rt.set_viewport((crate::scratchpad::DOCK_MIN_WIDTH, 600.), 1.);
     for _ in 0..3 {
         rt.frame(0.1);
     }
@@ -507,13 +494,7 @@ fn canvas_toolbar_is_reachable_without_stealing_tab_from_markdown_indentation() 
 #[test]
 fn terminal_find_stays_inside_the_left_pane_at_both_canvas_divider_limits() {
     let mut rt = runtime(state_with_terminal());
-    rt.set_viewport(
-        (
-            crate::scratchpad::DOCK_MIN_WIDTH + ui::sidebar_width(915.),
-            580.,
-        ),
-        1.,
-    );
+    rt.set_viewport((crate::scratchpad::DOCK_MIN_WIDTH + 80., 580.), 1.);
     rt.frame(0.);
     rt.update(|s, _| s.open_scratchpad());
     rt.frame(0.3);

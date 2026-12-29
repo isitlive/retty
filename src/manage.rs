@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, DrawerTab, Panel};
+use crate::app::{AppState, OverviewMenu, OverviewTab, Panel};
 use crate::config::NetworkShareMode;
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_proxy_jump, valid_user};
@@ -65,7 +65,13 @@ impl DeleteTarget {
         match self {
             Self::Page(id) => {
                 (matches!(&state.panel, Panel::Page(form) if form.page_id == *id)
-                    || matches!(&state.panel, Panel::PageMenu(page) if page == id))
+                    || matches!(
+                        &state.panel,
+                        Panel::Overview {
+                            menu: Some(OverviewMenu::Page(page)),
+                            ..
+                        } if page == id
+                    ))
                     && state.config.pages.len() > 1
                     && state.config.page(id).is_some()
             }
@@ -108,6 +114,7 @@ pub(crate) struct CloseRequest {
     input_version: u64,
     page_id: String,
     focused: Option<usize>,
+    from_overview: bool,
 }
 
 impl CloseRequest {
@@ -123,15 +130,41 @@ impl CloseRequest {
             input_version: session.input_version(),
             page_id: state.config.active_page_id.clone(),
             focused: state.focused_id(),
+            from_overview: false,
+        })
+    }
+
+    pub(crate) fn new_from_overview(state: &AppState, id: usize) -> Option<Self> {
+        let session = state.session(id)?;
+        if !session.alive() && !state.scratchpad.canvas(id).has_unsent_edits() {
+            return None;
+        }
+        Some(Self {
+            id,
+            instance: session.instance(),
+            status: session.status().clone(),
+            input_version: session.input_version(),
+            page_id: session.page_id.clone(),
+            focused: state.focused_id(),
+            from_overview: true,
         })
     }
 
     pub(crate) fn valid(&self, state: &AppState) -> bool {
-        self.page_id == state.config.active_page_id
-            && self.focused == state.focused_id()
-            && state
-                .current_view()
-                .is_some_and(|view| view.tabs.contains(&self.id))
+        let same_context = if self.from_overview {
+            matches!(state.panel, Panel::Overview { .. })
+                && state
+                    .pages
+                    .get(&self.page_id)
+                    .is_some_and(|view| view.tabs.contains(&self.id))
+        } else {
+            self.page_id == state.config.active_page_id
+                && self.focused == state.focused_id()
+                && state
+                    .current_view()
+                    .is_some_and(|view| view.tabs.contains(&self.id))
+        };
+        same_context
             && state.session(self.id).is_some_and(|session| {
                 session.instance() == self.instance
                     && session.status() == &self.status
@@ -306,7 +339,13 @@ impl AppState {
     pub fn inbox_open(&self) -> bool {
         #[cfg(unix)]
         {
-            self.tools_open && matches!(self.drawer_tab, DrawerTab::Inbox)
+            matches!(
+                &self.panel,
+                Panel::Overview {
+                    tab: OverviewTab::Inbox,
+                    ..
+                }
+            )
         }
         #[cfg(not(unix))]
         {
@@ -315,7 +354,35 @@ impl AppState {
     }
 
     pub fn connections_open(&self) -> bool {
-        self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
+        matches!(
+            &self.panel,
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                inspect_machine: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn overview_graph_open(&self) -> bool {
+        matches!(
+            &self.panel,
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                ..
+            }
+        )
+    }
+
+    pub fn inspected_machine(&self) -> Option<&str> {
+        match &self.panel {
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                inspect_machine,
+                ..
+            } => inspect_machine.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn confirming_removal(&self) -> bool {
@@ -336,7 +403,10 @@ impl AppState {
         }
         let target = match &self.panel {
             Panel::Page(form) => Some(DeleteTarget::Page(form.page_id.clone())),
-            Panel::PageMenu(id) => Some(DeleteTarget::Page(id.clone())),
+            Panel::Overview {
+                menu: Some(OverviewMenu::Page(id)),
+                ..
+            } => Some(DeleteTarget::Page(id.clone())),
             Panel::Machine(_) | Panel::Settings(_) => self
                 .panel
                 .machine_form()
@@ -358,6 +428,10 @@ impl AppState {
                     self.connect_machine(&id);
                 }
                 ServerExit::Enter(_) => {}
+                ServerExit::ControlTab(tab) => {
+                    self.close_panel();
+                    self.open_control_tab(tab);
+                }
             }
             return;
         }
@@ -386,8 +460,13 @@ impl AppState {
         }
         match target {
             DeleteTarget::Page(id) => {
-                self.dismiss_panel();
-                self.remove_page(&id);
+                if let Panel::Overview { menu, .. } = &mut self.panel {
+                    *menu = None;
+                    self.remove_page_preserving_panel(&id);
+                } else {
+                    self.dismiss_panel();
+                    self.remove_page(&id);
+                }
             }
             DeleteTarget::Machine(id) => self.delete_machine(&id),
             DeleteTarget::KillHost(id) => {
@@ -399,15 +478,12 @@ impl AppState {
         }
     }
 
-    /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
+    /// Escape unwinds nested confirmations, menus, inspector panels, and sub-views top-down
+    /// before leaving Control Mode back to Work Mode.
     pub fn back(&mut self) {
         if let Panel::Settings(form) = &mut self.panel
             && form.servers.pending_exit.take().is_some()
         {
-            return;
-        }
-        if self.tools_open && self.tools_picker {
-            self.tools_picker = false;
             return;
         }
         if self.scratchpad.finish_document_close(false) {
@@ -419,66 +495,89 @@ impl AppState {
             return;
         }
         if self.confirm_delete.take().is_some() {
-            if matches!(self.panel, Panel::PageMenu(_)) {
-                self.close_panel();
+            if let Panel::Overview { menu, .. } = &mut self.panel {
+                *menu = None;
             }
             return;
         }
-        #[cfg(unix)]
-        if self.inbox_open() {
-            if self.inbox.actions.take().is_some() {
-                self.inbox.clear_confirmations();
+        if self.renaming.is_some() {
+            self.cancel_rename();
+            return;
+        }
+        if let Panel::Overview {
+            tab,
+            inspect_machine,
+            menu,
+            ..
+        } = &mut self.panel
+        {
+            if menu.take().is_some() {
                 return;
             }
-            if self.inbox.confirm_remove.take().is_some()
-                || self.inbox.confirm_clear.take().is_some()
-            {
-                return;
-            }
-            if self.inbox.send_draft.is_some() {
-                self.inbox.send_draft = None;
-                return;
-            }
-            if self.inbox.fetch_open {
-                if self.inbox.path_open {
-                    self.inbox.path_open = false;
-                } else if self.inbox.search_open {
-                    self.inbox.search_open = false;
-                    if let Some(b) = &mut self.inbox.browser {
-                        b.filter = Default::default();
+            match *tab {
+                #[cfg(unix)]
+                OverviewTab::Inbox => {
+                    if self.inbox.actions.take().is_some() {
+                        self.inbox.clear_confirmations();
+                        return;
                     }
-                } else if self.tools_machine.is_some() {
-                    self.close_drawer();
-                } else {
-                    self.inbox.fetch_open = false;
+                    if self.inbox.confirm_remove.take().is_some()
+                        || self.inbox.confirm_clear.take().is_some()
+                    {
+                        return;
+                    }
+                    if self.inbox.send_draft.is_some() {
+                        self.inbox.send_draft = None;
+                        return;
+                    }
+                    if self.inbox.fetch_open {
+                        if self.inbox.path_open {
+                            self.inbox.path_open = false;
+                        } else if self.inbox.search_open {
+                            self.inbox.search_open = false;
+                            if let Some(b) = &mut self.inbox.browser {
+                                b.filter = Default::default();
+                            }
+                        } else {
+                            self.inbox.fetch_open = false;
+                        }
+                        self.inbox.fetch_error = None;
+                        return;
+                    }
+                    if !self.inbox.selected.is_empty() {
+                        self.inbox.clear_selected();
+                        return;
+                    }
+                    if self.inbox.filter == crate::inbox::Filter::Servers {
+                        self.inbox.select(self.inbox.previous);
+                        return;
+                    }
+                    if self.inbox.search_open {
+                        self.inbox.search_open = false;
+                        self.inbox.clear_search();
+                        return;
+                    }
+                    self.close_panel();
+                    return;
                 }
-                self.inbox.fetch_error = None;
-                return;
+                OverviewTab::Graph => {
+                    if self.net_ui.forward_form_open {
+                        self.net_ui.forward_form_open = false;
+                        self.net_ui.forward_error = None;
+                        return;
+                    }
+                    if inspect_machine.take().is_some() {
+                        self.net_ui.close_controls();
+                        return;
+                    }
+                    self.close_panel();
+                    return;
+                }
+                OverviewTab::Notifications => {
+                    self.close_panel();
+                    return;
+                }
             }
-            if !self.inbox.selected.is_empty() {
-                self.inbox.clear_selected();
-                return;
-            }
-            if self.inbox.filter == crate::inbox::Filter::Servers {
-                self.inbox.select(self.inbox.previous);
-                return;
-            }
-            if self.inbox.search_open {
-                self.inbox.search_open = false;
-                self.inbox.clear_search();
-                return;
-            }
-            self.close_drawer();
-            return;
-        }
-        if self.tools_open {
-            if self.net_ui.forward_form_open {
-                self.net_ui.forward_form_open = false;
-                self.net_ui.forward_error = None;
-                return;
-            }
-            self.close_drawer();
-            return;
         }
         if !matches!(self.panel, Panel::None) {
             if self.back_in_servers() {
@@ -519,74 +618,163 @@ impl AppState {
         self.dismiss_panel();
     }
 
-    pub fn open_switcher(&mut self) {
-        self.begin_panel();
-        self.overview_zoom = rune_kit_core::ZoomPan::new();
-        self.panel = Panel::Overview {
-            selected: None,
-            last_child: HashMap::new(),
-        };
-    }
-
-    pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
-        self.begin_panel();
-        self.panel = Panel::None;
-        self.focus_form = false;
-        self.tools_open = true;
-        self.drawer_tab = tab;
-    }
-
-    pub fn close_drawer(&mut self) {
-        if !self.tools_open {
+    pub(crate) fn open_control_tab(&mut self, tab: OverviewTab) {
+        if let Panel::Overview {
+            tab: cur,
+            inspect_machine,
+            menu,
+            ..
+        } = &mut self.panel
+        {
+            *cur = tab;
+            *menu = None;
+            if tab != OverviewTab::Graph {
+                *inspect_machine = None;
+                self.net_ui.close_controls();
+            }
+            self.focus_form = tab == OverviewTab::Graph;
+            if tab == OverviewTab::Graph {
+                self.probe_online_helpers();
+            }
             return;
         }
-        self.tools_open = false;
-        self.tools_machine = None;
-        self.tools_picker = false;
-        self.net_ui.close_controls();
+        self.begin_panel();
+        self.focus_form = tab == OverviewTab::Graph;
+        if tab == OverviewTab::Graph {
+            self.overview_zoom = rune_kit_core::ZoomPan::new();
+        }
+        self.panel = Panel::Overview {
+            tab,
+            selected: None,
+            last_child: HashMap::new(),
+            inspect_machine: None,
+            menu: None,
+        };
+        if tab == OverviewTab::Graph {
+            self.probe_online_helpers();
+        }
+    }
+
+    pub fn switch_control_tab(&mut self, tab: OverviewTab) {
+        if matches!(self.panel, Panel::Settings(_)) {
+            if !self.apply_settings_now() {
+                return;
+            }
+            if self.pause_server_exit(ServerExit::ControlTab(tab)) {
+                return;
+            }
+        }
+        match tab {
+            OverviewTab::Graph => self.open_switcher(),
+            OverviewTab::Notifications => self.open_notifications(),
+            #[cfg(unix)]
+            OverviewTab::Inbox => self.open_inbox(),
+        }
+    }
+
+    pub fn open_switcher(&mut self) {
+        self.open_control_tab(OverviewTab::Graph);
+    }
+
+    pub(crate) fn probe_online_helpers(&mut self) {
         #[cfg(unix)]
         {
-            self.inbox.actions = None;
-            self.inbox.file_picker_id = self.inbox.file_picker_id.wrapping_add(1);
-            self.inbox.drop_hover = false;
-            self.inbox.drop_host = None;
-            self.inbox.clear_confirmations();
+            let candidates: Vec<String> = self
+                .config
+                .machines
+                .iter()
+                .filter(|m| {
+                    !m.is_local()
+                        && m.remote_daemon
+                        && m.share_network
+                        && m.network_share_mode == NetworkShareMode::Auto
+                        && self.machine_active(&m.id)
+                        && self.net_ui.helper.get(&m.id).is_none_or(|h| {
+                            h.status == crate::network_state::HelperDeployStatus::Idle
+                        })
+                })
+                .map(|m| m.id.clone())
+                .collect();
+            for host in candidates {
+                self.probe_net_helper(&host);
+            }
         }
-        self.focus_requested = true;
+    }
+
+    pub fn inspect_machine_in_overview(&mut self, id: &str) {
+        if !matches!(self.panel, Panel::Overview { .. }) {
+            self.open_control_tab(OverviewTab::Graph);
+        }
+        if let Panel::Overview {
+            tab,
+            inspect_machine,
+            menu,
+            ..
+        } = &mut self.panel
+        {
+            *tab = OverviewTab::Graph;
+            *menu = None;
+            *inspect_machine = Some(id.to_owned());
+        }
+        self.net_ui.forward_form_open = false;
+        self.net_ui.forward_error = None;
+        #[cfg(unix)]
+        if self.config.machine(id).is_some_and(|m| {
+            !m.is_local()
+                && m.remote_daemon
+                && m.share_network
+                && m.network_share_mode == NetworkShareMode::Auto
+        }) && self
+            .net_ui
+            .helper
+            .get(id)
+            .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
+        {
+            self.probe_net_helper(id);
+        }
+    }
+
+    pub fn toggle_inspect_machine(&mut self, id: &str) {
+        if self.inspected_machine() == Some(id) {
+            if let Panel::Overview {
+                inspect_machine, ..
+            } = &mut self.panel
+            {
+                *inspect_machine = None;
+                self.net_ui.close_controls();
+            }
+        } else {
+            self.inspect_machine_in_overview(id);
+        }
+    }
+
+    #[cfg(any(test, feature = "tooling"))]
+    pub fn machine_tools(&mut self, id: &str) {
+        if self.inspected_machine() == Some(id) {
+            self.close_panel();
+            return;
+        }
+        self.inspect_machine_in_overview(id);
+    }
+
+    pub fn toggle_tools(&mut self) {
+        if self.connections_open() {
+            self.close_panel();
+        } else {
+            let machine = self.current_machine_id().to_owned();
+            self.inspect_machine_in_overview(&machine);
+        }
     }
 
     #[cfg(unix)]
     pub fn machine_files(&mut self, id: &str) {
-        if self.inbox_open() && self.tools_machine.as_deref() == Some(id) {
-            self.close_drawer();
-            return;
-        }
         self.open_inbox();
-        self.tools_machine = Some(id.into());
         if self.inbox.send_draft.is_some() {
             return;
         }
         self.inbox.fetch_host = Some(id.into());
         self.inbox.fetch_open = true;
         self.browse_remote_dir(id, None);
-    }
-
-    pub fn machine_tools(&mut self, id: &str) {
-        if self.connections_open() && self.tools_machine.as_deref() == Some(id) {
-            self.close_drawer();
-            return;
-        }
-        self.select_drawer_tab(DrawerTab::Connections);
-        self.tools_machine = Some(id.to_owned());
-    }
-
-    pub fn toggle_tools(&mut self) {
-        if self.connections_open() {
-            self.close_drawer();
-        } else {
-            let machine = self.current_machine_id().to_owned();
-            self.machine_tools(&machine);
-        }
     }
 
     #[cfg(unix)]
@@ -604,6 +792,32 @@ impl AppState {
             self.inbox.fetch_open = true;
             self.browse_remote_dir(&target, None);
         }
+    }
+
+    pub fn open_overview_menu(&mut self, target: OverviewMenu) {
+        if let Panel::Overview { menu, .. } = &mut self.panel {
+            *menu = Some(target);
+        }
+    }
+
+    pub fn close_overview_menu(&mut self) {
+        if let Panel::Overview { menu, .. } = &mut self.panel {
+            *menu = None;
+        }
+    }
+
+    pub fn request_close_from_overview(&mut self, id: usize) {
+        if self.closing.is_some() {
+            return;
+        }
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        if !session.alive() && !self.scratchpad.canvas(id).has_unsent_edits() {
+            self.close_terminal(id);
+            return;
+        }
+        self.closing = CloseRequest::new_from_overview(self, id);
     }
 
     pub fn dismiss_panel(&mut self) {
@@ -626,10 +840,7 @@ impl AppState {
             self.panel = Panel::None;
             self.focus_form = false;
             #[cfg(unix)]
-            {
-                self.tools_open = true;
-                self.drawer_tab = DrawerTab::Inbox;
-            }
+            self.open_control_tab(OverviewTab::Inbox);
         } else {
             self.close_panel();
         }
@@ -669,42 +880,15 @@ impl AppState {
             Panel::None
             | Panel::Overview { .. }
             | Panel::ConnectPicker { .. }
-            | Panel::MachineMenu(_)
-            | Panel::PageMenu(_)
             | Panel::CommandMenu { .. }
             | Panel::TerminalMenu(_) => {}
-        }
-    }
-    /// Every utility mode (`Notifications`, `Inbox`, `Connections`) lives in the unified
-    /// centered Blackboard modal so handling out-of-band interrupts, files, or machine
-    /// networking never fragments across screen edges or depends on the left sidebar.
-    pub(crate) fn drawer_centered(&self) -> bool {
-        true
-    }
-
-    pub fn switch_drawer_tab(&mut self, tab: DrawerTab) {
-        match tab {
-            DrawerTab::Notifications => self.open_notifications(),
-            #[cfg(unix)]
-            DrawerTab::Inbox => self.open_inbox(),
-            DrawerTab::Connections => {
-                let host = self
-                    .tools_machine
-                    .clone()
-                    .unwrap_or_else(|| self.current_machine_id().to_owned());
-                self.tools_picker = false;
-                self.select_drawer_tab(DrawerTab::Connections);
-                self.tools_machine = Some(host);
-            }
         }
     }
 
     pub fn open_inbox(&mut self) {
         #[cfg(unix)]
         {
-            self.tools_machine = None;
-            self.tools_picker = false;
-            self.select_drawer_tab(DrawerTab::Inbox);
+            self.open_control_tab(OverviewTab::Inbox);
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
             self.inbox.fetch_open = false;
@@ -722,6 +906,17 @@ impl AppState {
 
     pub fn open_settings(&mut self) {
         let return_to_inbox = self.inbox_open();
+        self.open_settings_inner(return_to_inbox);
+    }
+
+    pub fn switch_to_settings_tab(&mut self) {
+        if matches!(self.panel, Panel::Settings(_)) {
+            return;
+        }
+        self.open_settings_inner(false);
+    }
+
+    fn open_settings_inner(&mut self, return_to_inbox: bool) {
         self.begin_panel();
         self.focus_form = !return_to_inbox && self.window_width >= 680.0;
         self.font_pickers = Default::default();
@@ -1850,37 +2045,75 @@ impl AppState {
 
     /// Turns network sharing on or off for a machine. Applies to terminals opened afterwards.
     pub fn toggle_share(&mut self, machine_id: &str) {
-        let Some(mut machine) = self.config.machine(machine_id).cloned() else {
+        let Some(machine) = self.config.machine(machine_id) else {
             return;
         };
-        if machine.is_local() {
-            return;
-        }
-        machine.share_network = !machine.share_network;
-        #[cfg(unix)]
-        {
-            self.retry_share(machine_id);
-            if machine.remote_daemon {
-                self.hosts.share(&machine, self.wake.clone());
-            }
-        }
-        // The switch reflects intent. Only the acknowledged channel earns a badge.
-        self.config.upsert_machine(machine);
-        self.on_network_setting_changed(machine_id);
-        self.save();
+        let next = !machine.share_network;
+        let mode = machine.network_share_mode;
+        self.set_machine_network_mode(machine_id, next, mode);
     }
 
     // ---- pages ---------------------------------------------------------------------------
 
     pub fn create_workspace(&mut self) {
         let host = self.current_machine_id().to_owned();
+        self.create_workspace_on(&host);
+    }
+
+    pub fn create_workspace_on(&mut self, host: &str) {
+        if self.config.machine(host).is_none() {
+            return;
+        }
         self.begin_panel();
         self.panel = Panel::Page(Box::new(PageForm {
-            new_on: Some(host),
+            new_on: Some(host.to_owned()),
             page_id: String::new(),
             fields: Default::default(),
             error: None,
         }));
+    }
+
+    pub fn add_terminal_in_page(&mut self, page_id: &str) {
+        if self.config.page(page_id).is_none() {
+            return;
+        }
+        self.select_page(page_id);
+        self.add_terminal();
+    }
+
+    pub fn add_terminal_on_machine(&mut self, host: &str) {
+        let Some(machine) = self.config.machine(host).cloned() else {
+            return;
+        };
+        let existing = self
+            .config
+            .pages_of(host)
+            .find(|page| page.is_root())
+            .map(|p| p.id.clone());
+        let root_id = if let Some(id) = existing {
+            id
+        } else {
+            let root = crate::config::WorkPage::default_for(&machine);
+            let id = root.id.clone();
+            self.config.pages.push(root);
+            id
+        };
+        self.add_terminal_in_page(&root_id);
+    }
+
+    pub fn connect_offline_machine(&mut self, host: &str) {
+        let Some(machine) = self.config.machine(host) else {
+            return;
+        };
+        if machine.is_local() {
+            return;
+        }
+        #[cfg(unix)]
+        if machine.remote_daemon {
+            self.connect_control(host);
+            return;
+        }
+        self.connect_machine(host);
     }
 
     pub fn open_page_settings(&mut self, page_id: &str) {

@@ -8,7 +8,7 @@ fn home_is_not_a_terminal_and_only_explicit_creation_opens_one() {
     let original = rt.state.focused_id().unwrap();
     let before = rt.state.session(original).unwrap().input_version();
     let initial = rt.state.config.pages.len();
-    press_button(&mut rt, "machine-open-local");
+    rt.state.connect_machine("local");
     rt.frame(0.4);
     assert!(rt.find("machine-home").is_some());
     assert!(rt.find("add-terminal").is_none());
@@ -66,9 +66,13 @@ fn workspace_is_defined_before_its_first_terminal() {
     assert!(rt.state.machine_home.is_none());
     assert_eq!(rt.state.sessions.len(), 1);
     let page = rt.state.active_page_id();
-    rt.update(|s, _| s.connect_machine("local"));
+    rt.update(|s, _| s.open_switcher());
     rt.frame(0.3);
-    press_button(&mut rt, &format!("page-{page}"));
+    assert!(
+        rt.find(&format!("overview-page-{page}")).is_some(),
+        "empty workspace must stay visible on Control Mode overview graph"
+    );
+    press_button(&mut rt, &format!("overview-title-{page}"));
     rt.frame(0.4);
     assert_eq!(
         rt.state.sessions.len(),
@@ -105,11 +109,13 @@ fn browsing_an_offline_destination_never_allocates_a_default_workspace() {
 
 #[cfg(unix)]
 #[test]
-fn machine_utilities_have_disjoint_actions_even_on_a_narrow_sidebar() {
+fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files() {
     let mut state = state_with_terminal();
     let original = state.focused_id();
     let mut remote = config::Machine::ssh("Lab with a very long server name", "lab.invalid");
     remote.remote_daemon = true;
+    remote.share_network = true;
+    remote.network_share_mode = config::NetworkShareMode::Auto;
     let id = remote.id.clone();
     state.config.upsert_machine(remote);
     state.hosts.preview_connected(&id);
@@ -126,63 +132,99 @@ fn machine_utilities_have_disjoint_actions_even_on_a_narrow_sidebar() {
     );
     let mut rt = runtime(state);
     rt.frame(0.);
-    for (width, height) in [(1280., 630.), (620., 630.), (520., 360.)] {
+    for (width, height) in [(1280., 630.), (820., 630.), (520., 360.)] {
         rt.set_viewport((width, height), 1.);
+        rt.update(|s, _| s.open_switcher());
         rt.frame(0.3);
         rt.frame(0.3);
-        let files = format!("files-{id}");
-        let latency = format!("latency-{id}");
-        let (f, _) = rt.presented(&files).unwrap();
-        let (l, _) = rt.presented(&latency).unwrap();
-        assert!(
-            f[0] + f[2] <= l[0] && l[0] + l[2] <= ui::sidebar_width(width),
-            "{width} {f:?} {l:?}"
-        );
-        assert!(rt.find(&format!("menu-machine-{id}")).is_none());
-        press_button(&mut rt, &latency);
-        rt.frame(0.4);
+        if width < 580. {
+            let target_key = format!("overview-machine-{id}");
+            rt.update(|_, tx| tx.scroll_into_view(target_key.clone()));
+            rt.frame(0.2);
+        }
+
+        // Read-only latency on machine card must never navigate or open details on click.
+        let lat_key = format!("overview-machine-latency-{id}");
+        let lat_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(lat_key.as_str()))
+            .expect("machine latency readout rendered");
+        assert_ne!(lat_el.role, "button");
+        assert!(!lat_el.focusable);
+        let (lx, ly) = rt.find(&lat_key).unwrap();
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.2);
+        assert!(!rt.state.connections_open());
+
+        // First-level 3-state network mode switch downgrades Auto -> Env -> Off -> Auto in 1 click.
+        press_button(&mut rt, &format!("overview-net-{id}-env"));
+        rt.frame(0.2);
+        let m = rt.state.config.machine(&id).unwrap();
+        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Env);
+        press_button(&mut rt, &format!("overview-net-{id}-off"));
+        rt.frame(0.2);
+        assert!(!rt.state.config.machine(&id).unwrap().share_network);
+        press_button(&mut rt, &format!("overview-net-{id}-auto"));
+        rt.frame(0.2);
+        let m = rt.state.config.machine(&id).unwrap();
+        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Auto);
+
+        // Clicking [Forwards/Details] docks the machine detail panel inside Control Mode.
+        let details_key = format!("overview-machine-details-{id}");
+        if width < 580. {
+            rt.update(|_, tx| tx.scroll_into_view(details_key.clone()));
+            rt.frame(0.2);
+        }
+        press_button(&mut rt, &details_key);
+        rt.frame(0.3);
         assert!(rt.state.connections_open());
-        assert!(rt.find("toggle-share").is_some() && rt.find("tools-disconnect").is_some());
+        assert!(rt.find("overview-machine-detail").is_some());
+        assert!(rt.find("detail-net-off").is_some());
+        assert!(rt.find("detail-net-env").is_some());
+        assert!(rt.find("detail-net-auto").is_some());
+        assert!(rt.find("tools-disconnect").is_some());
         assert!(rt.find("latency-history").is_some());
-        assert!(rt.find("remote-upload").is_none());
-        assert_eq!(rt.state.tools_machine.as_deref(), Some(id.as_str()));
-        let (popup, _) = rt.presented("drawer").unwrap();
-        assert!(popup[0] >= ui::sidebar_width(width), "{width} {popup:?}");
-        // Clicking the dimmed sidebar dismisses the centered modal cleanly without punch-through.
-        press_button(&mut rt, &files);
-        rt.frame(0.4);
-        assert!(!rt.state.tools_open);
-        // Clicking the machine files icon now opens the centered modal on that machine's browser.
-        press_button(&mut rt, &files);
-        rt.frame(0.4);
+        assert_eq!(rt.state.inspected_machine(), Some(id.as_str()));
+
+        // Top-level Control Mode tabs switch cleanly between Files, Activity, Graph, and Settings.
+        press_button(&mut rt, "control-tab-inbox");
+        rt.frame(0.3);
         assert!(rt.state.inbox_open());
+        assert!(rt.find("inbox-source-strip").is_some());
+        assert!(rt.find("inbox-mode-history").is_some());
+        assert!(rt.find(&format!("inbox-browse-{id}")).is_some());
+        press_button(&mut rt, &format!("inbox-browse-{id}"));
+        rt.frame(0.3);
         assert!(rt.find("remote-upload").is_some());
-        assert!(rt.find("tools-machine").is_none());
-        assert!(rt.find("toggle-share").is_none());
         assert_eq!(rt.state.inbox.browser.as_ref().unwrap().host, id);
-        let (popup, _) = rt.presented("drawer").unwrap();
-        assert!(popup[0] >= ui::sidebar_width(width), "{width} {popup:?}");
-        // Switching inside the unified centered modal works seamlessly via its top tab bar.
-        press_button(&mut rt, "drawer-tab-notifications");
-        rt.frame(0.4);
+
+        press_button(&mut rt, "control-tab-notifications");
+        rt.frame(0.3);
         assert!(rt.state.notifications_open());
-        press_button(&mut rt, "drawer-tab-connections");
-        rt.frame(0.4);
-        assert!(rt.state.connections_open());
-        press_button(&mut rt, "close-panel");
-        rt.frame(0.4);
-        assert!(!rt.state.tools_open);
-        press_button(&mut rt, &files);
-        rt.frame(0.4);
-        press_button(&mut rt, "close-panel");
-        rt.frame(0.4);
-        assert!(!rt.state.tools_open);
-        secondary_click(&mut rt, &format!("machine-open-{id}"));
-        rt.frame(0.4);
+
+        press_button(&mut rt, "control-tab-graph");
+        rt.frame(0.3);
+        assert!(rt.state.overview_graph_open());
+
+        let more_key = format!("overview-machine-more-{id}");
+        if width < 580. {
+            rt.update(|_, tx| tx.scroll_into_view(more_key.clone()));
+            rt.frame(0.2);
+        }
+        press_button(&mut rt, &more_key);
+        rt.frame(0.3);
         assert!(rt.find(&format!("machine-settings-{id}")).is_some());
-        assert!(rt.find(&format!("machine-tools-{id}")).is_none());
+        assert!(rt.find(&format!("machine-tools-{id}")).is_some());
         rt.key(Key::Escape.into());
-        rt.frame(0.4);
+        rt.frame(0.2);
+        assert!(rt.state.overview_graph_open());
+
+        press_button(&mut rt, "close-panel");
+        rt.frame(0.3);
+        assert!(matches!(rt.state.panel, app::Panel::None));
         assert_eq!(rt.state.focused_id(), original);
         assert!(rt.state.machine_home.is_none());
         assert_eq!(rt.state.sessions.len(), 1);
@@ -209,7 +251,7 @@ fn live_status_links_to_the_exact_tab_and_is_not_counted_again_in_history() {
     s.pages.get_mut(&page).unwrap().tabs.push(waiting);
     let mut rt = runtime(s);
     rt.frame(0.);
-    press_button(&mut rt, "open-notifications");
+    rt.update(|s, _| s.open_notifications());
     rt.frame(0.1);
     rt.frame(0.2);
     let row = format!("notify-live-{waiting}");
@@ -281,7 +323,7 @@ fn new_workspace_accepts_the_name_immediately_and_enter_leaves_it_empty() {
     rt.frame(0.);
     let original = rt.state.focused_id().unwrap();
     let before = rt.state.session(original).unwrap().input_version();
-    press_button(&mut rt, "machine-open-local");
+    rt.state.connect_machine("local");
     rt.frame(0.3);
     press_button(&mut rt, "home-new-workspace");
     rt.frame(0.4);

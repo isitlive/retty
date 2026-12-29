@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use retty_net::{TrafficRates, TrafficSnapshot};
 
-use super::{AppState, DrawerTab};
-use crate::config::{Machine, WorkPage};
+use super::AppState;
+use crate::config::{Machine, NetworkShareMode, WorkPage};
 use crate::network_state::{
     CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ResolvedTerminalNetwork,
     StaleReason, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry, TerminalNetHealth,
@@ -212,8 +212,7 @@ impl AppState {
         }
     }
 
-    /// Opens the existing Connections & Ports drawer for the pane's host without stealing
-    /// terminal focus (#40).
+    /// Opens Control Mode Graph with the docked machine details sidebar for the pane's host (#40).
     #[cfg(test)]
     pub fn open_network_details_for_pane(&mut self, id: usize) {
         let Some(machine_id) = self
@@ -223,19 +222,44 @@ impl AppState {
         else {
             return;
         };
-        self.tools_open = true;
-        self.drawer_tab = DrawerTab::Connections;
-        self.tools_machine = Some(machine_id.clone());
-        #[cfg(unix)]
-        if self
-            .net_ui
-            .helper
-            .get(&machine_id)
-            .is_none_or(|h| h.status == HelperDeployStatus::Idle)
-        {
-            self.probe_net_helper(&machine_id);
-        }
+        self.inspect_machine_in_overview(&machine_id);
         self.tick_network_ui();
+    }
+
+    /// Sets the machine's 3-state network sharing mode (`Off` / `Env` / `Auto`) and
+    /// immediately reconfigures the remote daemon without triggering redundant helper probes.
+    pub fn set_machine_network_mode(&mut self, host: &str, share: bool, mode: NetworkShareMode) {
+        let Some(mut machine) = self.config.machine(host).cloned() else {
+            return;
+        };
+        if machine.is_local() {
+            return;
+        }
+        let target_mode = if share {
+            mode
+        } else {
+            machine.network_share_mode
+        };
+        if machine.share_network == share && machine.network_share_mode == target_mode {
+            return;
+        }
+        let was_shared = machine.share_network;
+        machine.share_network = share;
+        machine.network_share_mode = target_mode;
+        #[cfg(unix)]
+        {
+            if was_shared != share {
+                self.retry_share(host);
+            }
+            if machine.remote_daemon {
+                self.hosts.share(&machine, self.wake.clone());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = was_shared;
+        self.config.upsert_machine(machine);
+        self.on_network_setting_changed(host);
+        self.save();
     }
 
     /// Toggles the per-terminal proxy details list inside Connections & Ports.
@@ -288,6 +312,10 @@ impl AppState {
         });
         if !machine.share_network {
             self.net_ui.invalidate_host(host);
+        } else if machine.network_share_mode != NetworkShareMode::Auto {
+            if let Some(entry) = self.net_ui.helper.get_mut(host) {
+                entry.invalidate();
+            }
         } else {
             #[cfg(unix)]
             self.probe_net_helper(host);
@@ -296,15 +324,11 @@ impl AppState {
         self.reconfigure_host_network(host);
     }
 
-    /// Low-frequency (~1 Hz) sampling of data-plane traffic counters while the
-    /// Connections & Ports drawer is visible (#40). Zero per-packet IPC.
+    /// Low-frequency (~1 Hz) sampling of data-plane traffic counters while a machine's
+    /// docked details panel is visible inside Control Mode (#40). Zero per-packet IPC.
     pub(crate) fn tick_network_ui(&mut self) -> bool {
         #[cfg(unix)]
-        if self.tools_open && self.drawer_tab == DrawerTab::Connections {
-            let host = self
-                .tools_machine
-                .clone()
-                .unwrap_or_else(|| self.current_machine_id().to_owned());
+        if let Some(host) = self.inspected_machine().map(str::to_owned) {
             let now = Instant::now();
             if let Some(snap) = self.hosts.share_traffic(&host) {
                 return self
@@ -323,7 +347,7 @@ impl AppState {
 
     pub(crate) fn poll_tools_and_network(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
         let mut changed = false;
-        let connections_open = self.tools_open && self.drawer_tab == DrawerTab::Connections;
+        let connections_open = self.connections_open();
         #[cfg(unix)]
         let connected = self.hosts.has_connections();
         #[cfg(not(unix))]

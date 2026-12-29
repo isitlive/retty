@@ -1,11 +1,21 @@
-//! Full-window borderless workspace overview forest and saved-machine connection picker.
-//! Browsing never logs in or starts a shell.
+//! Unified full-screen Control Mode (`Overview` / `Activity` / `Files` / `Settings`)
+//! and saved-machine connection picker. Browsing never logs in or starts a shell.
 mod tree;
 
 use super::*;
+use crate::app::{OverviewMenu, OverviewTab};
 use rune::Key;
 use rune_kit_core::zoom_pan::CanvasBounds;
 use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ControlTab {
+    Graph,
+    Notifications,
+    #[cfg(unix)]
+    Inbox,
+    Settings,
+}
 
 #[derive(Clone)]
 enum Target {
@@ -20,7 +30,7 @@ impl Target {
     fn open(&self, state: &mut AppState) {
         match self {
             Self::Page(id) if state.config.page(id).is_some() => {
-                state.sidebar_open = true;
+                state.close_panel();
                 state.select_page(id);
             }
             Self::Session {
@@ -29,7 +39,6 @@ impl Target {
             } => {
                 state.close_panel();
                 if state.config.page(page_id).is_some() {
-                    state.sidebar_open = true;
                     state.select_page(page_id);
                 }
                 if state.session(*session_id).is_some() {
@@ -44,6 +53,206 @@ impl Target {
             _ => {}
         }
     }
+}
+
+/// Shared peer top-level navigation header used by all four Control Mode views
+/// (`Graph`, `Notifications`, `Inbox`, and `Settings`) so switching between them
+/// keeps the top chrome pixel-stable.
+pub(in crate::ui) fn control_header(
+    ui: &Ui,
+    state: &AppState,
+    active: ControlTab,
+    trailing: Vec<El>,
+) -> El {
+    let chrome = ui.panel.chrome;
+    let width = (ui.panel.width - chrome.leading - chrome.trailing).max(1.);
+    let compact = width < 700.;
+    let icon_only = width < 520.;
+
+    let notify_count = state.notification_bell_count();
+    #[cfg(unix)]
+    let inbox_count = {
+        let s = state.inbox.notification_summary();
+        s.total() + state.inbox.uploading_count()
+    };
+
+    let tab_item = |key: &'static str,
+                    label: &'static str,
+                    icon: &'static rune::Icon,
+                    count: usize,
+                    tab: ControlTab| {
+        let is_active = active == tab;
+        let tone = if is_active { ui.accent } else { ui.muted };
+        let accessible = if count > 0 {
+            format!("{label} · {count}")
+        } else {
+            label.to_owned()
+        };
+        let mut item = button(ui, row())
+            .key(key)
+            .role("tab")
+            .checked(is_active)
+            .label(accessible)
+            .help(label)
+            .h_full()
+            .px(if icon_only || compact { 8. } else { 12. })
+            .gap(6.)
+            .center()
+            .shrink_by(0.)
+            .on_press(move |s: &mut AppState| match tab {
+                ControlTab::Graph => s.switch_control_tab(OverviewTab::Graph),
+                ControlTab::Notifications => s.switch_control_tab(OverviewTab::Notifications),
+                #[cfg(unix)]
+                ControlTab::Inbox => s.switch_control_tab(OverviewTab::Inbox),
+                ControlTab::Settings => s.switch_to_settings_tab(),
+            })
+            .child(
+                symbol(icon, 15., tone)
+                    .key(format!("{key}-icon"))
+                    .shrink_by(0.),
+            );
+        if !icon_only {
+            item = item.child(
+                text(label)
+                    .key(format!("{key}-label"))
+                    .font(label_font(13., if is_active { 640. } else { 520. }))
+                    .color(if is_active { ui.foreground } else { ui.body })
+                    .nowrap(),
+            );
+        }
+        if count > 0 {
+            let display = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            item = item.child(
+                row()
+                    .key(format!("{key}-badge"))
+                    .inert()
+                    .shrink_by(0.)
+                    .min_w(18.)
+                    .h(18.)
+                    .px(5.)
+                    .center()
+                    .radius(9.)
+                    .fill(if is_active {
+                        ui.accent.alpha(0.22)
+                    } else {
+                        ui.foreground.alpha(0.10)
+                    })
+                    .child(
+                        text(display)
+                            .font(label_font(11., 680.))
+                            .color(if is_active { ui.accent } else { ui.body })
+                            .nowrap(),
+                    ),
+            );
+        }
+        if is_active {
+            let mut underline = el()
+                .key(format!("{key}-line"))
+                .inert()
+                .absolute(0., 53.)
+                .h(2.)
+                .w_full()
+                .fill(ui.accent);
+            if !ui.reduce_motion {
+                underline = underline
+                    .matched("control-tab-line")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.20, 0.02));
+            }
+            item = item.child(underline);
+        }
+        item
+    };
+
+    let mut nav = row()
+        .key("control-mode-tabs")
+        .role("group")
+        .label(tr!(ui, "control.modeTitle"))
+        .min_w(0.)
+        .shrink()
+        .h_full()
+        .gap(if compact { 2. } else { 8. })
+        .child(tab_item(
+            "control-tab-graph",
+            tr!(ui, "control.tabGraph"),
+            &GRID,
+            0,
+            ControlTab::Graph,
+        ))
+        .child(tab_item(
+            "control-tab-notifications",
+            tr!(ui, "control.tabNotifications"),
+            &BELL,
+            notify_count,
+            ControlTab::Notifications,
+        ));
+    #[cfg(unix)]
+    {
+        nav = nav.child(tab_item(
+            "control-tab-inbox",
+            tr!(ui, "control.tabInbox"),
+            &INBOX,
+            inbox_count,
+            ControlTab::Inbox,
+        ));
+    }
+    nav = nav.child(tab_item(
+        "control-tab-settings",
+        tr!(ui, "control.tabSettings"),
+        &SETTINGS,
+        0,
+        ControlTab::Settings,
+    ));
+
+    let mut bar = row()
+        .key("panel-heading")
+        .w_full()
+        .h(56.)
+        .shrink_by(0.)
+        .center_y()
+        .window_drag()
+        .preserve_focus_on_press(true)
+        .pl(chrome.leading + if compact { 10. } else { 22. })
+        .pr(chrome.trailing + 14.)
+        .gap(if compact { 6. } else { 10. })
+        .border_sides([0., 0., 1., 0.], ui.border)
+        .child(nav)
+        .child(el().grow(1.));
+
+    for item in trailing {
+        bar = bar.child(item);
+    }
+
+    if !compact {
+        bar = bar.child(
+            text("Esc")
+                .font(label_font(12., 460.).mono())
+                .color(ui.muted)
+                .shrink_by(0.),
+        );
+    }
+
+    bar.child(glyph_button(
+        ui,
+        "close-panel",
+        tr!(ui, "form.close"),
+        &CLOSE,
+        move |s, _| {
+            if active == ControlTab::Settings {
+                if s.settings_parent.is_some() {
+                    s.dismiss_panel();
+                } else {
+                    s.save_settings();
+                }
+            } else {
+                s.close_panel();
+            }
+        },
+    ))
 }
 
 struct Choice {
@@ -339,16 +548,16 @@ fn stat_metric(
 ) -> El {
     row()
         .shrink_by(0.)
-        .h(28.)
+        .h(26.)
         .px(3.)
-        .gap(7.)
+        .gap(6.)
         .center_y()
         .label(label.clone())
         .help(label.clone())
-        .child(symbol(icon, 16., ui.muted))
+        .child(symbol(icon, 15., ui.muted))
         .child(
             text(if compact { count.to_string() } else { label })
-                .font(label_font(13., 500.))
+                .font(label_font(12.5, 500.))
                 .color(ui.body)
                 .nowrap(),
         )
@@ -387,12 +596,480 @@ fn select_overview_node(
     }
 }
 
+fn overview_context_menu(ui: &Ui, state: &AppState, target: &OverviewMenu) -> Option<El> {
+    let (id, machine) = match target {
+        OverviewMenu::Machine(id) => (id, true),
+        OverviewMenu::Page(id) => (id, false),
+    };
+    let anchor = if machine {
+        if state
+            .config
+            .machine(id)
+            .is_some_and(|m| tree::machine_shown_on_graph(ui, state, m))
+        {
+            format!("overview-machine-more-{id}")
+        } else {
+            format!("saved-machine-{id}")
+        }
+    } else {
+        format!("overview-page-more-{id}")
+    };
+    let menu_row = |key: String, title: &'static str| {
+        button(ui, row())
+            .key(key)
+            .role("button")
+            .label(title)
+            .h(34.)
+            .px(9.)
+            .w_full()
+            .radius(6.)
+            .gap(10.)
+            .center_y()
+    };
+    let item = |key: String,
+                title: &'static str,
+                icon: &'static rune::Icon,
+                act: fn(&mut AppState, &str, &mut Tx)| {
+        let id = id.clone();
+        menu_row(key, title)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.close_overview_menu();
+                act(s, &id, tx);
+            })
+            .child(symbol(icon, 16., ui.muted))
+            .child(text(title).font(field_font()).color(ui.foreground))
+    };
+    let mut menu = col()
+        .key("context-menu")
+        .w(232.)
+        .px(5.)
+        .py(5.)
+        .gap(2.)
+        .anchored_fit(anchor, rune::Side::Bottom, rune::Align::Start, 4.)
+        .modal(true, |s: &mut AppState| s.close_overview_menu());
+    if machine {
+        let m = state.config.machine(id)?;
+        menu = menu
+            .child(item(
+                format!("machine-tools-{id}"),
+                tr!(ui, "tools.title"),
+                &PORT_FORWARD,
+                |s, id, _| s.inspect_machine_in_overview(id),
+            ))
+            .child(item(
+                format!("machine-settings-{id}"),
+                if m.is_local() {
+                    tr!(ui, "machine.localSettings")
+                } else {
+                    tr!(ui, "machine.settings")
+                },
+                &SLIDERS,
+                |s, id, _| s.edit_server(id),
+            ));
+        #[cfg(unix)]
+        if !m.is_local() && m.remote_daemon {
+            use crate::core::host_lifecycle::HostPhase;
+            let phase = state.host_phase(id);
+            if phase == HostPhase::Attached {
+                let kill_id = id.clone();
+                let kill_title = tr!(ui, "host.kill");
+                menu = menu
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        item(
+                            format!("machine-disconnect-{id}"),
+                            tr!(ui, "host.detach"),
+                            &UNPLUG,
+                            |s, id, _| s.detach_host(id),
+                        )
+                        .help(tr!(ui, "host.detachHelp")),
+                    )
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        menu_row(format!("machine-kill-{id}"), kill_title)
+                            .help(tr!(ui, "host.killHelp"))
+                            .on_press(move |s: &mut AppState| {
+                                s.close_overview_menu();
+                                s.request_kill_host(&kill_id);
+                            })
+                            .child(symbol(&TRASH, 16., ui.danger))
+                            .child(text(kill_title).font(field_font()).color(ui.danger)),
+                    );
+            } else if phase == HostPhase::Detached {
+                let kill_id = id.clone();
+                let kill_title = tr!(ui, "host.kill");
+                menu = menu
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(item(
+                        format!("machine-attach-{id}"),
+                        tr!(ui, "host.reattach"),
+                        &LINK,
+                        |s, id, _| s.connect_machine(id),
+                    ))
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        menu_row(format!("machine-kill-{id}"), kill_title)
+                            .help(tr!(ui, "host.killHelp"))
+                            .on_press(move |s: &mut AppState| {
+                                s.close_overview_menu();
+                                s.request_kill_host(&kill_id);
+                            })
+                            .child(symbol(&TRASH, 16., ui.danger))
+                            .child(text(kill_title).font(field_font()).color(ui.danger)),
+                    );
+            }
+        }
+    } else {
+        let page = state.config.page(id)?;
+        menu = menu.child(item(
+            format!("rename-{id}"),
+            tr!(ui, "workspace.rename"),
+            &EDIT,
+            |s, id, tx| s.start_rename(id, tx),
+        ));
+        if state
+            .config
+            .pages_of(&page.machine_id)
+            .filter(|page| !page.is_root())
+            .count()
+            > 1
+        {
+            menu = menu
+                .child(item(
+                    format!("page-up-{id}"),
+                    tr!(ui, "workspace.up"),
+                    &UP,
+                    |s, id, _| s.move_page(id, -1),
+                ))
+                .child(item(
+                    format!("page-down-{id}"),
+                    tr!(ui, "workspace.down"),
+                    &DOWN,
+                    |s, id, _| s.move_page(id, 1),
+                ));
+        }
+        menu = menu.child(item(
+            format!("page-settings-{id}"),
+            tr!(ui, "workspace.settings"),
+            &SLIDERS,
+            |s, id, _| s.open_page_settings(id),
+        ));
+        if state.config.pages.len() > 1 {
+            let title = tr!(ui, "workspace.delete");
+            menu = menu
+                .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                .child(
+                    menu_row(format!("page-delete-{id}"), title)
+                        .on_press(|s: &mut AppState| s.request_delete())
+                        .child(symbol(&TRASH, 16., ui.danger))
+                        .child(text(title).font(field_font()).color(ui.danger)),
+                );
+        }
+    }
+    Some(present_solid(state, floating(ui, menu, 11.), 0., -3.))
+}
+
+fn offline_shelf(ui: &Ui, state: &AppState, offline: &[&crate::config::Machine]) -> (El, f32) {
+    let expanded = state.saved_machines_open;
+    let label = tr!(ui, "sidebar.savedOffline", count = offline.len());
+    let header_h = 36.;
+    let rows_h = if expanded {
+        ((offline.len() as f32) * 32. + 10.).min(136.)
+    } else {
+        0.
+    };
+    let mut shelf = col()
+        .key("saved-machines")
+        .w_full()
+        .shrink_by(0.)
+        .fill(ui.field_bg.alpha(0.65))
+        .border_sides([1., 0., 0., 0.], ui.hairline)
+        .child(
+            row().w_full().h(header_h).px(16.).center_y().child(
+                button(ui, row())
+                    .key("saved-machines-toggle")
+                    .role("button")
+                    .checked(expanded)
+                    .label(label.clone())
+                    .h(26.)
+                    .px(8.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(6.)
+                    .on_press(|s: &mut AppState| {
+                        s.saved_machines_open = !s.saved_machines_open;
+                    })
+                    .child(symbol(&RIGHT, 12., ui.muted).icon_rotation(if expanded {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.0
+                    }))
+                    .child(
+                        text(label)
+                            .font(label_font(12., 600.))
+                            .color(ui.muted)
+                            .nowrap(),
+                    ),
+            ),
+        );
+    if expanded {
+        let ids: std::rc::Rc<[String]> = offline.iter().map(|m| m.id.clone()).collect();
+        let keys = ids.clone();
+        let ui_clone = ui.clone();
+        let scroller = col()
+            .key("offline-rows")
+            .w_full()
+            .h(rows_h)
+            .px(16.)
+            .py(4.)
+            .scroll(rune::ScrollSpec::default())
+            .scroll_fade(rune::ScrollFade::feather(10.))
+            .child(
+                col()
+                    .key("offline-virtual-list")
+                    .w_full()
+                    .gap(2.)
+                    .virtual_rows(
+                        ids.len(),
+                        30.,
+                        move |_: &AppState, i| format!("saved-machine-{}", keys[i]).into(),
+                        move |s: &AppState, i| {
+                            let Some(m) = s.config.machine(&ids[i]) else {
+                                return el();
+                            };
+                            let id = m.id.clone();
+                            let menu_id = id.clone();
+                            let name = m.display_name(ui_clone.messages).to_owned();
+                            let dest = m.destination().unwrap_or_default();
+                            let help = if dest.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{name}\n{dest}")
+                            };
+                            button(&ui_clone, row())
+                                .key(format!("saved-machine-{id}"))
+                                .role("button")
+                                .label(name.clone())
+                                .help(help)
+                                .w_full()
+                                .h(30.)
+                                .px(10.)
+                                .gap(8.)
+                                .center_y()
+                                .radius(7.)
+                                .on_press(move |s: &mut AppState| s.connect_offline_machine(&id))
+                                .on_secondary_press(move |s: &mut AppState, _, _| {
+                                    s.open_overview_menu(OverviewMenu::Machine(menu_id.clone()));
+                                })
+                                .child(symbol(&SERVER, 14., ui_clone.muted).shrink_by(0.))
+                                .child(dot(ui_clone.faint).shrink_by(0.))
+                                .child(
+                                    text(name)
+                                        .font(label_font(12.5, 550.))
+                                        .color(ui_clone.body)
+                                        .min_w(0.)
+                                        .shrink()
+                                        .truncate_fade(),
+                                )
+                                .children((!dest.is_empty()).then(|| {
+                                    text(dest)
+                                        .font(label_font(12., 450.).mono())
+                                        .color(ui_clone.muted)
+                                        .min_w(0.)
+                                        .grow(1.)
+                                        .truncate_fade()
+                                }))
+                        },
+                    ),
+            );
+        shelf = shelf.child(scroller);
+    }
+    (shelf, header_h + rows_h)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn overview_view(
     ui: &Ui,
     state: &AppState,
+    tab: OverviewTab,
     selected: Option<usize>,
     last_child: &HashMap<usize, usize>,
+    inspect_machine: Option<&str>,
+    menu: Option<&OverviewMenu>,
+    overlays: &mut Vec<El>,
 ) -> El {
+    let header_h = 56.;
+    let usable_w = (ui.panel.width - ui.panel.chrome.leading - ui.panel.chrome.trailing).max(1.);
+
+    let (active_control_tab, trailing) = match tab {
+        OverviewTab::Graph => {
+            let connect_help = format!(
+                "{}  {}",
+                tr!(ui, "sidebar.connectMachine"),
+                state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
+            );
+            let connect_btn = if usable_w >= 820. {
+                button(ui, row())
+                    .key("overview-connect-machine")
+                    .role("button")
+                    .label(tr!(ui, "sidebar.connectMachine"))
+                    .help(connect_help)
+                    .h(30.)
+                    .px(10.)
+                    .gap(6.)
+                    .shrink_by(0.)
+                    .center_y()
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .border(1., ui.border)
+                    .on_press(|s: &mut AppState| s.open_connection_picker())
+                    .child(symbol(&PLUS, 14., ui.accent).shrink_by(0.))
+                    .child(
+                        text(tr!(ui, "sidebar.connectMachine"))
+                            .font(label_font(12.5, 580.))
+                            .color(ui.foreground)
+                            .nowrap(),
+                    )
+            } else {
+                glyph_button(
+                    ui,
+                    "overview-connect-machine",
+                    tr!(ui, "sidebar.connectMachine"),
+                    &PLUS,
+                    |s, _| s.open_connection_picker(),
+                )
+                .help(connect_help)
+            };
+            (ControlTab::Graph, vec![connect_btn])
+        }
+        OverviewTab::Notifications => {
+            let mut items = Vec::new();
+            if state.notification_unread_total() > 0 {
+                items.push(glyph_button(
+                    ui,
+                    "notify-mark-all-read",
+                    tr!(ui, "notify.markAllRead"),
+                    &READ_ALL,
+                    |s, _| s.mark_all_notifications_read(),
+                ));
+            }
+            if state.notification_clearable() {
+                items.push(
+                    glyph_button(
+                        ui,
+                        "notify-clear",
+                        tr!(ui, "notify.clear"),
+                        &TRASH,
+                        |s, _| s.clear_notifications(),
+                    )
+                    .help(tr!(ui, "notify.clearHelp")),
+                );
+            }
+            (ControlTab::Notifications, items)
+        }
+        #[cfg(unix)]
+        OverviewTab::Inbox => {
+            let mut items = Vec::new();
+            let browser = state.inbox.fetch_open && state.inbox.send_draft.is_none();
+            if !browser
+                && state.inbox.send_draft.is_none()
+                && state.inbox.filter != crate::inbox::Filter::Servers
+            {
+                items.push(glyph_button(
+                    ui,
+                    "inbox-search-toggle",
+                    tr!(ui, "inbox.search"),
+                    &FIND,
+                    |s, tx| {
+                        s.inbox.search_open = !s.inbox.search_open;
+                        if s.inbox.search_open {
+                            tx.focus("inbox-find", false)
+                        } else {
+                            s.inbox.clear_search()
+                        }
+                    },
+                ));
+            }
+            (ControlTab::Inbox, items)
+        }
+    };
+
+    let header = control_header(ui, state, active_control_tab, trailing);
+
+    if tab == OverviewTab::Notifications {
+        let max_w = 780.;
+        let margin =
+            ((ui.panel.width - max_w) * 0.5).max(if ui.panel.width < 680. { 8. } else { 24. });
+        let body = col()
+            .key("quick-switcher")
+            .label(tr!(ui, "notify.title"))
+            .w_full()
+            .h_full()
+            .focusable(true)
+            .on_key(|s: &mut AppState, e: &KeyEvent, _: &mut Tx| {
+                if e.key == Key::Escape {
+                    s.back();
+                    return true;
+                }
+                if crate::shortcuts::matches_action(
+                    &s.config.shortcuts,
+                    crate::shortcuts::ShortcutAction::QuickSwitch,
+                    e,
+                ) {
+                    s.close_panel();
+                    return true;
+                }
+                false
+            })
+            .child(header)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.)
+                    .min_h(0.)
+                    .px(margin)
+                    .child(super::notifications::body(ui, state)),
+            );
+        return full_overlay(ui, state, body);
+    }
+
+    #[cfg(unix)]
+    if tab == OverviewTab::Inbox {
+        let max_w = 1080.;
+        let margin =
+            ((ui.panel.width - max_w) * 0.5).max(if ui.panel.width < 680. { 6. } else { 24. });
+        let body = col()
+            .key("quick-switcher")
+            .label(tr!(ui, "inbox.title"))
+            .w_full()
+            .h_full()
+            .focusable(true)
+            .on_key(|s: &mut AppState, e: &KeyEvent, _: &mut Tx| {
+                if e.key == Key::Escape {
+                    s.back();
+                    return true;
+                }
+                false
+            })
+            .child(header)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.)
+                    .min_h(0.)
+                    .px(margin)
+                    .child(super::inbox::body(ui, state, overlays)),
+            );
+        return full_overlay(ui, state, body);
+    }
+
+    // Graph view (default Control Mode landing surface)
+    if let Some(target_menu) = menu
+        && let Some(popup) = overview_context_menu(ui, state, target_menu)
+    {
+        overlays.push(popup);
+    }
+
     let model = tree::build(ui, state);
     use tree::StatusBucket::{Blocked, Done, Error, Idle, Working};
     let count = model.nav.len();
@@ -416,15 +1093,39 @@ fn overview_view(
     let working_nodes = nodes_for(Working);
     let remembered = last_child.clone();
 
-    let header_h = 56.;
-    let viewport_w = ui.panel.width;
-    let usable_w = viewport_w - ui.panel.chrome.leading - ui.panel.chrome.trailing;
-    let inline_strip = count > 0 && usable_w >= 680.0;
-    let sub_strip = count > 0 && !inline_strip;
-    let sub_h = if sub_strip { 36. } else { 0. };
-    let narrow = viewport_w < tree::LIST_FALLBACK_WIDTH;
-    let footer_h = if count > 0 && !narrow { 40. } else { 0. };
-    let viewport_h = (ui.panel.height - header_h - sub_h - footer_h).max(0.);
+    let offline: Vec<&crate::config::Machine> = state
+        .config
+        .machines
+        .iter()
+        .filter(|m| !m.is_local() && !tree::machine_shown_on_graph(ui, state, m))
+        .collect();
+    let (offline_el, offline_h) = if !offline.is_empty() {
+        let (el, h) = offline_shelf(ui, state, &offline);
+        (Some(el), h)
+    } else {
+        (None, 0.)
+    };
+
+    let detail_host = inspect_machine.filter(|id| state.config.machine(id).is_some());
+    let detail_full_width = detail_host.is_some() && ui.panel.width < 860.;
+    let detail_w = if detail_host.is_some() && !detail_full_width {
+        if ui.panel.width >= 1200. { 384. } else { 340. }
+    } else {
+        0.
+    };
+    let graph_w = (ui.panel.width - detail_w).max(1.);
+    let sub_h = if count > 0 && !detail_full_width {
+        38.
+    } else {
+        0.
+    };
+    let narrow = graph_w < tree::LIST_FALLBACK_WIDTH;
+    let footer_h = if count > 0 && !narrow && !detail_full_width {
+        40.
+    } else {
+        0.
+    };
+    let viewport_h = (ui.panel.height - header_h - sub_h - offline_h - footer_h).max(0.);
 
     let (canvas_area, node_boxes, footer_bar) = if count == 0 {
         (
@@ -461,11 +1162,11 @@ fn overview_view(
             .child(tree::list(ui, state, &model, active));
         (scroller, Vec::new(), None)
     } else {
-        let built = tree::canvas(ui, state, &model, active, viewport_w, viewport_h);
+        let built = tree::canvas(ui, state, &model, active, graph_w, viewport_h);
         let pct = (state.overview_zoom.scale() * 100.0)
             .round()
             .clamp(1.0, 999.0) as u32;
-        let show_hint = viewport_w >= 720.0;
+        let show_hint = graph_w >= 720.0;
         type CanvasAction = Box<dyn Fn(&mut AppState, &mut Tx)>;
         let ctrl_btn =
             |key: &'static str, label: String, active_ctrl: bool, action: CanvasAction| {
@@ -526,7 +1227,7 @@ fn overview_view(
                 pct == 100,
                 Box::new(move |s, tx| {
                     s.overview_zoom
-                        .zoom_at(1.0, [viewport_w * 0.5, viewport_h * 0.5], tx);
+                        .zoom_at(1.0, [graph_w * 0.5, viewport_h * 0.5], tx);
                 }),
             ));
         let mut footer = row()
@@ -534,7 +1235,7 @@ fn overview_view(
             .w_full()
             .h(footer_h)
             .shrink_by(0.)
-            .px(28.)
+            .px(20.)
             .gap(16.)
             .center_y()
             .border_sides([1., 0., 0., 0.], ui.hairline);
@@ -570,27 +1271,25 @@ fn overview_view(
                 .max_scale(2.4)
                 .padding(tree::CANVAS_PADDING)
                 .grows(false)
-                .build(&state.overview_zoom, [viewport_w, viewport_h]),
+                .build(&state.overview_zoom, [graph_w, viewport_h]),
             );
         (area, built.boxes, Some(footer))
     };
 
     let nav_boxes = node_boxes;
-    let title = tr!(ui, "switch.title");
-    let status_strip = (count > 0).then(|| {
+    let status_strip = (count > 0 && !detail_full_width).then(|| {
         let machines = model.machine_count();
         let total = statuses.len();
-        let compact = if sub_strip {
-            viewport_w < 590.
-        } else {
-            usable_w < 800.
-        };
+        let compact = graph_w < 640.;
         let mut strip = row()
             .key("overview-status-strip")
-            .min_w(0.)
-            .grow(1.)
+            .w_full()
+            .h(sub_h)
+            .shrink_by(0.)
+            .px(if compact { 12. } else { 22. })
             .gap(if compact { 5. } else { 10. })
             .center_y()
+            .border_sides([0., 0., 1., 0.], ui.hairline)
             .child(stat_metric(
                 ui,
                 &SERVER,
@@ -605,7 +1304,7 @@ fn overview_view(
                 total,
                 compact,
             ))
-            .child(el().w(1.).h(16.).mx(5.).fill(ui.border));
+            .child(el().w(1.).h(14.).mx(4.).fill(ui.border));
         let mut first_attention = true;
         for (bucket, kind) in [
             (Blocked, "blocked"),
@@ -632,112 +1331,88 @@ fn overview_view(
             );
             let amount = list.len().to_string();
             let boxes = nav_boxes.clone();
-            strip = strip.child(
-                button(ui, row())
-                    .key(key)
-                    .role("button")
-                    .label(title.clone())
-                    .help(title)
-                    .radius(6.)
-                    .h(28.)
-                    .px(5.)
-                    .center_y()
-                    .gap(6.)
-                    .shrink_by(0.)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Some(next) = cycle_in_list(&list, active) {
-                            select_overview_node(
-                                s,
-                                next,
-                                narrow,
-                                &boxes,
-                                [viewport_w, viewport_h],
-                                tx,
-                            );
-                        }
-                    })
-                    .child(bucket.strip_icon(ui, format!("overview-stat-{kind}")))
-                    .child(
-                        text(amount)
-                            .font(label_font(13., 560.))
-                            .color(if bucket == Idle {
+            strip =
+                strip.child(
+                    button(ui, row())
+                        .key(key)
+                        .role("button")
+                        .label(title.clone())
+                        .help(title)
+                        .radius(6.)
+                        .h(26.)
+                        .px(5.)
+                        .center_y()
+                        .gap(5.)
+                        .shrink_by(0.)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            if let Some(next) = cycle_in_list(&list, active) {
+                                select_overview_node(
+                                    s,
+                                    next,
+                                    narrow,
+                                    &boxes,
+                                    [graph_w, viewport_h],
+                                    tx,
+                                );
+                            }
+                        })
+                        .child(bucket.strip_icon(ui, format!("overview-stat-{kind}")))
+                        .child(text(amount).font(label_font(12.5, 560.)).color(
+                            if bucket == Idle {
                                 ui.muted
                             } else {
                                 ui.foreground
-                            }),
-                    ),
-            );
+                            },
+                        )),
+                );
         }
         strip
     });
-    let mut header = row()
-        .key("overview-heading")
-        .w_full()
-        .h(header_h)
-        .pl(28. + ui.panel.chrome.leading)
-        .pr(20. + ui.panel.chrome.trailing)
-        .gap(24.)
-        .center_y()
-        .border_sides([0., 0., if sub_strip { 0. } else { 1. }, 0.], ui.hairline)
-        .child(
-            text(title)
-                .font(label_font(15., 650.))
-                .color(ui.foreground)
-                .min_w(0.)
-                .truncate_fade()
-                .nowrap(),
-        );
-    let sub_header = if inline_strip {
-        header = header.children(status_strip);
-        None
+
+    let main_body = if detail_full_width {
+        tools::machine_detail_panel(ui, state, detail_host.unwrap(), true)
     } else {
-        header = header.child(el().grow(1.));
-        status_strip.map(|strip| {
-            row()
-                .w_full()
-                .h(sub_h)
-                .px(16.)
-                .center_y()
-                .border_sides([0., 0., 1., 0.], ui.hairline)
-                .child(strip)
-        })
+        let graph_col = col()
+            .key("overview-graph-column")
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .min_h(0.)
+            .children(status_strip)
+            .child(canvas_area)
+            .children(offline_el)
+            .children(footer_bar);
+        let mut split = row()
+            .key("overview-graph-body")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .child(graph_col);
+        if let Some(host) = detail_host {
+            split = split.child(tools::machine_detail_panel(ui, state, host, false));
+        }
+        split
     };
-    header = header
-        .child(
-            glyph_button(
-                ui,
-                "overview-connect-machine",
-                tr!(ui, "sidebar.connectMachine"),
-                &PLUS,
-                |s, _| s.open_connection_picker(),
-            )
-            .help(format!(
-                "{}  {}",
-                tr!(ui, "sidebar.connectMachine"),
-                state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
-            )),
-        )
-        .child(glyph_button(
-            ui,
-            "close-panel",
-            tr!(ui, "form.close"),
-            &CLOSE,
-            |s, _| s.close_panel(),
-        ));
 
     let body = col()
         .key("quick-switcher")
-        .label(title)
+        .label(tr!(ui, "switch.title"))
         .w_full()
         .h_full()
         .focusable(true)
         .on_key(move |s: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            if e.key == Key::Escape {
+                s.back();
+                return true;
+            }
+            if s.renaming.is_some() || s.net_ui.forward_form_open {
+                return false;
+            }
             if crate::shortcuts::matches_action(
                 &s.config.shortcuts,
                 crate::shortcuts::ShortcutAction::QuickSwitch,
                 e,
-            ) || e.key == Key::Escape
-            {
+            ) {
                 s.close_panel();
                 return true;
             }
@@ -756,11 +1431,11 @@ fn overview_view(
                     &working_nodes
                 };
                 if let Some(next) = cycle_in_list(target_list, active) {
-                    select_overview_node(s, next, narrow, &nav_boxes, [viewport_w, viewport_h], tx);
+                    select_overview_node(s, next, narrow, &nav_boxes, [graph_w, viewport_h], tx);
                 }
                 return true;
             }
-            if !narrow && s.overview_zoom.handle_key(e, tx) {
+            if !narrow && !detail_full_width && s.overview_zoom.handle_key(e, tx) {
                 return true;
             }
             if e.key == Key::Enter {
@@ -802,6 +1477,7 @@ fn overview_view(
             if let Panel::Overview {
                 selected,
                 last_child,
+                ..
             } = &mut s.panel
             {
                 if animate {
@@ -817,7 +1493,7 @@ fn overview_view(
                     tree::ensure_box_visible(
                         &mut s.overview_zoom,
                         node_box,
-                        [viewport_w, viewport_h],
+                        [graph_w, viewport_h],
                         tx,
                     );
                 }
@@ -825,13 +1501,11 @@ fn overview_view(
             true
         })
         .child(header)
-        .children(sub_header)
-        .child(canvas_area)
-        .children(footer_bar);
+        .child(main_body);
     full_overlay(ui, state, body)
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState) -> El {
+pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     match &state.panel {
         Panel::ConnectPicker {
             query,
@@ -839,9 +1513,21 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             selected_for,
         } => connect_view(ui, state, query, *selected, selected_for),
         Panel::Overview {
+            tab,
             selected,
             last_child,
-        } => overview_view(ui, state, *selected, last_child),
+            inspect_machine,
+            menu,
+        } => overview_view(
+            ui,
+            state,
+            *tab,
+            *selected,
+            last_child,
+            inspect_machine.as_deref(),
+            menu.as_ref(),
+            overlays,
+        ),
         _ => unreachable!(),
     }
 }

@@ -191,9 +191,9 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
         .min_h(0.)
         .grow(1.)
         .w_full()
-        .px(12.)
-        .py(10.)
-        .gap(2.);
+        .px(if ui.panel.width < 680. { 12. } else { 16. })
+        .py(14.)
+        .gap(4.);
     let mut populated = false;
     #[cfg(unix)]
     {
@@ -432,7 +432,7 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 .radius(7.)
                 .fill(ui.raised)
                 .on_press(|s: &mut AppState| {
-                    s.close_drawer();
+                    s.close_panel();
                     s.jump_next_attention();
                 })
                 .child(
@@ -461,11 +461,7 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 .truncate_fade(),
         );
     }
-    footer = footer.child(el().grow(1.)).child(
-        text("Esc")
-            .font(label_font(12., 460.).mono())
-            .color(ui.muted),
-    );
+    footer = footer.child(el().grow(1.));
 
     col()
         .key("notifications-drawer")

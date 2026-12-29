@@ -355,26 +355,15 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     state.select_page(&local_page);
     let mut window = runtime(state);
     window.frame(0.0);
-    let badge = format!("network-{machine_id}");
-    assert!(window.find(&badge).is_some());
-    assert!(window.find(&format!("{badge}-forwards")).is_some());
-    assert!(window.find(&format!("{badge}-share")).is_none());
-    assert!(window.find(&format!("status-{badge}")).is_none());
-    assert!(
-        window
-            .elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some(&format!("{badge}-count"))
-                && e.text.as_deref() == Some("2"))
-    );
-    press_button(&mut window, &badge);
+    window.update(|s, _| s.open_switcher());
+    window.frame(0.4);
+    let details_btn = format!("overview-machine-details-{machine_id}");
+    assert!(window.find(&details_btn).is_some());
+    press_button(&mut window, &details_btn);
     window.frame(0.4);
     window.frame(0.9);
     assert_eq!(window.state.active_page_id(), local_page);
-    assert_eq!(
-        window.state.tools_machine.as_deref(),
-        Some(machine_id.as_str())
-    );
+    assert_eq!(window.state.inspected_machine(), Some(machine_id.as_str()));
     assert!(window.find("tools").is_some());
     assert!(window.find(&format!("forward-{}", mapping.id)).is_some());
     assert!(
@@ -387,22 +376,16 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
             .find(&format!("forward-close-{}", mapping.id))
             .is_some()
     );
-    assert_eq!(window.find("toggle-share").is_some(), cfg!(unix));
+    assert_eq!(window.find("detail-net-auto").is_some(), cfg!(unix));
 
     let mappings = window.state.forwards.list();
     for (index, mapping) in mappings.iter().enumerate() {
         press_button(&mut window, &format!("forward-close-{}", mapping.id));
         window.frame(1.5 + index as f64);
-        assert_eq!(window.find(&badge).is_some(), index + 1 < mappings.len());
-        if index == 0 {
-            assert!(
-                window
-                    .elements()
-                    .iter()
-                    .any(|e| e.key.as_deref() == Some(&format!("{badge}-count"))
-                        && e.text.as_deref() == Some("1"))
-            );
-        }
+        assert_eq!(
+            window.state.forwards.list().len(),
+            mappings.len() - index - 1
+        );
     }
     assert!(window.state.forwards.list().is_empty());
     window.state.close_terminal(remote_id);

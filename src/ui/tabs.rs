@@ -760,13 +760,250 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     Some(present_solid(state, floating(ui, menu, 11.), 0., -3.))
 }
 
-pub(super) fn tab_bar(
-    ui: &Ui,
-    state: &AppState,
-    sidebar: bool,
-    chrome: rune::ChromeInsets,
-    width: f32,
-) -> El {
+fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
+    let unread = state.notification_bell_count();
+    let title = tr!(ui, "control.modeTitle");
+    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch);
+    let page = state.config.active_page();
+    let machine_name = state
+        .config
+        .machine(state.current_machine_id())
+        .map(|m| m.display_name(ui.messages))
+        .unwrap_or_else(|| tr!(ui, "machine.local"));
+    let context = if state.machine_home.is_some() || page.is_root() {
+        machine_name.to_owned()
+    } else if avail_w >= 720. {
+        format!("{machine_name} · {}", page.display_name(ui.messages))
+    } else {
+        page.display_name(ui.messages).to_owned()
+    };
+    let show_context = avail_w >= 460.;
+    let label = if unread > 0 {
+        format!("{title} · {context} · {unread}")
+    } else {
+        format!("{title} · {context}")
+    };
+    let help = if unread > 0 {
+        format!(
+            "{title}  {shortcut}\n{}",
+            tr!(ui, "notify.unreadSummary", count = unread)
+        )
+    } else {
+        format!("{title}  {shortcut}")
+    };
+    let mut btn = button(ui, row())
+        .key("quick-switch")
+        .role("button")
+        .label(label)
+        .help(help)
+        .h(30.)
+        .px(if show_context || unread > 0 { 9. } else { 7. })
+        .gap(6.)
+        .shrink_by(0.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.raised.alpha(if ui.dark { 0.72 } else { 0.92 }))
+        .border(
+            1.,
+            if unread > 0 {
+                ui.accent.alpha(0.45)
+            } else {
+                ui.foreground.alpha(if ui.dark { 0.08 } else { 0.10 })
+            },
+        )
+        .on_press(|s: &mut AppState| s.open_switcher())
+        .child(symbol(&GRID, 15., if unread > 0 { ui.accent } else { ui.body }).shrink_by(0.));
+    if show_context {
+        btn = btn.child(
+            text(context)
+                .key("work-context-label")
+                .font(label_font(12.5, 580.))
+                .color(ui.foreground)
+                .max_w(if avail_w >= 840. { 156. } else { 96. })
+                .min_w(0.)
+                .shrink()
+                .truncate_fade(),
+        );
+    }
+    if unread > 0 {
+        let count_text = if unread > 99 {
+            "99+".to_owned()
+        } else {
+            unread.to_string()
+        };
+        btn = btn.child(
+            row()
+                .key("unread-count")
+                .inert()
+                .shrink_by(0.)
+                .min_w(18.)
+                .h(18.)
+                .px(5.)
+                .center()
+                .radius(9.)
+                .fill(ui.accent)
+                .child(
+                    text(count_text)
+                        .font(label_font(10.5, 700.))
+                        .color(ui.accent_text)
+                        .nowrap(),
+                ),
+        );
+    }
+    btn
+}
+
+/// Passive, strictly non-clickable telemetry for the active machine in Work Mode.
+/// Never opens a popup or triggers navigation on click.
+fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
+    if avail_w < 540. {
+        return None;
+    }
+    let host = state.current_machine_id();
+    let machine = state.config.machine(host)?;
+    let shared_port = state.shared_port(host);
+    #[cfg(unix)]
+    let share_active = !machine.is_local() && (shared_port.is_some() || machine.share_network);
+    #[cfg(not(unix))]
+    let share_active = false;
+    let mut forward_count = 0usize;
+    let mut help_lines = Vec::new();
+    if share_active {
+        #[cfg(unix)]
+        let mode_detail = match machine.network_share_mode {
+            crate::config::NetworkShareMode::Env => tr!(ui, "control.netModeEnv"),
+            crate::config::NetworkShareMode::Auto | crate::config::NetworkShareMode::Tun => {
+                tr!(ui, "control.netModeAuto")
+            }
+        };
+        #[cfg(unix)]
+        if let Some(port) = shared_port {
+            help_lines.push(format!(
+                "{mode_detail} · {}",
+                tr!(ui, "sidebar.reverse", port = port)
+            ));
+        } else {
+            help_lines.push(format!("{mode_detail} · {}", tr!(ui, "tools.requested")));
+        }
+    }
+    for mapping in ui.mappings.iter().filter(|m| m.machine_id == host) {
+        forward_count += 1;
+        let remote = if mapping.remote_host.contains(':') {
+            format!("[{}]:{}", mapping.remote_host, mapping.remote_port)
+        } else {
+            format!("{}:{}", mapping.remote_host, mapping.remote_port)
+        };
+        help_lines.push(tr!(
+            ui,
+            "sidebar.forward",
+            local = mapping.local_port,
+            remote = remote
+        ));
+    }
+    let endpoint = state.machine_endpoint(machine);
+    let remote = !machine.is_local() && (endpoint.is_some() || state.machine_active(host));
+    if !share_active && forward_count == 0 && !remote {
+        return None;
+    }
+    let reading = endpoint.as_ref().and_then(|ep| state.probes.get(ep));
+    let mut pill = row()
+        .key("work-machine-status")
+        .shrink_by(0.)
+        .h(26.)
+        .px(8.)
+        .gap(5.)
+        .center_y()
+        .radius(7.)
+        .fill(ui.foreground.alpha(if ui.dark { 0.045 } else { 0.05 }));
+    let mut need_sep = false;
+    if share_active {
+        let mode_short = match machine.network_share_mode {
+            crate::config::NetworkShareMode::Env => "Env",
+            crate::config::NetworkShareMode::Auto | crate::config::NetworkShareMode::Tun => {
+                if matches!(
+                    state.helper_status(host),
+                    crate::network_state::HelperDeployStatus::Healthy { .. }
+                ) {
+                    "eBPF"
+                } else {
+                    "Env"
+                }
+            }
+        };
+        let tint = if shared_port.is_some() {
+            ui.online
+        } else {
+            ui.muted
+        };
+        pill = pill.child(symbol(&GLOBE, 12.5, tint).shrink_by(0.)).child(
+            text(mode_short)
+                .key("work-status-net-mode")
+                .font(label_font(12., 550.).mono())
+                .color(ui.body)
+                .nowrap(),
+        );
+        need_sep = true;
+    }
+    if forward_count > 0 {
+        if need_sep {
+            pill = pill.child(
+                text("·")
+                    .font(label_font(12., 500.))
+                    .color(ui.faint)
+                    .nowrap(),
+            );
+        }
+        pill = pill
+            .child(symbol(&PORT_FORWARD, 13., ui.accent).shrink_by(0.))
+            .child(
+                text(forward_count.to_string())
+                    .key("work-status-forwards")
+                    .font(label_font(12., 560.).mono())
+                    .color(ui.body)
+                    .nowrap(),
+            );
+        need_sep = true;
+    }
+    if remote {
+        use crate::latency::Reading;
+        let (rtt, tint) = match reading {
+            Some(Reading::Timed(d)) => (
+                latency_duration(d),
+                if d.as_millis() >= 200 {
+                    ui.warning
+                } else {
+                    ui.muted
+                },
+            ),
+            Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
+            Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
+            _ => ("…".to_owned(), ui.faint),
+        };
+        help_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
+        if need_sep {
+            pill = pill.child(
+                text("·")
+                    .font(label_font(12., 500.))
+                    .color(ui.faint)
+                    .nowrap(),
+            );
+        }
+        pill = pill.child(
+            text(rtt)
+                .key("work-status-latency")
+                .font(label_font(12., 520.).mono())
+                .color(tint)
+                .nowrap(),
+        );
+    }
+    if !help_lines.is_empty() {
+        pill = pill.help(help_lines.join("\n"));
+    }
+    Some(pill)
+}
+
+pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, width: f32) -> El {
+    let avail_w = (width - chrome.leading - chrome.trailing).max(0.);
     let mut bar = row()
         .key("terminal-tabs")
         .w_full()
@@ -777,21 +1014,16 @@ pub(super) fn tab_bar(
         .pr(9. + chrome.trailing)
         .center_y()
         .gap(5.)
-        .fill(c(ui.terminal.background));
-    if !sidebar {
-        bar = bar.child(glyph_button(
-            ui,
-            "expand-sidebar",
-            tr!(ui, "sidebar.expand"),
-            &SIDE,
-            |s, _| {
-                s.sidebar_open = true;
-                s.save()
-            },
-        ));
-        let active_machine_id = state.current_machine_id();
-        bar = bar.children(tools::network_badges(ui, state, active_machine_id, false));
-    }
+        .fill(ui.bg)
+        .child(control_mode_switch(ui, state, avail_w))
+        .child(
+            el().inert()
+                .shrink_by(0.)
+                .w(1.)
+                .h(16.)
+                .mx(2.)
+                .fill(ui.border),
+        );
     if state.machine_home.is_some() {
         if state
             .pages
@@ -824,7 +1056,7 @@ pub(super) fn tab_bar(
         .h(36.)
         .gap(2.)
         .center_y();
-    let tab_max_w = (width - chrome.leading - chrome.trailing - 130.).clamp(108., 232.);
+    let tab_max_w = (avail_w - 220.).clamp(96., 224.);
     if let Some(view) = state.current_view() {
         let units = view.units();
         let focused = state.focused_id();
@@ -1004,7 +1236,7 @@ pub(super) fn tab_bar(
                 .child(text(label).font(label_font(12., 600.)).color(ui.accent)),
         );
     }
-    let avail_w = width - chrome.leading - chrome.trailing;
+    bar = bar.children(work_machine_status(ui, state, avail_w));
     if avail_w > 480. && state.can_return_from_attention() {
         let label = tr!(ui, "notify.returnPrevious");
         bar = bar.child(
@@ -1040,7 +1272,7 @@ pub(super) fn tab_bar(
     {
         bar = bar.child(canvas_toggle_button(ui, state));
     }
-    bar.child(notifications_button(ui, state))
+    bar
 }
 
 fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
@@ -1098,65 +1330,10 @@ fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
         .children(badge)
 }
 
-fn notifications_button(ui: &Ui, state: &AppState) -> El {
-    let count = state.notification_bell_count();
-    let name = tr!(ui, "notify.title");
-    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::OpenNotifications);
-    let active = state.notifications_open();
-    button(ui, row())
-        .key("open-notifications")
-        .modal_exempt(state.notifications_open())
-        .role("button")
-        .checked(active)
-        .label(if count > 0 {
-            format!("{name} · {count}")
-        } else {
-            name.to_owned()
-        })
-        .help(format!("{name}  {shortcut}"))
-        .size(32., 30.)
-        .center()
-        .radius(7.)
-        .fill(if active {
-            ui.selected_bg
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(|s: &mut AppState| {
-            if s.notifications_open() {
-                s.close_drawer()
-            } else {
-                s.open_notifications()
-            }
-        })
-        .child(symbol(&BELL, 18., if active { ui.accent } else { ui.body }))
-        .children((count > 0).then(|| {
-            row()
-                .key("unread-count")
-                .inert()
-                .absolute(17., 0.)
-                .min_w(14.)
-                .px(3.)
-                .h(14.)
-                .center()
-                .radius(7.)
-                .fill(ui.accent)
-                .child(
-                    text(if count > 99 {
-                        "99+".to_owned()
-                    } else {
-                        count.to_string()
-                    })
-                    .font(label_font(9.5, 700.))
-                    .color(ui.accent_text),
-                )
-        }))
-}
-
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
     let preview = state.link_preview()?;
     let max_w = (state.main_width - 24.).clamp(96., 420.);
-    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - 34.).max(8.);
+    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM - 34.).max(8.);
     Some(
         row()
             .key("link-preview-pill")

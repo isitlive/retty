@@ -506,27 +506,18 @@ pub(super) fn view(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {
             );
         #[cfg(unix)]
         {
-            body = body
-                .child(switch(
-                    ui,
-                    "form-daemon",
-                    tr!(ui, "machine.hosted"),
-                    tr!(ui, "machine.hostedHelp"),
-                    form.remote_daemon,
-                    |s, _| {
-                        if let Some(f) = s.panel.machine_form_mut() {
-                            f.remote_daemon = !f.remote_daemon;
-                        }
-                    },
-                ))
-                .child(switch(
-                    ui,
-                    "form-share",
-                    tr!(ui, "machine.share"),
-                    tr!(ui, "machine.shareHelp"),
-                    form.share_network,
-                    |s, _| s.toggle_form_share(),
-                ));
+            body = body.child(switch(
+                ui,
+                "form-daemon",
+                tr!(ui, "machine.hosted"),
+                tr!(ui, "machine.hostedHelp"),
+                form.remote_daemon,
+                |s, _| {
+                    if let Some(f) = s.panel.machine_form_mut() {
+                        f.remote_daemon = !f.remote_daemon;
+                    }
+                },
+            ));
         }
     }
     if let Some(error) = &form.error {

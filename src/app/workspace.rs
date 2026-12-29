@@ -756,6 +756,20 @@ impl AppState {
         let active = self.active_page_id();
         self.select_page(&active);
     }
+
+    pub(crate) fn remove_page_preserving_panel(&mut self, page_id: &str) {
+        if self.config.pages.len() <= 1 {
+            self.warn(tr!("workspace.required"));
+            return;
+        }
+        let ids = self.page_sessions(page_id);
+        for id in ids {
+            self.close_terminal(id);
+        }
+        self.pages.remove(page_id);
+        self.config.remove_page(page_id);
+        self.save();
+    }
 }
 
 impl AppState {
