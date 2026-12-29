@@ -152,16 +152,28 @@ pub(super) fn signal(
 }
 
 pub(super) fn idle_icon(ui: &Ui, key: String) -> El {
+    idle_icon_sized(ui, key, 14.)
+}
+
+pub(super) fn idle_icon_sized(ui: &Ui, key: String, size: f32) -> El {
+    let compact = size <= 14.5;
+    let diameter = if compact { 10. } else { (size * 0.86).round() };
+    let stroke = if compact {
+        1.0
+    } else {
+        (size * 1.65 / 24.).clamp(1.25, 1.8)
+    };
+    let alpha = if compact { 0.78 } else { 0.88 };
     row()
         .key(key)
-        .size(14., 14.)
+        .size(size, size)
         .center()
         .label(tr!(ui, "switch.treeIdle"))
         .help(tr!(ui, "switch.treeIdle"))
         .child(
-            el().size(10., 10.)
-                .radius(5.)
-                .border(1., ui.faint.alpha(0.78)),
+            el().size(diameter, diameter)
+                .radius(diameter * 0.5)
+                .border(stroke, ui.faint.alpha(alpha)),
         )
 }
 
@@ -181,6 +193,31 @@ pub(super) fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
         _ => symbol(icon, 13., color),
     };
     mark.key(key).label(label).help(label)
+}
+
+pub(super) fn signal_icon_sized(ui: &Ui, status: SignalBadge, key: String, size: f32) -> El {
+    let (icon, color, label) = signal_visuals(ui, status);
+    let inner = match status {
+        SignalBadge::Blocked if !ui.reduce_motion => {
+            let dot = (size * 0.54).round().max(8.);
+            el().size(dot, dot)
+                .radius(dot * 0.5)
+                .fill(color)
+                .cycle(rune::Cycle {
+                    period: 2.8,
+                    ..BREATHE_CYCLE
+                })
+        }
+        SignalBadge::Working if !ui.reduce_motion => working_indicator(ui, size),
+        _ => symbol(icon, size, color),
+    };
+    row()
+        .key(key)
+        .size(size, size)
+        .center()
+        .label(label)
+        .help(label)
+        .child(inner)
 }
 
 pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {

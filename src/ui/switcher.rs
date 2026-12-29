@@ -656,7 +656,7 @@ fn overview_view(
                             );
                         }
                     })
-                    .child(bucket.icon(ui, format!("overview-stat-{kind}")))
+                    .child(bucket.strip_icon(ui, format!("overview-stat-{kind}")))
                     .child(
                         text(amount)
                             .font(label_font(13., 560.))

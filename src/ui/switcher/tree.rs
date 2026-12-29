@@ -155,16 +155,24 @@ impl StatusBucket {
         }
     }
 
-    pub(super) fn icon(self, ui: &Ui, key: String) -> El {
+    fn sized_icon(self, ui: &Ui, key: String, size: f32) -> El {
         use tabs::SignalBadge;
         let signal = match self {
-            Self::Idle => return tabs::idle_icon(ui, key),
+            Self::Idle => return tabs::idle_icon_sized(ui, key, size),
             Self::Done => SignalBadge::Done,
             Self::Working => SignalBadge::Working,
             Self::Blocked => SignalBadge::Blocked,
             Self::Error => SignalBadge::Error,
         };
-        tabs::signal_icon(ui, signal, key)
+        tabs::signal_icon_sized(ui, signal, key, size)
+    }
+
+    pub(super) fn strip_icon(self, ui: &Ui, key: String) -> El {
+        self.sized_icon(ui, key, 16.)
+    }
+
+    pub(super) fn card_icon(self, ui: &Ui, key: String) -> El {
+        self.sized_icon(ui, key, 22.)
     }
 }
 
@@ -591,16 +599,16 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
 
 fn attn_signal_dot(ui: &Ui, color: rune::Color, ripple: bool) -> El {
     let mut wrap = row()
-        .size(14., 14.)
+        .size(16., 16.)
         .center()
         .shrink_by(0.)
-        .child(el().size(6., 6.).radius(3.).fill(color));
+        .child(el().size(8., 8.).radius(4.).fill(color));
     if ripple && !ui.reduce_motion {
         wrap = wrap.child(
             el().inert()
                 .absolute(4., 4.)
-                .size(6., 6.)
-                .radius(3.)
+                .size(8., 8.)
+                .radius(4.)
                 .border(1., color)
                 .sequence(rune::Sequence::new(ATTN_RIPPLE).repeating().fps(30.0)),
         );
@@ -625,18 +633,18 @@ fn node_surface_colors(ui: &Ui, selected: bool) -> (rune::Color, rune::Color) {
 fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
     let key = format!("overview-signal-{}", page.id);
     let indicator = if page.counts.attention() > 0 {
-        el().size(6., 6.)
-            .radius(3.)
+        el().size(10., 10.)
+            .radius(5.)
             .fill(attention_color(ui, page.counts))
     } else if page.counts.working > 0 {
-        working_indicator(ui, 13.)
+        working_indicator(ui, 20.)
     } else {
-        el().size(6., 6.).radius(3.).fill(ui.faint.alpha(0.42))
+        el().size(8., 8.).radius(4.).fill(ui.faint.alpha(0.55))
     };
     row()
         .key(key)
         .shrink_by(0.)
-        .size(16., 16.)
+        .size(22., 22.)
         .center()
         .help(page.counts.summary_tooltip(ui))
         .child(indicator)
@@ -660,18 +668,18 @@ fn machine_card(
         attn_signal_dot(ui, attention_color(ui, counts), true)
     } else {
         let mut d = el()
-            .size(6., 6.)
-            .radius(3.)
+            .size(8., 8.)
+            .radius(4.)
             .fill(if branch.connecting {
                 ui.warning
             } else {
-                ui.faint.alpha(0.6)
+                ui.faint.alpha(0.65)
             })
             .shrink_by(0.);
         if branch.connecting && !ui.reduce_motion {
             d = d.cycle(BREATHE_CYCLE);
         }
-        row().size(14., 14.).center().shrink_by(0.).child(d)
+        row().size(16., 16.).center().shrink_by(0.).child(d)
     };
     let header = row().w_full().center_y().gap(6.).child(indicator).child(
         text(branch.name.clone())
@@ -715,41 +723,20 @@ fn machine_card(
 }
 
 fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: Target) -> El {
-    let header = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
+    let info = col()
+        .min_w(0.)
+        .grow(1.)
+        .gap(2.)
         .child(
             text(page.title.clone())
                 .key(format!("overview-title-{}", page.id))
+                .w_full()
                 .min_w(0.)
-                .grow(1.)
                 .truncate_fade()
                 .font(label_font(14.5, 600.))
                 .color(ui.foreground)
                 .help(page.title.clone()),
         )
-        .child(page_status_signal(ui, page));
-
-    let (fill, border) = node_surface_colors(ui, selected);
-    button(ui, col())
-        .key(format!("switch-item-{}", page.nav_idx))
-        .role("button")
-        .checked(page.is_current)
-        .label(format!("{} {}", page.title, page.cwd))
-        .w_full()
-        .h_full()
-        .px(16.)
-        .center()
-        .gap(2.)
-        .radius(8.)
-        .clip_rounded(8.)
-        .fill(fill)
-        .border(1.0, border)
-        .opacity(if dimmed { 0.85 } else { 1.0 })
-        .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
-        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(header)
         .child(
             text(page.cwd.clone())
                 .w_full()
@@ -758,7 +745,28 @@ fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: T
                 .font(label_font(12.5, 450.).mono())
                 .color(ui.muted)
                 .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip(ui))),
-        )
+        );
+
+    let (fill, border) = node_surface_colors(ui, selected);
+    button(ui, row())
+        .key(format!("switch-item-{}", page.nav_idx))
+        .role("button")
+        .checked(page.is_current)
+        .label(format!("{} {}", page.title, page.cwd))
+        .w_full()
+        .h_full()
+        .px(16.)
+        .center_y()
+        .gap(10.)
+        .radius(8.)
+        .clip_rounded(8.)
+        .fill(fill)
+        .border(1.0, border)
+        .opacity(if dimmed { 0.85 } else { 1.0 })
+        .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
+        .child(info)
+        .child(page_status_signal(ui, page))
 }
 
 fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, target: Target) -> El {
@@ -768,36 +776,42 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
     let is_attention = bucket_is_attention(bucket);
 
     let status_el = bucket
-        .icon(ui, state_key)
+        .card_icon(ui, state_key)
         .label(label)
         .help(label)
         .shrink_by(0.);
-    let header = row()
-        .w_full()
-        .center_y()
-        .gap(12.)
-        .child(
-            text(leaf.title.clone())
-                .key(format!("overview-terminal-title-{}", leaf.session_id))
+
+    let mut info = col().min_w(0.).grow(1.).gap(2.).child(
+        text(leaf.title.clone())
+            .key(format!("overview-terminal-title-{}", leaf.session_id))
+            .w_full()
+            .min_w(0.)
+            .truncate_fade()
+            .font(label_font(
+                14.5,
+                if selected || is_attention { 600. } else { 500. },
+            ))
+            .color(
+                if selected || is_attention || bucket == StatusBucket::Working {
+                    ui.foreground
+                } else {
+                    ui.body
+                },
+            ),
+    );
+    if let Some(sub) = &leaf.subtitle {
+        info = info.child(
+            text(sub.clone())
+                .w_full()
                 .min_w(0.)
-                .grow(1.)
                 .truncate_fade()
-                .font(label_font(
-                    14.5,
-                    if selected || is_attention { 600. } else { 500. },
-                ))
-                .color(
-                    if selected || is_attention || bucket == StatusBucket::Working {
-                        ui.foreground
-                    } else {
-                        ui.body
-                    },
-                ),
-        )
-        .child(status_el);
+                .font(label_font(12.5, 450.).mono())
+                .color(ui.muted),
+        );
+    }
 
     let (fill, border) = node_surface_colors(ui, selected);
-    let mut card = button(ui, col())
+    button(ui, row())
         .key(format!("switch-item-{}", leaf.nav_idx))
         .role("button")
         .checked(leaf.focused)
@@ -809,8 +823,8 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
         .w_full()
         .h_full()
         .px(16.)
-        .center()
-        .gap(2.)
+        .center_y()
+        .gap(12.)
         .radius(8.)
         .clip_rounded(8.)
         .fill(fill)
@@ -818,18 +832,8 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
         .opacity(if dimmed { 0.85 } else { 1.0 })
         .hover_border(ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }))
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(header);
-    if let Some(sub) = &leaf.subtitle {
-        card = card.child(
-            text(sub.clone())
-                .w_full()
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(12.5, 450.).mono())
-                .color(ui.muted),
-        );
-    }
-    card
+        .child(info)
+        .child(status_el)
 }
 
 enum PlacedNode<'a> {

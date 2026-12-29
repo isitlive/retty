@@ -2547,6 +2547,34 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
         working_rect[3] > idle_rect[3],
         "subdir terminal should be 2-line while matching cwd collapses to 1-line: working={working_rect:?} idle={idle_rect:?}"
     );
+    // Overview card status icons should be clearly legible (>= 20px) and vertically centered
+    // within both 2-line terminal cards and workspace cards.
+    let working_icon = rt
+        .presented(&format!("overview-term-signal-{t_working}"))
+        .unwrap()
+        .0;
+    let idle_icon = rt
+        .presented(&format!("overview-term-signal-{t_idle}"))
+        .unwrap()
+        .0;
+    let page_rect = rt.presented(&format!("overview-page-{page_id}")).unwrap().0;
+    let page_icon = rt.presented(&signal_key).unwrap().0;
+    assert!(
+        working_icon[2] >= 20.0 && idle_icon[2] >= 20.0 && page_icon[2] >= 20.0,
+        "overview card status icons must use enlarged card size: working={working_icon:?} idle={idle_icon:?} page={page_icon:?}"
+    );
+    let working_cy = working_rect[1] + working_rect[3] * 0.5;
+    let working_icon_cy = working_icon[1] + working_icon[3] * 0.5;
+    assert!(
+        (working_cy - working_icon_cy).abs() < 1.5,
+        "2-line terminal status icon must be vertically centered in its card: card={working_rect:?} icon={working_icon:?}"
+    );
+    let page_cy = page_rect[1] + page_rect[3] * 0.5;
+    let page_icon_cy = page_icon[1] + page_icon[3] * 0.5;
+    assert!(
+        (page_cy - page_icon_cy).abs() < 1.5,
+        "workspace status icon must be vertically centered in its card: card={page_rect:?} icon={page_icon:?}"
+    );
 
     // 2. Left/Right remembers last_child (`t_working`) and Enter opens it.
     rt.key(Key::Left.into());
