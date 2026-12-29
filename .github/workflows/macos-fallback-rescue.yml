@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   rescue:
-    name: Dispatch Intel macOS fallback when ARM64 runner acquisition aborts
+    name: Dispatch alternate macOS pool when runner acquisition aborts
     if: >-
       github.event.workflow_run.conclusion != 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      - name: Verify skipped fallback and dispatch macos-15-intel release build
+      - name: Verify macOS runner-acquisition failure and dispatch rescue release build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -55,14 +55,17 @@ jobs:
 
           jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=50")"
           musl_res="$(jq -r '.jobs[] | select(.name == "Build static Linux musl payloads (once)") | .conclusion' <<< "$jobs_json" | head -n 1)"
-          macos_res="$(jq -r '.jobs[] | select(.name == "macos (arm64 + x86_64 cross)") | .conclusion' <<< "$jobs_json" | head -n 1)"
-          fallback_res="$(jq -r '.jobs[] | select(.name == "macos fallback (x86_64 runner -> arm64 cross)") | .conclusion' <<< "$jobs_json" | head -n 1)"
-          echo "Jobs in run ${RUN_ID}: musl=${musl_res}, macos=${macos_res}, fallback=${fallback_res}"
+          release_res="$(jq -r '.jobs[] | select(.name == "Publish GitHub Release") | .conclusion' <<< "$jobs_json" | head -n 1)"
+          non_macos_ok="$(jq '[.jobs[] | select(.name == "linux-x86_64" or .name == "linux-arm64" or .name == "windows-x86_64") | select(.conclusion == "success")] | length' <<< "$jobs_json")"
+          macos_unacquired="$(jq '[.jobs[] | select(.name == "macos-arm64" or .name == "macos-x86_64") | select((.conclusion == "cancelled" or .conclusion == "failure") and (((.runner_name // "") == "") or (((.steps // []) | length) == 0)))] | length' <<< "$jobs_json")"
+          macos_real_fail="$(jq '[.jobs[] | select(.name == "macos-arm64" or .name == "macos-x86_64") | select(.conclusion != "success" and (((.runner_name // "") != "") and (((.steps // []) | length) > 0)))] | length' <<< "$jobs_json")"
+          echo "Jobs in run ${RUN_ID}: musl=${musl_res}, release=${release_res}, non_macos_ok=${non_macos_ok}/3, macos_unacquired=${macos_unacquired}, macos_real_fail=${macos_real_fail}"
 
-          # Only rescue when Linux payloads succeeded, primary ARM64 macOS failed/cancelled,
-          # and GitHub's runner broker skipped the in-workflow macos-x86-fallback job.
-          if [[ "$musl_res" != "success" || "$macos_res" == "success" || "$fallback_res" != "skipped" ]]; then
-            echo "Fallback already ran or failure was not a skipped macOS fallback; skipping rescue."
+          # Only rescue when Linux/Windows builds all succeeded, the release was not published,
+          # no macOS job failed after acquiring a runner, and at least one macOS job aborted
+          # during hosted runner acquisition.
+          if [[ "$musl_res" != "success" || "$release_res" == "success" || "$non_macos_ok" -ne 3 || "$macos_real_fail" -gt 0 || "$macos_unacquired" -eq 0 ]]; then
+            echo "Failure was not a pure macOS runner-acquisition abort; skipping rescue."
             exit 0
           fi
 
@@ -74,10 +77,10 @@ jobs:
             exit 0
           fi
 
-          echo "Dispatching macos-15-intel fallback build for release ${TAG}..."
+          echo "Dispatching macos-26-intel rescue build for release ${TAG}..."
           gh workflow run desktop-packages.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref "$TAG" \
-            -f macos_runner=macos-15-intel \
+            -f macos_runner=macos-26-intel \
             -f publish_release=true \
             -f release_tag="$TAG"
