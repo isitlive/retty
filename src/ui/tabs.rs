@@ -1105,7 +1105,7 @@ fn notifications_button(ui: &Ui, state: &AppState) -> El {
     let active = state.notifications_open();
     button(ui, row())
         .key("open-notifications")
-        .modal_exempt(state.can_switch_utility())
+        .modal_exempt(state.notifications_open())
         .role("button")
         .checked(active)
         .label(if count > 0 {

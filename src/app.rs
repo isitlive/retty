@@ -282,12 +282,14 @@ pub struct AppState {
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
+    pub(crate) last_aux_chime_at: Option<f64>,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
     pub(crate) attention_return: Option<(String, usize)>,
     pub(crate) last_clock: f64,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
+    pub permissions: crate::permissions::PermissionsRuntime,
     pub(crate) net_ui: crate::network_state::AppNetworkState,
     last_tools_tick: f64,
 }
@@ -425,6 +427,9 @@ pub enum Panel {
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
     Settings(Box<crate::manage::SettingsForm>),
+    Permissions {
+        onboarding: bool,
+    },
     Import(Box<crate::import::ImportForm>),
 }
 
@@ -442,6 +447,7 @@ impl AppState {
             }
         });
         state.updater = crate::update::Manager::new(true);
+        state.start_permissions_startup_probe();
         state
     }
 
@@ -465,6 +471,7 @@ impl AppState {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
         state.scratchpad.set_waker(wake.clone());
+        state.permissions.set_waker(wake.clone());
         state.wake = wake;
         state.persistence = Some(persistence);
         if state.config.persist_sessions && std::env::var_os("RETTY_NO_DAEMON").is_none() {
@@ -547,6 +554,7 @@ impl AppState {
         let notify_sound_enabled = config.notify_sound;
         let notify_delay_secs = config.notify_delay_secs;
         let notify_scope = config.notify_scope;
+        let permissions_checked_version = config.permissions_checked_version.clone();
         let scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
@@ -680,11 +688,18 @@ impl AppState {
             notify_center: crate::notify::center::NotificationCenter::default(),
             notify_hud: crate::notify::hud::NotificationHud::default(),
             chime_player: crate::notify::sound::ChimePlayer::new(false),
+            last_aux_chime_at: None,
             notify_push: Default::default(),
             attention_return: None,
             last_clock: 0.0,
             scratch: TextEdit::new(""),
             updater: crate::update::Manager::new(false),
+            permissions: crate::permissions::PermissionsRuntime::new(
+                crate::permissions::current_platform(),
+                env!("CARGO_PKG_VERSION"),
+                permissions_checked_version,
+                Default::default(),
+            ),
             net_ui: Default::default(),
             last_tools_tick: -1.0,
         }
@@ -1475,6 +1490,7 @@ impl AppState {
             changed |= form.poll(&self.config);
         }
         changed |= self.poll_settings_live();
+        changed |= self.poll_permissions();
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
             changed = true;
@@ -1507,6 +1523,11 @@ impl AppState {
                 .inbox
                 .poll_window(self.config.auto_receive, &mut issue, tx);
             let confirmation = self.inbox.confirmation.take();
+            if let Some(kind) = self.inbox.take_chime()
+                && !(self.window_focused && self.inbox_open())
+            {
+                self.play_attention_chime(kind, clock);
+            }
             if let Some(issue) = issue {
                 self.warn(issue);
             } else if let Some(message) = confirmation {
@@ -1533,8 +1554,14 @@ impl AppState {
                 let arrived =
                     self.scratchpad
                         .apply_daemon_notes(drained.notes, &sessions, self.focused_id());
-                if let Some(title) = arrived {
-                    self.acknowledge(tr!("scratchpad.arrived", title = title));
+                if !arrived.is_empty() {
+                    let needs_chime = arrived.iter().any(|n| n.background) || !self.window_focused;
+                    if needs_chime {
+                        self.play_attention_chime(crate::core::notify::AlertKind::Bell, clock);
+                    }
+                    if let Some(last_bg) = arrived.into_iter().rev().find(|n| n.background) {
+                        self.acknowledge(tr!("scratchpad.arrived", title = last_bg.title));
+                    }
                 }
             }
             #[cfg(unix)]

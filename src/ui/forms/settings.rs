@@ -90,6 +90,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(update_card(ui, state))
+        .child(permissions_card(ui, state))
         .child(divider(ui))
         .child(section_heading(
             ui,
@@ -456,6 +457,72 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
         .child(actions)
 }
 
+fn permissions_needs_attention(state: &AppState) -> bool {
+    use crate::core::permissions::{PermissionPlatform, PermissionStatus};
+    let core = &state.permissions.core;
+    match core.platform() {
+        PermissionPlatform::MacOs => !core.is_ready(),
+        PermissionPlatform::Linux | PermissionPlatform::Windows => core
+            .items()
+            .into_iter()
+            .any(|(_, status)| status == PermissionStatus::Denied),
+    }
+}
+
+fn permissions_card(ui: &Ui, state: &AppState) -> El {
+    let ready = state.permissions.core.is_ready();
+    let needs_attention = permissions_needs_attention(state);
+    let pending = state.permissions.core.pending_count();
+    let (detail, detail_color) = if ready {
+        (tr!(ui, "permissions.settingsReady").into(), ui.online)
+    } else if needs_attention {
+        (
+            tr!(ui, "permissions.settingsPending", count = pending),
+            ui.warning,
+        )
+    } else {
+        (tr!(ui, "permissions.settingsHint").into(), ui.muted)
+    };
+    row()
+        .key("settings-permissions-card")
+        .w_full()
+        .px(12.)
+        .py(11.)
+        .gap(12.)
+        .center_y()
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(3.)
+                .child(
+                    text(tr!(ui, "permissions.title"))
+                        .font(label_font(13., 600.))
+                        .color(ui.foreground),
+                )
+                .child(
+                    text(detail)
+                        .font(label_font(12., 500.))
+                        .color(detail_color)
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(
+            text_button(
+                ui,
+                "setting-open-permissions",
+                tr!(ui, "permissions.openCheck"),
+                false,
+                |s, _| s.open_permissions(false),
+            )
+            .h(30.)
+            .px(12.),
+        )
+}
+
 pub(super) fn open_config(ui: &Ui) -> El {
     let label = tr!(ui, "settings.openConfig");
     button(ui, row())
@@ -524,6 +591,44 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child({
+            let needs_attention = permissions_needs_attention(state);
+            button(ui, row())
+                .key("open-permissions")
+                .role("button")
+                .label(tr!(ui, "permissions.title"))
+                .h(34.)
+                .w_full()
+                .center_y()
+                .radius(6.)
+                .gap(8.)
+                .px(4.)
+                .on_press(|s: &mut AppState| s.open_permissions(false))
+                .child(symbol(
+                    &SHIELD_CHECK,
+                    15.,
+                    if needs_attention {
+                        ui.warning
+                    } else {
+                        ui.muted
+                    },
+                ))
+                .child(
+                    text(tr!(ui, "permissions.title"))
+                        .font(label_font(13., 550.))
+                        .color(ui.body)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
+                .children(needs_attention.then(|| {
+                    text(tr!(ui, "permissions.statusPending"))
+                        .font(label_font(12., 550.))
+                        .color(ui.warning)
+                        .nowrap()
+                }))
+                .child(symbol(&RIGHT, 14., ui.muted))
+        })
         .child(
             button(ui, row())
                 .key("general-tab")

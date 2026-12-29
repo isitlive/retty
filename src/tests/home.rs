@@ -148,6 +148,11 @@ fn machine_utilities_have_disjoint_actions_even_on_a_narrow_sidebar() {
         assert_eq!(rt.state.tools_machine.as_deref(), Some(id.as_str()));
         let (popup, _) = rt.presented("drawer").unwrap();
         assert!(popup[0] >= ui::sidebar_width(width), "{width} {popup:?}");
+        // Clicking the dimmed sidebar dismisses the centered modal cleanly without punch-through.
+        press_button(&mut rt, &files);
+        rt.frame(0.4);
+        assert!(!rt.state.tools_open);
+        // Clicking the machine files icon now opens the centered modal on that machine's browser.
         press_button(&mut rt, &files);
         rt.frame(0.4);
         assert!(rt.state.inbox_open());
@@ -157,13 +162,14 @@ fn machine_utilities_have_disjoint_actions_even_on_a_narrow_sidebar() {
         assert_eq!(rt.state.inbox.browser.as_ref().unwrap().host, id);
         let (popup, _) = rt.presented("drawer").unwrap();
         assert!(popup[0] >= ui::sidebar_width(width), "{width} {popup:?}");
-        press_button(&mut rt, "open-notifications");
+        // Switching inside the unified centered modal works seamlessly via its top tab bar.
+        press_button(&mut rt, "drawer-tab-notifications");
         rt.frame(0.4);
         assert!(rt.state.notifications_open());
-        press_button(&mut rt, &latency);
+        press_button(&mut rt, "drawer-tab-connections");
         rt.frame(0.4);
         assert!(rt.state.connections_open());
-        press_button(&mut rt, &latency);
+        press_button(&mut rt, "close-panel");
         rt.frame(0.4);
         assert!(!rt.state.tools_open);
         press_button(&mut rt, &files);

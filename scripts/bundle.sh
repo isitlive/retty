@@ -264,6 +264,13 @@ if [ "$os" = macos ]; then
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>Retty needs access to your Desktop folder so terminals and tools you run inside Retty can read and write files there.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Retty needs access to your Documents folder so terminals and tools you run inside Retty can read and write files there.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Retty needs access to your Downloads folder to save received files and allow terminals inside Retty to access files there.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Retty needs access to removable volumes so terminals and tools you run inside Retty can access external drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>Retty needs access to network volumes so terminals and tools you run inside Retty can access mounted network shares.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Retty needs local network access to connect to SSH servers and Retty daemons on your local network.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Retty needs Automation permission when tools you run inside a terminal send Apple Events to other applications.</string>
 </dict>
 </plist>
 PLIST

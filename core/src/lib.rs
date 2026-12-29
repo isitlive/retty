@@ -10,6 +10,7 @@
 pub mod host_lifecycle;
 pub mod notify;
 pub mod paste_guard;
+pub mod permissions;
 pub mod recovery;
 
 #[cfg(test)]

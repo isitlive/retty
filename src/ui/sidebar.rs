@@ -432,7 +432,6 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
                 .size(26., 26.)
                 .shrink_by(0.)
                 .checked(selected)
-                .modal_exempt(state.can_switch_utility())
                 .fill(if selected {
                     ui.accent.alpha(0.15)
                 } else {

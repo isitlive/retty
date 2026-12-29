@@ -162,18 +162,39 @@ impl AppState {
         }
     }
 
+    /// Plays a calm attention chime for non-PTY interrupts (incoming files, transfer failures,
+    /// and Agent tool pushes via `retty view`), honoring user sound/scope preferences and rate limit.
+    pub(crate) fn play_attention_chime(&mut self, kind: AlertKind, clock: f64) {
+        if !self.config.notify_sound || !self.config.notify_scope.allows(kind) {
+            return;
+        }
+        let allow_chime = self
+            .last_aux_chime_at
+            .is_none_or(|prev| clock - prev >= crate::core::notify::CHIME_MIN_GAP_SECS);
+        if allow_chime {
+            self.last_aux_chime_at = Some(clock);
+            self.chime_player.play(kind);
+        }
+    }
+
     fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
+        let open_canvas = self.scratchpad.unread(session_id) > 0;
         self.notify_center.mark_session_read(session_id);
         if self.config.page(page_id).is_some() {
             self.select_page(page_id);
         }
         if self.session(session_id).is_some() {
             self.activate_terminal(session_id);
+            if open_canvas && !self.scratchpad_dock_visible() && !self.scratchpad_open() {
+                self.open_scratchpad();
+            }
         }
     }
 
     pub fn open_notifications(&mut self) {
         self.prune_zombie_notifications();
+        self.tools_machine = None;
+        self.tools_picker = false;
         self.select_drawer_tab(DrawerTab::Notifications);
     }
 
@@ -777,6 +798,7 @@ impl AppState {
                     self.notify_hud.sync(&alerts, extra, dark, lang);
                 }
                 NotifyEffect::PlayChime(kind) => {
+                    self.last_aux_chime_at = Some(self.last_clock);
                     self.chime_player.play(kind);
                 }
                 NotifyEffect::FocusSession {

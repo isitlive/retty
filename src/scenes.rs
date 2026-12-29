@@ -119,6 +119,16 @@ pub(super) const SCENES: &[Scene] = &[
         chinese(s);
         s.open_settings();
     }),
+    ("permissions-zh", |s| {
+        chinese(s);
+        preview_macos_permissions(s);
+    }),
+    ("permissions-en", |s| {
+        s.config.appearance.language = i18n::Language::English;
+        #[cfg(not(test))]
+        s.config.appearance.language.apply();
+        preview_macos_permissions(s);
+    }),
     ("shortcuts-zh", |s| {
         chinese(s);
         s.open_settings();
@@ -155,6 +165,31 @@ fn chinese(state: &mut AppState) {
     state.config.appearance.language = i18n::Language::Chinese;
     #[cfg(not(test))]
     state.config.appearance.language.apply();
+}
+
+fn preview_macos_permissions(state: &mut AppState) {
+    use crate::core::permissions::{PermissionId, PermissionPlatform, PermissionStatus};
+    state.permissions = crate::permissions::PermissionsRuntime::new(
+        PermissionPlatform::MacOs,
+        env!("CARGO_PKG_VERSION"),
+        None,
+        state.wake.clone(),
+    );
+    state.permissions.core.apply_preview_states(&[
+        (
+            PermissionId::FullDiskAccess,
+            PermissionStatus::NeedsSettings,
+        ),
+        (PermissionId::Desktop, PermissionStatus::Granted),
+        (PermissionId::Documents, PermissionStatus::NotChecked),
+        (PermissionId::Downloads, PermissionStatus::Denied),
+        (
+            PermissionId::LocalNetwork,
+            PermissionStatus::OptionalManaged,
+        ),
+    ]);
+    state.permissions.core.set_panel_open(true);
+    state.panel = app::Panel::Permissions { onboarding: true };
 }
 
 fn directory(state: &mut AppState, count: usize) {

@@ -1,7 +1,20 @@
-//! The bell presents live reminders and their history without changing the terminal grid.
+//! Centered attention / exception-control-flow (ECF) dispatcher modal:
+//! unifies terminal/Agent state interrupts, Agent Canvas (`retty view`) pushes,
+//! and incoming/failed file transfers (`retty send`) into one calm jump hub.
 use super::*;
 use crate::core::notify::AlertKind;
 use crate::notify::center::NotificationRecord;
+
+fn kind_pill(label: &'static str, tone: rune::Color) -> El {
+    row()
+        .shrink_by(0.)
+        .h(20.)
+        .px(7.)
+        .center()
+        .radius(10.)
+        .fill(tone.alpha(0.15))
+        .child(text(label).font(label_font(12., 600.)).color(tone).nowrap())
+}
 
 fn card(
     ui: &Ui,
@@ -10,15 +23,18 @@ fn card(
     kind: AlertKind,
     record: Option<&NotificationRecord>,
 ) -> El {
-    use super::tabs::{SignalBadge, signal_icon};
-    let (label, mark) = match kind {
-        AlertKind::Blocked => (tr!(ui, "notify.blocked"), Some(SignalBadge::Blocked)),
-        AlertKind::Error => (tr!(ui, "notify.error"), Some(SignalBadge::Error)),
-        AlertKind::Done if record.is_none() && state.scratchpad.unread(session) > 0 => {
-            (tr!(ui, "canvas.title"), None)
-        }
-        AlertKind::Done => (tr!(ui, "notify.done"), Some(SignalBadge::Done)),
-        AlertKind::Bell => (tr!(ui, "notify.bell"), None),
+    use super::tabs::{SignalBadge, signal_icon_sized};
+    let is_canvas = record.is_none() && state.scratchpad.unread(session) > 0;
+    let (label, tone, mark) = match kind {
+        AlertKind::Blocked => (
+            tr!(ui, "notify.blocked"),
+            ui.warning,
+            Some(SignalBadge::Blocked),
+        ),
+        AlertKind::Error => (tr!(ui, "notify.error"), ui.danger, Some(SignalBadge::Error)),
+        AlertKind::Done if is_canvas => (tr!(ui, "notify.agentMessage"), ui.accent, None),
+        AlertKind::Done => (tr!(ui, "notify.done"), ui.online, Some(SignalBadge::Done)),
+        AlertKind::Bell => (tr!(ui, "notify.bell"), ui.accent, None),
     };
     let alert = record.map(|r| r.id);
     let key = alert.map_or_else(
@@ -26,9 +42,15 @@ fn card(
         |id| format!("notify-item-{id}"),
     );
     let icon = match mark {
-        Some(status) => signal_icon(ui, status, format!("{key}-icon")),
-        None if kind == AlertKind::Bell => symbol(&BELL, 15., ui.accent),
-        None => symbol(&DOCUMENT, 15., ui.accent),
+        Some(status) => signal_icon_sized(ui, status, format!("{key}-icon"), 18.),
+        None if kind == AlertKind::Bell => row()
+            .size(18., 18.)
+            .center()
+            .child(symbol(&BELL, 16., ui.accent)),
+        None => row()
+            .size(18., 18.)
+            .center()
+            .child(symbol(&DOCUMENT, 16., ui.accent)),
     };
     let Some(page_id) = record
         .map(|r| r.page_id.as_str())
@@ -47,15 +69,32 @@ fn card(
     if let Some(page) = page
         && !page.is_root()
     {
-        path.push_str("   ›   ");
+        path.push_str("  ›  ");
         path.push_str(page.display_name(ui.messages));
     }
-    let title = record.map_or_else(
+    let session_title = record.map_or_else(
         || state.short_notification_title(session, page_id, &crate::config::home_dir()),
         |r| r.tab_title.clone(),
     );
+    let title = if is_canvas {
+        if let Some(doc_title) = state
+            .scratchpad
+            .canvas(session)
+            .active()
+            .map(|a| a.title.clone())
+            .filter(|t| !t.trim().is_empty())
+        {
+            path.push_str("  ·  ");
+            path.push_str(&session_title);
+            doc_title
+        } else {
+            session_title
+        }
+    } else {
+        session_title
+    };
     if let Some(record) = record {
-        path.push_str("   ·   ");
+        path.push_str("  ·  ");
         path.push_str(&relative_age(ui, record.received_at));
     }
     let hint = format!("{label} · {title} · {path}");
@@ -70,11 +109,11 @@ fn card(
         .label(hint.clone())
         .help(hint)
         .w_full()
-        .h(57.)
+        .h(62.)
         .center_y()
-        .gap(10.)
-        .px(9.)
-        .radius(7.)
+        .gap(12.)
+        .px(12.)
+        .radius(9.)
         .hover_group()
         .on_press(move |s: &mut AppState| {
             if let Some(id) = alert {
@@ -83,18 +122,26 @@ fn card(
                 s.jump_to_attention(session);
             }
         })
-        .child(icon)
+        .child(icon.shrink_by(0.))
         .child(
             col()
                 .min_w(0.)
                 .grow(1.)
                 .gap(4.)
                 .child(
-                    text(title)
-                        .font(label_font(13., if unread { 610. } else { 510. }))
-                        .color(ui.foreground)
+                    row()
                         .w_full()
-                        .truncate_fade(),
+                        .center_y()
+                        .gap(8.)
+                        .child(
+                            text(title)
+                                .font(label_font(13.5, if unread { 620. } else { 520. }))
+                                .color(if unread { ui.foreground } else { ui.body })
+                                .min_w(0.)
+                                .shrink()
+                                .truncate_fade(),
+                        )
+                        .child(kind_pill(label, tone)),
                 )
                 .child(
                     text(path)
@@ -106,7 +153,7 @@ fn card(
         )
         .child(
             row()
-                .size(22., 22.)
+                .size(24., 24.)
                 .center()
                 .shrink_by(0.)
                 .children(unread.then(|| {
@@ -131,7 +178,7 @@ fn card(
                         },
                     )
                     .absolute(0., 0.)
-                    .size(22., 22.)
+                    .size(24., 24.)
                     .group_opacity(0., 1.),
                 ),
         )
@@ -144,7 +191,9 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
         .min_h(0.)
         .grow(1.)
         .w_full()
-        .pb(8.);
+        .px(12.)
+        .py(10.)
+        .gap(2.);
     let mut populated = false;
     #[cfg(unix)]
     {
@@ -170,7 +219,10 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                     count = summary.pending_decisions
                 ));
             }
-            let detail = parts.join(" · ");
+            let mut detail = parts.join(" · ");
+            if let Some(name) = state.inbox.latest_alert_filename() {
+                detail = format!("{name}  ·  {detail}");
+            }
             let warn_only = summary.unread_received == 0
                 && (summary.failed() > 0 || summary.pending_decisions > 0);
             let tint = if warn_only { ui.warning } else { ui.accent };
@@ -190,27 +242,33 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 .help(detail.clone())
                 .min_w(0.)
                 .grow(1.)
-                .h(56.)
+                .h(62.)
                 .center_y()
-                .gap(10.)
-                .px(9.)
-                .radius(7.)
+                .gap(12.)
+                .px(12.)
+                .radius(9.)
+                .fill(tint.alpha(if ui.dark { 0.08 } else { 0.06 }))
+                .border(1., tint.alpha(0.24))
                 .on_press(move |s: &mut AppState| {
-                    s.open_inbox();
-                    s.inbox.select(target_filter);
+                    s.open_inbox_with_filter(target_filter);
                 })
-                .child(symbol(&INBOX, 16., tint))
+                .child(symbol(&INBOX, 18., tint))
                 .child(
                     col()
                         .min_w(0.)
                         .grow(1.)
                         .gap(3.)
                         .child(
-                            text(tr!(ui, "inbox.title"))
-                                .font(label_font(13., 610.))
-                                .color(ui.foreground)
+                            row()
                                 .w_full()
-                                .truncate_fade(),
+                                .center_y()
+                                .gap(8.)
+                                .child(
+                                    text(tr!(ui, "inbox.title"))
+                                        .font(label_font(13.5, 620.))
+                                        .color(ui.foreground),
+                                )
+                                .child(kind_pill(tr!(ui, "notify.filesCategory"), tint)),
                         )
                         .child(
                             text(detail)
@@ -222,26 +280,29 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 )
                 .child(
                     text(count.to_string())
-                        .font(label_font(13., 600.))
+                        .font(label_font(13., 650.))
                         .color(tint),
                 )
                 .child(symbol(&RIGHT, 14., ui.muted));
-            let mut transfer_row = row().w_full().center_y().gap(4.).child(transfers_btn);
+            let mut transfer_row = row()
+                .key("notification-transfers-row")
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .child(transfers_btn);
             if summary.acknowledgeable() > 0 {
-                transfer_row = transfer_row
-                    .child(el().w(1.).h(20.).fill(ui.hairline).shrink_by(0.))
-                    .child(
-                        glyph_button(
-                            ui,
-                            "notification-transfers-read",
-                            tr!(ui, "notify.markFilesRead"),
-                            &CHECK,
-                            |s, _| {
-                                s.inbox.acknowledge_notifications();
-                            },
-                        )
-                        .size(28., 28.),
-                    );
+                transfer_row = transfer_row.child(
+                    glyph_button(
+                        ui,
+                        "notification-transfers-read",
+                        tr!(ui, "notify.markFilesRead"),
+                        &CHECK,
+                        |s, _| {
+                            s.inbox.acknowledge_notifications();
+                        },
+                    )
+                    .size(30., 30.),
+                );
             }
             list = list.child(transfer_row);
         }
@@ -263,14 +324,21 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
 
     if !live.is_empty() || !unread_records.is_empty() {
         if populated {
-            list = list.child(el().w_full().h(1.).my(6.).fill(ui.hairline));
+            list = list.child(
+                el().key("notify-divider-unread")
+                    .w_full()
+                    .h(1.)
+                    .my(6.)
+                    .fill(ui.hairline),
+            );
         }
         populated = true;
         list = list.child(
             text(tr!(ui, "notify.unread"))
-                .font(label_font(12., 550.))
+                .key("notify-heading-unread")
+                .font(label_font(12., 600.))
                 .color(ui.muted)
-                .px(10.)
+                .px(12.)
                 .py(4.),
         );
         for (sid, kind) in live {
@@ -288,14 +356,21 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
     }
     if !read_records.is_empty() {
         if populated {
-            list = list.child(el().w_full().h(1.).my(6.).fill(ui.hairline));
+            list = list.child(
+                el().key("notify-divider-read")
+                    .w_full()
+                    .h(1.)
+                    .my(6.)
+                    .fill(ui.hairline),
+            );
         }
         populated = true;
         list = list.child(
             text(tr!(ui, "notify.read"))
-                .font(label_font(12., 550.))
+                .key("notify-heading-read")
+                .font(label_font(12., 600.))
                 .color(ui.muted)
-                .px(10.)
+                .px(12.)
                 .py(4.),
         );
         for record in read_records {
@@ -316,15 +391,16 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
             col()
                 .key("notify-center-empty")
                 .w_full()
-                .px(16.)
-                .py(18.)
-                .gap(6.)
+                .grow(1.)
+                .px(24.)
+                .py(28.)
+                .gap(8.)
                 .center()
-                .child(symbol(&BELL, 20., ui.faint))
-                .child(text(title).font(label_font(13., 560.)).color(ui.body))
+                .child(symbol(&BELL, 24., ui.faint))
+                .child(text(title).font(label_font(14., 600.)).color(ui.foreground))
                 .child(
                     text(subtitle)
-                        .font(label_font(12., 450.))
+                        .font(label_font(12.5, 460.))
                         .color(ui.muted)
                         .align(rune::Align::Center)
                         .w_full()
@@ -332,26 +408,29 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                 ),
         );
     }
-    let mut content = col()
-        .key("notifications-drawer")
+
+    let mut footer = row()
+        .key("notify-center-footer")
         .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .px(10.)
-        .pb(8.)
-        .child(list);
+        .h(48.)
+        .shrink_by(0.)
+        .px(14.)
+        .gap(10.)
+        .center_y()
+        .border_sides([1., 0., 0., 0.], ui.hairline);
     if attention.is_some() || state.can_return_from_attention() {
-        content = content.child(
+        footer = footer.child(
             button(ui, row())
                 .key("top-attention-jump")
                 .role("button")
                 .label(tr!(ui, "notify.nextAttention"))
                 .help(tr!(ui, "notify.attentionJumpHelp"))
                 .center_y()
-                .h(36.)
-                .px(9.)
-                .w_full()
-                .radius(6.)
+                .h(32.)
+                .px(10.)
+                .gap(8.)
+                .radius(7.)
+                .fill(ui.raised)
                 .on_press(|s: &mut AppState| {
                     s.close_drawer();
                     s.jump_next_attention();
@@ -362,18 +441,37 @@ pub(super) fn body(ui: &Ui, state: &AppState) -> El {
                     } else {
                         tr!(ui, "notify.returnPrevious")
                     })
-                    .grow(1.)
-                    .min_w(0.)
-                    .font(label_font(12., 470.))
-                    .color(ui.muted)
-                    .truncate_fade(),
+                    .font(label_font(12.5, 580.))
+                    .color(ui.foreground)
+                    .nowrap(),
                 )
                 .child(
                     text(state.shortcut_label(crate::shortcuts::ShortcutAction::NextAttention))
-                        .font(label_font(12., 480.))
-                        .color(ui.muted),
+                        .font(label_font(12., 480.).mono())
+                        .color(ui.muted)
+                        .nowrap(),
                 ),
         );
+    } else {
+        footer = footer.child(
+            text(tr!(ui, "notify.allClear"))
+                .font(label_font(12., 460.))
+                .color(ui.muted)
+                .min_w(0.)
+                .truncate_fade(),
+        );
     }
-    content
+    footer = footer.child(el().grow(1.)).child(
+        text("Esc")
+            .font(label_font(12., 460.).mono())
+            .color(ui.muted),
+    );
+
+    col()
+        .key("notifications-drawer")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .child(list)
+        .child(footer)
 }

@@ -58,7 +58,6 @@ pub(super) fn network_badges(ui: &Ui, state: &AppState, host: &str, sidebar: boo
         .key(key.clone())
         .role("button")
         .checked(selected)
-        .modal_exempt(state.can_switch_utility())
         .fill(if selected {
             ui.accent.alpha(0.14)
         } else {

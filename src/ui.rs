@@ -296,35 +296,40 @@ fn floating(ui: &Ui, node: El, radius: f32) -> El {
 
 fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
     let panel = ui.panel;
-    let margin = if drawer { 9. } else { 18. };
-    // Keep the source controls reachable when switching between machine
-    // popovers. History and send forms need their full width for row actions.
-    let mut w = width.min(panel.width - 2. * margin);
-    if drawer && state.sidebar_open {
-        #[cfg(unix)]
-        let anchored =
-            !state.inbox_open() || state.inbox.fetch_open && state.inbox.send_draft.is_none();
-        #[cfg(not(unix))]
-        let anchored = true;
-        if anchored {
-            w = w.min((panel.width - sidebar_width(panel.width) - 2. * margin).max(302.));
-        }
-    }
-    let x = if drawer && state.notifications_open() {
-        panel.width - margin - w
-    } else if drawer
-        && state.sidebar_open
-        && sidebar_width(panel.width) + w + 2. * margin <= panel.width
-    {
-        sidebar_width(panel.width) + 7.
-    } else if drawer && !state.sidebar_open {
-        margin
+    let centered_drawer = drawer && state.drawer_centered();
+    let centered = !drawer || centered_drawer;
+    let margin = if !drawer || (centered_drawer && panel.width >= 760.) {
+        18.
     } else {
-        (panel.width - w) / 2.
+        9.
+    };
+    // Centered modals sit dead-center on normal windows and center within the
+    // workspace pane on narrow windows with an open sidebar so they stay clear of it.
+    let mut w = width.min(panel.width - 2. * margin);
+    let side_w = if state.sidebar_open {
+        sidebar_width(panel.width)
+    } else {
+        0.
+    };
+    if centered_drawer && state.sidebar_open && (panel.width - w) * 0.5 < side_w + margin {
+        let room = (panel.width - side_w - 2. * margin).max(302.);
+        w = w.min(room);
+    }
+    let x = if centered {
+        let window_center_x = ((panel.width - w) * 0.5).max(margin);
+        if centered_drawer && state.sidebar_open && window_center_x < side_w + margin {
+            (side_w + ((panel.width - side_w - w) * 0.5).max(margin)).min(panel.width - margin - w)
+        } else {
+            window_center_x
+        }
+    } else if state.sidebar_open && side_w + w + 2. * margin <= panel.width {
+        side_w + 7.
+    } else {
+        margin
     };
     let controls =
         x < panel.chrome.leading + 5. || x + w > panel.width - panel.chrome.trailing - 5.;
-    let top = if drawer {
+    let top = if !centered {
         TITLEBAR_HEIGHT + if ui.panel.short { 6. } else { 12. }
     } else if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
         42.
@@ -332,7 +337,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
         margin
     };
     let h = height.min(panel.height - margin - top);
-    let y = if drawer {
+    let y = if !centered {
         top
     } else {
         ((panel.height - h) * 0.5).max(top)
@@ -345,7 +350,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
             .size(w, h)
             .modal(true, |s: &mut AppState| s.back())
             .child(body),
-        if drawer { 13. } else { 17. },
+        if centered { 15. } else { 13. },
     );
     let scrim = el()
         .key("scrim")
@@ -353,22 +358,22 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
         .absolute(0., 0.)
         .w_full()
         .h_full()
-        .fill(c(0x050615).alpha(if drawer {
-            if panel.width < 620. { 0.2 } else { 0. }
-        } else if ui.dark {
-            0.44
+        .fill(c(0x050615).alpha(if centered {
+            if ui.dark { 0.42 } else { 0.22 }
+        } else if panel.width < 620. {
+            0.2
         } else {
-            0.23
+            0.
         }));
     col()
         .key("overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
-        .child(if drawer {
-            present_solid(state, card, 0., -5.)
+        .child(if centered {
+            present_solid(state, card, 0., 6.)
         } else {
-            present_solid(state, card, 0., 8.)
+            present_solid(state, card, 0., -5.)
         })
 }
 
@@ -413,100 +418,11 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
 }
 
 fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    use crate::app::DrawerTab;
-    let (width, height) = match state.drawer_tab {
-        DrawerTab::Notifications => {
-            let rows = state.notify_center.records().len() + state.unrecorded_attention().count();
-            #[cfg(unix)]
-            let rows = rows + usize::from(state.inbox.notification_count() > 0);
-            (342., (148. + rows as f32 * 64.).clamp(242., 566.))
-        }
-        DrawerTab::Connections => {
-            let host = state
-                .tools_machine
-                .as_deref()
-                .unwrap_or(state.current_machine_id());
-            let machine = state.config.machine(host);
-            let mappings = ui.mappings.iter().filter(|m| m.machine_id == host).count();
-            let height = if machine.is_some_and(|m| m.is_local()) {
-                (210.
-                    + mappings as f32 * 124.
-                    + if state.net_ui.forward_form_open {
-                        136.
-                    } else {
-                        0.
-                    })
-                .min(668.)
-            } else {
-                let mut h = if state.net_ui.history_collapsed {
-                    344.
-                } else {
-                    428.
-                };
-                if let Some(m) = machine {
-                    let routes = m.all_routes();
-                    if routes.len() > 1
-                        || routes.first().is_some_and(|r| !r.label.trim().is_empty())
-                    {
-                        h += 34. + routes.len() as f32 * 58.;
-                    }
-                    if m.share_network
-                        && state.machine_active(host)
-                        && !matches!(
-                            state.helper_status(host),
-                            crate::network_state::HelperDeployStatus::Idle
-                                | crate::network_state::HelperDeployStatus::Probing
-                                | crate::network_state::HelperDeployStatus::UnsupportedPlatform
-                                | crate::network_state::HelperDeployStatus::Healthy { .. }
-                        )
-                    {
-                        h += 94.;
-                    }
-                }
-                if state.net_ui.forward_form_open {
-                    h += 136.;
-                }
-                h += mappings as f32 * 124.;
-                if state.net_ui.details_open {
-                    let active_traffic = state.host_traffic(host).is_some_and(|(snap, _)| {
-                        snap.total_conns > 0
-                            || snap.active_conns > 0
-                            || snap.tx_bytes > 0
-                            || snap.rx_bytes > 0
-                            || snap.last_error != retty_net::TrafficErrorKind::None
-                    });
-                    h += if active_traffic { 126. } else { 58. };
-                }
-                if state.host_network_summary(host).stale_upstream > 0 {
-                    h += 160.;
-                }
-                h.min(668.)
-            };
-            (368., height)
-        }
-        #[cfg(unix)]
-        DrawerTab::Inbox => {
-            let height = if state.inbox.fetch_open && state.inbox.send_draft.is_none() {
-                let rows = state
-                    .inbox
-                    .browser
-                    .as_ref()
-                    .map_or(3, |b| b.entries.len().max(2));
-                let edits =
-                    usize::from(state.inbox.path_open) + usize::from(state.inbox.search_open);
-                (205. + 40. * (rows + edits) as f32).min(576.)
-            } else if state.inbox.send_draft.is_none()
-                && state.inbox.entries.is_empty()
-                && state.inbox.sent.is_empty()
-            {
-                412.
-            } else {
-                676.
-            };
-            (398., height)
-        }
-    };
-    layer(ui, state, body, width, height, true)
+    // Keep a uniform frame across all three Blackboard tabs (`Notifications`, `Inbox`,
+    // `Connections`) so switching tabs never makes the top tab bar jump vertically.
+    const BLACKBOARD_WIDTH: f32 = 560.;
+    const BLACKBOARD_HEIGHT: f32 = 580.;
+    layer(ui, state, body, BLACKBOARD_WIDTH, BLACKBOARD_HEIGHT, true)
 }
 
 // Transient messages never participate in layout, hit testing or focus.

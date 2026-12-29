@@ -663,6 +663,9 @@ pub struct AppConfig {
     pub auto_rebuild_missing_remote: bool,
     /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
     pub auto_resume_sessions: bool,
+    /// Last app version for which the user completed or deferred the OS permissions check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions_checked_version: Option<String>,
     /// User-customized application keyboard shortcuts (only non-default overrides are stored).
     #[serde(
         default,
@@ -703,6 +706,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,
+            permissions_checked_version: None,
             shortcuts: BTreeMap::new(),
         }
     }

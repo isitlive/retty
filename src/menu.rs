@@ -58,6 +58,12 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             None,
             |s, _| s.open_settings(),
         ),
+        item(
+            tr!(@get lang, "permissions.menuTitle"),
+            "app-permissions",
+            None,
+            |s, _| s.open_permissions(false),
+        ),
         // Terminal / Shell menu
         item(
             tr!(@get lang, "terminal.add"),
@@ -261,6 +267,7 @@ mod tests {
                 );
             }
             assert!(ids.contains("app-about"));
+            assert!(ids.contains("app-permissions"));
             assert!(ids.contains("shell-connect-machine"));
             assert!(ids.contains("view-canvas"));
             assert!(ids.contains("help-docs"));

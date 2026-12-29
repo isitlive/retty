@@ -293,6 +293,7 @@ impl AppState {
     pub fn close_panel(&mut self) {
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
+        self.permissions.core.set_panel_open(false);
         self.panel = Panel::None;
         self.scratchpad.zoom_target = None;
         self.scratchpad.drop_hover = false;
@@ -311,24 +312,6 @@ impl AppState {
         {
             false
         }
-    }
-
-    /// Let the other utility buttons replace a popover directly. Never bypass
-    /// a prompt, retarget a draft, or make the terminal behind it clickable.
-    pub(crate) fn can_switch_utility(&self) -> bool {
-        if !self.tools_open
-            || !matches!(self.panel, Panel::None)
-            || self.confirming_removal()
-            || self.pending_paste.is_some()
-            || self.net_ui.forward_form_open
-        {
-            return false;
-        }
-        #[cfg(unix)]
-        if self.inbox_open() && (self.inbox.actions.is_some() || self.inbox.send_draft.is_some()) {
-            return false;
-        }
-        true
     }
 
     pub fn connections_open(&self) -> bool {
@@ -579,10 +562,10 @@ impl AppState {
             return;
         }
         self.open_inbox();
+        self.tools_machine = Some(id.into());
         if self.inbox.send_draft.is_some() {
             return;
         }
-        self.tools_machine = Some(id.into());
         self.inbox.fetch_host = Some(id.into());
         self.inbox.fetch_open = true;
         self.browse_remote_dir(id, None);
@@ -609,15 +592,17 @@ impl AppState {
     #[cfg(unix)]
     pub fn open_files(&mut self) {
         let target = self.current_machine_id().to_owned();
-        if self
-            .config
-            .machine(&target)
-            .is_some_and(|m| !m.is_local() && m.remote_daemon)
+        self.open_inbox();
+        if self.inbox.send_draft.is_none()
+            && self
+                .config
+                .machine(&target)
+                .is_some_and(|m| !m.is_local() && m.remote_daemon)
             && self.machine_active(&target)
         {
-            self.machine_files(&target);
-        } else {
-            self.open_inbox();
+            self.inbox.fetch_host = Some(target.clone());
+            self.inbox.fetch_open = true;
+            self.browse_remote_dir(&target, None);
         }
     }
 
@@ -629,6 +614,10 @@ impl AppState {
 
     fn finish_dismiss_panel(&mut self) {
         self.server_other_tab = None;
+        if matches!(self.panel, Panel::Permissions { .. }) {
+            let effects = self.permissions.core.dismiss();
+            self.apply_permission_effects_without_close(effects);
+        }
         if let Some(parent) = self.settings_parent.take() {
             self.panel = Panel::Settings(parent);
             self.focus_form = false;
@@ -676,6 +665,7 @@ impl AppState {
                 self.save_machine_form();
             }
             Panel::Import(_) => self.import_selected(),
+            Panel::Permissions { .. } => self.dismiss_panel(),
             Panel::None
             | Panel::Overview { .. }
             | Panel::ConnectPicker { .. }
@@ -685,9 +675,35 @@ impl AppState {
             | Panel::TerminalMenu(_) => {}
         }
     }
+    /// Every utility mode (`Notifications`, `Inbox`, `Connections`) lives in the unified
+    /// centered Blackboard modal so handling out-of-band interrupts, files, or machine
+    /// networking never fragments across screen edges or depends on the left sidebar.
+    pub(crate) fn drawer_centered(&self) -> bool {
+        true
+    }
+
+    pub fn switch_drawer_tab(&mut self, tab: DrawerTab) {
+        match tab {
+            DrawerTab::Notifications => self.open_notifications(),
+            #[cfg(unix)]
+            DrawerTab::Inbox => self.open_inbox(),
+            DrawerTab::Connections => {
+                let host = self
+                    .tools_machine
+                    .clone()
+                    .unwrap_or_else(|| self.current_machine_id().to_owned());
+                self.tools_picker = false;
+                self.select_drawer_tab(DrawerTab::Connections);
+                self.tools_machine = Some(host);
+            }
+        }
+    }
+
     pub fn open_inbox(&mut self) {
         #[cfg(unix)]
         {
+            self.tools_machine = None;
+            self.tools_picker = false;
             self.select_drawer_tab(DrawerTab::Inbox);
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
@@ -696,6 +712,12 @@ impl AppState {
             self.inbox.fetch_error = None;
             self.inbox.clear_search();
         }
+    }
+
+    #[cfg(unix)]
+    pub fn open_inbox_with_filter(&mut self, filter: crate::inbox::Filter) {
+        self.open_inbox();
+        self.inbox.select(filter);
     }
 
     pub fn open_settings(&mut self) {

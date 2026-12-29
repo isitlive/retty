@@ -33,6 +33,7 @@ mod menu;
 mod network_state;
 mod notify;
 mod paste;
+mod permissions;
 #[cfg(unix)]
 mod pictures;
 #[cfg(unix)]
@@ -84,7 +85,6 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
         .on_ime(AppState::on_ime)
         .on_modifiers(|state, mods, _| state.pane_modifiers(mods))
         .on_focus(|state, focused, _| {
-            #[cfg(unix)]
             let regained = focused && !state.window_focused;
             state.window_focused = focused;
             if !focused {
@@ -92,9 +92,10 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
                 state.pointer_cell = None;
                 state.pane_modifiers(rune::Mods::NONE);
             }
-            #[cfg(unix)]
             if regained {
+                #[cfg(unix)]
                 state.network_changed();
+                state.permissions_window_focused();
             }
         })
 }

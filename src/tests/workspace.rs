@@ -1367,12 +1367,23 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
 
     press_button(&mut rt, "open-notifications");
     rt.frame(10.2);
-    assert!(rt.find("drawer-tab-connections").is_none());
-    assert!(rt.find("drawer-tab-notifications").is_none());
+    assert!(rt.find("drawer-tab-notifications").is_some());
+    #[cfg(unix)]
+    assert!(rt.find("drawer-tab-inbox").is_some());
+    assert!(rt.find("drawer-tab-connections").is_some());
     assert!(rt.find("notify-mark-all-read").is_some());
     rt.frame(10.3);
     assert!(rt.state.notifications_open());
     assert!(rt.find("notifications-drawer").is_some());
+
+    // Switching tabs stays in the same centered Blackboard modal.
+    press_button(&mut rt, "drawer-tab-connections");
+    rt.frame(10.35);
+    assert!(rt.state.connections_open());
+    assert!(rt.state.drawer_centered());
+    press_button(&mut rt, "drawer-tab-notifications");
+    rt.frame(10.4);
+    assert!(rt.state.notifications_open());
 
     // Clicking the notification for `second` focuses that session, marks it read, and closes drawer.
     let second_record_id = rt
@@ -2752,4 +2763,207 @@ fn settings_drawer_sidebar_and_overview_open_opaque_without_fade_in() {
         "sidebar must open opaque, got opacity={}",
         sidebar.opacity
     );
+}
+
+#[test]
+fn permissions_onboarding_blocks_pty_persists_checked_version_and_roundtrips_from_settings() {
+    use crate::core::permissions::{
+        PermissionId, PermissionPlatform, PermissionStatus, ProbeOutcome, SilentProbeSnapshot,
+    };
+
+    let mut state = state_with_terminal();
+    state.permissions = crate::permissions::PermissionsRuntime::new(
+        PermissionPlatform::MacOs,
+        env!("CARGO_PKG_VERSION"),
+        None,
+        state.wake.clone(),
+    );
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // 1. Simulate fresh macOS startup probe reporting Full Disk Access not enabled.
+    let probe_effects = rt.state.permissions.core.start_silent_probe();
+    assert_eq!(probe_effects.len(), 1);
+    let open_effects = rt.state.permissions.core.on_silent_probe_finished(
+        rt.state.permissions.core.probe_id(),
+        SilentProbeSnapshot {
+            items: vec![(PermissionId::FullDiskAccess, ProbeOutcome::NeedsSettings)],
+        },
+    );
+    rt.state.apply_permission_effects(open_effects);
+    rt.frame(0.2);
+
+    assert!(matches!(
+        rt.state.panel,
+        app::Panel::Permissions { onboarding: true }
+    ));
+    assert!(rt.state.has_blocking_overlay());
+    assert!(rt.find("perm-card-full-disk-access").is_some());
+    assert!(rt.find("perm-folders-list").is_some());
+    assert!(rt.find("perm-card-local-network").is_some());
+    assert!(rt.find("perm-primary-action").is_some());
+    assert!(rt.find("perm-skip").is_some());
+
+    // 2. Deferring onboarding records checked version and closes cleanly back to terminal.
+    press_button(&mut rt, "perm-skip");
+    rt.frame(0.2);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert_eq!(
+        rt.state.config.permissions_checked_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    // 3. Reopening from Settings -> Appearance and closing returns to Settings.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.2);
+    assert!(rt.find("open-permissions").is_some());
+    press_button(&mut rt, "open-permissions");
+    rt.frame(0.2);
+    assert!(matches!(
+        rt.state.panel,
+        app::Panel::Permissions { onboarding: false }
+    ));
+    assert!(rt.find("perm-finish").is_some());
+    rt.key(Key::Escape.into());
+    rt.frame(0.2);
+    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+
+    // 4. Reopening from Settings -> General card works and cascades FDA -> all folders ready.
+    press_button(&mut rt, "general-tab");
+    rt.frame(0.2);
+    rt.update(|_, tx| tx.scroll_into_view("setting-open-permissions"));
+    rt.frame(0.3);
+    press_button(&mut rt, "setting-open-permissions");
+    rt.frame(0.2);
+    rt.state
+        .permissions
+        .core
+        .apply_preview_states(&[(PermissionId::FullDiskAccess, PermissionStatus::Granted)]);
+    rt.frame(0.2);
+    assert!(rt.state.permissions.core.is_ready());
+    press_button(&mut rt, "perm-finish");
+    rt.frame(0.2);
+    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_canvas() {
+    let mut state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+    state.activate_terminal(first);
+    let machine_id = state.current_machine_id().to_owned();
+    state.inbox.entries.push(crate::inbox::Entry {
+        phase: crate::inbox::Phase::Received,
+        unread: true,
+        record: crate::inbox::Record {
+            host: machine_id.clone(),
+            machine: "Local".into(),
+            file: retty_daemon::Transfer {
+                id: retty_daemon::TransferId::new_v4(),
+                name: "summary.txt".into(),
+                bytes: 512,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            received_at: Some(1),
+        },
+    });
+    // Seed an unread Agent Canvas note on the background terminal (`second`).
+    let canvas = state.scratchpad.canvas_mut(second);
+    canvas.artifacts.push(crate::scratchpad::CanvasArtifact {
+        id: 99,
+        title: "Bench Report".into(),
+        original: "# Ready".into(),
+        source: rune::TextEdit::new("# Ready"),
+        host: Some(machine_id.clone()),
+        base_dir: None,
+        daemon_note_id: None,
+        images: Vec::new(),
+    });
+    canvas.active_artifact = Some(99);
+    canvas.unread = 1;
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280., 800.), 1.);
+    rt.frame(0.0);
+
+    // 1. Opening Connections opens in the unified centered Blackboard modal (`560px`).
+    rt.update(|s, _| s.machine_tools(&machine_id));
+    rt.frame(0.3);
+    rt.frame(0.8);
+    let (conn_rect, _) = rt.presented("drawer").unwrap();
+    let conn_cx = conn_rect[0] + conn_rect[2] * 0.5;
+    assert!(
+        (conn_cx - 640.0).abs() < 2.0 && (conn_rect[2] - 560.0).abs() < 2.0,
+        "connections tab must open in the centered 560px Blackboard modal: {conn_rect:?}"
+    );
+
+    // 2. Switching to Attention (`drawer-tab-notifications`) stays dead-center at matching width.
+    press_button(&mut rt, "drawer-tab-notifications");
+    rt.frame(1.1);
+    rt.frame(1.8);
+    assert!(rt.state.notifications_open());
+    assert!(rt.state.tools_machine.is_none());
+    let (notify_rect, _) = rt.presented("drawer").unwrap();
+    let notify_cx = notify_rect[0] + notify_rect[2] * 0.5;
+    let notify_cy = notify_rect[1] + notify_rect[3] * 0.5;
+    assert!(
+        (notify_cx - 640.0).abs() < 2.0
+            && (notify_cy - 400.0).abs() < 2.0
+            && (notify_rect[2] - 560.0).abs() < 2.0,
+        "attention modal must stay centered at 560px in viewport: {notify_rect:?}"
+    );
+
+    // 3. Clicking Transfers inside Attention switches in place at the exact same center X & width.
+    press_button(&mut rt, "notification-transfers");
+    rt.frame(2.1);
+    rt.frame(2.8);
+    assert!(rt.state.inbox_open());
+    let (inbox_rect, _) = rt.presented("drawer").unwrap();
+    let inbox_cx = inbox_rect[0] + inbox_rect[2] * 0.5;
+    assert!(
+        (inbox_cx - 640.0).abs() < 2.0 && (inbox_rect[2] - notify_rect[2]).abs() < 2.0,
+        "inbox tab must stay centered at matching width: notify={notify_rect:?} inbox={inbox_rect:?}"
+    );
+
+    // 3b. Opening remote file browser inside centered Inbox stays centered and never jumps left.
+    press_button(&mut rt, "inbox-fetch-toggle");
+    rt.frame(2.9);
+    rt.frame(3.0);
+    assert!(rt.state.inbox.fetch_open);
+    assert!(rt.state.drawer_centered());
+    press_button(&mut rt, "inbox-history");
+    rt.frame(3.05);
+
+    // 4. Switching back via top tab bar returns cleanly to Attention in the same centered modal.
+    press_button(&mut rt, "drawer-tab-notifications");
+    rt.frame(3.1);
+    rt.frame(3.8);
+    assert!(rt.state.notifications_open());
+    assert!(rt.find(&format!("notify-live-{second}")).is_some());
+
+    // 5. Clicking the background Agent Canvas note jumps to that terminal AND opens Canvas.
+    press_button(&mut rt, &format!("notify-live-{second}"));
+    rt.frame(4.1);
+    assert_eq!(rt.state.focused_id(), Some(second));
+    assert!(
+        rt.state.scratchpad_dock_visible() || rt.state.scratchpad_open(),
+        "jumping to an unread Agent Canvas note must open Canvas automatically"
+    );
+
+    // 6. Non-PTY attention chimes honor notify_sound and CHIME_MIN_GAP_SECS rate limiting.
+    rt.state.config.notify_sound = true;
+    rt.state
+        .inbox
+        .queue_chime(crate::core::notify::AlertKind::Done);
+    let kind = rt.state.inbox.take_chime().expect("queued transfer chime");
+    rt.state.play_attention_chime(kind, 10.0);
+    assert_eq!(rt.state.last_aux_chime_at, Some(10.0));
+    rt.state.play_attention_chime(kind, 10.2);
+    assert_eq!(rt.state.last_aux_chime_at, Some(10.0));
+    rt.state.play_attention_chime(kind, 11.0);
+    assert_eq!(rt.state.last_aux_chime_at, Some(11.0));
 }

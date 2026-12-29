@@ -843,6 +843,19 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             );
             rt.state.close_panel();
 
+            for scene_name in ["permissions-zh", "permissions-en"] {
+                if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == scene_name) {
+                    init(&mut rt.state);
+                    assert_clean_frame(
+                        &mut rt,
+                        &format!("{scene_name}(theme={theme:?},dark={dark})"),
+                        (w, h),
+                    );
+                    rt.state.close_panel();
+                }
+            }
+            rt.state.config.appearance.language = crate::i18n::Language::Chinese;
+
             #[cfg(unix)]
             {
                 rt.state.open_inbox();

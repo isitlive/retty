@@ -879,17 +879,25 @@ impl Scratchpad {
             notes,
         }
     }
+}
 
+#[cfg(unix)]
+pub(crate) struct ArrivedNote {
+    pub title: String,
+    pub background: bool,
+}
+
+impl Scratchpad {
     /// Routes newly arrived daemon notes (`retty view`) to live desktop sessions.
-    /// Returns the newest background artifact title for toast notification.
+    /// Returns arrived notes so the app can ring an attention chime and surface notices.
     #[cfg(unix)]
     pub(crate) fn apply_daemon_notes(
         &mut self,
         batches: Vec<(String, Vec<retty_daemon::Note>)>,
         sessions: &[(usize, String, Option<String>)],
         focused: Option<usize>,
-    ) -> Option<String> {
-        let mut background_title = None;
+    ) -> Vec<ArrivedNote> {
+        let mut arrived = Vec::new();
         for (host, notes) in batches {
             for note in notes.into_iter().rev() {
                 if !self.seen_notes.insert((host.clone(), note.id)) {
@@ -938,16 +946,25 @@ impl Scratchpad {
                         CanvasLayout::Docked
                     };
                     self.set_layout(session_id, next);
+                    arrived.push(ArrivedNote {
+                        title,
+                        background: false,
+                    });
                 } else {
                     canvas.unread += 1;
-                    background_title = Some(title);
+                    arrived.push(ArrivedNote {
+                        title,
+                        background: true,
+                    });
                 }
                 self.prefetch_artifact_images(session_id, art_id);
             }
         }
-        background_title
+        arrived
     }
+}
 
+impl Scratchpad {
     fn finish_attachment(&mut self, id: u64, result: Result<String, String>) {
         for canvas in self.canvases.values_mut() {
             if let Some(att) = canvas.composer.attachments.iter_mut().find(|a| a.id == id) {

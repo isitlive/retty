@@ -425,6 +425,8 @@ pub struct Inbox {
     sources: HashMap<String, Source>,
     schedule: bool,
     auto: bool,
+    pending_chime: Option<crate::core::notify::AlertKind>,
+    newly_offered: Vec<TransferId>,
     tx: mpsc::Sender<(String, Arc<Stop>, Event)>,
     rx: mpsc::Receiver<(String, Arc<Stop>, Event)>,
     waker: SharedWaker,
@@ -459,6 +461,8 @@ impl Inbox {
             sources: HashMap::new(),
             schedule: false,
             auto: false,
+            pending_chime: None,
+            newly_offered: Vec::new(),
             confirm_remove: None,
             confirm_clear: None,
             paused: HashMap::new(),
@@ -546,6 +550,37 @@ impl Inbox {
                     .contains(&query)
                 || (check_id && entry.record.file.id.to_string().starts_with(&query)))
         })
+    }
+
+    pub(crate) fn queue_chime(&mut self, kind: crate::core::notify::AlertKind) {
+        self.pending_chime = self.pending_chime.max(Some(kind));
+    }
+
+    pub(crate) fn take_chime(&mut self) -> Option<crate::core::notify::AlertKind> {
+        self.pending_chime.take()
+    }
+
+    /// Returns the most recent filename requiring attention (waiting, failed, or unread received).
+    pub fn latest_alert_filename(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| {
+                !self.removing(e.record.file.id)
+                    && (matches!(e.phase, Phase::Waiting | Phase::Paused(_))
+                        || (matches!(e.phase, Phase::Failed(_))
+                            && !self.acknowledged_failures.contains(&e.record.file.id))
+                        || (e.phase == Phase::Received && e.unread))
+            })
+            .map(|e| e.record.file.name.as_str())
+            .or_else(|| {
+                self.sent
+                    .iter()
+                    .find(|d| {
+                        matches!(d.status, Delivery::Failed(_))
+                            && !self.acknowledged_failures.contains(&d.id)
+                    })
+                    .map(|d| d.name.as_str())
+            })
     }
 
     pub fn unread(&self) -> usize {
@@ -982,6 +1017,7 @@ impl Inbox {
                 }
                 continue;
             }
+            let id = item.id;
             let record = Record {
                 host: host.into(),
                 machine: source.machine.clone(),
@@ -996,6 +1032,7 @@ impl Inbox {
                     unread: false,
                 },
             );
+            self.newly_offered.push(id);
         }
         if !delivered.is_empty() {
             let socket = source.socket.clone();
@@ -1361,6 +1398,7 @@ impl Inbox {
                         e.phase = Phase::Failed(tr!("inbox.missingCopy").into());
                         e.unread = false;
                         self.acknowledged_failures.remove(&id);
+                        self.queue_chime(crate::core::notify::AlertKind::Error);
                     }
                 }
                 Event::Complete(id, result) => {
@@ -1388,6 +1426,7 @@ impl Inbox {
                                     unread: true,
                                 },
                             );
+                            self.queue_chime(crate::core::notify::AlertKind::Done);
                             if let Some(dir) = auto_dir {
                                 let sender = self.sender("", Arc::default());
                                 std::thread::Builder::new()
@@ -1419,6 +1458,7 @@ impl Inbox {
                                 if matches!(e.phase, Phase::Receiving(_)) {
                                     e.phase = Phase::Failed(error.to_string());
                                     self.acknowledged_failures.remove(&id);
+                                    self.queue_chime(crate::core::notify::AlertKind::Error);
                                 }
                             }
                         }
@@ -1449,6 +1489,17 @@ impl Inbox {
             self.auto = auto;
             for host in self.sources.keys().cloned().collect::<Vec<_>>() {
                 changed |= self.start(&host, auto);
+            }
+        }
+        if !self.newly_offered.is_empty() {
+            let offered = std::mem::take(&mut self.newly_offered);
+            let awaits_approval = offered.into_iter().any(|id| {
+                self.entries
+                    .iter()
+                    .any(|e| e.record.file.id == id && e.phase == Phase::Waiting)
+            });
+            if awaits_approval {
+                self.queue_chime(crate::core::notify::AlertKind::Blocked);
             }
         }
         changed

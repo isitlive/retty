@@ -1,5 +1,6 @@
 mod import;
 mod notify_push;
+mod permissions;
 mod servers;
 mod settings;
 
@@ -913,6 +914,9 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             state.config.pages.len() > 1,
         ),
         Panel::Settings(form) => return Some(settings::surface(ui, state, form, overlays)),
+        Panel::Permissions { onboarding } => {
+            return Some(permissions::surface(ui, state, *onboarding));
+        }
         Panel::Import(form) => (
             tr!(ui, "import.title"),
             import::view(ui, form, state.settings_parent.is_some()),
