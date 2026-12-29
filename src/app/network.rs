@@ -369,6 +369,25 @@ impl AppState {
         Some((sampler.snapshot, sampler.rates))
     }
 
+    #[cfg(any(test, feature = "tooling"))]
+    pub(crate) fn preview_traffic(
+        &mut self,
+        host: &str,
+        snapshot: TrafficSnapshot,
+        rates: TrafficRates,
+    ) {
+        self.last_tools_tick = 10.0;
+        self.net_ui.traffic.insert(
+            host.to_owned(),
+            crate::network_state::HostTrafficSampler {
+                snapshot,
+                rates,
+                tracker: Default::default(),
+                last_sampled: Some(Instant::now()),
+            },
+        );
+    }
+
     pub fn toggle_manual_forward_form(&mut self) {
         self.net_ui.forward_form_open = !self.net_ui.forward_form_open;
         self.net_ui.forward_error = None;

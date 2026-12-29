@@ -269,6 +269,10 @@ pub struct AppState {
     pub(crate) bells_seen: HashMap<usize, u64>,
     #[cfg(unix)]
     pub(crate) signals_seen: HashMap<usize, u64>,
+    /// Signal sequence acknowledged or dismissed from the Notification Center per terminal,
+    /// preventing cleared/read live alerts from resurrecting until a newer signal arrives.
+    #[cfg(unix)]
+    pub(crate) notify_acked_signals: HashMap<usize, u64>,
     /// Safe post-reboot resume commands offered (or auto-run when opted in) for recreated tabs.
     pub(crate) pending_resumes: HashMap<usize, crate::config::SessionResume>,
     /// One-shot guard preventing repeated automatic rebuilds of the same missing remote session.
@@ -661,6 +665,8 @@ impl AppState {
             bells_seen: HashMap::new(),
             #[cfg(unix)]
             signals_seen: HashMap::new(),
+            #[cfg(unix)]
+            notify_acked_signals: HashMap::new(),
             pending_resumes: HashMap::new(),
             #[cfg(unix)]
             auto_rebuilt_remote: HashSet::new(),
@@ -1303,6 +1309,7 @@ impl AppState {
             self.reset_terminal_paste(id);
             self.upload_cancels.remove(&id);
             self.signals_seen.remove(&id);
+            self.notify_acked_signals.remove(&id);
             self.auto_rebuilt_remote.remove(&id);
         }
         self.selections.remove(&id);

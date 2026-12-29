@@ -179,8 +179,8 @@ pub(in crate::ui::forms) fn header(ui: &Ui, current: SettingsTab) -> El {
         .child(el().grow(1.))
         .children((!compact).then(|| {
             text("Esc")
-                .font(label_font(11., 460.).mono())
-                .color(ui.faint)
+                .font(label_font(12., 460.).mono())
+                .color(ui.muted)
         }))
         .child(glyph_button(
             ui,

@@ -50,6 +50,28 @@ pub struct RemoteBrowser {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InboxNotificationSummary {
+    pub unread_received: usize,
+    pub failed_downloads: usize,
+    pub failed_uploads: usize,
+    pub pending_decisions: usize,
+}
+
+impl InboxNotificationSummary {
+    pub fn total(&self) -> usize {
+        self.unread_received + self.failed_downloads + self.failed_uploads + self.pending_decisions
+    }
+
+    pub fn acknowledgeable(&self) -> usize {
+        self.unread_received + self.failed_downloads + self.failed_uploads
+    }
+
+    pub fn failed(&self) -> usize {
+        self.failed_downloads + self.failed_uploads
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferSummary {
     pub downloading: usize,
     pub uploading: usize,
@@ -377,6 +399,7 @@ pub struct Inbox {
     pub confirm_clear: Option<ClearRequest>,
     removing: HashSet<TransferId>,
     paused: HashMap<TransferId, u64>,
+    pub(super) acknowledged_failures: HashSet<TransferId>,
     changes: Option<Changes>,
     pub filter: Filter,
     pub previous: Filter,
@@ -439,6 +462,7 @@ impl Inbox {
             confirm_remove: None,
             confirm_clear: None,
             paused: HashMap::new(),
+            acknowledged_failures: HashSet::new(),
             removing: HashSet::new(),
             changes: None,
             filter: Filter::All,
@@ -548,17 +572,46 @@ impl Inbox {
         self.uploading_count() + self.incoming_pending()
     }
 
+    /// Derived breakdown of all file items surfaced in the top-right Notification Center:
+    /// - `unread_received`: newly received files already on disk (mark-read safe)
+    /// - `failed_downloads` / `failed_uploads`: unacknowledged transfer failures (mark-read clears alert, preserves retry record)
+    /// - `pending_decisions`: waiting/paused/offline incoming transfers requiring explicit action
+    pub fn notification_summary(&self) -> InboxNotificationSummary {
+        let mut summary = InboxNotificationSummary::default();
+        for entry in &self.entries {
+            match entry.phase {
+                Phase::Received => {
+                    if entry.unread {
+                        summary.unread_received += 1;
+                    }
+                }
+                Phase::Failed(_) => {
+                    if !self.acknowledged_failures.contains(&entry.record.file.id) {
+                        summary.failed_downloads += 1;
+                    }
+                }
+                Phase::Offline | Phase::Waiting | Phase::Paused(_) => {
+                    summary.pending_decisions += 1;
+                }
+                Phase::Queued | Phase::Receiving(_) => {}
+            }
+        }
+        for dispatch in &self.sent {
+            if matches!(dispatch.status, Delivery::Failed(_))
+                && !self.acknowledged_failures.contains(&dispatch.id)
+            {
+                summary.failed_uploads += 1;
+            }
+        }
+        summary
+    }
+
     // The live progress control already owns active jobs. The bell is for
-    // new receipts and jobs that require a decision, counted once per file.
+    // new receipts, unacknowledged failures, and jobs that require a decision.
+    #[cfg(test)]
     pub fn incoming_attention(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| match e.phase {
-                Phase::Received => e.unread,
-                Phase::Offline | Phase::Waiting | Phase::Paused(_) | Phase::Failed(_) => true,
-                Phase::Queued | Phase::Receiving(_) => false,
-            })
-            .count()
+        let s = self.notification_summary();
+        s.unread_received + s.failed_downloads + s.pending_decisions
     }
 
     pub fn failed_uploads(&self) -> usize {
@@ -569,7 +622,33 @@ impl Inbox {
     }
 
     pub fn notification_count(&self) -> usize {
-        self.incoming_attention() + self.failed_uploads()
+        self.notification_summary().total()
+    }
+
+    /// Marks all unread received files as read and acknowledges current failed transfer alerts
+    /// so the Notification Center bell clears without deleting any files or retryable records.
+    pub fn acknowledge_notifications(&mut self) -> bool {
+        let unread_ids: Vec<TransferId> = self
+            .entries
+            .iter()
+            .filter(|e| e.phase == Phase::Received && e.unread)
+            .map(|e| e.record.file.id)
+            .collect();
+        let mut changed = !unread_ids.is_empty();
+        if !unread_ids.is_empty() {
+            self.mark_read_batch(&unread_ids);
+        }
+        for entry in &self.entries {
+            if matches!(entry.phase, Phase::Failed(_)) {
+                changed |= self.acknowledged_failures.insert(entry.record.file.id);
+            }
+        }
+        for dispatch in &self.sent {
+            if matches!(dispatch.status, Delivery::Failed(_)) {
+                changed |= self.acknowledged_failures.insert(dispatch.id);
+            }
+        }
+        changed
     }
 
     pub fn has_active_transfer(&self) -> bool {
@@ -1281,6 +1360,7 @@ impl Inbox {
                         e.record.machine.clone_from(&source.machine);
                         e.phase = Phase::Failed(tr!("inbox.missingCopy").into());
                         e.unread = false;
+                        self.acknowledged_failures.remove(&id);
                     }
                 }
                 Event::Complete(id, result) => {
@@ -1295,6 +1375,7 @@ impl Inbox {
                     match result {
                         Ok(record) => {
                             self.paused.remove(&id);
+                            self.acknowledged_failures.remove(&id);
                             self.entries.retain(|e| e.record.file.id != id);
                             let auto_dir = self.auto_save_dir.clone();
                             let source_path = record.path(&self.root);
@@ -1337,6 +1418,7 @@ impl Inbox {
                                 // A rapid resume may already be queued.
                                 if matches!(e.phase, Phase::Receiving(_)) {
                                     e.phase = Phase::Failed(error.to_string());
+                                    self.acknowledged_failures.remove(&id);
                                 }
                             }
                         }
@@ -1400,6 +1482,7 @@ impl Inbox {
 
     fn apply_removed(&mut self, id: TransferId, partial: bool) {
         self.paused.remove(&id);
+        self.acknowledged_failures.remove(&id);
         if partial {
             // If a new offer arrived during cleanup, leave it available.
             self.entries.retain_mut(|entry| {

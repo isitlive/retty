@@ -195,7 +195,7 @@ fn default_key(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {
         .child(input)
         .children(
             (ui.panel.height > 590.)
-                .then(|| hint(ui, tr!(ui, "servers.defaultHint")).font(label_font(11., 450.))),
+                .then(|| hint(ui, tr!(ui, "servers.defaultHint")).font(label_font(12., 450.))),
         )
 }
 
@@ -228,7 +228,7 @@ fn search(ui: &Ui, browser: &ServerBrowser, shown: usize, count: usize) -> El {
     if browser.query.text.is_empty() {
         line = line.child(
             text("/")
-                .font(label_font(11., 500.).mono())
+                .font(label_font(12., 500.).mono())
                 .color(ui.muted)
                 .px(5.)
                 .radius(4.)
@@ -239,7 +239,7 @@ fn search(ui: &Ui, browser: &ServerBrowser, shown: usize, count: usize) -> El {
             .child(
                 text(tr!(ui, "servers.searchCount", shown = shown, count = count))
                     .color(ui.muted)
-                    .font(label_font(11., 470.).mono()),
+                    .font(label_font(12., 470.).mono()),
             )
             .child(
                 glyph_button(
@@ -322,7 +322,7 @@ fn machine_row(
                 )
                 .child(
                     text(subtitle)
-                        .font(label_font(11.5, 450.).mono())
+                        .font(label_font(12., 450.).mono())
                         .color(if current { ui.body } else { ui.muted })
                         .w_full()
                         .truncate_fade(),
@@ -372,7 +372,7 @@ fn directory(ui: &Ui, state: &AppState, browser: &ServerBrowser, count: usize) -
                 .child(symbol(&BACK, 13., ui.accent))
                 .child(
                     text(tr!(ui, "servers.reveal"))
-                        .font(label_font(11., 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.accent),
                 ),
         );

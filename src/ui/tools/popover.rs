@@ -171,7 +171,7 @@ fn heading(ui: &Ui, state: &AppState, host: &str) -> El {
                             .child(
                                 text(destination)
                                     .key("tools-session-detail")
-                                    .font(label_font(11.5, 450.).mono())
+                                    .font(label_font(12., 450.).mono())
                                     .color(ui.muted)
                                     .w_full()
                                     .truncate_fade(),
@@ -195,7 +195,7 @@ fn heading(ui: &Ui, state: &AppState, host: &str) -> El {
                 .grow(1.)
                 .min_w(0.),
         );
-        if state.notify_center.unread_count() > 0 {
+        if state.notification_unread_total() > 0 {
             header = header.child(glyph_button(
                 ui,
                 "notify-mark-all-read",
@@ -204,14 +204,17 @@ fn heading(ui: &Ui, state: &AppState, host: &str) -> El {
                 |s, _| s.mark_all_notifications_read(),
             ));
         }
-        if !state.notify_center.records().is_empty() {
-            header = header.child(glyph_button(
-                ui,
-                "notify-clear",
-                tr!(ui, "notify.clear"),
-                &TRASH,
-                |s, _| s.clear_notifications(),
-            ));
+        if state.notification_clearable() {
+            header = header.child(
+                glyph_button(
+                    ui,
+                    "notify-clear",
+                    tr!(ui, "notify.clear"),
+                    &TRASH,
+                    |s, _| s.clear_notifications(),
+                )
+                .help(tr!(ui, "notify.clearHelp")),
+            );
         }
     } else {
         #[cfg(unix)]

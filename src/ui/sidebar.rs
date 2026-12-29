@@ -583,7 +583,7 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
                 }))
                 .child(
                     text(label)
-                        .font(label_font(11.5, 600.))
+                        .font(label_font(12., 600.))
                         .color(ui.muted)
                         .min_w(0.)
                         .grow(1.)
@@ -640,7 +640,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
     let hint = |label: String| {
         text(label)
             .color(ui.muted)
-            .font(label_font(11.5, 550.))
+            .font(label_font(12., 550.))
             .single_line()
             .shrink_by(0.)
     };

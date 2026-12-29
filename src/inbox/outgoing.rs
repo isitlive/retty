@@ -358,6 +358,7 @@ impl AppState {
                 }
             }
         };
+        self.inbox.acknowledged_failures.remove(&id);
         self.inbox.sent.retain(|r| r.id != id);
         if let Err(err) = self
             .inbox
@@ -519,6 +520,7 @@ impl Inbox {
         if let Some(record) = self.sent.iter_mut().find(|record| record.id == id) {
             record.cancel = None;
             record.speed = None;
+            self.acknowledged_failures.remove(&id);
             record.status = match result {
                 Ok(path) => {
                     record.source = None;
@@ -577,6 +579,7 @@ impl Inbox {
         if self.sent.len() == before {
             return false;
         }
+        self.acknowledged_failures.remove(&id);
         self.save_dispatches();
         true
     }
@@ -591,6 +594,9 @@ impl Inbox {
         });
         let removed = before.saturating_sub(self.sent.len());
         if removed > 0 {
+            for id in ids {
+                self.acknowledged_failures.remove(id);
+            }
             self.save_dispatches();
         }
         removed

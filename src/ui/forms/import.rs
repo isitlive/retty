@@ -112,7 +112,7 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
             .truncate_fade(),
     );
     if let Some(provider) = c.provider {
-        name_col = name_col.child(text(provider).font(label_font(11., 520.)).color(ui.muted));
+        name_col = name_col.child(text(provider).font(label_font(12., 520.)).color(ui.muted));
     }
     let checkbox = button(ui, row())
         .key(format!("import-host-{index}"))
@@ -192,7 +192,7 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
 fn heading(ui: &Ui) -> El {
     let label = |name| {
         text(name)
-            .font(label_font(11.5, 580.))
+            .font(label_font(12., 580.))
             .color(ui.muted)
             .min_w(0.)
             .truncate_fade()
@@ -248,7 +248,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
     // and totals stay in the same scroll area, below the list on short screens.
     let compact = ui.panel.short && !form.pasting && !form.rows.is_empty();
     let intro = || hint(ui, tr!(ui, "import.configHelp")).font(label_font(12., 500.));
-    let summary = || hint(ui, form.summary.clone()).font(label_font(11.5, 500.));
+    let summary = || hint(ui, form.summary.clone()).font(label_font(12., 500.));
     let mut body = col()
         .w_full()
         .gap(if compact { 5. } else { 10. })

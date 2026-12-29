@@ -57,10 +57,10 @@ pub(super) fn helper_status_card(
     let mut card = col()
         .key("tools-net-helper-card")
         .w_full()
-        .px(10.)
-        .py(8.)
-        .gap(6.)
-        .radius(7.)
+        .px(12.)
+        .py(10.)
+        .gap(7.)
+        .radius(9.)
         .fill(ui.raised)
         .border(1., ui.border);
 
@@ -118,7 +118,7 @@ pub(super) fn helper_status_card(
         })
         .child(
             text(tr!(ui, "netHelper.title"))
-                .font(label_font(11., 600.))
+                .font(label_font(12.5, 600.))
                 .color(ui.foreground)
                 .grow(1.),
         );
@@ -135,8 +135,8 @@ pub(super) fn helper_status_card(
                     true,
                     move |s, _| s.install_or_update_net_helper(&h),
                 )
-                .h(22.)
-                .px(8.),
+                .h(28.)
+                .px(10.),
             );
         }
         Some("retry") => {
@@ -149,8 +149,8 @@ pub(super) fn helper_status_card(
                     true,
                     move |s, _| s.install_or_update_net_helper(&h),
                 )
-                .h(22.)
-                .px(8.),
+                .h(28.)
+                .px(10.),
             );
         }
         Some("recheck") => {
@@ -163,8 +163,8 @@ pub(super) fn helper_status_card(
                     false,
                     move |s, _| s.probe_net_helper(&h),
                 )
-                .h(22.)
-                .px(8.),
+                .h(28.)
+                .px(10.),
             );
         }
         _ => {}
@@ -175,7 +175,7 @@ pub(super) fn helper_status_card(
     card = card.child(head).child(
         text(status_text)
             .key("tools-net-helper-status")
-            .font(label_font(11., 450.))
+            .font(label_font(12., 450.))
             .color(status_color)
             .w_full()
             .wrap_anywhere(),
@@ -207,11 +207,12 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
     let mut item = col()
         .key(format!("tools-net-term-{}", entry.id))
         .w_full()
-        .px(9.)
-        .py(6.)
-        .gap(2.)
-        .radius(7.)
+        .px(10.)
+        .py(8.)
+        .gap(4.)
+        .radius(8.)
         .help(help)
+        .border(1., ui.hairline)
         .fill(if is_error {
             ui.danger.alpha(0.08)
         } else {
@@ -224,7 +225,7 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
                 .gap(8.)
                 .child(
                     text(format!("{} · {}", entry.page_name, entry.title))
-                        .font(label_font(11.5, 550.))
+                        .font(label_font(12.5, 550.))
                         .color(ui.foreground)
                         .nowrap()
                         .min_w(0.)
@@ -233,7 +234,7 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
                 )
                 .child(
                     text(format!("{glyph} {label}"))
-                        .font(label_font(10.5, 600.))
+                        .font(label_font(12., 600.))
                         .color(color)
                         .nowrap(),
                 ),
@@ -244,7 +245,7 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
     {
         item = item.child(
             text(reason.clone())
-                .font(label_font(10.5, 450.))
+                .font(label_font(12., 450.))
                 .color(if is_error { ui.danger } else { ui.muted })
                 .w_full()
                 .wrap_anywhere(),
@@ -295,7 +296,7 @@ pub(super) fn terminals_network_section(
                 .gap(6.)
                 .child(
                     text(tr!(ui, "netState.terminalsTitle"))
-                        .font(label_font(11.5, 650.))
+                        .font(label_font(12.5, 650.))
                         .color(ui.foreground)
                         .min_w(0.)
                         .grow(1.)
@@ -309,14 +310,14 @@ pub(super) fn terminals_network_section(
                         false,
                         move |s, _| s.new_terminal_for_host(&new_host),
                     )
-                    .h(22.)
-                    .px(8.),
+                    .h(28.)
+                    .px(10.),
                 ),
         )
         .child(
             text(hint_text)
                 .key("tools-net-new-only-hint")
-                .font(label_font(11., 450.))
+                .font(label_font(12., 450.))
                 .color(ui.danger)
                 .w_full()
                 .wrap_anywhere(),
@@ -328,7 +329,7 @@ pub(super) fn terminals_network_section(
                 count = summary.stale_upstream
             ))
             .key("tools-net-summary-counts")
-            .font(label_font(10.5, 500.))
+            .font(label_font(12., 500.))
             .color(ui.muted)
             .w_full()
             .wrap_anywhere(),
@@ -359,7 +360,7 @@ pub(super) fn terminals_network_section(
                 .role("button")
                 .label(toggle_label.clone())
                 .w_full()
-                .h(24.)
+                .h(28.)
                 .px(6.)
                 .center_y()
                 .gap(5.)
@@ -367,7 +368,7 @@ pub(super) fn terminals_network_section(
                 .on_press(move |s: &mut AppState| s.toggle_terminals_network_details(&toggle_host))
                 .child(
                     text(toggle_label)
-                        .font(label_font(10.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.muted)
                         .grow(1.),
                 )
@@ -383,84 +384,197 @@ pub(super) fn terminals_network_section(
 }
 
 /// Host-aggregate data-plane traffic statistics card inside Connections & Ports (#40).
-/// Hidden while completely idle so working proxies without active traffic add no clutter.
-pub(super) fn traffic_section(ui: &Ui, state: &AppState, machine_id: &str) -> Option<El> {
-    let (snap, rates) = state.host_traffic(machine_id)?;
+/// Rendered inside the expandable Connection Details section with clean key-value rows
+/// and atomic nowrap metrics so narrow popovers never clip titles or break words mid-token.
+pub(super) fn traffic_section(ui: &Ui, state: &AppState, machine_id: &str) -> El {
+    let Some((snap, rates)) = state.host_traffic(machine_id) else {
+        return row()
+            .key("tools-net-traffic-idle")
+            .w_full()
+            .px(13.)
+            .py(10.)
+            .center_y()
+            .gap(8.)
+            .radius(10.)
+            .fill(ui.field_bg)
+            .border(1., ui.hairline)
+            .help(tr!(ui, "netTraffic.note"))
+            .child(
+                text(tr!(ui, "netTraffic.title"))
+                    .font(label_font(12.5, 600.))
+                    .color(ui.body)
+                    .nowrap(),
+            )
+            .child(el().grow(1.))
+            .child(
+                text(tr!(ui, "netTraffic.idle"))
+                    .font(label_font(12., 450.))
+                    .color(ui.muted)
+                    .nowrap(),
+            );
+    };
     let has_activity = snap.total_conns > 0
         || snap.active_conns > 0
         || snap.tx_bytes > 0
         || snap.rx_bytes > 0
         || snap.last_error != retty_net::TrafficErrorKind::None;
     if !has_activity {
-        return None;
+        return row()
+            .key("tools-net-traffic-idle")
+            .w_full()
+            .px(13.)
+            .py(10.)
+            .center_y()
+            .gap(8.)
+            .radius(10.)
+            .fill(ui.field_bg)
+            .border(1., ui.hairline)
+            .help(tr!(ui, "netTraffic.note"))
+            .child(
+                text(tr!(ui, "netTraffic.title"))
+                    .font(label_font(12.5, 600.))
+                    .color(ui.body)
+                    .nowrap(),
+            )
+            .child(el().grow(1.))
+            .child(
+                text(tr!(ui, "netTraffic.idle"))
+                    .font(label_font(12., 450.))
+                    .color(ui.muted)
+                    .nowrap(),
+            );
     }
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .child(
+            text(tr!(ui, "netTraffic.title"))
+                .font(label_font(13., 600.))
+                .color(ui.foreground)
+                .nowrap(),
+        )
+        .child(el().grow(1.))
+        .child(
+            text(format!(
+                "↑ {} · ↓ {}",
+                format_rate(rates.tx_bytes_per_sec),
+                format_rate(rates.rx_bytes_per_sec)
+            ))
+            .key("tools-net-traffic-rate")
+            .font(label_font(12., 550.).mono())
+            .color(ui.body)
+            .nowrap(),
+        );
+
+    let totals_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .child(
+            text(tr!(ui, "netTraffic.total"))
+                .font(label_font(12., 500.))
+                .color(ui.muted)
+                .nowrap(),
+        )
+        .child(el().grow(1.))
+        .child(
+            text(format!(
+                "↑ {} · ↓ {}",
+                format_bytes(snap.tx_bytes),
+                format_bytes(snap.rx_bytes)
+            ))
+            .key("tools-net-traffic-total")
+            .font(label_font(12., 500.).mono())
+            .color(ui.foreground)
+            .nowrap(),
+        );
+
+    let conn_metrics = row()
+        .center_y()
+        .gap(10.)
+        .flex_wrap()
+        .child(
+            text(tr!(ui, "netTraffic.active", count = snap.active_conns))
+                .font(label_font(12., 500.))
+                .color(if snap.active_conns > 0 {
+                    ui.online
+                } else {
+                    ui.muted
+                })
+                .nowrap(),
+        )
+        .child(
+            text(tr!(ui, "netTraffic.totalCount", count = snap.total_conns))
+                .font(label_font(12., 500.))
+                .color(ui.body)
+                .nowrap(),
+        )
+        .child(
+            text(tr!(ui, "netTraffic.failedCount", count = snap.failed_conns))
+                .font(label_font(12., 500.))
+                .color(if snap.failed_conns > 0 {
+                    ui.danger
+                } else {
+                    ui.muted
+                })
+                .nowrap(),
+        );
+
+    let conns_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .child(
+            text(tr!(ui, "netTraffic.connections"))
+                .font(label_font(12., 500.))
+                .color(ui.muted)
+                .nowrap(),
+        )
+        .child(el().grow(1.))
+        .child(conn_metrics);
 
     let mut card = col()
         .key("tools-net-traffic")
         .w_full()
-        .px(12.)
-        .py(9.)
-        .gap(4.)
+        .px(13.)
+        .py(11.)
+        .gap(8.)
         .radius(10.)
         .fill(ui.field_bg)
+        .border(1., ui.hairline)
         .help(tr!(ui, "netTraffic.note"))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    text(tr!(ui, "netTraffic.title"))
-                        .font(label_font(11.5, 650.))
-                        .color(ui.foreground)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade(),
-                )
-                .child(
-                    text(format!(
-                        "↑ {} · ↓ {}",
-                        format_rate(rates.tx_bytes_per_sec),
-                        format_rate(rates.rx_bytes_per_sec)
-                    ))
-                    .key("tools-net-traffic-rate")
-                    .font(label_font(10.5, 550.).mono())
-                    .color(ui.body)
-                    .nowrap(),
-                ),
-        )
-        .child(
-            text(format!(
-                "{}: ↑ {} · ↓ {}  ·  {}",
-                tr!(ui, "netTraffic.total"),
-                format_bytes(snap.tx_bytes),
-                format_bytes(snap.rx_bytes),
-                tr!(
-                    ui,
-                    "netTraffic.conns",
-                    active = snap.active_conns,
-                    total = snap.total_conns,
-                    failed = snap.failed_conns
-                )
-            ))
-            .key("tools-net-traffic-total")
-            .font(label_font(10.5, 500.).mono())
-            .color(ui.muted)
-            .w_full()
-            .wrap_anywhere(),
-        );
+        .child(header)
+        .child(el().w_full().h(1.).fill(ui.hairline))
+        .child(totals_row)
+        .child(conns_row);
 
     if snap.last_error != retty_net::TrafficErrorKind::None {
         card = card.child(
-            text(tr!(
-                ui,
-                "netTraffic.lastError",
-                kind = snap.last_error.as_code()
-            ))
-            .key("tools-net-traffic-error")
-            .font(label_font(10.5, 550.).mono())
-            .color(ui.warning),
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .pt(2.)
+                .child(symbol(&ALERT, 13., ui.warning).shrink_by(0.))
+                .child(
+                    text(tr!(
+                        ui,
+                        "netTraffic.lastError",
+                        kind = snap.last_error.as_code()
+                    ))
+                    .key("tools-net-traffic-error")
+                    .font(label_font(12., 550.))
+                    .color(ui.warning)
+                    .min_w(0.)
+                    .grow(1.)
+                    .wrap_anywhere(),
+                ),
         );
     }
-    Some(card)
+    card
 }

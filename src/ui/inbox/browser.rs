@@ -103,7 +103,7 @@ fn entry_row(
         .child(title)
         .child(
             text(size(item.bytes))
-                .font(label_font(11., 470.))
+                .font(label_font(12., 470.))
                 .color(ui.muted)
                 .nowrap(),
         )
@@ -158,7 +158,7 @@ pub(super) fn pull_sheet_view(ui: &Ui, state: &AppState) -> El {
             text(path.clone())
                 .key("remote-current-path")
                 .help(path)
-                .font(label_font(11.5, 500.).mono())
+                .font(label_font(12.5, 500.).mono())
                 .color(ui.body)
                 .min_w(0.)
                 .grow(1.)

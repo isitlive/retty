@@ -184,7 +184,13 @@ fn history_marks(
         .collect()
 }
 
-fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
+fn latency_range_bounds(
+    history: &[crate::latency::Observation],
+) -> Option<(
+    std::time::Duration,
+    std::time::Duration,
+    std::time::Duration,
+)> {
     use crate::latency::Reading;
     let mut min = None::<std::time::Duration>;
     let mut max = None::<std::time::Duration>;
@@ -201,7 +207,14 @@ fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
     if let (Some(min), Some(max)) = (min, max)
         && count > 1
     {
-        let avg = sum / count;
+        Some((min, sum / count, max))
+    } else {
+        None
+    }
+}
+
+fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
+    if let Some((min, avg, max)) = latency_range_bounds(history) {
         tr!(
             ui,
             "latency.range",
@@ -211,6 +224,39 @@ fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
         )
     } else {
         tr!(ui, "latency.history").to_owned()
+    }
+}
+
+fn latency_summary_row(ui: &Ui, history: &[crate::latency::Observation]) -> El {
+    if let Some((min, avg, max)) = latency_range_bounds(history) {
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.)
+            .flex_wrap()
+            .child(
+                text(tr!(ui, "latency.min", value = latency_duration(min)))
+                    .font(label_font(12., 450.))
+                    .color(ui.muted)
+                    .nowrap(),
+            )
+            .child(
+                text(tr!(ui, "latency.avg", value = latency_duration(avg)))
+                    .font(label_font(12., 450.))
+                    .color(ui.muted)
+                    .nowrap(),
+            )
+            .child(
+                text(tr!(ui, "latency.max", value = latency_duration(max)))
+                    .font(label_font(12., 450.))
+                    .color(ui.muted)
+                    .nowrap(),
+            )
+    } else {
+        text(tr!(ui, "latency.history"))
+            .font(label_font(12., 450.))
+            .color(ui.muted)
+            .w_full()
     }
 }
 
@@ -510,8 +556,8 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
                 .key("tools-route-policy")
                 .role("button")
                 .label(format!("{}: {policy_label}", tr!(ui, "route.policy")))
-                .h(22.)
-                .px(7.)
+                .h(24.)
+                .px(8.)
                 .center_y()
                 .radius(5.)
                 .fill(ui.raised)
@@ -519,7 +565,7 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
                 .on_press(move |s: &mut AppState| s.toggle_machine_route_policy(&toggle_host))
                 .child(
                     text(policy_label)
-                        .font(label_font(10.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.body),
                 ),
         );
@@ -566,7 +612,7 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
                             .gap(6.)
                             .child(
                                 text(label)
-                                    .font(label_font(12., 600.))
+                                    .font(label_font(12.5, 600.))
                                     .color(ui.foreground)
                                     .shrink()
                                     .min_w(0.)
@@ -574,14 +620,14 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
                             )
                             .child(
                                 text(rtt_text)
-                                    .font(label_font(10.5, 500.).mono())
+                                    .font(label_font(12., 500.).mono())
                                     .color(ui.muted),
                             ),
                     )
                     .child(
                         text(target.clone())
-                            .font(label_font(10.5, 450.).mono())
-                            .color(ui.faint)
+                            .font(label_font(12., 450.).mono())
+                            .color(ui.muted)
                             .w_full()
                             .min_w(0.)
                             .truncate_fade()
@@ -592,14 +638,14 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
             item = item.child(
                 text(tr!(ui, "route.active"))
                     .key(format!("route-active-{}", route.id))
-                    .font(label_font(10.5, 600.))
+                    .font(label_font(12., 600.))
                     .color(ui.online),
             );
         } else if is_switching {
             item = item.child(
                 text(tr!(ui, "route.switching"))
                     .key(format!("route-switching-{}", route.id))
-                    .font(label_font(10.5, 550.))
+                    .font(label_font(12., 550.))
                     .color(ui.accent),
             );
         } else if machine.remote_daemon {
@@ -620,8 +666,8 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
                         false,
                         move |s, _| s.switch_route(&h, &r),
                     )
-                    .h(24.)
-                    .px(8.),
+                    .h(28.)
+                    .px(10.),
                 );
             }
             #[cfg(not(unix))]
@@ -728,7 +774,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                         ))
                         .min_w(0.)
                         .truncate_fade()
-                        .font(label_font(11., 480.))
+                        .font(label_font(12., 480.))
                         .color(ui.muted),
                     )
                     .child(
@@ -763,10 +809,10 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .center_y()
                 .gap(6.)
                 .help(tip)
-                .child(text("Daemon").font(label_font(11.5, 550.)).color(ui.faint))
+                .child(text("Daemon").font(label_font(12., 550.)).color(ui.muted))
                 .child(
                     text(summary.short_build)
-                        .font(label_font(11., 500.).mono())
+                        .font(label_font(12., 500.).mono())
                         .color(ui.warning)
                         .grow(1.)
                         .min_w(0.)
@@ -775,7 +821,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             if summary.upgrading {
                 daemon_row = daemon_row.child(spinner(ui, 12., ui.accent)).child(
                     text(tr!(ui, "daemon.upgrading"))
-                        .font(label_font(10.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.accent),
                 );
             } else if summary.can_upgrade {
@@ -788,13 +834,13 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                         true,
                         move |s, _| s.upgrade_daemon(&upgrade_host),
                     )
-                    .h(22.)
-                    .px(8.),
+                    .h(28.)
+                    .px(10.),
                 );
             } else {
                 daemon_row = daemon_row.child(
                     text(tr!(ui, "daemon.outdated"))
-                        .font(label_font(10.5, 600.))
+                        .font(label_font(12., 600.))
                         .color(ui.warning),
                 );
             }
@@ -802,21 +848,17 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         }
         if expanded
             && let Some(snap) = snapshot.as_ref()
-            && let Some((history, summary)) = latency_history(ui, snap)
+            && let Some((history, _)) = latency_history(ui, snap)
         {
-            connection = connection.child(history).child(
-                text(summary)
-                    .font(label_font(11., 450.))
-                    .color(ui.muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
+            connection = connection
+                .child(history)
+                .child(latency_summary_row(ui, &snap.history));
         }
         if let Some((_, color, _, Some(warning))) = &badge {
             connection = connection.child(
                 text(warning.clone())
                     .key("tools-latency-warning")
-                    .font(label_font(11.5, 550.).mono())
+                    .font(label_font(12., 550.).mono())
                     .color(*color),
             );
         }
@@ -855,12 +897,17 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             .map(|s| s.id)
     {
         connection = connection.child(
-            glyph_button(
-                ui,
-                "copy-link-stats",
-                tr!(ui, "diagnosis.copyStats"),
-                &COPY,
-                move |state: &mut AppState, tx: &mut Tx| {
+            button(ui, row())
+                .key("copy-link-stats")
+                .role("button")
+                .label(tr!(ui, "diagnosis.copyStats"))
+                .help(tr!(ui, "diagnosis.copyStats"))
+                .h(30.)
+                .px(8.)
+                .gap(7.)
+                .center_y()
+                .radius(6.)
+                .on_press(move |state: &mut AppState, tx: &mut Tx| {
                     if let Some(stats) = state
                         .focused_session()
                         .filter(|s| s.id == id)
@@ -870,9 +917,13 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                         tx.copy(stats.summary());
                         state.acknowledge(tr!("diagnosis.copied"));
                     }
-                },
-            )
-            .size(24., 24.),
+                })
+                .child(symbol(&COPY, 14., ui.muted))
+                .child(
+                    text(tr!(ui, "diagnosis.copyStats"))
+                        .font(label_font(12., 500.))
+                        .color(ui.muted),
+                ),
         );
     }
     let mut forwards = col().w_full().gap(8.).child(
@@ -924,7 +975,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .gap(4.)
                     .child(
                         text(tr!(ui, "tools.forwardRemote"))
-                            .font(label_font(11., 600.))
+                            .font(label_font(12., 600.))
                             .color(ui.muted),
                     )
                     .child(
@@ -963,7 +1014,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                             .gap(4.)
                             .child(
                                 text(tr!(ui, "tools.forwardLocal"))
-                                    .font(label_font(11., 600.))
+                                    .font(label_font(12., 600.))
                                     .color(ui.muted),
                             )
                             .child(
@@ -1009,7 +1060,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             form_card = form_card.child(
                 text(error.clone())
                     .key("tools-forward-error")
-                    .font(label_font(11.5, 500.))
+                    .font(label_font(12., 500.))
                     .color(ui.warning)
                     .w_full()
                     .wrap_anywhere(),
@@ -1040,11 +1091,12 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         let mut item = col()
             .key(format!("forward-{id}"))
             .w_full()
-            .gap(4.0)
-            .px(12.)
-            .py(12.)
+            .gap(6.0)
+            .px(13.)
+            .py(11.)
             .radius(10.)
             .fill(ui.field_bg)
+            .border(1., ui.hairline)
             .child(
                 text(forward_label(ui, mapping))
                     .font(type_::MONO_CAPTION)
@@ -1070,19 +1122,46 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .wrap_anywhere(),
             )
             .child(
-                text(tr!(
-                    ui,
-                    "netTraffic.forwardStats",
-                    total = mapping.total_connections,
-                    failed = mapping.failed_connections,
-                    tx = crate::network_state::format_bytes(mapping.tx_bytes),
-                    rx = crate::network_state::format_bytes(mapping.rx_bytes)
-                ))
-                .key(format!("forward-traffic-{id}"))
-                .font(label_font(10.5, 450.).mono())
-                .color(ui.faint)
-                .w_full()
-                .wrap_anywhere(),
+                row()
+                    .key(format!("forward-traffic-{id}"))
+                    .w_full()
+                    .center_y()
+                    .gap(10.)
+                    .flex_wrap()
+                    .child(
+                        text(tr!(
+                            ui,
+                            "netTraffic.totalCount",
+                            count = mapping.total_connections
+                        ))
+                        .font(label_font(12., 450.))
+                        .color(ui.muted)
+                        .nowrap(),
+                    )
+                    .child(
+                        text(tr!(
+                            ui,
+                            "netTraffic.failedCount",
+                            count = mapping.failed_connections
+                        ))
+                        .font(label_font(12., 450.))
+                        .color(if mapping.failed_connections > 0 {
+                            ui.danger
+                        } else {
+                            ui.muted
+                        })
+                        .nowrap(),
+                    )
+                    .child(
+                        text(format!(
+                            "↑ {} · ↓ {}",
+                            crate::network_state::format_bytes(mapping.tx_bytes),
+                            crate::network_state::format_bytes(mapping.rx_bytes)
+                        ))
+                        .font(label_font(12., 450.).mono())
+                        .color(ui.body)
+                        .nowrap(),
+                    ),
             );
         if let Some(error) = &mapping.last_error {
             item = item.child(
@@ -1101,7 +1180,8 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         let copy = link.clone();
         item = item.child(
             row()
-                .gap(5.0)
+                .gap(6.0)
+                .pt(2.0)
                 .center_y()
                 .flex_wrap()
                 .child(
@@ -1116,18 +1196,22 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                             }
                         },
                     )
-                    .px(8.0),
+                    .h(28.0)
+                    .px(10.0),
                 )
-                .child(glyph_button(
-                    ui,
-                    format!("forward-copy-{id}"),
-                    tr!(ui, "tools.copy"),
-                    &COPY,
-                    move |s, tx| {
-                        tx.copy(copy.clone());
-                        s.acknowledge(tr!("tools.copied"));
-                    },
-                ))
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("forward-copy-{id}"),
+                        tr!(ui, "tools.copy"),
+                        &COPY,
+                        move |s, tx| {
+                            tx.copy(copy.clone());
+                            s.acknowledge(tr!("tools.copied"));
+                        },
+                    )
+                    .size(28., 28.),
+                )
                 .child(
                     text_button(
                         ui,
@@ -1142,7 +1226,8 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                             s.forwards.set_pinned(id, !pinned);
                         },
                     )
-                    .px(8.0),
+                    .h(28.0)
+                    .px(10.0),
                 )
                 .child(
                     text_button(
@@ -1155,7 +1240,8 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                             s.forward_urls.remove(&id);
                         },
                     )
-                    .px(8.0),
+                    .h(28.0)
+                    .px(10.0),
                 ),
         );
         forwards = forwards.child(item);
@@ -1313,7 +1399,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         };
         scroll = scroll.child(divider()).child(actions);
         if state.net_ui.details_open {
-            scroll = scroll.children(super::tools_network::traffic_section(ui, state, machine_id));
+            scroll = scroll.child(super::tools_network::traffic_section(ui, state, machine_id));
         }
         // Only stale terminals yield this section. Keep actionable warnings visible.
         scroll = scroll.children(super::tools_network::terminals_network_section(

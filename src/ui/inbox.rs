@@ -229,7 +229,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
             .w_full()
             .truncate_fade()
             .help(meta)
-            .font(label_font(11.5, 500.))
+            .font(label_font(12., 500.))
             .color(ui.muted),
     );
     if !ready {
@@ -239,7 +239,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                 .w_full()
                 .truncate_fade()
                 .help(label.clone())
-                .font(label_font(11.5, 600.))
+                .font(label_font(12., 600.))
                 .color(ink),
         );
     }
@@ -319,7 +319,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                         .center_y()
                         .group_opacity(if selected { 0. } else { 1. }, 0.)
                         .child(el().grow(1.))
-                        .child(text(stamp).font(label_font(11., 500.)).color(ui.muted)),
+                        .child(text(stamp).font(label_font(12., 500.)).color(ui.muted)),
                 )
                 .child(actions::hover(ui, entry, selected)),
         );
@@ -481,7 +481,7 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
                         .help(label.clone())
                         .w_full()
                         .truncate_fade()
-                        .font(label_font(11.5, 500.))
+                        .font(label_font(12., 500.))
                         .color(ink),
                 ),
         );
@@ -546,8 +546,8 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
                         false,
                         move |s, _| s.retry_dispatch(id),
                     )
-                    .h(26.)
-                    .px(8.),
+                    .h(28.)
+                    .px(10.),
                 );
             }
             line = line
@@ -828,7 +828,7 @@ fn day_title(ui: &Ui, day: Option<NaiveDate>, today: NaiveDate) -> El {
         .h(32.)
         .pt(10.)
         .pl(4.)
-        .child(text(name).font(label_font(11., 650.)).color(ui.muted))
+        .child(text(name).font(label_font(12., 650.)).color(ui.muted))
 }
 
 fn read_button(ui: &Ui, key: &'static str, ids: Vec<TransferId>, results: bool) -> El {
@@ -914,7 +914,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
                             )
                             .child(
                                 text(tr!(ui, "inbox.preparing", machine = pull.machine))
-                                    .font(label_font(11.5, 500.))
+                                    .font(label_font(12., 500.))
                                     .color(ui.muted)
                                     .w_full()
                                     .truncate_fade(),
@@ -982,6 +982,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
                     text(help)
                         .font(field_font())
                         .color(ui.muted)
+                        .align(rune::Align::Center)
                         .wrap_anywhere()
                         .w_full(),
                 )
@@ -1058,14 +1059,14 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
             .center_y()
             .child(
                 text(tr!(ui, "upload.filesSection"))
-                    .font(label_font(11.5, 600.))
+                    .font(label_font(12., 600.))
                     .color(ui.muted)
                     .grow(1.),
             )
             .children((!draft.files.is_empty()).then(|| {
                 text(draft.files.len().to_string())
-                    .font(label_font(11., 600.).mono())
-                    .color(ui.faint)
+                    .font(label_font(12., 600.).mono())
+                    .color(ui.muted)
             })),
     );
     if draft.files.is_empty() {
@@ -1096,13 +1097,13 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                 ))
                 .child(
                     text(tr!(ui, "upload.dropzoneTitle"))
-                        .font(label_font(12.5, 600.))
+                        .font(label_font(13., 600.))
                         .color(ui.foreground),
                 )
                 .child(
                     text(tr!(ui, "upload.dropzoneSub"))
-                        .font(label_font(11., 450.))
-                        .color(ui.faint),
+                        .font(label_font(12., 450.))
+                        .color(ui.muted),
                 ),
         );
     } else {
@@ -1126,14 +1127,14 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                             .gap(1.)
                             .child(
                                 text(file.name.clone())
-                                    .font(label_font(12.5, 600.))
+                                    .font(label_font(13., 600.))
                                     .color(ui.foreground)
                                     .w_full()
                                     .truncate_fade(),
                             )
                             .child(
                                 text(size(file.bytes))
-                                    .font(label_font(11., 450.).mono())
+                                    .font(label_font(12., 450.).mono())
                                     .color(ui.muted),
                             ),
                     )
@@ -1174,7 +1175,7 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                 })
                 .child(
                     text(tr!(ui, "upload.addMoreStrip"))
-                        .font(label_font(11.5, 500.))
+                        .font(label_font(12., 500.))
                         .color(if drop_hover { ui.accent } else { ui.muted }),
                 ),
         );
@@ -1182,7 +1183,7 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
 
     let mut targets_list = col().w_full().gap(5.).child(
         text(tr!(ui, "upload.selectTargets"))
-            .font(label_font(11.5, 600.))
+            .font(label_font(12., 600.))
             .color(ui.muted),
     );
     let active_id = &state.config.active_page().machine_id;
@@ -1322,8 +1323,8 @@ fn send_draft_view(ui: &Ui, state: &AppState, draft: &crate::inbox::SendDraft) -
                         )
                         .child(
                             text(tr!(ui, "upload.sendSubtitle"))
-                                .font(label_font(11., 450.))
-                                .color(ui.faint)
+                                .font(label_font(12., 450.))
+                                .color(ui.muted)
                                 .w_full()
                                 .truncate_fade(),
                         ),
@@ -1410,7 +1411,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                 row()
                     .key("inbox-selection-bar")
                     .w_full()
-                    .h(34.)
+                    .h(38.)
                     .px(8.)
                     .gap(6.)
                     .center_y()
@@ -1419,7 +1420,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .border(1., ui.border)
                     .child(
                         text(tr!(ui, "inbox.selectedCount", count = count))
-                            .font(label_font(11.5, 600.))
+                            .font(label_font(12., 600.))
                             .color(ui.foreground)
                             .min_w(0.)
                             .nowrap()
@@ -1451,7 +1452,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                                 );
                             },
                         )
-                        .h(24.)
+                        .h(26.)
                         .px(8.),
                     )
                     .child(
@@ -1462,7 +1463,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             false,
                             move |s, _| s.forward_received_to_send(forward_ids.clone()),
                         )
-                        .h(24.)
+                        .h(26.)
                         .px(8.),
                     )
                     .child(
@@ -1489,7 +1490,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             s.inbox.accept_all();
                         },
                     )
-                    .h(26.)
+                    .h(28.)
                     .px(10.),
                 ),
             );

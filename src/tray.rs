@@ -62,11 +62,12 @@ impl Summary {
             }
         }
         #[cfg(unix)]
-        let unread = state.inbox.unread();
+        let unread = state.inbox.notification_count();
         #[cfg(not(unix))]
         let unread = 0;
         let attention = state.attention_summary().map_or(0, |(_, count)| count);
-        let unread_notifications = state.notify_center.unread_count();
+        let unread_notifications =
+            state.notify_center.unread_count() + state.unrecorded_attention().count();
         Self {
             terminals,
             servers,

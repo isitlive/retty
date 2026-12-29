@@ -182,7 +182,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, machine: &Machine, width: f32, hei
                 )
                 .child(
                     text(view.tabs.len().to_string())
-                        .font(label_font(11.5, 400.).mono())
+                        .font(label_font(12., 450.).mono())
                         .color(ui.muted),
                 )
                 .child(el().h(1.).grow(1.).fill(ui.border)),
@@ -218,7 +218,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, machine: &Machine, width: f32, hei
                     )
                     .child(
                         text(session.display_cwd().display().to_string())
-                            .font(label_font(11., 400.).mono())
+                            .font(label_font(12., 450.).mono())
                             .color(ui.muted)
                             .grow(1.)
                             .min_w(0.)

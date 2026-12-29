@@ -152,6 +152,12 @@ fn grid_font(size: f32) -> TextStyle {
         .lh(AppState::line_height_for(size))
 }
 
+/// Unified UI typography scale across all desktop pages:
+/// - Page hero / heading: 19–20 pt
+/// - Top bar title: 15 pt
+/// - Card / section heading: 14–16 pt
+/// - Primary body, labels, tabs, sidebar, inputs: 13 pt (`field_font()`)
+/// - Secondary captions, paths, metadata, hints: 12 pt (legibility floor)
 fn label_font(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).lh((size * 1.45).round())
 }
@@ -258,7 +264,7 @@ fn latency(
         text(label)
             .key(key.into())
             .help(help)
-            .font(label_font(11.5, 550.))
+            .font(label_font(12., 550.))
             .color(color),
     )
 }
@@ -420,27 +426,63 @@ fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
                 .tools_machine
                 .as_deref()
                 .unwrap_or(state.current_machine_id());
-            let more = state.net_ui.forward_form_open
-                || state.net_ui.details_open
-                || ui.mappings.iter().any(|m| m.machine_id == host)
-                || state
-                    .config
-                    .machine(host)
-                    .is_some_and(|m| m.share_network || m.has_multiple_routes());
-            (
-                368.,
-                if more {
-                    668.
-                } else if state.config.machine(host).is_some_and(|m| m.is_local()) {
-                    210.
-                } else {
-                    if state.net_ui.history_collapsed {
-                        336.
+            let machine = state.config.machine(host);
+            let mappings = ui.mappings.iter().filter(|m| m.machine_id == host).count();
+            let height = if machine.is_some_and(|m| m.is_local()) {
+                (210.
+                    + mappings as f32 * 124.
+                    + if state.net_ui.forward_form_open {
+                        136.
                     } else {
-                        419.
+                        0.
+                    })
+                .min(668.)
+            } else {
+                let mut h = if state.net_ui.history_collapsed {
+                    344.
+                } else {
+                    428.
+                };
+                if let Some(m) = machine {
+                    let routes = m.all_routes();
+                    if routes.len() > 1
+                        || routes.first().is_some_and(|r| !r.label.trim().is_empty())
+                    {
+                        h += 34. + routes.len() as f32 * 58.;
                     }
-                },
-            )
+                    if m.share_network
+                        && state.machine_active(host)
+                        && !matches!(
+                            state.helper_status(host),
+                            crate::network_state::HelperDeployStatus::Idle
+                                | crate::network_state::HelperDeployStatus::Probing
+                                | crate::network_state::HelperDeployStatus::UnsupportedPlatform
+                                | crate::network_state::HelperDeployStatus::Healthy { .. }
+                        )
+                    {
+                        h += 94.;
+                    }
+                }
+                if state.net_ui.forward_form_open {
+                    h += 136.;
+                }
+                h += mappings as f32 * 124.;
+                if state.net_ui.details_open {
+                    let active_traffic = state.host_traffic(host).is_some_and(|(snap, _)| {
+                        snap.total_conns > 0
+                            || snap.active_conns > 0
+                            || snap.tx_bytes > 0
+                            || snap.rx_bytes > 0
+                            || snap.last_error != retty_net::TrafficErrorKind::None
+                    });
+                    h += if active_traffic { 126. } else { 58. };
+                }
+                if state.host_network_summary(host).stale_upstream > 0 {
+                    h += 160.;
+                }
+                h.min(668.)
+            };
+            (368., height)
         }
         #[cfg(unix)]
         DrawerTab::Inbox => {
@@ -489,7 +531,7 @@ fn resize_hint(ui: &Ui, state: &AppState) -> Option<El> {
             .border(1., ui.border)
             .child(
                 text(format!("{cols} × {rows}"))
-                    .font(label_font(11.5, 550.).mono())
+                    .font(label_font(12., 550.).mono())
                     .color(ui.muted),
             ),
     )

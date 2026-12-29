@@ -34,6 +34,30 @@ pub(super) const SCENES: &[Scene] = &[
         s.machine_tools(&id);
     }),
     #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("network-details", |s| {
+        let id = workspace::setup(s);
+        s.hosts.preview_connected(&id);
+        s.machine_tools(&id);
+        s.net_ui.details_open = true;
+        s.preview_traffic(
+            &id,
+            retty_net::TrafficSnapshot {
+                source: retty_net::TrafficSource::ReverseShare,
+                active_conns: 1,
+                total_conns: 209,
+                failed_conns: 0,
+                tx_bytes: 865_792,
+                rx_bytes: 13_526_630,
+                idle_for: None,
+                last_error: retty_net::TrafficErrorKind::None,
+            },
+            retty_net::TrafficRates {
+                tx_bytes_per_sec: 0,
+                rx_bytes_per_sec: 0,
+            },
+        );
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
     ("files", workspace::files),
     #[cfg(all(unix, any(test, feature = "tooling")))]
     ("desktop-zh", |s| {
@@ -52,6 +76,39 @@ pub(super) const SCENES: &[Scene] = &[
     #[cfg(all(unix, any(test, feature = "tooling")))]
     ("notifications", |s| {
         workspace::desktop(s, i18n::Language::Chinese);
+        s.open_notifications();
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("notifications-mixed", |s| {
+        workspace::desktop(s, i18n::Language::Chinese);
+        s.inbox.entries.push(crate::inbox::Entry {
+            phase: crate::inbox::Phase::Received,
+            unread: true,
+            record: crate::inbox::Record {
+                host: "local".into(),
+                machine: "Build 01".into(),
+                file: retty_daemon::Transfer {
+                    id: retty_daemon::TransferId::new_v4(),
+                    name: "report.pdf".into(),
+                    bytes: 42_000,
+                    sha256: "a".repeat(64),
+                    created_at: 1,
+                },
+                received_at: Some(1),
+            },
+        });
+        s.inbox.sent.push(crate::inbox::Dispatch {
+            id: retty_daemon::TransferId::new_v4(),
+            name: "weights.bin".into(),
+            machine: "Build 01".into(),
+            status: crate::inbox::Delivery::Failed("connection reset".into()),
+            time: 1,
+            host: "local".into(),
+            bytes: 1024,
+            source: None,
+            cancel: None,
+            speed: None,
+        });
         s.open_notifications();
     }),
     ("servers", |state| directory(state, 2)),

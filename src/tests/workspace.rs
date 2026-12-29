@@ -1407,6 +1407,217 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     assert!(rt.find("notify-center-empty").is_some());
 }
 
+#[cfg(unix)]
+#[test]
+fn notification_center_unifies_read_and_clear_across_files_and_live_signals_without_deleting_files()
+{
+    use crate::core::notify::{AlertItem, AlertKind};
+    use crate::inbox::{Delivery, Dispatch, Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+
+    let mut state = state_with_terminal();
+    let origin = state.focused_id().unwrap();
+    let page = state.config.active_page_id.clone();
+
+    let live_blocked = state.next_id;
+    state.next_id += 1;
+    let blocked_sess = terminal::TerminalSession::preview(
+        live_blocked,
+        page.clone(),
+        "agent",
+        "~",
+        b"\x1b]7501;state=blocked:kind=question\x07",
+    );
+    state.sessions.push(blocked_sess);
+    state.pages.get_mut(&page).unwrap().tabs.push(live_blocked);
+
+    let archived_err = state.next_id;
+    state.next_id += 1;
+    let err_sess = terminal::TerminalSession::preview(
+        archived_err,
+        page.clone(),
+        "build",
+        "~",
+        b"\x1b]7501;state=error\x07",
+    );
+    state.sessions.push(err_sess);
+    state.pages.get_mut(&page).unwrap().tabs.push(archived_err);
+
+    state.notify_center.record_alerts(
+        &[AlertItem {
+            id: 91,
+            session_id: archived_err,
+            page_id: page.clone(),
+            machine_name: "Local".into(),
+            tab_title: "build".into(),
+            kind: AlertKind::Error,
+            created_at: 1.0,
+            expires_at: 15.0,
+        }],
+        std::time::Instant::now(),
+    );
+
+    let received_id = TransferId::new_v4();
+    let waiting_id = TransferId::new_v4();
+    let failed_upload_id = TransferId::new_v4();
+    state.inbox.entries.push(Entry {
+        phase: Phase::Received,
+        unread: true,
+        record: Record {
+            host: "local".into(),
+            machine: "Build 01".into(),
+            file: Transfer {
+                id: received_id,
+                name: "report.pdf".into(),
+                bytes: 2048,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            received_at: Some(1),
+        },
+    });
+    state.inbox.entries.push(Entry {
+        phase: Phase::Waiting,
+        unread: false,
+        record: Record {
+            host: "host".into(),
+            machine: "Build 01".into(),
+            file: Transfer {
+                id: waiting_id,
+                name: "dataset.tar".into(),
+                bytes: 500 * 1024 * 1024,
+                sha256: "b".repeat(64),
+                created_at: 2,
+            },
+            received_at: None,
+        },
+    });
+    state.inbox.sent.push(Dispatch {
+        id: failed_upload_id,
+        name: "weights.bin".into(),
+        machine: "Build 01".into(),
+        status: Delivery::Failed("offline".into()),
+        time: 2,
+        host: "host".into(),
+        bytes: 1024,
+        source: None,
+        cancel: None,
+        speed: None,
+    });
+    state.activate_terminal(origin);
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.frame(0.1);
+    // 1 live blocked + 1 archived unread error + 1 unread file + 1 failed upload + 1 waiting file
+    assert_eq!(rt.state.notification_bell_count(), 5);
+    assert_eq!(rt.state.notification_unread_total(), 4);
+
+    press_button(&mut rt, "open-notifications");
+    rt.frame(0.2);
+    assert!(rt.find("notify-mark-all-read").is_some());
+    assert!(rt.find("notify-clear").is_some());
+    assert!(rt.find("notification-transfers").is_some());
+    assert!(rt.find("notification-transfers-read").is_some());
+    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
+    assert!(rt.find("notify-item-91").is_some());
+
+    // Layout audit with mixed files + live + archived items must pass cleanly.
+    let elements = rt.elements();
+    let issues = super::layout_audit::layout_violations(&elements, (1280.0, 800.0));
+    assert!(
+        issues.is_empty(),
+        "layout audit failed:\n{}",
+        issues.join("\n")
+    );
+
+    // 1. Mark all read unifies terminal live + archived + unread files + failed uploads,
+    //    while preserving files on disk, failed upload retry record, and awaiting-decision file.
+    press_button(&mut rt, "notify-mark-all-read");
+    rt.frame(0.2);
+    rt.frame(0.2);
+    assert_eq!(rt.state.notify_center.unread_count(), 0);
+    assert_eq!(rt.state.unrecorded_attention().count(), 0);
+    assert_eq!(rt.state.notify_center.records().len(), 2);
+    assert_eq!(rt.state.inbox.unread(), 0);
+    assert_eq!(
+        rt.state.inbox.entries.len(),
+        2,
+        "files must never be deleted"
+    );
+    assert_eq!(
+        rt.state.inbox.failed_uploads(),
+        1,
+        "failed upload record must stay retryable in Files"
+    );
+    assert_eq!(rt.state.notification_unread_total(), 0);
+    assert_eq!(
+        rt.state.notification_bell_count(),
+        1,
+        "only the waiting large file still awaits explicit decision"
+    );
+    assert!(rt.find("notify-mark-all-read").is_none());
+    assert!(rt.find("notification-transfers-read").is_none());
+    assert!(rt.find("notify-clear").is_some());
+
+    // 2. Clear removes terminal history with ZERO zombie resurrection across subsequent frames,
+    //    and still preserves all files & failed upload records.
+    press_button(&mut rt, "notify-clear");
+    for _ in 0..3 {
+        rt.frame(0.2);
+    }
+    assert!(rt.state.notify_center.records().is_empty());
+    assert_eq!(
+        rt.state.unrecorded_attention().count(),
+        0,
+        "cleared live/archived alerts must never resurrect as zombies"
+    );
+    assert_eq!(rt.state.inbox.entries.len(), 2);
+    assert_eq!(rt.state.inbox.sent.len(), 1);
+    assert_eq!(rt.state.notification_bell_count(), 1);
+    assert!(rt.find("notify-clear").is_none());
+
+    // 3. Fresh signal on a previously cleared session triggers cleanly again,
+    //    and per-row dismiss + file quick-read work independently without zombie resurrection.
+    rt.update(|s, _| {
+        s.inbox.entries[0].unread = true;
+        s.inbox.entries.retain(|e| e.record.file.id != waiting_id);
+        s.session_mut(live_blocked)
+            .unwrap()
+            .feed_preview_bytes(b"\x1b]7501;state=done\x07");
+    });
+    rt.frame(0.2);
+    assert_eq!(rt.state.notification_bell_count(), 2);
+    assert!(rt.find("notification-transfers-read").is_some());
+    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
+
+    // Quick-read on Files row clears only the file reminder without touching terminal alert.
+    press_button(&mut rt, "notification-transfers-read");
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.notification_count(), 0);
+    assert_eq!(
+        rt.state.inbox.entries.len(),
+        1,
+        "received file remains intact"
+    );
+    assert_eq!(rt.state.notification_bell_count(), 1);
+    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
+
+    // Single-item dismiss on live terminal alert silences it with zero resurrection.
+    rt.update(|s, _| s.dismiss_live_notification(live_blocked, AlertKind::Done));
+    for _ in 0..3 {
+        rt.frame(0.2);
+    }
+    assert_eq!(rt.state.notification_bell_count(), 0);
+    assert_eq!(rt.state.unrecorded_attention().count(), 0);
+    assert!(rt.find("notify-center-empty").is_some());
+    assert_eq!(
+        rt.state.inbox.entries.len(),
+        1,
+        "received file remains intact"
+    );
+}
+
 #[test]
 fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     use crate::shortcuts::{KeyBinding, ShortcutAction, ShortcutKey};

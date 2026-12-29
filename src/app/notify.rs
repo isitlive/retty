@@ -55,6 +55,8 @@ impl AppState {
             self.attention_return = None;
         }
         self.notify_center.remove_session(id);
+        #[cfg(unix)]
+        self.notify_acked_signals.remove(&id);
         self.notify_push.remove_session(id);
         let effects = self
             .notify_core
@@ -192,16 +194,26 @@ impl AppState {
             return None;
         }
         let activity = activity_of(session);
+        #[cfg(unix)]
+        let signal_acked = session.program_signal().is_some_and(|(seq, _)| {
+            seq <= self.notify_acked_signals.get(&sid).copied().unwrap_or(0)
+        });
+        #[cfg(not(unix))]
+        let signal_acked = false;
         let alert_kind = self
             .notify_core
             .active_alerts()
             .iter()
             .find(|a| a.session_id == sid)
             .map(|a| a.kind);
-        if activity == SessionActivity::Blocked || alert_kind == Some(AlertKind::Blocked) {
+        if (activity == SessionActivity::Blocked && !signal_acked)
+            || alert_kind == Some(AlertKind::Blocked)
+        {
             return Some(AlertKind::Blocked);
         }
-        if activity == SessionActivity::Error || alert_kind == Some(AlertKind::Error) {
+        if (activity == SessionActivity::Error && !signal_acked)
+            || alert_kind == Some(AlertKind::Error)
+        {
             return Some(AlertKind::Error);
         }
         let has_unread_pad = self.scratchpad.unread(sid) > 0;
@@ -209,6 +221,7 @@ impl AppState {
         let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
             matches!(st, retty_daemon::program::State::Done)
                 && seq > self.signals_seen.get(&sid).copied().unwrap_or(0)
+                && !signal_acked
         });
         #[cfg(not(unix))]
         let has_unseen_done = false;
@@ -354,23 +367,190 @@ impl AppState {
         false
     }
 
+    /// Acknowledges a session's current live notification signal (program signal sequence,
+    /// terminal bell count, or unread Canvas) so dismissing or clearing it from the Notification
+    /// Center never resurrects the same signal on the next frame.
+    fn acknowledge_session_attention(&mut self, sid: usize, kind: AlertKind) {
+        let mut bell_count = None;
+        #[cfg(unix)]
+        let mut program_signal = None;
+        if let Some(session) = self.session(sid) {
+            bell_count = Some(session.bell_count());
+            #[cfg(unix)]
+            {
+                program_signal = session.program_signal();
+            }
+        }
+        #[cfg(unix)]
+        if let Some((seq, st)) = program_signal {
+            let matches_kind = matches!(
+                (kind, st),
+                (AlertKind::Blocked, retty_daemon::program::State::Blocked)
+                    | (AlertKind::Error, retty_daemon::program::State::Error)
+                    | (AlertKind::Done, retty_daemon::program::State::Done)
+            );
+            if matches_kind {
+                let entry = self.notify_acked_signals.entry(sid).or_insert(0);
+                *entry = (*entry).max(seq);
+                if matches!(
+                    st,
+                    retty_daemon::program::State::Done | retty_daemon::program::State::Error
+                ) {
+                    let seen = self.signals_seen.entry(sid).or_insert(0);
+                    *seen = (*seen).max(seq);
+                }
+            }
+        }
+        if kind == AlertKind::Bell
+            && let Some(bells) = bell_count
+        {
+            let seen = self.bells_seen.entry(sid).or_insert(0);
+            *seen = (*seen).max(bells);
+        }
+        if kind == AlertKind::Done {
+            self.scratchpad.mark_read(sid);
+        }
+        let active_ids: Vec<u64> = self
+            .notify_core
+            .active_alerts()
+            .iter()
+            .filter(|a| a.session_id == sid && a.kind == kind)
+            .map(|a| a.id)
+            .collect();
+        let mut effects = Vec::new();
+        for alert_id in active_ids {
+            effects.extend(
+                self.notify_core
+                    .step(NotifyEvent::Dismiss(alert_id), self.last_clock),
+            );
+        }
+        self.apply_notify_effects(effects, None);
+    }
+
+    /// Unified count of items that "Mark all read" will mark as read (terminal unread + live
+    /// terminal signals + unread received files + unacknowledged failed transfer alerts).
+    pub(crate) fn notification_unread_total(&self) -> usize {
+        let terminal = self.notify_center.unread_count() + self.unrecorded_attention().count();
+        #[cfg(unix)]
+        let files = self.inbox.notification_summary().acknowledgeable();
+        #[cfg(not(unix))]
+        let files = 0;
+        terminal + files
+    }
+
+    /// Unified count shown on the top-right bell badge (`notification_unread_total` plus any
+    /// incoming transfers explicitly awaiting user confirmation/resume).
+    pub(crate) fn notification_bell_count(&self) -> usize {
+        let terminal = self.notify_center.unread_count() + self.unrecorded_attention().count();
+        #[cfg(unix)]
+        let files = self.inbox.notification_summary().total();
+        #[cfg(not(unix))]
+        let files = 0;
+        terminal + files
+    }
+
+    /// Whether the Notification Center header "Clear" action has anything to clear or dismiss.
+    pub(crate) fn notification_clearable(&self) -> bool {
+        let has_terminal = !self.notify_center.records().is_empty()
+            || self.unrecorded_attention().next().is_some();
+        #[cfg(unix)]
+        let has_files = self.inbox.notification_summary().acknowledgeable() > 0;
+        #[cfg(not(unix))]
+        let has_files = false;
+        has_terminal || has_files
+    }
+
+    pub fn dismiss_live_notification(&mut self, session_id: usize, kind: AlertKind) {
+        self.acknowledge_session_attention(session_id, kind);
+        self.refresh_notify_hud();
+    }
+
     pub fn remove_notification_record(&mut self, id: u64) {
+        let target = self.notify_center.find(id).map(|r| (r.session_id, r.kind));
         self.notify_center.remove(id);
         let effects = self
             .notify_core
             .step(NotifyEvent::Dismiss(id), self.last_clock);
         self.apply_notify_effects(effects, None);
+        if let Some((session_id, kind)) = target {
+            self.acknowledge_session_attention(session_id, kind);
+        }
         self.refresh_notify_hud();
     }
 
     pub fn mark_all_notifications_read(&mut self) {
-        if self.notify_center.mark_all_read() {
-            self.refresh_notify_hud();
+        let now = Instant::now();
+        let home = crate::config::home_dir();
+        let lang = self.config.appearance.language.messages();
+        let live: Vec<(usize, AlertKind)> = self.unrecorded_attention().collect();
+        for (sid, kind) in live {
+            if let Some(page_id) = self.session(sid).map(|s| s.page_id.clone()) {
+                let machine_name = self
+                    .config
+                    .page(&page_id)
+                    .and_then(|p| self.config.machine(&p.machine_id))
+                    .map(|m| m.display_name(lang).to_owned())
+                    .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
+                let tab_title = self.short_notification_title(sid, &page_id, &home);
+                self.notify_center.record_live_read(
+                    sid,
+                    page_id,
+                    machine_name,
+                    tab_title,
+                    kind,
+                    now,
+                );
+            }
+            self.acknowledge_session_attention(sid, kind);
         }
+        let unread_targets: Vec<(usize, AlertKind)> = self
+            .notify_center
+            .records()
+            .iter()
+            .filter(|r| r.unread)
+            .map(|r| (r.session_id, r.kind))
+            .collect();
+        for (sid, kind) in unread_targets {
+            self.acknowledge_session_attention(sid, kind);
+        }
+        self.notify_center.mark_all_read();
+        let active_ids: Vec<u64> = self
+            .notify_core
+            .active_alerts()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        let mut effects = Vec::new();
+        for id in active_ids {
+            effects.extend(
+                self.notify_core
+                    .step(NotifyEvent::Dismiss(id), self.last_clock),
+            );
+        }
+        self.apply_notify_effects(effects, None);
+        #[cfg(unix)]
+        self.inbox.acknowledge_notifications();
+        self.refresh_notify_hud();
     }
 
     pub fn clear_notifications(&mut self) {
+        let mut targets: Vec<(usize, AlertKind)> = self.unrecorded_attention().collect();
+        targets.extend(
+            self.notify_center
+                .records()
+                .iter()
+                .map(|r| (r.session_id, r.kind)),
+        );
+        targets.extend(
+            self.notify_core
+                .active_alerts()
+                .iter()
+                .map(|a| (a.session_id, a.kind)),
+        );
         self.notify_center.clear();
+        for (sid, kind) in targets {
+            self.acknowledge_session_attention(sid, kind);
+        }
         let ids: Vec<u64> = self
             .notify_core
             .active_alerts()
@@ -385,6 +565,8 @@ impl AppState {
             );
         }
         self.apply_notify_effects(effects, None);
+        #[cfg(unix)]
+        self.inbox.acknowledge_notifications();
         self.refresh_notify_hud();
     }
 

@@ -90,7 +90,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 })
                 .child(
                     text(label)
-                        .font(label_font(11.5, if active { 600. } else { 500. }))
+                        .font(label_font(12., if active { 600. } else { 500. }))
                         .color(if active { ui.accent } else { ui.body })
                         .nowrap(),
                 ),
@@ -141,7 +141,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 })
                 .child(
                     text(label)
-                        .font(label_font(11.5, if active { 600. } else { 500. }))
+                        .font(label_font(12., if active { 600. } else { 500. }))
                         .color(if active { ui.accent } else { ui.body })
                         .nowrap(),
                 )
@@ -224,7 +224,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 })
                 .child(
                     text(label)
-                        .font(label_font(11.5, if active { 600. } else { 500. }))
+                        .font(label_font(12., if active { 600. } else { 500. }))
                         .color(if active { ui.accent } else { ui.body })
                         .nowrap(),
                 ),
@@ -245,7 +245,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     if state.notify_push.test_in_flight {
         test_row = test_row.child(spinner(ui, 12., ui.accent)).child(
             text(tr!(ui, "notifyPush.testSending"))
-                .font(label_font(11.2, 500.))
+                .font(label_font(12., 500.))
                 .color(ui.muted),
         );
     } else if let Some(result) = &state.notify_push.last_test {
@@ -253,14 +253,14 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             Ok(_) => {
                 test_row = test_row.child(
                     text(tr!(ui, "notifyPush.testSent"))
-                        .font(label_font(11.2, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.online),
                 );
             }
             Err(error) => {
                 test_row = test_row.child(
                     text(tr!(ui, "notifyPush.testFailed", error = error))
-                        .font(label_font(11.2, 500.))
+                        .font(label_font(12., 500.))
                         .color(ui.warning)
                         .min_w(0.)
                         .shrink()

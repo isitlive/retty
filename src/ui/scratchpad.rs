@@ -104,7 +104,7 @@ fn lightbox_pill_button(
         })
         .hover_fill(white.alpha(0.16))
         .on_press(action)
-        .child(text(label).font(label_font(11.5, 620.).mono()).color(fg))
+        .child(text(label).font(label_font(12., 620.).mono()).color(fg))
 }
 
 fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays: &mut Vec<El>) {
@@ -180,7 +180,7 @@ fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays
                 .border(1., white.alpha(0.14))
                 .child(
                     text(title)
-                        .font(label_font(11.5, 600.))
+                        .font(label_font(12., 600.))
                         .color(rune::Color::srgb_u8(240, 244, 250).alpha(0.94))
                         .min_w(0.)
                         .shrink()
@@ -188,7 +188,7 @@ fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays
                 )
                 .child(
                     text(format!("{} × {}", natural[0].round(), natural[1].round()))
-                        .font(label_font(10.5, 550.).mono())
+                        .font(label_font(11.5, 550.).mono())
                         .color(rune::Color::srgb_u8(186, 196, 212).alpha(0.82)),
                 ),
         );
@@ -245,7 +245,7 @@ fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays
             .child(el().w(1.).h(16.).mx(2.).fill(white.alpha(0.16)))
             .child(
                 text(tr!(ui, "scratchpad.lightboxControlsHint"))
-                    .font(label_font(10.8, 500.))
+                    .font(label_font(12., 500.))
                     .color(rune::Color::srgb_u8(196, 206, 220).alpha(0.80))
                     .px(4.),
             );
@@ -345,7 +345,7 @@ fn header_bar(
             .child(symbol(&DOCUMENT, 14., ui.muted).shrink_by(0.))
             .child(
                 text(tr!(ui, "canvas.title"))
-                    .font(label_font(12.5, 650.))
+                    .font(label_font(13., 650.))
                     .color(ui.foreground)
                     .nowrap(),
             );
@@ -357,7 +357,7 @@ fn header_bar(
                     .max_w((width - 200.).max(50.))
                     .truncate_fade()
                     .help(target)
-                    .font(label_font(11., 500.))
+                    .font(label_font(12., 500.))
                     .color(ui.muted),
             );
         }
@@ -407,7 +407,7 @@ fn header_bar(
                             } else {
                                 art.title.clone()
                             })
-                            .font(label_font(11.5, if active { 620. } else { 500. }))
+                            .font(label_font(12., if active { 620. } else { 500. }))
                             .color(if active { ui.foreground } else { ui.muted })
                             .min_w(0.)
                             .shrink()
@@ -456,7 +456,7 @@ fn header_bar(
             .child(symbol(&DOCUMENT, 12., ui.body))
             .child(
                 text(canvas.artifacts.len().to_string())
-                    .font(label_font(11.5, 580.))
+                    .font(label_font(12., 580.))
                     .color(ui.body),
             )
             .on_press(move |s: &mut AppState| {
@@ -724,7 +724,7 @@ fn read_body(
                         .key("canvas-quote-0")
                         .role("button")
                         .label(tr!(ui, "canvas.quoteAll"))
-                        .h(22.)
+                        .h(24.)
                         .px(8.)
                         .center()
                         .radius(5.)
@@ -736,7 +736,7 @@ fn read_body(
                         })
                         .child(
                             text(tr!(ui, "canvas.quoteAll"))
-                                .font(label_font(10.5, 600.))
+                                .font(label_font(12., 600.))
                                 .color(ui.muted),
                         ),
                 ),
@@ -777,7 +777,7 @@ fn read_body(
                             .key(format!("canvas-quote-{idx}"))
                             .role("button")
                             .label(tr!(ui, "canvas.quote"))
-                            .h(20.)
+                            .h(22.)
                             .px(7.)
                             .center()
                             .radius(5.)
@@ -790,7 +790,7 @@ fn read_body(
                             })
                             .child(
                                 text(tr!(ui, "canvas.quote"))
-                                    .font(label_font(10., 600.))
+                                    .font(label_font(11.5, 600.))
                                     .color(ui.muted),
                             ),
                     ),
@@ -851,14 +851,14 @@ fn source_body(
 
     let status_text = if modified {
         text(tr!(ui, "canvas.modified"))
-            .font(label_font(11., 600.))
+            .font(label_font(12., 600.))
             .color(ui.accent)
             .min_w(0.)
             .grow(1.)
             .truncate_fade()
     } else {
         text(tr!(ui, "canvas.sourceHint"))
-            .font(label_font(11., 450.))
+            .font(label_font(12., 450.))
             .color(ui.muted)
             .min_w(0.)
             .grow(1.)
@@ -888,7 +888,7 @@ fn source_body(
                 })
                 .child(
                     text(tr!(ui, "canvas.reset"))
-                        .font(label_font(11., 580.))
+                        .font(label_font(12., 580.))
                         .color(ui.foreground)
                         .nowrap(),
                 ),
@@ -913,7 +913,7 @@ fn source_body(
                 .on_press(|s: &mut AppState| s.insert_canvas_diff_to_draft())
                 .child(
                     text(tr!(ui, "canvas.diffToDraft"))
-                        .font(label_font(11., 580.))
+                        .font(label_font(12., 580.))
                         .color(ui.foreground)
                         .nowrap(),
                 )
@@ -938,7 +938,7 @@ fn source_body(
                 .on_press(|s: &mut AppState| s.send_canvas_full(true))
                 .child(
                     text(tr!(ui, "canvas.sendFull"))
-                        .font(label_font(11., 600.))
+                        .font(label_font(12., 600.))
                         .color(ui.foreground)
                         .nowrap(),
                 ),
@@ -963,7 +963,7 @@ fn source_body(
                 .on_press(|s: &mut AppState| s.send_canvas_diff(true))
                 .child(
                     text(tr!(ui, "canvas.sendDiff"))
-                        .font(label_font(11., 620.))
+                        .font(label_font(12., 620.))
                         .color(if modified { ui.accent_text } else { ui.muted })
                         .nowrap(),
                 ),
@@ -1088,7 +1088,7 @@ fn attachments_bar(
                     })
                     .child(
                         text(att.name.clone())
-                            .font(label_font(11., 550.))
+                            .font(label_font(12., 550.))
                             .color(ui.foreground),
                     ),
             )
@@ -1411,7 +1411,7 @@ fn canvas_surface(
                 .w_full()
                 .px(12.)
                 .py(4.)
-                .font(label_font(11.5, 550.))
+                .font(label_font(12., 550.))
                 .color(ui.body)
                 .wrap_anywhere(),
         );
@@ -1425,7 +1425,7 @@ fn canvas_surface(
                 .w_full()
                 .px(12.)
                 .py(4.)
-                .font(label_font(11.5, 600.))
+                .font(label_font(12., 600.))
                 .color(ui.warning)
                 .wrap_anywhere(),
         );

@@ -574,8 +574,8 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                                 move |s, _| s.switch_route(&switch_host, &next_id),
                             )
                             .help(tip)
-                            .px(6.)
-                            .h(25.),
+                            .px(8.)
+                            .h(26.),
                         );
                     }
                 }
@@ -588,7 +588,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                         |s, _| s.plain_ssh(),
                     )
                     .px(8.)
-                    .h(25.)
+                    .h(26.)
                 } else {
                     glyph_button(
                         ui,
@@ -653,7 +653,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .child(
                 text(offset.to_string())
                     .color(ui.muted)
-                    .font(label_font(11., 550.)),
+                    .font(label_font(12., 550.)),
             );
         if !ui.reduce_motion {
             pill = pill.backdrop_blur(rune::BackdropBlur::new(10.0).saturate(1.25));
@@ -706,7 +706,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     },
                 )
                 .px(8.)
-                .h(24.),
+                .h(26.),
             )
             .child(
                 glyph_button(
@@ -765,7 +765,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     move |s, _| s.toggle_share(&reopen_host),
                 )
                 .px(8.)
-                .h(24.),
+                .h(26.),
             );
         }
         let new_term_primary = reason != crate::network_state::StaleReason::TunnelClosed;
@@ -779,7 +779,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     move |s, _| s.new_terminal_for_host(&host),
                 )
                 .px(8.)
-                .h(24.),
+                .h(26.),
             )
             .child(
                 glyph_button(
@@ -935,7 +935,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                 )
                 .child(
                     text(format!("{}/{n}", index + 1))
-                        .font(label_font(11., 600.))
+                        .font(label_font(12., 600.))
                         .color(ui.muted),
                 )
                 .child(

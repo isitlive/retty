@@ -339,16 +339,16 @@ fn stat_metric(
 ) -> El {
     row()
         .shrink_by(0.)
-        .h(26.)
+        .h(28.)
         .px(3.)
         .gap(7.)
         .center_y()
         .label(label.clone())
         .help(label.clone())
-        .child(symbol(icon, 15., ui.muted))
+        .child(symbol(icon, 16., ui.muted))
         .child(
             text(if compact { count.to_string() } else { label })
-                .font(label_font(12., 500.))
+                .font(label_font(13., 500.))
                 .color(ui.body)
                 .nowrap(),
         )
@@ -473,15 +473,15 @@ fn overview_view(
                     .key(key)
                     .role("button")
                     .label(label.clone())
-                    .h(24.)
-                    .px(6.)
+                    .h(26.)
+                    .px(7.)
                     .center()
                     .radius(4.)
                     .hover_fill(ui.foreground.alpha(0.06))
                     .on_press(move |s: &mut AppState, tx: &mut Tx| action(s, tx))
                     .child(
                         text(label)
-                            .font(label_font(11., if active_ctrl { 600. } else { 400. }).mono())
+                            .font(label_font(12., if active_ctrl { 600. } else { 500. }).mono())
                             .color(if active_ctrl { ui.foreground } else { ui.muted })
                             .nowrap(),
                     )
@@ -541,8 +541,8 @@ fn overview_view(
         if show_hint {
             footer = footer.child(
                 text(tr!(ui, "switch.canvasHint"))
-                    .font(label_font(11., 400.).mono())
-                    .color(ui.faint)
+                    .font(label_font(12., 450.).mono())
+                    .color(ui.muted)
                     .min_w(0.)
                     .truncate_fade()
                     .nowrap(),
@@ -568,7 +568,7 @@ fn overview_view(
                 .wheel_mode(rune_kit_core::WheelMode::Pan)
                 .min_scale(0.22)
                 .max_scale(2.4)
-                .padding(32.0)
+                .padding(tree::CANVAS_PADDING)
                 .grows(false)
                 .build(&state.overview_zoom, [viewport_w, viewport_h]),
             );
@@ -659,7 +659,7 @@ fn overview_view(
                     .child(bucket.icon(ui, format!("overview-stat-{kind}")))
                     .child(
                         text(amount)
-                            .font(label_font(12., 540.))
+                            .font(label_font(13., 560.))
                             .color(if bucket == Idle {
                                 ui.muted
                             } else {
@@ -681,7 +681,7 @@ fn overview_view(
         .border_sides([0., 0., if sub_strip { 0. } else { 1. }, 0.], ui.hairline)
         .child(
             text(title)
-                .font(label_font(15., 600.))
+                .font(label_font(15., 650.))
                 .color(ui.foreground)
                 .min_w(0.)
                 .truncate_fade()

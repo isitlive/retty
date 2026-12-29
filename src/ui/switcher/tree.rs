@@ -10,13 +10,15 @@ use crate::terminal::SessionStatus;
 use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, NodeBox, TreeSpec};
 use std::path::Path;
 
-const MACHINE_H: f32 = 62.;
-const PAGE_H: f32 = 56.;
-const TERMINAL_TWO_LINE_H: f32 = 56.;
+pub(super) const CANVAS_PADDING: f32 = 16.;
+
+const MACHINE_H: f32 = 64.;
+const PAGE_H: f32 = 58.;
+const TERMINAL_TWO_LINE_H: f32 = 58.;
 const TERMINAL_ONE_LINE_H: f32 = 44.;
-const ROW_GAP: f32 = 10.;
-const TREE_GAP: f32 = 32.;
-const PAD_Y: f32 = 18.;
+const ROW_GAP: f32 = 8.;
+const TREE_GAP: f32 = 24.;
+const PAD_Y: f32 = 10.;
 const MAX_FLOW_EDGES: usize = 24;
 
 const ATTN_RIPPLE: &[rune::Beat] = &[
@@ -623,18 +625,18 @@ fn node_surface_colors(ui: &Ui, selected: bool) -> (rune::Color, rune::Color) {
 fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
     let key = format!("overview-signal-{}", page.id);
     let indicator = if page.counts.attention() > 0 {
-        el().size(5., 5.)
-            .radius(2.5)
+        el().size(6., 6.)
+            .radius(3.)
             .fill(attention_color(ui, page.counts))
     } else if page.counts.working > 0 {
-        working_indicator(ui, 12.)
+        working_indicator(ui, 13.)
     } else {
-        el().size(5., 5.).radius(2.5).fill(ui.faint.alpha(0.35))
+        el().size(6., 6.).radius(3.).fill(ui.faint.alpha(0.42))
     };
     row()
         .key(key)
         .shrink_by(0.)
-        .size(14., 14.)
+        .size(16., 16.)
         .center()
         .help(page.counts.summary_tooltip(ui))
         .child(indicator)
@@ -658,12 +660,12 @@ fn machine_card(
         attn_signal_dot(ui, attention_color(ui, counts), true)
     } else {
         let mut d = el()
-            .size(5., 5.)
-            .radius(2.5)
+            .size(6., 6.)
+            .radius(3.)
             .fill(if branch.connecting {
                 ui.warning
             } else {
-                ui.faint.alpha(0.55)
+                ui.faint.alpha(0.6)
             })
             .shrink_by(0.);
         if branch.connecting && !ui.reduce_motion {
@@ -676,7 +678,7 @@ fn machine_card(
             .min_w(0.)
             .grow(1.)
             .truncate_fade()
-            .font(label_font(15.5, 600.))
+            .font(label_font(16., 650.))
             .color(ui.foreground),
     );
 
@@ -684,7 +686,7 @@ fn machine_card(
         .w_full()
         .min_w(0.)
         .truncate_fade()
-        .font(label_font(11.5, 450.))
+        .font(label_font(13., 480.))
         .color(ui.muted);
     let (fill, border) = node_surface_colors(ui, selected);
     button(ui, col())
@@ -723,7 +725,7 @@ fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: T
                 .min_w(0.)
                 .grow(1.)
                 .truncate_fade()
-                .font(label_font(13.5, 600.))
+                .font(label_font(14.5, 600.))
                 .color(ui.foreground)
                 .help(page.title.clone()),
         )
@@ -753,8 +755,8 @@ fn page_card(ui: &Ui, page: &PageBranch, selected: bool, dimmed: bool, target: T
                 .w_full()
                 .min_w(0.)
                 .truncate_fade()
-                .font(label_font(11., 400.).mono())
-                .color(ui.faint)
+                .font(label_font(12.5, 450.).mono())
+                .color(ui.muted)
                 .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip(ui))),
         )
 }
@@ -781,8 +783,8 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
                 .grow(1.)
                 .truncate_fade()
                 .font(label_font(
-                    13.5,
-                    if selected || is_attention { 600. } else { 400. },
+                    14.5,
+                    if selected || is_attention { 600. } else { 500. },
                 ))
                 .color(
                     if selected || is_attention || bucket == StatusBucket::Working {
@@ -823,8 +825,8 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, dimmed: bool, tar
                 .w_full()
                 .min_w(0.)
                 .truncate_fade()
-                .font(label_font(11., 400.).mono())
-                .color(ui.faint),
+                .font(label_font(12.5, 450.).mono())
+                .color(ui.muted),
         );
     }
     card
@@ -931,13 +933,14 @@ pub(super) fn canvas(
     _viewport_h: f32,
 ) -> BuiltCanvas {
     let wide = ui.panel.width >= 960.;
-    let pad_x = if wide { 36. } else { 20. };
-    let col_gap = if wide { 64. } else { 44. };
-    let machine_w = if wide { 220. } else { 196. };
-    let page_w = if wide { 272. } else { 228. };
-    let terminal_w = (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(
-        if wide { 300. } else { 260. },
-        if wide { 420. } else { 360. },
+    let avail_w = (ui.panel.width - CANVAS_PADDING * 2.).max(1.);
+    let pad_x = if wide { 20. } else { 14. };
+    let col_gap = if wide { 56. } else { 40. };
+    let machine_w = if wide { 232. } else { 204. };
+    let page_w = if wide { 284. } else { 236. };
+    let terminal_w = (avail_w - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(
+        if wide { 300. } else { 240. },
+        if wide { 440. } else { 360. },
     );
 
     let spotlight = compute_spotlight(&model.nav, active);
@@ -1062,9 +1065,11 @@ pub(super) fn canvas(
         active_layer = active_layer.sequence(rune::Sequence::new(EDGE_REVEAL));
     }
 
-    let header_h = 26.;
+    let header_h = 28.;
+    let header_gap = 4.;
+    let bottom_pad = 6.;
     let content_w = layout.width;
-    let content_h = header_h + 6. + layout.height + 12.;
+    let content_h = header_h + header_gap + layout.height + bottom_pad;
     let mut nav_boxes = vec![NodeBox::default(); model.nav.len()];
     let mut active_box: Option<(NodeBox, bool)> = None;
     let mut graph = el()
@@ -1109,7 +1114,7 @@ pub(super) fn canvas(
     for (idx, node) in placed.into_iter().enumerate() {
         let b = layout.boxes[idx];
         let offset_box = NodeBox {
-            y: b.y + header_h + 6.,
+            y: b.y + header_h + header_gap,
             ..b
         };
         let (node_el, delay) = match node {
@@ -1214,10 +1219,10 @@ pub(super) fn canvas(
             .center_y()
             .px(2.)
             .gap(7.)
-            .child(symbol(icon, 15., ui.accent))
+            .child(symbol(icon, 16., ui.accent))
             .child(
                 text(title)
-                    .font(label_font(12., 600.))
+                    .font(label_font(13.5, 600.))
                     .color(ui.body)
                     .min_w(0.)
                     .truncate_fade(),
@@ -1228,15 +1233,15 @@ pub(super) fn canvas(
         .w(content_w)
         .h(content_h)
         .shrink_by(0.)
-        .gap(6.)
-        .pb(12.)
+        .gap(header_gap)
+        .pb(bottom_pad)
         .child(
             row()
                 .key("overview-tree-headers")
                 .w(content_w)
                 .h(header_h)
                 .px(pad_x)
-                .pt(8.)
+                .pt(4.)
                 .center_y()
                 .child(column_title(
                     machine_w,

@@ -351,7 +351,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                 .child(symbol(&PLUS, 13., ui.body))
                 .child(
                     text(tr!(ui, "machine.addRoute"))
-                        .font(label_font(11.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.body),
                 ),
         )
@@ -371,7 +371,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                 .child(symbol(&GLOBE, 13., ui.accent))
                 .child(
                     text(tr!(ui, "machine.addRelayRoute"))
-                        .font(label_font(11.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.accent),
                 ),
         );
@@ -419,7 +419,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                         .on_press(move |s: &mut AppState| s.set_machine_route_policy(policy))
                         .child(
                             text(label)
-                                .font(label_font(11.5, if selected { 600. } else { 500. }))
+                                .font(label_font(12., if selected { 600. } else { 500. }))
                                 .color(if selected { ui.foreground } else { ui.muted }),
                         ),
                 );
@@ -546,13 +546,13 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                         )
                         .child(
                             text(summary)
-                                .font(label_font(11., 500.).mono())
+                                .font(label_font(12., 500.).mono())
                                 .color(ui.muted)
                                 .w_full()
                                 .truncate_fade(),
                         )
                         .child(
-                            hint(ui, tr!(ui, "machine.relayAutoNote")).font(label_font(11., 500.)),
+                            hint(ui, tr!(ui, "machine.relayAutoNote")).font(label_font(12., 500.)),
                         );
                 } else {
                     // Standalone / custom relay mode (advanced fallback).
@@ -574,7 +574,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .on_press(move |s: &mut AppState| s.cycle_relay_jump_machine(i))
                                 .child(
                                     text(selector_label)
-                                        .font(label_font(11.5, 550.))
+                                        .font(label_font(12., 550.))
                                         .color(ui.body),
                                 )
                                 .child(symbol(&DOWN, 11., ui.muted)),

@@ -335,3 +335,73 @@ fn latency_refresh_only_targets_the_machine_in_the_popover() {
     state.extend_connection_targets(&mut targets);
     assert_eq!(targets, expected);
 }
+
+#[test]
+fn connection_details_traffic_card_renders_without_truncation_or_layout_violations() {
+    use crate::i18n::Language;
+    use retty_net::{TrafficErrorKind, TrafficRates, TrafficSnapshot, TrafficSource};
+
+    for lang in [Language::Chinese, Language::English] {
+        let (mut state, host, _page_id, id1, _id2) = remote_state_with_two_terminals();
+        state.config.appearance.language = lang;
+        state.config.reduce_motion = true;
+        state.open_network_details_for_pane(id1);
+        state.net_ui.details_open = true;
+        state.preview_traffic(
+            &host,
+            TrafficSnapshot {
+                source: TrafficSource::ReverseShare,
+                active_conns: 1,
+                total_conns: 209,
+                failed_conns: 0,
+                tx_bytes: 865_792,
+                rx_bytes: 13_526_630,
+                idle_for: None,
+                last_error: TrafficErrorKind::None,
+            },
+            TrafficRates {
+                tx_bytes_per_sec: 12_800,
+                rx_bytes_per_sec: 512_000,
+            },
+        );
+
+        let mut rt = runtime(state);
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        assert!(rt.find("tools-net-traffic").is_some(), "{lang:?}");
+        assert!(rt.find("tools-net-traffic-rate").is_some(), "{lang:?}");
+        assert!(rt.find("tools-net-traffic-total").is_some(), "{lang:?}");
+        let elements = rt.elements();
+        let issues = super::layout_audit::layout_violations(&elements, (1280.0, 800.0));
+        assert!(
+            issues.is_empty(),
+            "layout audit failed for {lang:?}:\n{}",
+            issues.join("\n")
+        );
+        // None of the text elements inside the traffic card should be clipped/cut.
+        let card_idx = elements
+            .iter()
+            .position(|e| e.key.as_deref() == Some("tools-net-traffic"))
+            .expect("traffic card must exist");
+        for el in &elements {
+            let mut cur = el.parent;
+            let mut inside = false;
+            while let Some(p) = cur {
+                if p == card_idx {
+                    inside = true;
+                    break;
+                }
+                cur = elements.get(p).and_then(|n| n.parent);
+            }
+            if inside && el.role == "text" {
+                assert!(
+                    !el.text_cut,
+                    "traffic card text was truncated in {lang:?}: {:?}",
+                    el.text
+                );
+            }
+        }
+    }
+}

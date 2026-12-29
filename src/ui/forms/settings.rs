@@ -148,8 +148,8 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
                     }
                 },
             )
-            .h(26.)
-            .px(8.),
+            .h(28.)
+            .px(10.),
         );
     }
     actions = actions.child(
@@ -175,7 +175,7 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
                 });
             },
         )
-        .h(26.)
+        .h(28.)
         .px(10.),
     );
     col()
@@ -199,12 +199,12 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
                         .gap(2.)
                         .child(
                             text(tr!(ui, "settings.downloadDir"))
-                                .font(label_font(12., 600.))
+                                .font(label_font(13., 600.))
                                 .color(ui.foreground),
                         )
                         .child(
                             text(display)
-                                .font(label_font(11., 450.).mono())
+                                .font(label_font(12., 450.).mono())
                                 .color(ui.muted)
                                 .w_full()
                                 .truncate_fade(),
@@ -214,7 +214,7 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
         )
         .child(
             text(tr!(ui, "settings.downloadDirHelp"))
-                .font(label_font(11.2, 450.))
+                .font(label_font(12., 450.))
                 .color(ui.muted)
                 .w_full()
                 .wrap_anywhere(),
@@ -248,7 +248,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 })
                 .child(
                     text(label)
-                        .font(label_font(11.5, if active { 600. } else { 500. }))
+                        .font(label_font(12., if active { 600. } else { 500. }))
                         .color(if active { ui.accent } else { ui.body })
                         .nowrap(),
                 )
@@ -264,7 +264,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
         .border(1., ui.border)
         .child(
             text(tr!(ui, "settings.notifyScope"))
-                .font(label_font(12., 600.))
+                .font(label_font(13., 600.))
                 .color(ui.foreground),
         )
         .child(
@@ -288,7 +288,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
         )
         .child(
             text(tr!(ui, "settings.notifyScopeHelp"))
-                .font(label_font(11.2, 450.))
+                .font(label_font(12., 450.))
                 .color(ui.muted)
                 .w_full()
                 .wrap_anywhere(),
@@ -443,12 +443,12 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
                 .gap(3.)
                 .child(
                     text(tr!(ui, "update.title"))
-                        .font(label_font(12.5, 600.))
+                        .font(label_font(13., 600.))
                         .color(ui.foreground),
                 )
                 .child(
                     text(detail)
-                        .font(label_font(11.5, 500.))
+                        .font(label_font(12., 500.))
                         .color(detail_color)
                         .wrap_anywhere(),
                 ),
@@ -483,18 +483,20 @@ pub(super) fn section_heading(ui: &Ui, key: &'static str, label: &'static str) -
         .h(28.)
         .px(3.)
         .center_y()
-        .child(text(label).font(label_font(11.5, 650.)).color(ui.muted))
+        .child(text(label).font(label_font(12.5, 650.)).color(ui.muted))
 }
 
 fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     col()
         .w_full()
         .gap(7.)
-        .child(section_heading(
-            ui,
-            "interaction-title",
-            tr!(ui, "settings.interaction"),
-        ))
+        .child(
+            text(tr!(ui, "settings.interaction"))
+                .key("interaction-title")
+                .font(label_font(14., 640.))
+                .color(ui.foreground)
+                .mb(4.),
+        )
         .child(switch(
             ui,
             "setting-sidebar",
@@ -537,7 +539,7 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .child(symbol(&SLIDERS, 15., ui.muted))
                 .child(
                     text(tr!(ui, "settings.additional"))
-                        .font(label_font(12., 550.))
+                        .font(label_font(13., 550.))
                         .color(ui.body)
                         .grow(1.)
                         .min_w(0.)
@@ -858,7 +860,7 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
 
     let mut list = col().w_full().pb(12.).gap(5.0).child(
         text(tr!(ui, "shortcuts.hint"))
-            .font(label_font(11.5, 450.))
+            .font(label_font(12., 450.))
             .color(ui.muted)
             .w_full()
             .wrap_anywhere(),
@@ -878,7 +880,7 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                 .child(symbol(&ALERT, 14., ui.warning))
                 .child(
                     text(error.clone())
-                        .font(label_font(11.5, 550.))
+                        .font(label_font(12., 550.))
                         .color(ui.warning)
                         .min_w(0.)
                         .grow(1.)
@@ -926,7 +928,7 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
             .child(
                 text(binding_text)
                     .font(if recording {
-                        label_font(11., 600.)
+                        label_font(12., 600.)
                     } else {
                         type_::MONO_CAPTION
                     })

@@ -42,7 +42,7 @@ fn info(ui: &Ui, form: &MachineForm) -> El {
         title = title.child(
             text(alias.clone())
                 .key("source-alias")
-                .font(label_font(11., 460.).mono())
+                .font(label_font(12., 460.).mono())
                 .help(format!("~/.ssh/config  ·  {alias}"))
                 .color(ui.muted)
                 .min_w(0.)
@@ -118,7 +118,7 @@ fn simple_routes(ui: &Ui, form: &MachineForm, id: &str) -> El {
                 ),
         );
     }
-    let label = |name| text(name).font(label_font(11.5, 500.)).color(ui.muted);
+    let label = |name| text(name).font(label_font(12., 500.)).color(ui.muted);
     let widths = if compact { [92., 64.] } else { [136., 80.] };
     let mut list = col().w_full().gap(9.).child(head).child(
         row()
@@ -233,7 +233,7 @@ pub(in crate::ui::forms) fn channel_key(
                 path.clone()
                     .unwrap_or_else(|| tr!(ui, "servers.inherit").to_owned()),
             )
-            .font(label_font(11.5, 450.).mono())
+            .font(label_font(12., 450.).mono())
             .help(path.unwrap_or_default())
             .color(ui.muted)
             .grow(1.)
@@ -337,7 +337,7 @@ fn identity(ui: &Ui, state: &AppState, m: &Machine, form: &MachineForm) -> El {
                 ))
                 .child(
                     text(path.clone())
-                        .font(label_font(11.5, 460.).mono())
+                        .font(label_font(12., 460.).mono())
                         .min_w(0.)
                         .truncate_fade()
                         .color(ui.body),

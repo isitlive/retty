@@ -862,17 +862,17 @@ pub(super) fn tab_bar(
                     .role("button")
                     .label(insert_label)
                     .help(insert_label)
-                    .h(24.)
+                    .h(26.)
                     .px(8.)
                     .gap(4.)
                     .center_y()
                     .radius(6.)
                     .fill(ui.accent.alpha(0.14))
                     .on_press(move |s: &mut AppState| s.take_deferred_paste(id))
-                    .child(symbol(&SEND, 11.5, ui.accent))
+                    .child(symbol(&SEND, 12., ui.accent))
                     .child(
                         text(insert_label)
-                            .font(label_font(11., 600.))
+                            .font(label_font(12., 600.))
                             .color(ui.accent)
                             .nowrap(),
                     ),
@@ -923,7 +923,7 @@ pub(super) fn tab_bar(
             .gap(2.)
             .child(
                 text(label)
-                    .font(label_font(11., 500.).mono())
+                    .font(label_font(12., 500.).mono())
                     .color(ui.foreground)
                     .nowrap(),
             );
@@ -964,7 +964,7 @@ pub(super) fn tab_bar(
                 .fill(ui.accent.alpha(0.14))
                 .on_press(|s: &mut AppState| s.open_update_settings())
                 .child(symbol(&IMPORT, 13., ui.accent))
-                .child(text(label).font(label_font(11.5, 600.)).color(ui.accent)),
+                .child(text(label).font(label_font(12., 600.)).color(ui.accent)),
         );
     }
     let avail_w = width - chrome.leading - chrome.trailing;
@@ -986,10 +986,10 @@ pub(super) fn tab_bar(
                 .on_press(|s: &mut AppState| {
                     s.jump_next_attention();
                 })
-                .child(symbol(&BACK, 12.5, ui.body))
+                .child(symbol(&BACK, 13., ui.body))
                 .child(
                     text(label)
-                        .font(label_font(11.5, 600.))
+                        .font(label_font(12., 600.))
                         .color(ui.body)
                         .nowrap(),
                 ),
@@ -1062,9 +1062,7 @@ fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
 }
 
 fn notifications_button(ui: &Ui, state: &AppState) -> El {
-    let count = state.notify_center.unread_count() + state.unrecorded_attention().count();
-    #[cfg(unix)]
-    let count = count + state.inbox.notification_count();
+    let count = state.notification_bell_count();
     let name = tr!(ui, "notify.title");
     let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::OpenNotifications);
     let active = state.notifications_open();
@@ -1127,7 +1125,7 @@ pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
             .key("link-preview-pill")
             .inert()
             .absolute(12., bottom)
-            .h(24.)
+            .h(26.)
             .max_w(max_w)
             .px(9.)
             .center_y()
@@ -1146,7 +1144,7 @@ pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
                     .min_w(0.)
                     .shrink()
                     .truncate_fade()
-                    .font(label_font(11., 500.).mono())
+                    .font(label_font(12., 500.).mono())
                     .color(ui.muted),
             ),
     )

@@ -105,13 +105,13 @@ fn delivery_button(ui: &Ui, send: bool, file: bool, blocked: Option<&str>, keys:
         .children(send.then(|| symbol(&SEND, 12., color)))
         .child(
             text(title)
-                .font(label_font(11.5, 610.))
+                .font(label_font(12., 610.))
                 .color(color)
                 .nowrap(),
         )
         .children(keys.then(|| {
             text(binding)
-                .font(label_font(10.5, 500.))
+                .font(label_font(11.5, 500.))
                 .color(color)
                 .nowrap()
         }));
@@ -170,7 +170,7 @@ pub(super) fn composer_actions(ui: &Ui, state: &AppState, id: usize, width: f32)
         .child(symbol(&PAPERCLIP, 12., ui.muted))
         .child(
             text(attach_label)
-                .font(label_font(11.5, 580.))
+                .font(label_font(12., 580.))
                 .color(ui.body)
                 .nowrap(),
         );

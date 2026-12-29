@@ -7,9 +7,9 @@ use super::*;
 use crate::config::{Machine, ResolvedRoute};
 use std::collections::{HashMap, HashSet};
 
-const TOPO_LOCAL_W: f32 = 128.;
-const TOPO_SERVER_W: f32 = 224.;
-const TOPO_NODE_H: f32 = 38.;
+const TOPO_LOCAL_W: f32 = 136.;
+const TOPO_SERVER_W: f32 = 236.;
+const TOPO_NODE_H: f32 = 42.;
 const TOPO_COL_GAP: f32 = 54.;
 const TOPO_ROW_GAP: f32 = 10.;
 
@@ -54,15 +54,15 @@ fn kind_badge(_ui: &Ui, label: impl Into<String>, color: rune::Color, fill_alpha
     let text_value = label.into();
     row()
         .shrink_by(0.)
-        .h(18.)
-        .px(6.)
+        .h(20.)
+        .px(7.)
         .center_y()
         .radius(4.)
         .fill(color.alpha(fill_alpha))
         .border(1., color.alpha(fill_alpha * 1.9))
         .child(
             text(text_value)
-                .font(label_font(10., 600.))
+                .font(label_font(11.5, 600.))
                 .color(color)
                 .nowrap(),
         )
@@ -96,7 +96,7 @@ fn metric_tile(
                 .w_full()
                 .min_w(0.)
                 .truncate_fade()
-                .font(label_font(11., 500.))
+                .font(label_font(12., 500.))
                 .color(ui.muted),
         )
 }
@@ -245,7 +245,7 @@ fn local_topology_pill(ui: &Ui, local_name: String) -> El {
                 .min_w(0.)
                 .grow(1.)
                 .truncate_fade()
-                .font(label_font(12., 650.))
+                .font(label_font(13., 650.))
                 .color(ui.foreground),
         )
 }
@@ -335,7 +335,7 @@ fn server_topology_pill(
                 .min_w(0.)
                 .grow(1.)
                 .truncate_fade()
-                .font(label_font(12., 650.))
+                .font(label_font(13., 650.))
                 .color(ui.foreground),
         )
         .child(kind_badge(
@@ -381,7 +381,7 @@ fn topology_card(
                     text(tr!(ui, "servers.topologyTitle"))
                         .min_w(0.)
                         .truncate_fade()
-                        .font(label_font(12.5, 650.))
+                        .font(label_font(13.5, 650.))
                         .color(ui.foreground),
                 ),
         )
@@ -421,8 +421,8 @@ fn topology_card(
             .child(el().w(24.).h(1.).shrink_by(0.).fill(line_color))
             .child(
                 text(tr!(ui, "servers.topologyEmpty"))
-                    .font(label_font(11.5, 500.))
-                    .color(ui.faint),
+                    .font(label_font(12.5, 500.))
+                    .color(ui.muted),
             )
     } else {
         let mut builder = TopologyBuilder {
