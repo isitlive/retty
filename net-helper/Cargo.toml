@@ -2,6 +2,7 @@
 name = "retty-net-helper"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Optional isolated Linux cgroup v2 eBPF transparent network helper for Retty"
 

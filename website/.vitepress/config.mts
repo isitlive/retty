@@ -98,8 +98,8 @@ export default defineConfig({
         darkModeSwitchLabel: '外观',
         langMenuLabel: '切换语言',
         footer: {
-          message: 'Rust + Rune 原生 GPU 桌面端 · 单文件静态 musl daemon · 零 Electron、零 WebView',
-          copyright: 'Copyright © isitlive/retty',
+          message: '基于 MIT 协议开源 · Rust + Rune 原生 GPU 桌面端 · 单文件静态 musl daemon · 零 Electron、零 WebView',
+          copyright: 'Copyright © 2026 Retty Contributors',
         },
       },
     },
@@ -153,8 +153,8 @@ export default defineConfig({
         docFooter: { prev: 'Previous', next: 'Next' },
         lastUpdated: { text: 'Last updated' },
         footer: {
-          message: 'Native Rust + Rune GPU workspace · Static musl daemon · Zero Electron or WebView',
-          copyright: 'Copyright © isitlive/retty',
+          message: 'Released under the MIT License · Native Rust + Rune GPU workspace · Static musl daemon · Zero Electron or WebView',
+          copyright: 'Copyright © 2026 Retty Contributors',
         },
       },
     },

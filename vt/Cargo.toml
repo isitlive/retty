@@ -2,6 +2,7 @@
 name = "retty-vt"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Retty terminal emulation layer powered by alacritty_terminal"
 

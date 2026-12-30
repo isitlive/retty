@@ -2,6 +2,7 @@
 name = "retty-core"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Pure, zero-I/O, zero-wall-clock control-plane state machines for Retty"
 

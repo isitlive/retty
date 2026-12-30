@@ -14,6 +14,7 @@
           <Directory Id="INSTALLFOLDER" Name="Retty">
             <Component Id="Desktop" Guid="3A150932-64DB-4199-A55E-75E63DEF0A81" Win64="yes">
               <File Id="RettyExe" Source="$(var.Source)\retty.exe"/>
+              <File Id="License" Source="$(var.Source)\LICENSE"/>
               <File Id="Readme" Source="$(var.Source)\README.md"/>
               <File Id="Manrope" Source="$(var.Source)\Manrope-OFL.txt"/>
               <File Id="JetBrains" Source="$(var.Source)\JetBrainsMono-OFL.txt"/>

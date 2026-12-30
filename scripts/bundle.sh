@@ -212,7 +212,7 @@ cp docs/design.md docs/progress.md docs/terminal-compatibility.md "$stage/$name/
 cp -R docs/screenshots "$stage/$name/docs/"
 cp daemon/README.md "$stage/$name/daemon/"
 cp net/README.md "$stage/$name/net/"
-cp "$bin_dir/retty" "$bin_dir/retty-daemon" README.md "$stage/$name/"
+cp "$bin_dir/retty" "$bin_dir/retty-daemon" LICENSE README.md "$stage/$name/"
 if [ "$os" = linux ]; then
     cp "$bin_dir/retty-net-helper" "$stage/$name/"
     chmod 755 "$stage/$name/retty-net-helper"

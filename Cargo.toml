@@ -4,6 +4,7 @@ default-run = "retty"
 version.workspace = true
 edition = "2024"
 rust-version = "1.99"
+license.workspace = true
 description = "Native SSH terminal workspace with automatic daemon deployment, persistent sessions, split panes, and agent file delivery"
 repository = "https://github.com/isitlive/retty"
 
@@ -14,6 +15,7 @@ exclude = ["fuzz"]
 
 [workspace.package]
 version = "2.7.0"
+license = "MIT"
 
 [profile.release]
 lto = "thin"

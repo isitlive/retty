@@ -2,6 +2,7 @@
 name = "retty-daemon"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Persistent terminal sessions and agent file delivery for Retty"
 

@@ -8,7 +8,7 @@
 
 Retty 基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染构建，零 Electron、零 WebView。连接 Linux 服务器时，Retty 复用系统 OpenSSH 自动探测远端架构并部署单文件静态 musl `retty-daemon`，无需预装 Rust、root 权限、systemd 服务或修改 Shell 配置文件。
 
-[在线文档](https://isitlive.github.io/retty/) · [快速开始](https://isitlive.github.io/retty/getting-started) · [架构与状态约束](docs/architecture.md) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
+[在线文档](https://isitlive.github.io/retty/) · [快速开始](https://isitlive.github.io/retty/getting-started) · [架构与状态约束](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [MIT 协议](LICENSE) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
 
 ---
 
@@ -197,3 +197,10 @@ SSH 认证始终交给系统 OpenSSH，Retty 不保存密码；环境变量与�
 - [实现与验证](docs/progress.md)：核心模块映射、测试分层与性能基线
 - [终端兼容性](docs/terminal-compatibility.md) · [内联图片兼容性](docs/graphics-compatibility.md) · [终端性能复测](docs/terminal-performance.md)
 - [Daemon 协议与生命周期](daemon/README.md) · [网络算子库](net/README.md) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
+
+---
+
+## 参与贡献与许可证
+
+- **参与贡献**：欢迎提交 Issue 与 Pull Request，贡献流程、架构红线与本地验证方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **开源协议**：本项目基于 [MIT License](LICENSE) 开源；内嵌的第三方组件与字体保留各自原有协议（详见 [vt/LICENSE-APACHE.txt](vt/LICENSE-APACHE.txt)、[assets/Lucide-LICENSE.txt](assets/Lucide-LICENSE.txt)、[assets/fonts/Manrope-OFL.txt](assets/fonts/Manrope-OFL.txt) 与 [assets/fonts/OFL.txt](assets/fonts/OFL.txt)）。

@@ -42,7 +42,7 @@ install -Dm644 assets/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/rett
 install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/512x512/apps/retty.png"
 install -Dm644 scripts/linux/retty.desktop "$root/usr/share/applications/retty.desktop"
 desktop-file-validate "$root/usr/share/applications/retty.desktop"
-install -m644 README.md assets/Lucide-LICENSE.txt assets/fonts/Manrope-OFL.txt "$root/usr/share/doc/retty/"
+install -m644 LICENSE README.md assets/Lucide-LICENSE.txt assets/fonts/Manrope-OFL.txt "$root/usr/share/doc/retty/"
 install -m644 assets/fonts/OFL.txt "$root/usr/share/doc/retty/JetBrainsMono-OFL.txt"
 
 # Resolve libc and other linked libraries from the actual target binaries.

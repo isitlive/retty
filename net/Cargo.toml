@@ -2,6 +2,7 @@
 name = "retty-net"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Link detection and on-demand SSH port forwarding for Retty"
 
