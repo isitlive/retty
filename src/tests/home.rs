@@ -235,6 +235,9 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
         assert!(rt.state.inbox_open());
         assert!(rt.find("inbox-source-strip").is_some());
         assert!(rt.find("inbox-mode-history").is_some());
+        assert!(rt.find("inbox-mode-browse").is_some());
+        press_button(&mut rt, "inbox-mode-browse");
+        rt.frame(0.3);
         assert!(rt.find(&format!("inbox-browse-{id}")).is_some());
         press_button(&mut rt, &format!("inbox-browse-{id}"));
         rt.frame(0.3);

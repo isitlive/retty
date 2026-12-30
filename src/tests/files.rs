@@ -34,7 +34,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(rt.find("inbox-send").is_some());
-    assert!(rt.find("inbox-fetch-toggle").is_some());
+    assert!(rt.find("inbox-mode-browse").is_some());
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.9);
     assert_eq!(terminal, rt.state.focused_id());
@@ -559,11 +559,26 @@ fn filtered_inbox_marks_only_the_displayed_scope_before_an_explicit_global_actio
     rt.frame(0.6);
     rt.frame(0.4);
     assert_eq!(rt.state.inbox.matching().count(), 1);
-    press_button(&mut rt, "inbox-read");
+    // Mark-all-read UI clutter was intentionally removed; verify backend batch API still works cleanly.
+    assert!(rt.find("inbox-read").is_none());
+    let matched_ids: Vec<_> = rt
+        .state
+        .inbox
+        .matching()
+        .map(|e| e.record.file.id)
+        .collect();
+    rt.update(|s, _| s.inbox.mark_read_batch(&matched_ids));
     rt.frame(0.2);
     assert_eq!(rt.state.inbox.unread(), 2);
     assert!(rt.state.inbox.matching().all(|e| !e.unread));
-    press_button(&mut rt, "inbox-read-all");
+    let all_ids: Vec<_> = rt
+        .state
+        .inbox
+        .entries
+        .iter()
+        .map(|e| e.record.file.id)
+        .collect();
+    rt.update(|s, _| s.inbox.mark_read_batch(&all_ids));
     rt.frame(0.2);
     assert_eq!(rt.state.inbox.unread(), 0);
 }
@@ -687,29 +702,29 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
     ];
     let mut rt = runtime(state);
     rt.frame(0.2);
-    assert!(rt.find("top-transfer-progress").is_some());
+    // Work Mode top bar AND Control Mode top Files tab stay completely free of transfer progress clutter;
+    // per-item percentages and progress bars live cleanly inside Transfer History below.
+    assert!(rt.find("top-transfer-progress").is_none());
     assert_eq!(
         rt.state.inbox.notification_count(),
         2,
         "only the two failed uploads"
     );
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.4);
+    assert!(rt.find("control-tab-inbox-progress").is_none());
+    assert!(rt.find("control-tab-inbox-badge").is_none());
     rt.update(|s, _| s.open_inbox_with_filter(inbox::Filter::Sent));
-    rt.frame(0.4);
-    assert!(rt.state.inbox_open());
-    assert!(rt.state.inbox.filter == inbox::Filter::Sent);
-    rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(0.4);
-    // Clicking upload-only progress opens Inbox straight on Sent filter.
-    press_button(&mut rt, "top-transfer-progress");
     rt.frame(0.4);
     assert!(rt.state.inbox_open());
     assert!(rt.state.inbox.filter == inbox::Filter::Sent);
     assert!(rt.find(&format!("retry-sent-{retryable_id}")).is_some());
     assert!(rt.find(&format!("retry-sent-{non_retryable_id}")).is_none());
 
-    // Adding an active download switches click target to Filter::All.
+    // Adding an active download renders its own per-item progress bar inside Transfer History without
+    // adding extra status noise to the top Control Mode Files tab.
+    let dl_id = TransferId::new_v4();
     rt.update(|s, _| {
-        s.close_panel();
         s.inbox.entries.push(Entry {
             phase: Phase::Receiving(25),
             unread: false,
@@ -717,7 +732,7 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
                 host: "host".into(),
                 machine: "srv".into(),
                 file: Transfer {
-                    id: TransferId::new_v4(),
+                    id: dl_id,
                     name: "dl.bin".into(),
                     bytes: 100,
                     sha256: "3".repeat(64),
@@ -727,12 +742,10 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
             },
         });
     });
+    rt.update(|s, _| s.open_inbox_with_filter(inbox::Filter::All));
     rt.frame(0.4);
-    assert!(rt.find("top-transfer-progress").is_some());
-    press_button(&mut rt, "top-transfer-progress");
-    rt.frame(0.4);
-    assert!(rt.state.inbox_open());
-    assert!(rt.state.inbox.filter == inbox::Filter::All);
+    assert!(rt.find("control-tab-inbox-progress").is_none());
+    assert!(rt.find(&format!("file-progress-{dl_id}")).is_some());
 }
 
 #[cfg(unix)]

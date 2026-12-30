@@ -54,7 +54,7 @@ rune = { workspace = true, features = ["tooling"] }
 [dependencies]
 retty-core = { path = "core" }
 rune-i18n = { workspace = true, features = ["runtime"] }
-rune-kit-core = { workspace = true, features = ["markdown", "syntax", "mermaid", "math", "zoom-pan", "menu"] }
+rune-kit-core = { workspace = true }
 rune = { workspace = true, features = ["full-runtime", "desktop-shell", "retained-paint", "partial-damage", "layer-effects", "cpu-boot", "text-full", "text-edit", "text-selection", "aat", "autohint", "tt-hinting", "accessibility", "a11y-tree", "icons", "animated", "bmp", "icc", "png", "jpeg", "webp", "svg", "svg-raster", "svg-text", "native-file-dialog", "dbus", "x11", "metal-backend", "macos-standard-menus", "media", "windows-media"] }
 portable-pty = { workspace = true }
 retty-vt = { path = "vt" }

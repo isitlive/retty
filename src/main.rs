@@ -44,7 +44,6 @@ use retty_daemon::queries;
 #[path = "../daemon/src/queries.rs"]
 mod queries;
 mod render;
-mod scratchpad;
 mod shortcuts;
 #[cfg(unix)]
 use retty_daemon::shell;
@@ -171,6 +170,15 @@ fn main() {
     #[cfg(windows)]
     restore_console_ctrl_c();
     #[cfg(unix)]
+    match retty_daemon::file_cli(std::env::args_os().skip(1)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("retty: {e}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(unix)]
     match retty_daemon::relay_cli(std::env::args_os().skip(1), |_| Ok(())) {
         Ok(true) => return,
         Ok(false) => {}
@@ -184,15 +192,6 @@ fn main() {
         Ok(false) => {}
         Err(e) => {
             eprintln!("retty relay: {e}");
-            std::process::exit(1);
-        }
-    }
-    #[cfg(unix)]
-    match retty_daemon::file_cli(std::env::args_os().skip(1)) {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(e) => {
-            eprintln!("retty: {e}");
             std::process::exit(1);
         }
     }
@@ -229,25 +228,23 @@ fn main() {
             return;
         }
         if first == "--help" || first == "-h" {
-            println!("Usage: retty            open the terminal window");
+            println!("Usage: retty                            open the terminal window");
             println!("       retty --check-update             check GitHub Releases for updates");
             println!("       retty --update                   download, verify and apply updates");
             #[cfg(unix)]
             println!("       retty --daemon [--socket PATH]   run the session daemon");
-            println!(
-                "       retty --snap out.png --scene {}",
-                SCENES
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join("|")
-            );
+            #[cfg(feature = "tooling")]
+            println!("       retty --snap FILE --scene NAME   render a UI scene snapshot");
             #[cfg(unix)]
             println!("Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_NO_DAEMON=1");
             #[cfg(not(unix))]
             println!("Environment: RETTY_CONFIG_DIR");
             #[cfg(unix)]
-            println!("{}", retty_daemon::FILE_HELP);
+            {
+                println!();
+                println!("{}", retty_daemon::FILE_HELP);
+            }
+            println!();
             println!("{}", retty_net::relay::RELAY_HELP);
             return;
         }

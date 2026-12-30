@@ -51,6 +51,58 @@ impl Hosts {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_reconfigure_network_notify(
+    socket: PathBuf,
+    share_network: bool,
+    mode: NetworkShareMode,
+    port: Option<u16>,
+    generation: u64,
+    host: String,
+    source: Shared,
+    conn_rev: u64,
+    tx: mpsc::Sender<Update>,
+    waker: SharedWaker,
+) {
+    let (req_mode, upstream) = if !share_network {
+        (retty_daemon::RequestedNetMode::Off, None)
+    } else {
+        let req_mode = match mode {
+            NetworkShareMode::Auto => retty_daemon::RequestedNetMode::Auto,
+            NetworkShareMode::Env => retty_daemon::RequestedNetMode::EnvOnly,
+            NetworkShareMode::Tun => retty_daemon::RequestedNetMode::Tun,
+        };
+        (req_mode, port.map(|p| format!("127.0.0.1:{p}")))
+    };
+    let _ = std::thread::Builder::new()
+        .name("retty-net-reconfig".into())
+        .spawn(move || {
+            if let Ok(mut client) = retty_daemon::Client::connect(&socket)
+                && client
+                    .reconfigure_network(req_mode, upstream, generation)
+                    .is_ok()
+            {
+                let sessions = client
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|info| info.network.map(|net| (info.id, net)))
+                    .collect();
+                let _ = tx.send(Update {
+                    host,
+                    source,
+                    id: 0,
+                    request: Weak::new(),
+                    event: Event::Helper(HelperEvent::Reconfigured {
+                        connection_revision: conn_rev,
+                        sessions,
+                    }),
+                });
+                wake(&waker);
+            }
+        });
+}
+
 pub(super) fn spawn_reconfigure_network(
     socket: PathBuf,
     share_network: bool,
@@ -140,6 +192,7 @@ pub(super) enum HelperEvent {
     },
     Reconfigured {
         connection_revision: u64,
+        sessions: Vec<(retty_daemon::SessionId, retty_daemon::SessionNetworkInfo)>,
     },
 }
 
@@ -395,46 +448,26 @@ impl AppState {
         };
         let port = self.hosts.shared_port(host);
         let generation = self.hosts.share_generation(host);
-        let (req_mode, upstream) = if !machine.share_network {
-            (retty_daemon::RequestedNetMode::Off, None)
-        } else {
-            let req_mode = match machine.network_share_mode {
-                NetworkShareMode::Auto => retty_daemon::RequestedNetMode::Auto,
-                NetworkShareMode::Env => retty_daemon::RequestedNetMode::EnvOnly,
-                NetworkShareMode::Tun => retty_daemon::RequestedNetMode::Tun,
-            };
-            (req_mode, port.map(|p| format!("127.0.0.1:{p}")))
-        };
-        let tx = self.hosts.tx.clone();
-        let waker = self.wake.clone();
-        let host = host.to_owned();
         let conn_rev = source.connection_revision.load(Ordering::Acquire);
-        let _ = std::thread::Builder::new()
-            .name("retty-net-reconfig".into())
-            .spawn(move || {
-                if let Ok(mut client) = retty_daemon::Client::connect(&socket)
-                    && client
-                        .reconfigure_network(req_mode, upstream, generation)
-                        .is_ok()
-                {
-                    let _ = tx.send(Update {
-                        host,
-                        source,
-                        id: 0,
-                        request: Weak::new(),
-                        event: Event::Helper(HelperEvent::Reconfigured {
-                            connection_revision: conn_rev,
-                        }),
-                    });
-                    wake(&waker);
-                }
-            });
+        spawn_reconfigure_network_notify(
+            socket,
+            machine.share_network,
+            machine.network_share_mode,
+            port,
+            generation,
+            host.to_owned(),
+            source,
+            conn_rev,
+            self.hosts.tx.clone(),
+            self.wake.clone(),
+        );
     }
 
     pub(super) fn handle_helper_event(&mut self, host: &str, source: &Shared, event: HelperEvent) {
         let live_rev = source.connection_revision.load(Ordering::Acquire);
         if let HelperEvent::Reconfigured {
             connection_revision,
+            sessions: updated_nets,
         } = event
         {
             if live_rev != connection_revision
@@ -446,7 +479,9 @@ impl AppState {
                 return;
             }
             let cur_gen = self.net_ui.helper_restart_generation(host);
-            let session_ids: Vec<usize> = self
+            let by_daemon_id: HashMap<retty_daemon::SessionId, retty_daemon::SessionNetworkInfo> =
+                updated_nets.into_iter().collect();
+            let matching_ids: Vec<(usize, Option<retty_daemon::SessionId>)> = self
                 .sessions
                 .iter()
                 .filter(|s| {
@@ -454,10 +489,21 @@ impl AppState {
                         .page(&s.page_id)
                         .is_some_and(|p| p.machine_id == host)
                 })
-                .map(|s| s.id)
+                .map(|s| (s.id, s.daemon_id()))
                 .collect();
-            for id in session_ids {
-                if let Some(meta) = self.net_ui.session_meta.get_mut(&id) {
+            for (id, daemon_id) in matching_ids {
+                if let Some(fresh) = daemon_id.and_then(|did| by_daemon_id.get(&did)).cloned() {
+                    if let Some(session) = self.session_mut(id) {
+                        session.set_daemon_network(fresh.clone());
+                    }
+                    self.net_ui.session_meta.insert(
+                        id,
+                        crate::network_state::CachedTerminalNet {
+                            info: crate::network_state::TerminalNetworkInfo::from(&fresh),
+                            helper_generation: cur_gen,
+                        },
+                    );
+                } else if let Some(meta) = self.net_ui.session_meta.get_mut(&id) {
                     meta.helper_generation = cur_gen;
                 }
                 self.net_ui.dismissed_stale_net.remove(&id);
@@ -904,6 +950,7 @@ mod tests {
             &source,
             HelperEvent::Reconfigured {
                 connection_revision: 4,
+                sessions: Vec::new(),
             },
         );
         assert_eq!(state.net_ui.session_meta[&1].helper_generation, 0);
@@ -915,6 +962,7 @@ mod tests {
             &source,
             HelperEvent::Reconfigured {
                 connection_revision: 5,
+                sessions: Vec::new(),
             },
         );
         assert_eq!(state.net_ui.session_meta[&1].helper_generation, 2);

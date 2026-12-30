@@ -159,7 +159,6 @@ impl Viewport {
 pub enum Action {
     Find(String, bool),
     Copy(TextRange),
-    SendToCanvas(TextRange),
     Recent(usize),
     /// A marker-validated command block. The snapshot is checked again before copying.
     Block {
@@ -184,9 +183,7 @@ impl AppState {
         let socket = daemon.socket.clone();
         let session = daemon.id();
         let range = match action {
-            Action::Copy(range) | Action::SendToCanvas(range) | Action::Block { range, .. } => {
-                Some(range)
-            }
+            Action::Copy(range) | Action::Block { range, .. } => Some(range),
             _ => None,
         };
         let (tx, result) = mpsc::channel();
@@ -252,11 +249,6 @@ impl AppState {
                 if !lines.is_empty() {
                     tx.copy(lines.join("\n"));
                     self.acknowledge(tr!("terminal.copied"));
-                }
-            }
-            Action::SendToCanvas(_) => {
-                if !lines.is_empty() {
-                    self.open_text_in_canvas(job.id, lines.join("\n"));
                 }
             }
             Action::Block {

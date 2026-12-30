@@ -80,11 +80,6 @@ impl DaemonInfo {
     pub fn compatible(&self) -> bool {
         (4..=PROTOCOL_VERSION).contains(&self.protocol)
     }
-
-    /// Protocol 13 adds stateless Canvas views (notes) and bundled image delivery.
-    pub fn supports_notes(&self) -> bool {
-        (13..=PROTOCOL_VERSION).contains(&self.protocol)
-    }
 }
 
 /// Bounds for an attachment's minimum time between frames.
@@ -464,34 +459,6 @@ pub(crate) enum Request {
         name: String,
         bytes: u64,
     },
-    /// Submits a stateless Canvas Artifact view with optional bundled local images.
-    /// After `Response::Ack`, the caller streams `body_bytes` UTF-8 Markdown
-    /// followed by each image's exact raw bytes in `images` order.
-    PostNote {
-        title: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<SessionId>,
-        body_bytes: u64,
-        #[serde(default)]
-        images: Vec<crate::NoteImageOffer>,
-    },
-    /// Lists or live-watches stored Canvas views on this daemon.
-    Notes {
-        watch: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        delta: bool,
-    },
-    /// Streams one bundled image blob belonging to a stored Canvas view after `Response::Ack`.
-    FetchNoteImage {
-        note_id: crate::NoteId,
-        sha256: String,
-    },
-    /// Removes one stored Canvas view from this daemon.
-    DeleteNote {
-        id: crate::NoteId,
-    },
-    /// Removes all stored Canvas views from this daemon.
-    ClearNotes,
     /// Probes local `retty-net-helper` state directly inside the daemon (avoids an extra SSH shell).
     ProbeHelper {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -679,8 +646,6 @@ pub(crate) enum Response {
     MeshPeers(Vec<crate::MeshPeer>),
     MeshExec(crate::MeshExecResult),
     MeshSent(crate::MeshSendResult),
-    Note(crate::Note),
-    Notes(Vec<crate::Note>),
     HelperProbe(HelperProbeInfo),
     CachePath(PathBuf),
     Dir(DirListing),
@@ -1151,27 +1116,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&delta).unwrap(),
             serde_json::json!({"op": "observe", "id": id, "delta": true})
-        );
-
-        // Non-delta Notes watch omits "delta" for Protocol 19 compatibility.
-        let notes = Request::Notes {
-            watch: true,
-            delta: false,
-        };
-        assert_eq!(
-            serde_json::to_value(&notes).unwrap(),
-            serde_json::json!({"op": "notes", "watch": true})
-        );
-        let old_notes: Request =
-            serde_json::from_value(serde_json::json!({"op": "notes", "watch": true})).unwrap();
-        assert_eq!(old_notes, notes);
-        let notes_delta = Request::Notes {
-            watch: true,
-            delta: true,
-        };
-        assert_eq!(
-            serde_json::to_value(&notes_delta).unwrap(),
-            serde_json::json!({"op": "notes", "watch": true, "delta": true})
         );
 
         let wave2_reqs = [

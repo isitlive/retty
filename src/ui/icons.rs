@@ -44,6 +44,10 @@ line!(
     SPLIT,
     r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#
 );
+line!(
+    SPLIT_ROWS,
+    r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/>"#
+);
 line!(PROMPT, r#"<path d="M12 19h8"/><path d="m4 17 6-6-6-6"/>"#);
 line!(
     INBOX,
@@ -153,10 +157,6 @@ line!(
     r#"<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><circle cx="10" cy="12" r="2"/><path d="m20 17-1.296-1.296a2.41 2.41 0 0 0-3.408 0L9 22"/>"#
 );
 line!(
-    READ_ALL,
-    r#"<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>"#
-);
-line!(
     SEND,
     r#"<path d="M10.03 15.76a3 3 0 0 0-1.8-1.8l-5.71-2.08a1 1 0 0 1 .1-1.8l17-7a1 1 0 0 1 1.3 1.3l-7 17a1 1 0 0 1-1.86-.04z"/><path d="M20.7 3.3 9.34 14.66"/>"#
 );
@@ -165,8 +165,12 @@ line!(
     r#"<path d="M2 13h8"/><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="m7 16 3-3-3-3"/>"#
 );
 line!(
-    TRAY,
-    r#"<path d="M12 17V3"/><path d="m6 11 6 6 6-6"/><path d="M19 21H5"/>"#
+    REFRESH,
+    r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#
+);
+line!(
+    PLUG,
+    r#"<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>"#
 );
 line!(
     CHECK_CIRCLE,
@@ -199,12 +203,29 @@ line!(
     r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>"#
 );
 line!(
-    UNPLUG,
-    r#"<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>"#
+    VOLUME,
+    r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#
 );
 line!(
-    PAPERCLIP,
-    r#"<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/>"#
+    VOLUME_X,
+    r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>"#
+);
+line!(
+    CARD_NOTIFY,
+    r#"<rect width="20" height="14" x="2" y="5" rx="2.5"/><path d="M6 10h6"/><path d="M6 14h9"/>"#
+);
+line!(
+    PAUSE,
+    r#"<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>"#
+);
+line!(PLAY, r#"<polygon points="6 4 20 12 6 20 6 4"/>"#);
+line!(
+    ROTATE_CCW,
+    r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
+);
+line!(
+    UNPLUG,
+    r#"<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>"#
 );
 line!(
     SHIELD_CHECK,
@@ -214,26 +235,26 @@ line!(
     HARD_DRIVE,
     r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>"#
 );
-// Official Lucide Shield family for outbound network proxy states (24x24, stroke-width="1.65"):
-// - Direct (no shared proxy): `shield-off`
-// - Env proxy: `shield`
-// - Transparent proxy (eBPF/Auto): `shield-check`
-// - Stale / failed proxy: `shield-alert`
+// Network traffic-flow icon family (24x24, left-to-right routing physics, zero shields):
+// - Direct: straight outbound arrow (`o--->`) — traffic leaves directly, no proxy detour
+// - Env proxy: arched hop through a proxy waypoint dot (`o╭o╮↘`) — shell env-var proxy relay
+// - Transparent proxy (eBPF): 3D cylinder tunnel with arrow emerging (`⦇===→`) — full-session tunnel
+// - Proxy detached: broken line with central `x` gap (`-- x -->`) — proxy pipe dropped
 line!(
     NET_DIRECT,
-    r#"<path d="m2 2 20 20"/><path d="M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71"/><path d="M9.309 3.652A12.252 12.252 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a9.784 9.784 0 0 1-.08 1.264"/>"#
+    r#"<circle cx="5" cy="12" r="2"/><path d="M7 12h13"/><path d="m15 7 5 5-5 5"/>"#
 );
 line!(
     NET_PROXY_ENV,
-    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>"#
+    r#"<circle cx="4.5" cy="17" r="1.8"/><circle cx="12" cy="6.5" r="2.2"/><path d="M5.3 15.3C6.2 10.5 7.8 7.8 9.9 7"/><path d="M14.1 7C16.2 7.8 17.8 10.5 18.7 15.3"/><path d="M15.8 14.3 19 16.5 21 13.2"/>"#
 );
 line!(
     NET_PROXY_TRANSPARENT,
-    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>"#
+    r#"<ellipse cx="6.5" cy="12" rx="2.8" ry="6.2"/><path d="M6.5 5.8h9.2"/><path d="M6.5 18.2h9.2"/><path d="M15.7 5.8c1.1 0 2.1 1.4 2.5 3.3"/><path d="M15.7 18.2c1.1 0 2.1-1.4 2.5-3.3"/><path d="M9.3 12h11.7"/><path d="m17.5 8.5 3.5 3.5-3.5 3.5"/>"#
 );
 line!(
     NET_PROXY_STALE,
-    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/>"#
+    r#"<path d="M2.5 12h5"/><path d="m9.5 9 5 6"/><path d="m14.5 9-5 6"/><path d="M16.5 12h5"/><path d="m18.5 9 3 3-3 3"/>"#
 );
 line!(
     BOOK_OPEN,

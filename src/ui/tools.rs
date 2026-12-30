@@ -16,6 +16,301 @@ fn forward_label(ui: &Ui, mapping: &retty_net::forward::Mapping) -> String {
     )
 }
 
+fn forward_remote_addr(mapping: &retty_net::forward::Mapping) -> String {
+    let host = &mapping.remote_host;
+    if host.contains(':') {
+        format!("[{host}]:{}", mapping.remote_port)
+    } else {
+        format!("{host}:{}", mapping.remote_port)
+    }
+}
+
+/// Recessed diagnostic strip for inline error details across Port Forwarding and File Transfers.
+pub(in crate::ui) fn inline_error_strip(
+    ui: &Ui,
+    key: impl Into<String>,
+    message: &str,
+    copy_key: Option<String>,
+) -> El {
+    let key = key.into();
+    let mut strip = row()
+        .key(key)
+        .w_full()
+        .px(10.)
+        .py(7.)
+        .gap(8.)
+        .radius(7.)
+        .fill(ui.danger.alpha(if ui.dark { 0.11 } else { 0.075 }))
+        .border(1., ui.danger.alpha(if ui.dark { 0.26 } else { 0.22 }))
+        .child(
+            el().pt(1.5)
+                .shrink_by(0.)
+                .child(symbol(&ALERT, 13.5, ui.danger)),
+        )
+        .child(
+            text(message.to_owned())
+                .font(label_font(12., 480.))
+                .color(ui.foreground.alpha(if ui.dark { 0.90 } else { 0.88 }))
+                .min_w(0.)
+                .grow(1.)
+                .wrap_anywhere(),
+        );
+    if let Some(ckey) = copy_key {
+        let copy_text = message.to_owned();
+        strip = strip.child(
+            glyph_button(
+                ui,
+                ckey,
+                tr!(ui, "tools.forwardErrorCopy"),
+                &COPY,
+                move |s, tx| {
+                    tx.copy(copy_text.clone());
+                    s.acknowledge(tr!("tools.copied"));
+                },
+            )
+            .size(22., 22.)
+            .shrink_by(0.),
+        );
+    }
+    strip
+}
+
+fn forward_card(ui: &Ui, state: &AppState, mapping: &retty_net::forward::Mapping) -> El {
+    let (id, port) = (mapping.id, mapping.local_port);
+    let has_error = mapping.last_error.is_some();
+    let is_active = mapping.active_connections > 0;
+    let remote = forward_remote_addr(mapping);
+    let full_route_help = forward_label(ui, mapping);
+    let link = state
+        .forward_urls
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}/"));
+    let copy_link = link.clone();
+
+    let (dot_color, dot_halo) = if has_error {
+        (ui.danger, Some(ui.danger.alpha(0.20)))
+    } else if is_active {
+        (ui.online, Some(ui.online.alpha(0.18)))
+    } else {
+        (ui.faint.alpha(0.75), None)
+    };
+    let mut status_dot = row().size(14., 14.).center().shrink_by(0.);
+    if let Some(halo) = dot_halo {
+        status_dot = status_dot.radius(7.).fill(halo);
+    }
+    status_dot = status_dot.child(el().size(7., 7.).radius(3.5).fill(dot_color));
+
+    let port_pill = row()
+        .h(22.)
+        .px(7.)
+        .center_y()
+        .shrink_by(0.)
+        .radius(5.)
+        .fill(if has_error {
+            ui.danger.alpha(if ui.dark { 0.14 } else { 0.10 })
+        } else if is_active {
+            ui.online.alpha(if ui.dark { 0.13 } else { 0.10 })
+        } else {
+            ui.raised
+        })
+        .border(
+            1.,
+            if has_error {
+                ui.danger.alpha(0.32)
+            } else if is_active {
+                ui.online.alpha(0.26)
+            } else {
+                ui.hairline
+            },
+        )
+        .child(
+            text(format!(":{port}"))
+                .font(label_font(12.5, 650.).mono())
+                .color(if has_error { ui.danger } else { ui.foreground })
+                .nowrap(),
+        );
+
+    let close_btn = button(ui, row())
+        .key(format!("forward-close-{id}"))
+        .role("button")
+        .label(tr!(ui, "terminal.dismiss"))
+        .help(tr!(ui, "terminal.dismiss"))
+        .size(26., 26.)
+        .center()
+        .radius(6.)
+        .hover(ui.danger.alpha(0.14))
+        .on_press(move |s: &mut AppState| {
+            s.forwards.close(id);
+            s.forward_urls.remove(&id);
+        })
+        .child(symbol(&CLOSE, 13.5, ui.muted));
+
+    let header_row = row()
+        .w_full()
+        .center_y()
+        .gap(7.)
+        .child(status_dot)
+        .child(
+            row()
+                .min_w(0.)
+                .grow(1.)
+                .center_y()
+                .gap(6.)
+                .help(full_route_help)
+                .child(port_pill)
+                .child(
+                    text("→")
+                        .font(label_font(12., 500.))
+                        .color(ui.faint)
+                        .nowrap(),
+                )
+                .child(
+                    text(remote)
+                        .font(label_font(12.5, 500.).mono())
+                        .color(ui.body)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                ),
+        )
+        .child(
+            row()
+                .shrink_by(0.)
+                .center_y()
+                .gap(2.)
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("forward-open-{id}"),
+                        tr!(ui, "file.open"),
+                        &OPEN,
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            if let Err(e) = tx.open_url(&link) {
+                                s.warn(tr!("tools.openError", error = format_args!("{e:?}")));
+                            }
+                        },
+                    )
+                    .size(26., 26.),
+                )
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("forward-copy-{id}"),
+                        tr!(ui, "tools.copy"),
+                        &COPY,
+                        move |s, tx| {
+                            tx.copy(copy_link.clone());
+                            s.acknowledge(tr!("tools.copied"));
+                        },
+                    )
+                    .size(26., 26.),
+                )
+                .child(close_btn),
+        );
+
+    let stats_tooltip = format!(
+        "{} · {} · ↑ {} · ↓ {} · {}",
+        tr!(
+            ui,
+            "netTraffic.totalCount",
+            count = mapping.total_connections
+        ),
+        tr!(
+            ui,
+            "netTraffic.failedCount",
+            count = mapping.failed_connections
+        ),
+        crate::network_state::format_bytes(mapping.tx_bytes),
+        crate::network_state::format_bytes(mapping.rx_bytes),
+        idle_label(ui, mapping.last_used.elapsed().as_secs()),
+    );
+    let (primary_status, primary_color) = if is_active {
+        (
+            tr!(
+                ui,
+                "tools.forwardActive",
+                count = mapping.active_connections
+            ),
+            ui.online,
+        )
+    } else if has_error {
+        (tr!(ui, "tools.forwardErrorBadge").to_owned(), ui.danger)
+    } else {
+        (tr!(ui, "tools.forwardIdle").to_owned(), ui.muted)
+    };
+    let mut meta_row = row()
+        .key(format!("forward-traffic-{id}"))
+        .w_full()
+        .pl(21.)
+        .center_y()
+        .gap(8.)
+        .flex_wrap()
+        .help(stats_tooltip)
+        .child(
+            text(primary_status)
+                .font(label_font(
+                    12.,
+                    if has_error || is_active { 560. } else { 480. },
+                ))
+                .color(primary_color)
+                .nowrap(),
+        );
+    if mapping.tx_bytes > 0 || mapping.rx_bytes > 0 {
+        meta_row = meta_row.child(
+            text(format!(
+                "↑ {} · ↓ {}",
+                crate::network_state::format_bytes(mapping.tx_bytes),
+                crate::network_state::format_bytes(mapping.rx_bytes)
+            ))
+            .font(label_font(12., 480.).mono())
+            .color(ui.muted)
+            .nowrap(),
+        );
+    }
+    if mapping.failed_connections > 0 {
+        meta_row = meta_row.child(
+            text(tr!(
+                ui,
+                "netTraffic.failedCount",
+                count = mapping.failed_connections
+            ))
+            .font(label_font(12., 540.))
+            .color(ui.danger)
+            .nowrap(),
+        );
+    }
+
+    let mut card = col()
+        .key(format!("forward-{id}"))
+        .w_full()
+        .gap(7.)
+        .px(12.)
+        .py(10.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(
+            1.,
+            if has_error {
+                ui.danger.alpha(if ui.dark { 0.36 } else { 0.32 })
+            } else {
+                ui.hairline
+            },
+        )
+        .child(header_row)
+        .child(meta_row);
+
+    if let Some(error) = &mapping.last_error {
+        card = card.child(inline_error_strip(
+            ui,
+            format!("forward-error-{id}"),
+            error,
+            Some(format!("forward-error-copy-{id}")),
+        ));
+    }
+    card
+}
+
 #[cfg(unix)]
 pub(super) fn network_mode_segmented(
     ui: &Ui,
@@ -47,12 +342,13 @@ pub(super) fn network_mode_segmented(
         .radius(7.)
         .fill(ui.field_bg)
         .border(1., ui.hairline);
-    for (idx, suffix, icon, label, share, mode) in [
+    for (idx, suffix, icon, label, kind, share, mode) in [
         (
             0usize,
             "off",
             &NET_DIRECT,
             tr!(ui, "control.netModeOff"),
+            tooltip::ProxyTooltipKind::Direct,
             false,
             NetworkShareMode::Auto,
         ),
@@ -61,6 +357,7 @@ pub(super) fn network_mode_segmented(
             "env",
             &NET_PROXY_ENV,
             tr!(ui, "control.netModeEnv"),
+            tooltip::ProxyTooltipKind::Env,
             true,
             NetworkShareMode::Env,
         ),
@@ -69,6 +366,7 @@ pub(super) fn network_mode_segmented(
             "auto",
             &NET_PROXY_TRANSPARENT,
             tr!(ui, "control.netModeAuto"),
+            tooltip::ProxyTooltipKind::Transparent,
             true,
             NetworkShareMode::Auto,
         ),
@@ -76,7 +374,11 @@ pub(super) fn network_mode_segmented(
         let selected = active_idx == idx;
         let host = id.clone();
         let tone = if selected {
-            if idx == 0 { ui.foreground } else { ui.accent }
+            match idx {
+                1 => ui.online,
+                2 => ui.accent,
+                _ => ui.foreground,
+            }
         } else {
             ui.muted
         };
@@ -85,7 +387,7 @@ pub(super) fn network_mode_segmented(
             .role("radio")
             .checked(selected)
             .label(label)
-            .help(label)
+            .help(tooltip::proxy_shield(ui, kind, None, None))
             .h(btn_h)
             .px(5.)
             .gap(5.)
@@ -385,10 +687,10 @@ fn latency_badge_info(
     let (value, color) = match snapshot.reading {
         Reading::Timed(duration) => (
             latency_duration(duration),
-            if snapshot.service == Service::Other || duration.as_millis() >= 200 {
+            if snapshot.service == Service::Other {
                 ui.warning
             } else {
-                ui.muted
+                terminal_latency_color(ui, duration)
             },
         ),
         Reading::Pending => ("…".to_owned(), ui.faint),
@@ -718,7 +1020,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                 snapshot.as_ref().map(|s| s.reading),
                 Some(crate::latency::Reading::TimedOut | crate::latency::Reading::Unreachable)
             )
-            || matches!(snapshot.as_ref().map(|s|s.reading),Some(crate::latency::Reading::Timed(d)) if d.as_millis()>=200);
+            || matches!(snapshot.as_ref().map(|s|s.reading),Some(crate::latency::Reading::Timed(d)) if d.as_millis()>=TERMINAL_RTT_SLUGGISH_MS);
         let expanded = link_degraded || !state.net_ui.history_collapsed;
         if endpoint.is_some() {
             let (value, color, tip) = match &badge {
@@ -795,7 +1097,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                             ui,
                             "latency-retry",
                             tr!(ui, "latency.retry"),
-                            &RESTORE_TAB,
+                            &REFRESH,
                             |s, _| s.retry_latency(),
                         )
                         .size(26., 26.),
@@ -1070,14 +1372,12 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                     ),
             );
         if let Some(error) = &state.net_ui.forward_error {
-            form_card = form_card.child(
-                text(error.clone())
-                    .key("tools-forward-error")
-                    .font(label_font(12., 500.))
-                    .color(ui.warning)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
+            form_card = form_card.child(inline_error_strip(
+                ui,
+                "tools-forward-error",
+                error,
+                Some("tools-forward-error-copy".to_owned()),
+            ));
         }
         forwards = forwards.child(form_card);
     }
@@ -1100,164 +1400,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         );
     }
     for mapping in mappings {
-        let (id, port, pinned) = (mapping.id, mapping.local_port, mapping.pinned);
-        let mut item = col()
-            .key(format!("forward-{id}"))
-            .w_full()
-            .gap(6.0)
-            .px(13.)
-            .py(11.)
-            .radius(10.)
-            .fill(ui.field_bg)
-            .border(1., ui.hairline)
-            .child(
-                text(forward_label(ui, mapping))
-                    .font(type_::MONO_CAPTION)
-                    .color(ui.foreground)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(
-                text(tr!(
-                    ui,
-                    "tools.connections",
-                    count = mapping.active_connections,
-                    idle = idle_label(ui, mapping.last_used.elapsed().as_secs()),
-                    pinned = if pinned {
-                        format!(" · {}", tr!(ui, "tools.isPinned"))
-                    } else {
-                        String::new()
-                    }
-                ))
-                .font(type_::LABEL)
-                .color(ui.muted)
-                .w_full()
-                .wrap_anywhere(),
-            )
-            .child(
-                row()
-                    .key(format!("forward-traffic-{id}"))
-                    .w_full()
-                    .center_y()
-                    .gap(10.)
-                    .flex_wrap()
-                    .child(
-                        text(tr!(
-                            ui,
-                            "netTraffic.totalCount",
-                            count = mapping.total_connections
-                        ))
-                        .font(label_font(12., 450.))
-                        .color(ui.muted)
-                        .nowrap(),
-                    )
-                    .child(
-                        text(tr!(
-                            ui,
-                            "netTraffic.failedCount",
-                            count = mapping.failed_connections
-                        ))
-                        .font(label_font(12., 450.))
-                        .color(if mapping.failed_connections > 0 {
-                            ui.danger
-                        } else {
-                            ui.muted
-                        })
-                        .nowrap(),
-                    )
-                    .child(
-                        text(format!(
-                            "↑ {} · ↓ {}",
-                            crate::network_state::format_bytes(mapping.tx_bytes),
-                            crate::network_state::format_bytes(mapping.rx_bytes)
-                        ))
-                        .font(label_font(12., 450.).mono())
-                        .color(ui.body)
-                        .nowrap(),
-                    ),
-            );
-        if let Some(error) = &mapping.last_error {
-            item = item.child(
-                text(error.clone())
-                    .font(type_::LABEL)
-                    .color(ui.warning)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
-        }
-        let link = state
-            .forward_urls
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}/"));
-        let copy = link.clone();
-        item = item.child(
-            row()
-                .gap(6.0)
-                .pt(2.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text_button(
-                        ui,
-                        format!("forward-open-{id}"),
-                        tr!(ui, "file.open"),
-                        false,
-                        move |s: &mut AppState, tx: &mut Tx| {
-                            if let Err(e) = tx.open_url(&link) {
-                                s.warn(tr!("tools.openError", error = format_args!("{e:?}")));
-                            }
-                        },
-                    )
-                    .h(28.0)
-                    .px(10.0),
-                )
-                .child(
-                    glyph_button(
-                        ui,
-                        format!("forward-copy-{id}"),
-                        tr!(ui, "tools.copy"),
-                        &COPY,
-                        move |s, tx| {
-                            tx.copy(copy.clone());
-                            s.acknowledge(tr!("tools.copied"));
-                        },
-                    )
-                    .size(28., 28.),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        format!("forward-pin-{id}"),
-                        if pinned {
-                            tr!(ui, "tools.unpin")
-                        } else {
-                            tr!(ui, "tools.pin")
-                        },
-                        false,
-                        move |s: &mut AppState, _: &mut Tx| {
-                            s.forwards.set_pinned(id, !pinned);
-                        },
-                    )
-                    .h(28.0)
-                    .px(10.0),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        format!("forward-close-{id}"),
-                        tr!(ui, "terminal.dismiss"),
-                        false,
-                        move |s: &mut AppState, _: &mut Tx| {
-                            s.forwards.close(id);
-                            s.forward_urls.remove(&id);
-                        },
-                    )
-                    .h(28.0)
-                    .px(10.0),
-                ),
-        );
-        forwards = forwards.child(item);
+        forwards = forwards.child(forward_card(ui, state, mapping));
     }
 
     let sharing = if let Some(machine) = machine.filter(|m| !m.is_local()) {
@@ -1432,7 +1575,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                         .center_y()
                         .radius(6.)
                         .on_press(move |s: &mut AppState| s.connect_machine(&id))
-                        .child(symbol(&LINK, 14., ui.accent))
+                        .child(symbol(&PLUG, 14., ui.accent))
                         .child(
                             text(tr!(ui, "host.reattach"))
                                 .font(label_font(12., 530.))
@@ -1612,47 +1755,20 @@ fn local_machine_body(
         .filter(|m| m.machine_id == machine_id)
         .collect();
     if !local_forwards.is_empty() {
-        let mut list = col().w_full().gap(6.).child(
-            text(tr!(ui, "tools.forwards"))
-                .font(label_font(12., 620.))
-                .color(ui.muted),
+        let mut list = col().w_full().gap(8.).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(7.)
+                .child(symbol(&PORT_FORWARD, 15., ui.body))
+                .child(
+                    text(tr!(ui, "tools.forwards"))
+                        .font(label_font(13., 620.))
+                        .color(ui.foreground),
+                ),
         );
         for mapping in local_forwards {
-            let label = forward_label(ui, mapping);
-            let id = mapping.id;
-            list = list.child(
-                row()
-                    .key(format!("local-fwd-{id}"))
-                    .w_full()
-                    .h(32.)
-                    .px(10.)
-                    .gap(8.)
-                    .center_y()
-                    .radius(7.)
-                    .fill(ui.field_bg)
-                    .child(symbol(&PORT_FORWARD, 13., ui.accent).shrink_by(0.))
-                    .child(
-                        text(label)
-                            .font(label_font(12., 500.).mono())
-                            .color(ui.body)
-                            .min_w(0.)
-                            .grow(1.)
-                            .truncate_fade(),
-                    )
-                    .child(
-                        glyph_button(
-                            ui,
-                            format!("close-fwd-{id}"),
-                            tr!(ui, "terminal.dismiss"),
-                            &CLOSE,
-                            move |s, _| {
-                                s.forwards.close(id);
-                                s.forward_urls.remove(&id);
-                            },
-                        )
-                        .size(22., 22.),
-                    ),
-            );
+            list = list.child(forward_card(ui, state, mapping));
         }
         scroll = scroll
             .child(el().w_full().h(1.).fill(ui.hairline))

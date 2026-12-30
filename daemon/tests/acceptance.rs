@@ -1691,147 +1691,26 @@ fn pty_exposes_retty_env_contract_skill_file_and_context_cli() {
     assert_eq!(ctx["daemon_connected"], true);
     assert_eq!(ctx["daemon_protocol"], retty_daemon::PROTOCOL_VERSION);
     assert_eq!(ctx["session_id"], id.to_string());
-    assert!(ctx.get("views_count").is_some());
+    assert!(ctx.get("inbox_count").is_some());
+    assert!(ctx.get("views_count").is_none());
     assert!(ctx.get("agent_integration").is_none());
     assert!(ctx.get("prefs_bytes").is_none());
 
-    client.close(id).unwrap();
-}
-
-#[test]
-fn view_cli_pushes_markdown_code_images_and_rejects_symlinks() {
-    use std::io::Write as _;
-
-    let daemon = Daemon::start();
-    let mut sub = Client::subscribe_notes(&daemon.socket).unwrap();
-    assert!(sub.recv().unwrap().is_empty());
-
-    let dir = tempfile::tempdir().unwrap();
-    let png_bytes = include_bytes!("../../assets/tray-18.png");
-    let png_path = dir.path().join("loss.png");
-    std::fs::write(&png_path, png_bytes).unwrap();
-    let link_path = dir.path().join("sneaky.png");
-    std::os::unix::fs::symlink(&png_path, &link_path).unwrap();
-
-    // 1. Markdown file with bundled image + rejected symlink.
-    let md = "# Experiment Summary\n\n$\\mathcal{L} = 0.42$\n\n![Loss Curve](./loss.png)\n![Symlink](./sneaky.png)\n";
-    let md_path = dir.path().join("summary.md");
-    std::fs::write(&md_path, md).unwrap();
-
-    let session_id = retty_daemon::SessionId::new_v4();
-    let out = daemon_cmd(&daemon)
-        .env("RETTY_SOCKET", &daemon.socket)
-        .env("RETTY_SESSION_ID", session_id.to_string())
-        .args(["view", md_path.to_str().unwrap(), "--json"])
+    // `retty sessions --json` returns structured session info including this PTY.
+    let sessions_out = daemon_cmd(&daemon)
+        .args(["sessions", "--json"])
         .output()
         .unwrap();
+    assert!(sessions_out.status.success());
+    let sessions: serde_json::Value = serde_json::from_slice(&sessions_out.stdout).unwrap();
     assert!(
-        out.status.success(),
-        "retty view failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        sessions
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["id"] == id.to_string())),
+        "expected {id} in sessions --json: {sessions}"
     );
-    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let warnings = reply["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "expected symlink warning: {warnings:?}");
 
-    let pushed = sub.recv().unwrap();
-    assert_eq!(pushed.len(), 1);
-    let note = &pushed[0];
-    assert_eq!(note.title, "Experiment Summary");
-    assert_eq!(note.session_id, Some(session_id));
-    assert_eq!(note.images.len(), 1);
-    assert_eq!(note.images[0].src, "./loss.png");
-    assert_eq!(note.images[0].name, "loss.png");
-
-    let fetched = Client::fetch_note_image(
-        &daemon.socket,
-        note.id,
-        &note.images[0].sha256,
-        note.images[0].bytes,
-    )
-    .unwrap();
-    assert_eq!(fetched.as_slice(), png_bytes);
-
-    let mut client = daemon.client();
-    client.delete_note(note.id).unwrap();
-    assert!(sub.recv().unwrap().is_empty());
-
-    // 2. Code file auto-wrapped in a backtick fence longer than internal triple backticks.
-    let rs_path = dir.path().join("snippet.rs");
-    std::fs::write(&rs_path, "fn demo() { let s = \"```\"; }\n").unwrap();
-    let rs_out = daemon_cmd(&daemon)
-        .env("RETTY_SOCKET", &daemon.socket)
-        .args([
-            "view",
-            rs_path.to_str().unwrap(),
-            "--session",
-            &session_id.to_string(),
-        ])
-        .output()
-        .unwrap();
-    assert!(rs_out.status.success());
-    let pushed = sub.recv().unwrap();
-    assert_eq!(pushed[0].title, "snippet.rs");
-    assert!(pushed[0].body.starts_with("````rust\n"));
-    assert_eq!(pushed[0].session_id, Some(session_id));
-
-    // 3. Standalone image file renders inline as ![name](name).
-    let img_out = daemon_cmd(&daemon)
-        .env("RETTY_SOCKET", &daemon.socket)
-        .args(["view", png_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(img_out.status.success());
-    let pushed = sub.recv().unwrap();
-    assert_eq!(pushed[0].title, "loss.png");
-    assert_eq!(pushed[0].body, "![loss.png](loss.png)");
-    assert_eq!(pushed[0].images.len(), 1);
-
-    // 4. Piped stdin and clear_notes.
-    let mut child = daemon_cmd(&daemon)
-        .env("RETTY_SOCKET", &daemon.socket)
-        .args(["view", "--title", "Quick View"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"Hello **Canvas**!")
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    assert_eq!(sub.recv().unwrap().len(), 3);
-
-    client.clear_notes().unwrap();
-    assert!(sub.recv().unwrap().is_empty());
-}
-
-#[test]
-fn subscribe_notes_delta_pushes_only_new_notes() {
-    let daemon = Daemon::start();
-    let mut sub = Client::subscribe_notes_delta(&daemon.socket).unwrap();
-    assert!(sub.recv().unwrap().is_empty());
-
-    let n1 = Client::post_note(&daemon.socket, "First".into(), None, "body 1", &mut []).unwrap();
-    let d1 = sub.recv().unwrap();
-    assert_eq!(d1.len(), 1);
-    assert_eq!(d1[0].id, n1.id);
-
-    let n2 = Client::post_note(&daemon.socket, "Second".into(), None, "body 2", &mut []).unwrap();
-    let d2 = sub.recv().unwrap();
-    assert_eq!(d2.len(), 1);
-    assert_eq!(d2[0].id, n2.id);
-
-    let mut client = daemon.client();
-    client.delete_note(n2.id).unwrap();
-    client.clear_notes().unwrap();
-
-    let n3 = Client::post_note(&daemon.socket, "Third".into(), None, "body 3", &mut []).unwrap();
-    let d3 = sub.recv().unwrap();
-    assert_eq!(d3.len(), 1);
-    assert_eq!(d3[0].id, n3.id);
+    client.close(id).unwrap();
 }
 
 #[test]

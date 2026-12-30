@@ -319,7 +319,17 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let members = group.map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
     let grouped = group.is_some();
     let active = state.focused_id() == Some(id);
-    let label = ui.titles.get(&members[0])?.clone();
+    let first_name = ui.titles.get(&members[0])?.clone();
+    let label = if grouped && members.len() >= 2 {
+        let second_name = ui.titles.get(&members[1]).cloned().unwrap_or_default();
+        if second_name.is_empty() {
+            first_name.clone()
+        } else {
+            format!("{first_name} · {second_name}")
+        }
+    } else {
+        first_name.clone()
+    };
     let help = members
         .iter()
         .filter_map(|id| {
@@ -427,7 +437,11 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         trailing
             .key(format!("close-tab-{id}"))
             .label(close)
-            .help(close)
+            .help(tooltip::action_for(
+                close,
+                state,
+                crate::shortcuts::ShortcutAction::CloseTerminal,
+            ))
             .on_press(move |s: &mut AppState| s.request_close(id))
             .child(symbol(&CLOSE, 13., ui.muted))
     };
@@ -468,13 +482,14 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             const TAB_REORDER_STEP: f32 = 56.;
-            let [window_x, _] = drag.window_point();
+            let [window_x, window_y] = drag.window_point();
             match drag.phase {
                 Phase::Down => {
                     s.tab_drag = Some(TabDrag {
                         terminal: id,
                         anchor_x: window_x,
                         window_x,
+                        window_y,
                         dy: 0.,
                         reordered: false,
                     });
@@ -483,6 +498,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                     let mut step = 0isize;
                     if let Some(d) = s.tab_drag.as_mut() {
                         d.window_x = window_x;
+                        d.window_y = window_y;
                         d.dy = drag.dy;
                         if d.dy.abs() <= TAB_DROP_DISTANCE {
                             let dx = window_x - d.anchor_x;
@@ -502,6 +518,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                     }
                 }
                 Phase::Up => {
+                    let drop_target = s.active_split_drop_target().map(|(_, t, _)| t);
                     let dropped = s.tab_drag.take();
                     if drag.cancelled() {
                         return;
@@ -510,8 +527,9 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                         tx.animated();
                         s.activate_terminal(id);
                         s.save();
-                    } else if dropped.is_some_and(|d| d.dy > TAB_DROP_DISTANCE) {
-                        s.drop_tab(id, window_x)
+                    } else if let Some(target) = drop_target {
+                        tx.animated();
+                        s.apply_split_drop(id, target);
                     } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
                         tx.animated();
                         s.activate_terminal(id)
@@ -579,7 +597,12 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .truncate_fade()
         .font(label_font(13., 570.))
         .color(if active { ui.foreground } else { ui.muted });
-    if let Some(sep) = label.find(" · ") {
+    if grouped {
+        if let Some(sep) = label.find(" · ") {
+            let sep_end = sep + " · ".len();
+            title = title.spans([rune::Span::new(sep, sep_end).color(ui.faint)]);
+        }
+    } else if let Some(sep) = label.find(" · ") {
         let sep_end = sep + " · ".len();
         if sep > 0 && sep_end < label.len() {
             title = title.spans([
@@ -589,6 +612,33 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         }
     }
     tab = tab.child(leading_slot).child(title);
+    let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
+        let resolved = state.terminal_network_state(member);
+        resolved.is_stale_proxy().then(|| {
+            resolved
+                .reason
+                .clone()
+                .unwrap_or_else(|| tr!(ui, "netState.staleUpstream").to_owned())
+        })
+    });
+    if let Some(reason) = stale_proxy_reason {
+        let help_text = tr!(ui, "tabs.staleProxyHelp", reason = reason);
+        tab = tab.child(
+            row()
+                .key(format!("tab-stale-proxy-{id}"))
+                .shrink_by(0.)
+                .h(18.)
+                .px(4.5)
+                .gap(3.)
+                .center()
+                .radius(4.5)
+                .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                .border(1., ui.danger.alpha(if ui.dark { 0.36 } else { 0.30 }))
+                .label(tr!(ui, "tabs.staleProxy"))
+                .help(help_text)
+                .child(symbol(&NET_PROXY_STALE, 11.5, ui.danger)),
+        );
+    }
     if state.tab_group_pinned(id) {
         let pinned = tr!(ui, "tools.isPinned");
         tab = tab.child(
@@ -612,26 +662,6 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                     text(members.len().to_string())
                         .font(label_font(10.5, 550.))
                         .color(ui.muted),
-                ),
-        );
-    }
-    let scratch_unread = state.scratchpad_unread_for_tab(id);
-    // The active session already shows its unread count in the mode switch.
-    if scratch_unread > 0 && (!active || grouped) {
-        tab = tab.child(
-            row()
-                .key(format!("tab-scratchpad-unread-{id}"))
-                .inert()
-                .min_w(16.)
-                .h(16.)
-                .px(4.)
-                .center()
-                .radius(5.)
-                .fill(ui.accent.alpha(0.18))
-                .child(
-                    text(scratch_unread.to_string())
-                        .font(label_font(10., 700.))
-                        .color(ui.accent),
                 ),
         );
     }
@@ -719,9 +749,6 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             &FIND,
             |s, id, tx| {
                 s.activate_terminal(id);
-                if s.scratchpad_open() {
-                    s.close_scratchpad();
-                }
                 s.open_search(tx);
             },
         ))
@@ -741,10 +768,25 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             id,
             "tab-menu-split-down".into(),
             tr!(ui, "split.down"),
-            &SPLIT,
+            &SPLIT_ROWS,
             |s, id, _| {
                 s.activate_terminal(id);
                 s.split_down();
+            },
+        ))
+        .child(menu_item(
+            ui,
+            id,
+            "tab-menu-split-compose".into(),
+            if grouped {
+                tr!(ui, "split.edit")
+            } else {
+                tr!(ui, "split.create")
+            },
+            &GRID,
+            |s, id, _| {
+                s.activate_terminal(id);
+                s.open_split_composer();
             },
         ))
         .child(menu_item(
@@ -788,26 +830,13 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         &PIN,
         |state, id, _| state.toggle_terminal_pin(id),
     ));
-    if state.canvas_available(id) {
-        menu = menu.child(menu_item(
-            ui,
-            id,
-            "tab-canvas".into(),
-            tr!(ui, "canvas.title"),
-            &DOCUMENT,
-            |s, id, _| {
-                s.activate_terminal(id);
-                s.toggle_scratchpad()
-            },
-        ));
-    }
     if state.custom_tab_title(id).is_some() {
         menu = menu.child(menu_item(
             ui,
             id,
             format!("auto-title-tab-{id}"),
             tr!(ui, "terminal.autoTitle"),
-            &RESTORE_TAB,
+            &ROTATE_CCW,
             |state, id, _| state.restore_terminal_title(id),
         ));
     }
@@ -832,6 +861,607 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     Some(present_solid(state, floating(ui, menu, 11.), 0., -3.))
 }
 
+fn preset_wireframe(
+    preset: crate::split::SplitPreset,
+    pane_count: usize,
+    fill: rune::Color,
+    border: rune::Color,
+) -> El {
+    let cell = || {
+        el().flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .min_h(0.)
+            .radius(2.)
+            .fill(fill)
+            .border(1., border)
+    };
+    let box_frame = row().size(30., 20.).gap(2.).shrink_by(0.);
+    match preset {
+        crate::split::SplitPreset::Columns => {
+            let n = pane_count.clamp(2, 3);
+            let mut r = box_frame;
+            for _ in 0..n {
+                r = r.child(cell().h_full());
+            }
+            r
+        }
+        crate::split::SplitPreset::Rows => col()
+            .size(30., 20.)
+            .gap(2.)
+            .shrink_by(0.)
+            .child(cell().w_full())
+            .child(cell().w_full()),
+        crate::split::SplitPreset::LeftMain => box_frame.child(cell().h_full()).child(
+            col()
+                .flex_basis(0.)
+                .grow(1.)
+                .h_full()
+                .gap(2.)
+                .child(cell().w_full())
+                .child(cell().w_full()),
+        ),
+        crate::split::SplitPreset::RightMain => box_frame
+            .child(
+                col()
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .h_full()
+                    .gap(2.)
+                    .child(cell().w_full())
+                    .child(cell().w_full()),
+            )
+            .child(cell().h_full()),
+        crate::split::SplitPreset::TopMain => col()
+            .size(30., 20.)
+            .gap(2.)
+            .shrink_by(0.)
+            .child(cell().w_full())
+            .child(
+                row()
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .w_full()
+                    .gap(2.)
+                    .child(cell().h_full())
+                    .child(cell().h_full()),
+            ),
+        crate::split::SplitPreset::BottomMain => col()
+            .size(30., 20.)
+            .gap(2.)
+            .shrink_by(0.)
+            .child(
+                row()
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .w_full()
+                    .gap(2.)
+                    .child(cell().h_full())
+                    .child(cell().h_full()),
+            )
+            .child(cell().w_full()),
+        crate::split::SplitPreset::Grid => box_frame
+            .child(
+                col()
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .h_full()
+                    .gap(2.)
+                    .child(cell().w_full())
+                    .child(cell().w_full()),
+            )
+            .child(
+                col()
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .h_full()
+                    .gap(2.)
+                    .child(cell().w_full())
+                    .child(cell().w_full()),
+            ),
+    }
+}
+
+/// Anchored top-bar popover for composing multi-page splits within a Workspace, picking
+/// graphical BSP layout presets (`左大右二` / `左二右大` / `上二下大` / `上大下二` / `横向并排` / `田字平铺`),
+/// reordering named terminals, equalizing proportions, or ungrouping.
+pub(super) fn split_composer(ui: &Ui, state: &AppState) -> Option<El> {
+    if !matches!(state.panel, Panel::SplitComposer) {
+        return None;
+    }
+    let view = state.current_view()?;
+    let active_group = view.active_group();
+    let active_group_index = active_group.and_then(|ag| {
+        view.groups
+            .iter()
+            .position(|g| g.members == ag.members && g.focus == ag.focus)
+    });
+    let focused = view.active;
+    let names = titles(state);
+    let member_ids: Vec<usize> = match active_group {
+        Some(g) => g.members.clone(),
+        None => focused.into_iter().collect(),
+    };
+    let is_grouped = active_group.is_some();
+    let active_preset = active_group
+        .and_then(|g| g.resolved_tree())
+        .and_then(|t| t.matching_preset());
+
+    let title_str = if is_grouped {
+        tr!(ui, "split.edit")
+    } else {
+        tr!(ui, "split.create")
+    };
+    let count_badge = tr!(ui, "split.selected", count = member_ids.len());
+
+    let header = row()
+        .w_full()
+        .px(12.)
+        .pt(10.)
+        .pb(8.)
+        .center_y()
+        .gap(7.)
+        .border_sides([0., 0., 1., 0.], ui.hairline)
+        .child(symbol(&SPLIT, 15., ui.accent).shrink_by(0.))
+        .child(
+            text(title_str)
+                .font(label_font(13.5, 650.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        )
+        .child(
+            row()
+                .h(20.)
+                .px(7.)
+                .center()
+                .radius(10.)
+                .fill(if is_grouped {
+                    ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+                } else {
+                    ui.foreground.alpha(0.06)
+                })
+                .child(
+                    text(count_badge)
+                        .font(label_font(11.5, 580.))
+                        .color(if is_grouped { ui.accent } else { ui.muted })
+                        .nowrap(),
+                ),
+        )
+        .child(close_button(ui, "split-composer-close", |s, _| s.close_panel()).size(24., 24.));
+
+    // Multi-page split switcher inside this Workspace (pure view layer, zero nested workspaces).
+    let mut pages_strip = row()
+        .key("split-pages-strip")
+        .w_full()
+        .flex_wrap()
+        .gap(5.)
+        .center_y();
+    for (idx, group) in view.groups.iter().enumerate() {
+        let selected = active_group_index == Some(idx);
+        let page_title = tr!(ui, "split.pageLabel", index = idx + 1);
+        let mut pill = button(ui, row())
+            .key(format!("split-page-{idx}"))
+            .role("tab")
+            .checked(selected)
+            .label(format!("{page_title} ({})", group.members.len()))
+            .h(26.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .radius(6.)
+            .fill(if selected {
+                ui.accent.alpha(if ui.dark { 0.18 } else { 0.13 })
+            } else {
+                ui.field_bg
+            })
+            .on_press(move |s: &mut AppState| s.focus_split_group(idx))
+            .child(
+                text(page_title)
+                    .font(label_font(11.5, if selected { 620. } else { 520. }))
+                    .color(if selected { ui.accent } else { ui.body })
+                    .nowrap(),
+            )
+            .child(
+                text(group.members.len().to_string())
+                    .font(label_font(11., 600.).mono())
+                    .color(if selected { ui.accent } else { ui.muted })
+                    .nowrap(),
+            );
+        if selected {
+            pill = pill.border(1., ui.accent.alpha(0.36));
+        } else {
+            pill = pill.border(1., ui.hairline);
+        }
+        pages_strip = pages_strip.child(pill);
+    }
+    pages_strip = pages_strip.child(
+        button(ui, row())
+            .key("split-composer-new-page")
+            .role("button")
+            .label(tr!(ui, "split.newPage"))
+            .h(26.)
+            .px(8.)
+            .gap(4.)
+            .center_y()
+            .radius(6.)
+            .border(1., ui.hairline)
+            .on_press(|s: &mut AppState| s.create_split_page())
+            .child(symbol(&PLUS, 12., ui.accent).shrink_by(0.))
+            .child(
+                text(tr!(ui, "split.newPage"))
+                    .font(label_font(11.5, 580.))
+                    .color(ui.accent)
+                    .nowrap(),
+            ),
+    );
+    let pages_section = col()
+        .w_full()
+        .px(12.)
+        .pt(10.)
+        .gap(6.)
+        .child(
+            text(tr!(ui, "split.pagesTitle"))
+                .font(label_font(12., 580.))
+                .color(ui.muted),
+        )
+        .child(pages_strip);
+
+    // Visual miniature layout presets adapted to the active page's terminal count.
+    let presets = crate::split::SplitPreset::for_count(member_ids.len());
+    let mut preset_row = row()
+        .key("split-layout-group")
+        .role("radiogroup")
+        .label(tr!(ui, "split.layoutTitle"))
+        .w_full()
+        .flex_wrap()
+        .gap(6.);
+    for &preset in presets {
+        let (suffix, label) = match preset {
+            crate::split::SplitPreset::Columns => ("columns", tr!(ui, "split.presetColumns")),
+            crate::split::SplitPreset::Rows => ("rows", tr!(ui, "split.presetRows")),
+            crate::split::SplitPreset::LeftMain => ("left-main", tr!(ui, "split.presetLeftMain")),
+            crate::split::SplitPreset::RightMain => {
+                ("right-main", tr!(ui, "split.presetRightMain"))
+            }
+            crate::split::SplitPreset::TopMain => ("top-main", tr!(ui, "split.presetTopMain")),
+            crate::split::SplitPreset::BottomMain => {
+                ("bottom-main", tr!(ui, "split.presetBottomMain"))
+            }
+            crate::split::SplitPreset::Grid => ("grid", tr!(ui, "split.presetGrid")),
+        };
+        let selected = is_grouped && active_preset == Some(preset);
+        let box_fill = if selected {
+            ui.accent.alpha(if ui.dark { 0.28 } else { 0.20 })
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.08 } else { 0.06 })
+        };
+        let box_border = if selected {
+            ui.accent.alpha(0.75)
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.22 } else { 0.18 })
+        };
+        let mut opt = button(ui, col())
+            .key(format!("split-layout-{suffix}"))
+            .role("radio")
+            .checked(selected)
+            .disabled(!is_grouped)
+            .opacity(if is_grouped { 1. } else { 0.52 })
+            .label(label)
+            .min_w(58.)
+            .px(7.)
+            .py(6.)
+            .gap(5.)
+            .center()
+            .radius(7.)
+            .fill(if selected {
+                ui.accent.alpha(if ui.dark { 0.12 } else { 0.09 })
+            } else {
+                ui.field_bg
+            })
+            .on_press(move |s: &mut AppState| s.apply_split_preset(preset))
+            .child(preset_wireframe(
+                preset,
+                member_ids.len().max(2),
+                box_fill,
+                box_border,
+            ))
+            .child(
+                text(label)
+                    .font(label_font(11., if selected { 620. } else { 520. }))
+                    .color(if selected { ui.foreground } else { ui.muted })
+                    .nowrap(),
+            );
+        if selected {
+            opt = opt.border(1., ui.accent.alpha(0.42));
+        } else {
+            opt = opt.border(1., ui.hairline);
+        }
+        preset_row = preset_row.child(opt);
+    }
+
+    let layout_section = col()
+        .w_full()
+        .px(12.)
+        .pt(10.)
+        .gap(6.)
+        .child(
+            text(tr!(ui, "split.layoutTitle"))
+                .font(label_font(12., 580.))
+                .color(ui.muted),
+        )
+        .child(preset_row);
+
+    // Build ordered member rows first, followed by standalone or other-page tabs.
+    let mut ordered_tabs: Vec<(usize, Option<usize>)> = member_ids
+        .iter()
+        .enumerate()
+        .map(|(pos, &id)| (id, Some(pos)))
+        .collect();
+    for &tab_id in &view.tabs {
+        if !member_ids.contains(&tab_id) {
+            ordered_tabs.push((tab_id, None));
+        }
+    }
+
+    let member_count = member_ids.len();
+    let mut members_list = col()
+        .key("split-composer-members")
+        .w_full()
+        .max_h(230.)
+        .scroll(rune::ScrollSpec::default())
+        .gap(3.);
+
+    for (tab_id, pos_opt) in ordered_tabs {
+        let checked = pos_opt.is_some();
+        let is_anchor_only = !is_grouped && focused == Some(tab_id);
+        let other_page_idx = if checked {
+            None
+        } else {
+            view.groups.iter().position(|g| g.members.contains(&tab_id))
+        };
+        let label = names
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Terminal {tab_id}"));
+        let sig = signal_badge_for(state, std::iter::once(tab_id));
+        let mut item_row = row()
+            .key(format!("split-member-{tab_id}"))
+            .w_full()
+            .h(34.)
+            .px(8.)
+            .gap(8.)
+            .center_y()
+            .radius(7.)
+            .fill(if checked {
+                ui.accent.alpha(if ui.dark { 0.08 } else { 0.06 })
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(ui.foreground.alpha(0.05));
+
+        let checkbox = button(ui, row())
+            .key(format!("split-member-toggle-{tab_id}"))
+            .role("checkbox")
+            .checked(checked)
+            .disabled(is_anchor_only)
+            .opacity(if is_anchor_only { 0.72 } else { 1. })
+            .label(label.clone())
+            .grow(1.)
+            .min_w(0.)
+            .h_full()
+            .gap(8.)
+            .center_y()
+            .on_press(move |s: &mut AppState| s.toggle_split_member(tab_id))
+            .child(
+                row()
+                    .size(17., 17.)
+                    .shrink_by(0.)
+                    .center()
+                    .radius(4.5)
+                    .border(1., if checked { ui.accent } else { ui.border })
+                    .fill(if checked {
+                        ui.accent.alpha(0.18)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .children(checked.then(|| symbol(&CHECK, 11., ui.accent))),
+            )
+            .children(pos_opt.map(|pos| {
+                row()
+                    .size(18., 18.)
+                    .shrink_by(0.)
+                    .center()
+                    .radius(4.)
+                    .fill(ui.foreground.alpha(0.08))
+                    .child(
+                        text(format!("{}", pos + 1))
+                            .font(label_font(11., 640.).mono())
+                            .color(ui.body),
+                    )
+            }))
+            .children(
+                sig.map(|status| signal_icon(ui, status, format!("split-member-sig-{tab_id}"))),
+            )
+            .child(
+                text(label)
+                    .font(label_font(12.5, if checked { 600. } else { 500. }))
+                    .color(if checked { ui.foreground } else { ui.body })
+                    .min_w(0.)
+                    .grow(1.)
+                    .truncate_fade(),
+            )
+            .children(other_page_idx.map(|page_idx| {
+                row()
+                    .h(18.)
+                    .px(5.)
+                    .shrink_by(0.)
+                    .center()
+                    .radius(4.)
+                    .fill(ui.foreground.alpha(0.06))
+                    .child(
+                        text(tr!(ui, "split.pageLabel", index = page_idx + 1))
+                            .font(label_font(10.5, 520.))
+                            .color(ui.muted)
+                            .nowrap(),
+                    )
+            }));
+        item_row = item_row.child(checkbox);
+
+        if let Some(pos) = pos_opt
+            && is_grouped
+        {
+            let can_up = pos > 0;
+            let can_down = pos + 1 < member_count;
+            item_row = item_row.child(
+                row()
+                    .shrink_by(0.)
+                    .center_y()
+                    .gap(2.)
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("split-member-up-{tab_id}"),
+                            tr!(ui, "split.moveUp"),
+                            &UP,
+                            move |s, _| s.move_split_member(tab_id, -1),
+                        )
+                        .size(22., 22.)
+                        .disabled(!can_up)
+                        .opacity(if can_up { 1. } else { 0.32 }),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("split-member-down-{tab_id}"),
+                            tr!(ui, "split.moveDown"),
+                            &DOWN,
+                            move |s, _| s.move_split_member(tab_id, 1),
+                        )
+                        .size(22., 22.)
+                        .disabled(!can_down)
+                        .opacity(if can_down { 1. } else { 0.32 }),
+                    ),
+            );
+        }
+
+        members_list = members_list.child(item_row);
+    }
+
+    // Quick button to spawn a brand-new terminal directly into the split.
+    members_list = members_list.child(
+        button(ui, row())
+            .key("split-composer-spawn")
+            .role("button")
+            .label(tr!(ui, "split.add"))
+            .w_full()
+            .h(32.)
+            .px(8.)
+            .gap(8.)
+            .center_y()
+            .radius(7.)
+            .on_press(|s: &mut AppState| {
+                s.split_right();
+                s.open_split_composer();
+            })
+            .child(symbol(&PLUS, 14., ui.accent).shrink_by(0.))
+            .child(
+                text(tr!(ui, "split.add"))
+                    .font(label_font(12., 580.))
+                    .color(ui.accent),
+            ),
+    );
+
+    let members_section = col()
+        .w_full()
+        .px(12.)
+        .pt(10.)
+        .pb(10.)
+        .gap(6.)
+        .child(
+            text(tr!(ui, "split.membersTitle"))
+                .font(label_font(12., 580.))
+                .color(ui.muted),
+        )
+        .child(members_list);
+
+    let footer = if is_grouped {
+        let focus_id = active_group.map(|g| g.focus).or(focused).unwrap_or(0);
+        row()
+            .w_full()
+            .px(12.)
+            .py(9.)
+            .gap(8.)
+            .center_y()
+            .border_sides([1., 0., 0., 0.], ui.hairline)
+            .child(
+                text_button(
+                    ui,
+                    "split-composer-equalize",
+                    tr!(ui, "split.equalize"),
+                    false,
+                    |s, _| s.equalize_split(),
+                )
+                .h(28.)
+                .px(10.),
+            )
+            .child(el().grow(1.))
+            .child(
+                text_button(
+                    ui,
+                    "split-composer-ungroup",
+                    tr!(ui, "split.ungroup"),
+                    false,
+                    move |s, _| s.dissolve(focus_id),
+                )
+                .h(28.)
+                .px(10.),
+            )
+    } else {
+        row()
+            .w_full()
+            .px(12.)
+            .py(9.)
+            .border_sides([1., 0., 0., 0.], ui.hairline)
+            .child(
+                text(tr!(ui, "split.composerHint"))
+                    .font(label_font(11.5, 480.))
+                    .color(ui.muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            )
+    };
+
+    let popover = col()
+        .key("split-composer")
+        .role("dialog")
+        .label(title_str)
+        .w(356.)
+        .max_h((ui.panel.height - TITLEBAR_HEIGHT - 16.).max(220.))
+        .anchored_fit(
+            "split-composer-toggle",
+            rune::Side::Bottom,
+            rune::Align::Start,
+            6.,
+        )
+        .modal(true, |s: &mut AppState| s.close_panel())
+        .on_key(|s: &mut AppState, e: &KeyEvent, _: &mut Tx| {
+            if e.key == rune::Key::Escape {
+                s.close_panel();
+                return true;
+            }
+            false
+        })
+        .child(header)
+        .child(pages_section)
+        .child(layout_section)
+        .child(members_section)
+        .child(footer);
+
+    Some(present_solid(state, floating(ui, popover, 12.), 0., -4.))
+}
+
 fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
     let attention = state.control_switch_attention();
     let title = tr!(ui, "control.modeTitle");
@@ -851,7 +1481,7 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         (page.display_name(ui.messages).to_owned(), None)
     };
     let show_context = avail_w >= 460.;
-    let mut help_lines = vec![format!("{title}  {shortcut}")];
+    let mut help_lines = vec![tooltip::action_shortcut(title, &shortcut)];
     if let Some(attn) = attention {
         if attn.blocked > 0 {
             help_lines.push(tr!(ui, "control.attnBlocked", count = attn.blocked));
@@ -869,7 +1499,7 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         .key("quick-switch")
         .role("button")
         .label(label)
-        .help(help_lines.join("\n"))
+        .help(tooltip::lines(&help_lines))
         .h(30.)
         .px(if show_context || attention.is_some() {
             8.
@@ -936,51 +1566,63 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     }
     let host = state.current_machine_id();
     let machine = state.config.machine(host)?;
-    let is_local = machine.is_local();
-    let mut forward_count = 0usize;
-    let mut forward_lines = Vec::new();
-    let mut proxy_lines = Vec::new();
-
-    // Chip 1 (remote only): outbound network proxy mode with official Lucide Shield icons.
-    let net_segment: Option<(&'static rune::Icon, &'static str, bool, bool)> = if is_local {
-        None
-    } else {
+    if machine.is_local() {
+        return None;
+    }
+    // Indicator 1 (remote only): pure icon-only semantic Shield glyph (zero text clutter).
+    // `\` direct (muted) | `>_` env proxy (emerald) | `⚡` eBPF transparent (accent) | `!` stale (danger).
+    let net_segment: Option<(&'static rune::Icon, &'static str, rune::Color, bool, String)> = {
         #[cfg(unix)]
         {
             use crate::network_state::{HelperDeployStatus, NetBadgeKind};
+            use tooltip::ProxyTooltipKind;
             let focused_net = state
                 .focused_id()
                 .map(|id| state.terminal_network_state(id))
                 .filter(|r| !r.is_local);
             let shared_port = state.shared_port(host);
             let resolved_badge = focused_net.as_ref().map(|r| r.badge_kind());
-            // (icon, label, is_active_proxy, is_warn)
-            let (icon, label, active_proxy, is_warn) = match resolved_badge {
+            // (icon, accessible label, tooltip kind, tint color, is_stale)
+            let (icon, label, kind, color, is_stale) = match resolved_badge {
                 Some(NetBadgeKind::StaleUpstream) => (
                     &NET_PROXY_STALE,
-                    tr!(ui, "control.netModeStale"),
-                    false,
+                    tr!(ui, "tabs.staleProxy"),
+                    ProxyTooltipKind::Stale,
+                    ui.danger,
                     true,
                 ),
                 Some(NetBadgeKind::EbpfWorking) => (
                     &NET_PROXY_TRANSPARENT,
                     tr!(ui, "control.netModeAuto"),
-                    true,
+                    ProxyTooltipKind::Transparent,
+                    ui.accent,
                     false,
                 ),
-                Some(NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded) => {
-                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), true, false)
-                }
-                Some(NetBadgeKind::NotShared) => {
-                    (&NET_DIRECT, tr!(ui, "control.netModeDirect"), false, false)
-                }
+                Some(NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded) => (
+                    &NET_PROXY_ENV,
+                    tr!(ui, "control.netModeEnv"),
+                    ProxyTooltipKind::Env,
+                    ui.online,
+                    false,
+                ),
+                Some(NetBadgeKind::NotShared) => (
+                    &NET_DIRECT,
+                    tr!(ui, "control.netModeDirect"),
+                    ProxyTooltipKind::Direct,
+                    ui.muted,
+                    false,
+                ),
                 Some(NetBadgeKind::Unknown) | None => {
                     if machine.share_network || shared_port.is_some() {
                         let active = shared_port.is_some();
                         match machine.network_share_mode {
-                            crate::config::NetworkShareMode::Env => {
-                                (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), active, false)
-                            }
+                            crate::config::NetworkShareMode::Env => (
+                                &NET_PROXY_ENV,
+                                tr!(ui, "control.netModeEnv"),
+                                ProxyTooltipKind::Env,
+                                if active { ui.online } else { ui.muted },
+                                false,
+                            ),
                             crate::config::NetworkShareMode::Auto
                             | crate::config::NetworkShareMode::Tun => {
                                 if matches!(
@@ -990,67 +1632,52 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                                     (
                                         &NET_PROXY_TRANSPARENT,
                                         tr!(ui, "control.netModeAuto"),
-                                        active,
+                                        ProxyTooltipKind::Transparent,
+                                        if active { ui.accent } else { ui.muted },
                                         false,
                                     )
                                 } else {
-                                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), active, false)
+                                    (
+                                        &NET_PROXY_ENV,
+                                        tr!(ui, "control.netModeEnv"),
+                                        ProxyTooltipKind::Env,
+                                        if active { ui.online } else { ui.muted },
+                                        false,
+                                    )
                                 }
                             }
                         }
                     } else {
-                        (&NET_DIRECT, tr!(ui, "control.netModeDirect"), false, false)
+                        (
+                            &NET_DIRECT,
+                            tr!(ui, "control.netModeDirect"),
+                            ProxyTooltipKind::Direct,
+                            ui.muted,
+                            false,
+                        )
                     }
                 }
             };
-            if let Some(port) = focused_net
+            let port = focused_net
                 .as_ref()
                 .and_then(|r| r.upstream_port)
-                .or(shared_port)
-            {
-                proxy_lines.push(format!(
-                    "{label} · {}",
-                    tr!(ui, "sidebar.reverse", port = port)
-                ));
-            } else {
-                proxy_lines.push(label.to_owned());
-            }
-            if let Some(reason) = focused_net.as_ref().and_then(|r| r.reason.as_deref()) {
-                proxy_lines.push(reason.to_owned());
-            }
-            Some((icon, label, active_proxy, is_warn))
+                .or(shared_port);
+            let reason = focused_net.as_ref().and_then(|r| r.reason.as_deref());
+            let tip = tooltip::proxy_shield(ui, kind, port, reason);
+            Some((icon, label, color, is_stale, tip))
         }
         #[cfg(not(unix))]
         {
             let label = tr!(ui, "control.netModeDirect");
-            proxy_lines.push(label.to_owned());
-            Some((&NET_DIRECT, label, false, false))
+            let tip = tooltip::proxy_shield(ui, tooltip::ProxyTooltipKind::Direct, None, None);
+            Some((&NET_DIRECT, label, ui.muted, false, tip))
         }
     };
 
-    // Chip 2: active port forwards (shown only when > 0).
-    for mapping in ui.mappings.iter().filter(|m| m.machine_id == host) {
-        forward_count += 1;
-        let remote = if mapping.remote_host.contains(':') {
-            format!("[{}]:{}", mapping.remote_host, mapping.remote_port)
-        } else {
-            format!("{}:{}", mapping.remote_host, mapping.remote_port)
-        };
-        forward_lines.push(tr!(
-            ui,
-            "sidebar.forward",
-            local = mapping.local_port,
-            remote = remote
-        ));
-    }
-
-    // Chip 3 (remote only): pure numeric RTT (no channel name, no redundant signal bars).
-    let endpoint = (!is_local)
-        .then(|| state.connection_endpoint(machine))
-        .flatten();
-    let remote =
-        !is_local && (endpoint.is_some() || state.machine_active(host) || net_segment.is_some());
-    if is_local && forward_count == 0 {
+    // Indicator 2 (remote only): pure colored numeric RTT.
+    let endpoint = state.connection_endpoint(machine);
+    let remote = endpoint.is_some() || state.machine_active(host) || net_segment.is_some();
+    if !remote {
         return None;
     }
 
@@ -1058,126 +1685,46 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
         .key("work-machine-status")
         .shrink_by(0.)
         .h(30.)
-        .gap(6.)
+        .gap(4.)
         .center_y();
 
-    if let Some((icon, label, active_proxy, is_warn)) = net_segment {
-        let (chip_fill, chip_border, icon_color, text_color) = if is_warn {
-            (
-                ui.warning.alpha(if ui.dark { 0.16 } else { 0.14 }),
-                ui.warning.alpha(0.34),
-                ui.warning,
-                ui.warning,
-            )
-        } else if active_proxy {
-            (
-                ui.online.alpha(if ui.dark { 0.14 } else { 0.12 }),
-                ui.online.alpha(0.28),
-                ui.online,
-                ui.online,
-            )
-        } else {
-            (
-                ui.foreground.alpha(if ui.dark { 0.06 } else { 0.05 }),
-                ui.foreground.alpha(if ui.dark { 0.09 } else { 0.10 }),
-                ui.muted,
-                ui.body,
-            )
-        };
-        telemetry = telemetry.child(
-            row()
-                .key("work-status-net-chip")
-                .shrink_by(0.)
-                .h(24.)
-                .px(8.)
-                .gap(5.)
-                .center_y()
-                .radius(6.)
-                .fill(chip_fill)
-                .border(1., chip_border)
-                .help(proxy_lines.join("\n"))
-                .child(symbol(icon, 13., icon_color).shrink_by(0.))
-                .child(
-                    text(label)
-                        .key("work-status-net-mode")
-                        .font(label_font(11.5, 560.))
-                        .color(text_color)
-                        .nowrap(),
-                ),
-        );
-    }
-
-    if forward_count > 0 {
-        telemetry = telemetry.child(
-            row()
-                .key("work-status-forwards-chip")
-                .shrink_by(0.)
-                .h(24.)
-                .px(7.)
-                .gap(4.)
-                .center_y()
-                .radius(6.)
-                .fill(ui.accent.alpha(if ui.dark { 0.13 } else { 0.10 }))
-                .border(1., ui.accent.alpha(0.26))
-                .help(forward_lines.join("\n"))
-                .child(symbol(&PORT_FORWARD, 12.5, ui.accent).shrink_by(0.))
-                .child(
-                    text(forward_count.to_string())
-                        .key("work-status-forwards")
-                        .font(label_font(11.5, 600.).mono())
-                        .color(ui.foreground)
-                        .nowrap(),
-                ),
-        );
+    if let Some((icon, label, icon_color, is_stale, proxy_tip)) = net_segment {
+        let mut badge = row()
+            .key("work-status-net-chip")
+            .shrink_by(0.)
+            .size(26., 24.)
+            .center()
+            .radius(6.)
+            .label(label)
+            .help(proxy_tip)
+            .hover(ui.foreground.alpha(0.055))
+            .child(
+                symbol(icon, 15.5, icon_color)
+                    .key("work-status-net-mode")
+                    .shrink_by(0.),
+            );
+        if is_stale {
+            badge = badge
+                .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                .border(1., ui.danger.alpha(0.36));
+        }
+        telemetry = telemetry.child(badge);
     }
 
     if remote {
         use crate::latency::Reading;
         let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
-        let (rtt, text_color, chip_fill, chip_border) = match snapshot.as_ref().map(|s| s.reading) {
-            Some(Reading::Timed(d)) => {
-                let ms = d.as_millis();
-                if ms >= 200 {
-                    (
-                        latency_duration(d),
-                        ui.danger,
-                        ui.danger.alpha(if ui.dark { 0.15 } else { 0.12 }),
-                        ui.danger.alpha(0.30),
-                    )
-                } else if ms >= 80 {
-                    (
-                        latency_duration(d),
-                        ui.warning,
-                        ui.warning.alpha(if ui.dark { 0.13 } else { 0.10 }),
-                        ui.warning.alpha(0.26),
-                    )
-                } else {
-                    (
-                        latency_duration(d),
-                        ui.online,
-                        ui.online.alpha(if ui.dark { 0.12 } else { 0.09 }),
-                        ui.online.alpha(0.22),
-                    )
-                }
+        let (rtt, text_color, tier_desc) = match snapshot.as_ref().map(|s| s.reading) {
+            Some(Reading::Timed(d)) => (
+                latency_duration(d),
+                terminal_latency_color(ui, d),
+                Some(terminal_latency_tier_desc(ui, d)),
+            ),
+            Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger, None),
+            Some(Reading::Unreachable) => {
+                (tr!(ui, "latency.unreachable").to_owned(), ui.danger, None)
             }
-            Some(Reading::TimedOut) => (
-                tr!(ui, "latency.timeout").to_owned(),
-                ui.danger,
-                ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }),
-                ui.danger.alpha(0.32),
-            ),
-            Some(Reading::Unreachable) => (
-                tr!(ui, "latency.unreachable").to_owned(),
-                ui.danger,
-                ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }),
-                ui.danger.alpha(0.32),
-            ),
-            _ => (
-                "…".to_owned(),
-                ui.muted,
-                ui.foreground.alpha(if ui.dark { 0.05 } else { 0.04 }),
-                ui.foreground.alpha(if ui.dark { 0.08 } else { 0.09 }),
-            ),
+            _ => ("…".to_owned(), ui.muted, None),
         };
 
         let mut latency_lines = Vec::new();
@@ -1194,7 +1741,11 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                 latency_lines.push(format!("{}: {rl}", tr!(ui, "tools.routes")));
             }
         }
-        latency_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
+        if let Some(tier) = tier_desc {
+            latency_lines.push(format!("{}: {rtt} · {tier}", tr!(ui, "latency.title")));
+        } else {
+            latency_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
+        }
         if let Some(snap) = snapshot {
             if let Some(jitter) = snap.statistics.jitter {
                 latency_lines.push(format!(
@@ -1218,21 +1769,22 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
             }
         }
 
+        // Pure numeric RTT indicator colored by interactive SSH keystroke-echo perception:
+        // < 50 ms green (feels local), 50–120 ms amber (mild echo lag), >= 120 ms red (sluggish).
         telemetry = telemetry.child(
             row()
                 .key("work-status-latency-chip")
                 .shrink_by(0.)
                 .h(24.)
-                .px(8.)
+                .px(6.)
                 .center_y()
                 .radius(6.)
-                .fill(chip_fill)
-                .border(1., chip_border)
+                .hover(ui.foreground.alpha(0.055))
                 .help(latency_lines.join("\n"))
                 .child(
                     text(rtt)
                         .key("work-status-latency")
-                        .font(label_font(11.5, 600.).mono())
+                        .font(label_font(12., 620.).mono())
                         .color(text_color)
                         .nowrap(),
                 ),
@@ -1323,13 +1875,55 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
     bar = bar
         .child(strip)
         .children(state.machine_home.is_none().then(|| {
-            glyph_button(
+            let add_label = tr!(ui, "terminal.add");
+            glyph_button_tip(
                 ui,
                 "add-terminal",
-                tr!(ui, "terminal.add"),
+                add_label,
+                tooltip::action_for(
+                    add_label,
+                    state,
+                    crate::shortcuts::ShortcutAction::AddTerminal,
+                ),
                 &PLUS,
                 |s, _| s.add_terminal(),
             )
+        }))
+        .children(state.machine_home.is_none().then(|| {
+            let grouped = state.active_group().is_some();
+            let composer_open = matches!(state.panel, Panel::SplitComposer);
+            let label = if grouped {
+                tr!(ui, "split.edit")
+            } else {
+                tr!(ui, "split.create")
+            };
+            button(ui, row())
+                .key("split-composer-toggle")
+                .role("button")
+                .checked(composer_open)
+                .label(label)
+                .help(tooltip::action_detail(
+                    label,
+                    tr!(ui, "tooltip.splitDetail"),
+                ))
+                .size(28., 28.)
+                .center()
+                .radius(6.)
+                .fill(if composer_open || grouped {
+                    ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(|s: &mut AppState| s.toggle_split_composer())
+                .child(symbol(
+                    &SPLIT,
+                    15.,
+                    if composer_open || grouped {
+                        ui.accent
+                    } else {
+                        ui.muted
+                    },
+                ))
         }))
         .child(el().grow(1.));
     #[cfg(unix)]
@@ -1370,7 +1964,6 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
                     .key("insert-path")
                     .role("button")
                     .label(insert_label)
-                    .help(insert_label)
                     .h(26.)
                     .px(8.)
                     .gap(4.)
@@ -1387,74 +1980,6 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
                     ),
             );
         }
-    }
-    #[cfg(unix)]
-    if let Some(sum) = state.inbox.active_transfer_summary() {
-        let arrow = if sum.downloading > 0 {
-            "↓"
-        } else if sum.uploading > 0 {
-            "↑"
-        } else {
-            "↓"
-        };
-        let active_count = sum.downloading + sum.uploading + sum.staging;
-        let ratio = if sum.total_bytes > 0 {
-            (sum.done_bytes as f32 / sum.total_bytes as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let label = if sum.total_bytes > 0 {
-            let pct = (sum.done_bytes.saturating_mul(100) / sum.total_bytes.max(1)).min(100);
-            let mut text_val = if active_count > 1 {
-                format!("{arrow} {active_count} · {pct}%")
-            } else {
-                format!("{arrow} {pct}%")
-            };
-            if sum.speed > 0 {
-                text_val.push_str(&format!(" · {}/s", super::inbox::size(sum.speed)));
-            }
-            text_val
-        } else {
-            format!("{arrow} {}", tr!(ui, "inbox.transferPreparing"))
-        };
-        let open_sent = sum.uploading > 0 && sum.downloading == 0 && sum.staging == 0;
-        let mut pill = col()
-            .key("top-transfer-progress")
-            .role("button")
-            .label(label.clone())
-            .help(label.clone())
-            .h(26.)
-            .px(8.)
-            .radius(6.)
-            .fill(ui.raised)
-            .border(1., ui.border)
-            .center_y()
-            .gap(2.)
-            .child(
-                text(label)
-                    .font(label_font(12., 500.).mono())
-                    .color(ui.foreground)
-                    .nowrap(),
-            );
-        if sum.total_bytes > 0 {
-            pill = pill.child(
-                row()
-                    .w_full()
-                    .h(2.)
-                    .radius(1.)
-                    .fill(ui.hairline)
-                    .child(el().flex_basis(0.).grow(ratio).h_full().fill(ui.accent))
-                    .child(el().flex_basis(0.).grow(1.0 - ratio)),
-            );
-        }
-        bar = bar.child(button(ui, pill).on_press(move |s: &mut AppState| {
-            s.open_inbox();
-            if open_sent {
-                s.inbox.select(crate::inbox::Filter::Sent);
-            } else {
-                s.inbox.select(crate::inbox::Filter::All);
-            }
-        }));
     }
     if let Some(update) = state.updater.available() {
         let label = format!("v{}", update.version);
@@ -1504,70 +2029,7 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
                 ),
         );
     }
-    if state.scratchpad_open()
-        || state.scratchpad_dock_visible()
-        || state
-            .focused_id()
-            .is_some_and(|id| state.scratchpad_unread_for_tab(id) > 0)
-    {
-        bar = bar.child(canvas_toggle_button(ui, state));
-    }
     bar
-}
-
-fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
-    let active = state.scratchpad_open() || state.scratchpad_dock_visible();
-    let unread = state
-        .focused_id()
-        .map_or(0, |id| state.scratchpad_unread_for_tab(id));
-    let badge = (unread > 0).then(|| {
-        row()
-            .key("canvas-unread-count")
-            .inert()
-            .min_w(16.)
-            .px(4.)
-            .h(16.)
-            .center()
-            .radius(5.5)
-            .fill(ui.accent.alpha(0.18))
-            .child(
-                text(unread.to_string())
-                    .font(label_font(10., 700.))
-                    .color(ui.accent),
-            )
-    });
-    let name = tr!(ui, "canvas.title");
-    let label = if unread > 0 {
-        format!("{name} · {unread}")
-    } else {
-        name.to_owned()
-    };
-    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::ToggleScratchpad);
-    let help = format!("{} ({shortcut})", tr!(ui, "canvas.open"));
-    let ink = if active || unread > 0 {
-        ui.accent
-    } else {
-        ui.body
-    };
-    button(ui, row())
-        .key("toggle-canvas")
-        .role("button")
-        .label(label)
-        .help(help)
-        .h(30.)
-        .min_w(30.)
-        .px(if unread > 0 { 6. } else { 0. })
-        .gap(4.)
-        .center()
-        .radius(7.)
-        .fill(if active {
-            ui.selected_bg
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(|s: &mut AppState| s.toggle_scratchpad())
-        .child(symbol(&DOCUMENT, 17., ink))
-        .children(badge)
 }
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
@@ -1737,6 +2199,26 @@ mod tests {
         assert_eq!(
             signal_badge_for(&state, [2].into_iter()),
             Some(SignalBadge::Error)
+        );
+
+        // Stale proxy still renders an explicit dedicated `tab-stale-proxy-2` badge on the tab.
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.presented("tab-stale-proxy-2").is_some(),
+            "stale proxy session must display explicit tab-stale-proxy badge"
+        );
+        assert!(
+            rt.presented("tab-stale-proxy-1").is_none(),
+            "non-stale session must not show tab-stale-proxy badge"
         );
     }
 }

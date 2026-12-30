@@ -234,7 +234,14 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
     rt.frame(0.4);
     assert!(wait(&mut rt, |s| !s.inbox.removing(id) && !second.exists()));
     assert!(path.exists() && source.exists() && copy.exists());
-    press_button(&mut rt, "inbox-read");
+    let ids: Vec<_> = rt
+        .state
+        .inbox
+        .entries
+        .iter()
+        .map(|e| e.record.file.id)
+        .collect();
+    rt.update(|s, _| s.inbox.mark_read_batch(&ids));
     rt.frame(0.3);
     assert_eq!(rt.state.inbox.unread(), 0);
     let marker = rt
@@ -431,7 +438,7 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     rt.frame(4.1);
     let requests = rt.take_url_requests();
     assert_eq!(requests.len(), 1);
-    assert!(rt.find("work-status-forwards").is_some());
+    assert_eq!(rt.state.forwards.list().len(), 1);
     let mapped = rt.state.forwards.list()[0].local_port;
     assert_ne!(mapped, port);
     assert_eq!(
@@ -448,12 +455,12 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert_eq!(&buf, b"service");
     service.join().unwrap();
 
-    // Both channels remain visible in the read-only Work Mode telemetry bar.
+    // Remote proxy mode remains visible in Work Mode; port forwards live in Overview inspector.
     rt.state.toggle_share(&host);
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
     rt.frame(5.0);
     assert!(rt.find("work-status-net-mode").is_some());
-    assert!(rt.find("work-status-forwards").is_some());
+    assert!(rt.find("work-status-forwards").is_none());
     rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(5.5);
     assert_eq!(rt.state.inspected_machine(), Some(host.as_str()));
@@ -615,7 +622,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert!(wait(&mut rt, |_| partial
         .metadata()
         .is_ok_and(|m| m.len() > 0)));
-    press_button(&mut rt, "top-transfer-progress");
+    rt.update(|s, _| s.open_inbox());
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(wait(

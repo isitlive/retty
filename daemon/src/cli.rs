@@ -6,26 +6,65 @@ use std::io::{self, Error, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
-  retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
-  retty view [FILE] [--file FILE] [--title TITLE] [--session UUID] [--json]
-                                   display Markdown, code, tables, math, Mermaid, or images in the Canvas beside the terminal
-  retty skill [--json]             print embedded runtime SKILL.md
-  retty context [--json]           inspect Retty session environment and capabilities
-  retty peers [--json]             list online daemon peers on connected hubs
-  retty exec NODE [--cwd DIR] [--timeout SECS] [--json] [--] CMD [ARGS...]
-                                   run a command on a peer daemon without SSH
+pub const FILE_HELP: &str = "Discovery & Skill:
+  retty context [--json]           inspect session environment, daemon status, and network driver
+  retty skill [--json|--path|--output FILE]
+                                   print or export version-bound SKILL.md
+
+Sessions:
+  retty sessions [--json]          list hosted terminals
+  retty observe SESSION_ID         follow a read-only terminal screen (Ctrl+C to leave)
+
+File Transfer:
   retty send [--to NODE] [--json] [--] FILE...
                                    queue files for desktop inbox, or send directly to a peer
-  retty inbox [--json]             list files received from the desktop
-  retty outbox [--json]            list undelivered files
-  retty cancel [--json] TRANSFER_ID  withdraw one queued copy
-  retty cache put [--json] [--name NAME]  cache stdin for an agent
+  retty inbox [--json]             list verified files received from the desktop
+  retty outbox [--json]            list undelivered outbound files
+  retty cancel [--json] TRANSFER_ID
+                                   withdraw one queued copy from the outbox
+  retty cache put [--json] [--name NAME] < FILE
+                                   cache stdin locally (pruned on write after 24h)
+
+Cross-Machine Mesh & Relay:
+  retty peers [--json]             list online daemon peers on connected hubs
+  retty exec NODE [--cwd DIR] [--timeout SECS] [--json] [--] CMD [ARGS...]
+                                   run a command on an authorized peer without SSH
   retty relay host|join|leave|policy|status
                                    manage daemon-hosted relay hub, agents, and mesh policy
-Use RETTY_SOCKET or --socket PATH before the command to select the daemon.
-A queued file stays on this server until the desktop has verified receipt.
-Cached pastes are pruned on the next write after 24 hours. Check the exit code for failures.";
+
+Run `retty <command> --help` for subcommand usage.
+Use RETTY_SOCKET or `--socket PATH` before the command to select a daemon.";
+
+const SESSIONS_HELP: &str = "usage: retty sessions [--json]\n\nList hosted PTY sessions owned by the selected Retty daemon.";
+const OBSERVE_HELP: &str = "usage: retty observe SESSION_ID\n\nFollow a hosted terminal screen read-only. Press Ctrl+C to leave.";
+const SKILL_HELP: &str = "usage: retty skill [--json | --path | --output FILE]\n\nPrint the embedded version-bound SKILL.md, emit JSON metadata (--json),\nshow the synced SKILL.md path (--path), or export atomically to FILE (--output).";
+const SEND_HELP: &str = "usage: retty send [--to NODE] [--json] [--] FILE...\n\nQueue up to 256 files for the desktop inbox, or stream directly to peer NODE.\nFiles remain queued until the desktop verifies receipt and SHA-256.";
+const INBOX_HELP: &str = "usage: retty inbox [--json]\n\nList verified files received from the desktop in ~/.retty/inbox/.";
+const OUTBOX_HELP: &str = "usage: retty outbox [--json]\n\nList queued outbound files not yet acknowledged by the desktop.";
+const CANCEL_HELP: &str = "usage: retty cancel [--json] TRANSFER_ID\n\nWithdraw one queued file copy from the daemon outbox.";
+
+fn relay_subcommand_help(sub: &str) -> &'static str {
+    match sub {
+        "host" => {
+            "usage: retty relay host [--listen ADDR:PORT] [--token TOKEN | --off]\n\nEnable or disable the daemon's built-in jump relay hub (uses RETTY_RELAY_TOKEN when --token is omitted)."
+        }
+        "join" => {
+            "usage: retty relay join --server HOST[:PORT] --node ID [--target HOST:PORT] [--token TOKEN] [--allow-exec|--no-exec] [--allow-send|--no-send]\n\nRegister this daemon as an outbound agent on a relay hub."
+        }
+        "leave" => {
+            "usage: retty relay leave --server HOST[:PORT] --node ID\n\nDisconnect and remove a registered relay agent."
+        }
+        "policy" => {
+            "usage: retty relay policy [--allow-exec | --no-exec] [--allow-send | --no-send] [--json]\n\nShow or update this daemon's incoming mesh permissions."
+        }
+        "status" => {
+            "usage: retty relay status [--json]\n\nShow built-in relay server state, connected agents, and mesh policy."
+        }
+        _ => {
+            "usage: retty relay <host|join|leave|policy|status> [OPTIONS]\n\nRun `retty relay <subcommand> --help` for details."
+        }
+    }
+}
 
 fn socket() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("RETTY_SOCKET").filter(|s| !s.is_empty()) {
@@ -405,6 +444,11 @@ pub fn relay_cli(
     let Some(sub) = iter.next().and_then(|s| s.into_string().ok()) else {
         return Ok(false);
     };
+    if matches!(sub.as_str(), "-h" | "--help") {
+        println!("{}", relay_subcommand_help(""));
+        println!("{}", retty_net::relay::RELAY_HELP);
+        return Ok(true);
+    }
     if !matches!(
         sub.as_str(),
         "join" | "leave" | "host" | "policy" | "status"
@@ -447,7 +491,7 @@ pub fn relay_cli(
         };
         match (flag, inline) {
             ("-h" | "--help", None) => help = true,
-            ("--json", None) if sub == "policy" => json = true,
+            ("--json", None) if matches!(sub.as_str(), "policy" | "status") => json = true,
             ("--off", None) if sub == "host" => off = true,
             ("--allow-exec", None) if matches!(sub.as_str(), "join" | "policy") => {
                 set_toggle(&mut allow_exec, true, "--allow-exec", "--no-exec")?;
@@ -476,10 +520,8 @@ pub fn relay_cli(
             _ => return Err(invalid(format!("unknown option '{arg}' for relay {sub}"))),
         }
     }
-    if help && sub == "policy" {
-        println!(
-            "usage: retty relay policy [--allow-exec | --no-exec] [--allow-send | --no-send] [--json]"
-        );
+    if help {
+        println!("{}", relay_subcommand_help(&sub));
         return Ok(true);
     }
     let resolve_token = || -> io::Result<String> {
@@ -550,10 +592,14 @@ pub fn relay_cli(
         }
         "status" => {
             let status = client.relay_status()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status).map_err(Error::other)?
-            );
+            if json {
+                println!("{}", serde_json::to_string(&status).map_err(Error::other)?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(Error::other)?
+                );
+            }
         }
         _ => unreachable!(),
     }
@@ -591,19 +637,51 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             crate::run_native(Path::new(&path), Some(slot))?;
             return Ok(true);
         }
-        Some("sessions") if args.peek().is_none() => {
+        Some("sessions") => {
+            let json = match args.next() {
+                None => false,
+                Some(flag) if flag == "--json" && args.next().is_none() => true,
+                Some(flag) if flag == "--help" || flag == "-h" => {
+                    println!("{SESSIONS_HELP}");
+                    return Ok(true);
+                }
+                _ => return Err(invalid("usage: retty sessions [--json]")),
+            };
             let path = resolve_socket()?;
-            for session in Client::connect(&path)?.list()? {
-                println!(
-                    "{}  {}x{}  {:?}",
-                    session.id, session.size.cols, session.size.rows, session.status
-                );
+            let sessions = Client::connect(&path)?.list()?;
+            if json {
+                println!("{}", serde_json::to_string(&sessions)?);
+            } else {
+                for session in sessions {
+                    if let Some(cwd) = session.cwd {
+                        println!(
+                            "{}  {}x{}  {:?}  {}",
+                            session.id,
+                            session.size.cols,
+                            session.size.rows,
+                            session.status,
+                            cwd.display()
+                        );
+                    } else {
+                        println!(
+                            "{}  {}x{}  {:?}",
+                            session.id, session.size.cols, session.size.rows, session.status
+                        );
+                    }
+                }
             }
             return Ok(true);
         }
         Some("observe") => {
-            let id = args
-                .next()
+            let first = args.next();
+            if first
+                .as_deref()
+                .is_some_and(|arg| arg == "-h" || arg == "--help")
+            {
+                println!("{OBSERVE_HELP}");
+                return Ok(true);
+            }
+            let id = first
                 .and_then(|arg| arg.to_str()?.parse().ok())
                 .filter(|_| args.next().is_none())
                 .ok_or_else(|| invalid("usage: retty observe SESSION_ID"))?;
@@ -623,24 +701,54 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             writeln!(stdout)?;
             return Ok(true);
         }
-        Some("view") => {
-            let path = resolve_socket()?;
-            view_cli(args, &path, implicit)?;
-            return Ok(true);
-        }
         Some("skill") => {
             let mut json = false;
-            for arg in args {
+            let mut show_path = false;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
                 if arg == "--json" {
                     json = true;
+                } else if arg == "--path" {
+                    show_path = true;
+                } else if arg == "--output" || arg == "-o" {
+                    let val = args
+                        .next()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| invalid("--output requires a destination file path"))?;
+                    output = Some(PathBuf::from(val));
+                } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--output=")) {
+                    if val.is_empty() {
+                        return Err(invalid("--output requires a destination file path"));
+                    }
+                    output = Some(PathBuf::from(val));
                 } else if arg == "--help" || arg == "-h" {
-                    println!("usage: retty skill [--json]");
+                    println!("{SKILL_HELP}");
                     return Ok(true);
                 } else {
-                    return Err(invalid("usage: retty skill [--json]"));
+                    return Err(invalid(
+                        "usage: retty skill [--json | --path | --output FILE]",
+                    ));
                 }
             }
-            if json {
+            let mode_count =
+                usize::from(json) + usize::from(show_path) + usize::from(output.is_some());
+            if mode_count > 1 {
+                return Err(invalid(
+                    "pass at most one of --json, --path, or --output FILE",
+                ));
+            }
+            if let Some(target) = output {
+                let written = crate::skill::write_skill_file(&target)?;
+                println!("{}", written.display());
+            } else if show_path {
+                if let Some(env_path) = std::env::var_os("RETTY_SKILL").filter(|s| !s.is_empty()) {
+                    println!("{}", PathBuf::from(env_path).display());
+                } else {
+                    let sock = resolve_socket()?;
+                    let synced = crate::skill::sync_skill_file(&sock)?;
+                    println!("{}", synced.display());
+                }
+            } else if json {
                 let payload = serde_json::json!({
                     "version": crate::skill::VERSION,
                     "retty_version": format!("={}", crate::skill::VERSION),
@@ -679,7 +787,7 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                 None => false,
                 Some(flag) if flag == "--json" && args.next().is_none() => true,
                 Some(flag) if flag == "--help" || flag == "-h" => {
-                    println!("{FILE_HELP}");
+                    println!("{INBOX_HELP}");
                     return Ok(true);
                 }
                 _ => return Err(invalid("usage: retty inbox [--json]")),
@@ -722,7 +830,13 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             }
             to_node = Some(val.to_owned());
         } else if options && (arg == "-h" || arg == "--help") {
-            println!("{FILE_HELP}");
+            let msg = match command {
+                "send" => SEND_HELP,
+                "outbox" => OUTBOX_HELP,
+                "cancel" => CANCEL_HELP,
+                _ => FILE_HELP,
+            };
+            println!("{msg}");
             return Ok(true);
         } else if options && arg.to_string_lossy().starts_with('-') {
             return Err(invalid(
@@ -802,314 +916,6 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn code_lang_for_path(path: &Path) -> Option<&'static str> {
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    match fname {
-        "Dockerfile" => return Some("dockerfile"),
-        "Makefile" => return Some("makefile"),
-        _ => {}
-    }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => Some("rust"),
-        "py" => Some("python"),
-        "ts" => Some("ts"),
-        "tsx" => Some("tsx"),
-        "js" | "mjs" | "cjs" => Some("js"),
-        "jsx" => Some("jsx"),
-        "go" => Some("go"),
-        "c" | "h" => Some("c"),
-        "cpp" | "hpp" | "cc" => Some("cpp"),
-        "java" => Some("java"),
-        "kt" => Some("kotlin"),
-        "swift" => Some("swift"),
-        "rb" => Some("ruby"),
-        "sh" | "bash" | "zsh" => Some("sh"),
-        "json" => Some("json"),
-        "toml" => Some("toml"),
-        "yaml" | "yml" => Some("yaml"),
-        "xml" => Some("xml"),
-        "html" => Some("html"),
-        "css" => Some("css"),
-        "scss" => Some("scss"),
-        "sql" => Some("sql"),
-        "diff" | "patch" => Some("diff"),
-        "lua" => Some("lua"),
-        "zig" => Some("zig"),
-        "nix" => Some("nix"),
-        "dockerfile" => Some("dockerfile"),
-        _ => None,
-    }
-}
-
-fn wrap_code_fence(lang: &str, content: &str) -> String {
-    let mut max_run = 0usize;
-    let mut run = 0usize;
-    for b in content.bytes() {
-        if b == b'`' {
-            run += 1;
-            max_run = max_run.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let fence = "`".repeat((max_run + 1).max(3));
-    if content.ends_with('\n') {
-        format!("{fence}{lang}\n{content}{fence}\n")
-    } else {
-        format!("{fence}{lang}\n{content}\n{fence}\n")
-    }
-}
-
-fn truncate_chars(s: &str, limit: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-fn view_cli(
-    mut args: impl Iterator<Item = OsString>,
-    socket: &Path,
-    implicit: bool,
-) -> io::Result<()> {
-    use std::io::{IsTerminal, Read};
-    let usage = "usage: retty view [FILE] [--file FILE] [--title TITLE] [--session UUID] [--json]";
-    let mut title: Option<String> = None;
-    let mut file_path: Option<PathBuf> = None;
-    let mut session_arg: Option<crate::SessionId> = None;
-    let mut json = false;
-    while let Some(arg) = args.next() {
-        if arg == "--json" {
-            json = true;
-        } else if arg == "--session" {
-            session_arg = Some(
-                args.next()
-                    .and_then(|v| v.to_str()?.parse().ok())
-                    .ok_or_else(|| invalid("invalid --session UUID"))?,
-            );
-        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--session=")) {
-            session_arg = Some(val.parse().map_err(|_| invalid("invalid --session UUID"))?);
-        } else if arg == "--title" {
-            let val = args
-                .next()
-                .and_then(|v| v.into_string().ok())
-                .ok_or_else(|| invalid("--title requires a UTF-8 title"))?;
-            title = Some(val);
-        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--title=")) {
-            title = Some(val.to_owned());
-        } else if arg == "--file" || arg == "-f" {
-            let val = args
-                .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| invalid("--file requires a path"))?;
-            file_path = Some(val);
-        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--file=")) {
-            file_path = Some(PathBuf::from(val));
-        } else if arg == "-h" || arg == "--help" {
-            println!("{usage}");
-            return Ok(());
-        } else if arg == "-" {
-            if file_path.is_some() {
-                return Err(invalid(usage));
-            }
-            file_path = Some(PathBuf::from("-"));
-        } else if !arg.to_string_lossy().starts_with('-') && file_path.is_none() {
-            file_path = Some(PathBuf::from(arg));
-        } else {
-            return Err(invalid(usage));
-        }
-    }
-
-    let from_file = file_path.filter(|p| p != Path::new("-"));
-    let (body, fallback_title, mut bundled, warnings) = if let Some(path) = from_file {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|e| Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        let meta = f.metadata()?;
-        if !meta.is_file() {
-            return Err(invalid("expected a regular file"));
-        }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| invalid("non-UTF-8 file name"))?
-            .to_owned();
-        if crate::notes::is_supported_image_extension(&path) {
-            crate::Transfer::check_name(&name)?;
-            let bytes = meta.len();
-            if bytes == 0 || bytes > crate::MAX_NOTE_IMAGE_BYTES {
-                return Err(invalid("image size outside 1 B..=16 MiB"));
-            }
-            let body = format!("![{name}]({name})");
-            let bundled = vec![(
-                crate::NoteImageOffer {
-                    src: name.clone(),
-                    name: name.clone(),
-                    bytes,
-                },
-                f,
-            )];
-            (body, Some(name), bundled, Vec::new())
-        } else {
-            if meta.len() as usize > crate::MAX_NOTE_BODY_BYTES {
-                return Err(invalid("file exceeds 256 KiB limit"));
-            }
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            f.read_to_end(&mut buf)?;
-            let raw = String::from_utf8(buf).map_err(|_| invalid("file must be valid UTF-8"))?;
-            if let Some(lang) = code_lang_for_path(&path) {
-                let fenced = wrap_code_fence(lang, &raw);
-                if fenced.len() > crate::MAX_NOTE_BODY_BYTES {
-                    return Err(invalid("fenced file exceeds 256 KiB limit"));
-                }
-                (fenced, Some(name), Vec::new(), Vec::new())
-            } else {
-                let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                let (bundled, warnings) = bundle_note_images(&raw, base_dir);
-                (raw, Some(name), bundled, warnings)
-            }
-        }
-    } else {
-        if io::stdin().is_terminal() {
-            return Err(invalid(usage));
-        }
-        let mut buf = Vec::new();
-        io::stdin()
-            .take((crate::MAX_NOTE_BODY_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
-        if buf.len() > crate::MAX_NOTE_BODY_BYTES {
-            return Err(invalid("stdin exceeds 256 KiB limit"));
-        }
-        let raw = String::from_utf8(buf).map_err(|_| invalid("input must be valid UTF-8"))?;
-        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (bundled, warnings) = bundle_note_images(&raw, &base_dir);
-        let first_line = raw
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(|l| truncate_chars(l.trim_start_matches('#').trim(), 60));
-        (raw, first_line, bundled, warnings)
-    };
-
-    if body.trim().is_empty() {
-        return Err(invalid("content is empty"));
-    }
-    let resolved_title = match title {
-        Some(t) if !t.trim().is_empty() => crate::notes::sanitize_title(&t),
-        _ => crate::notes::infer_title(&body, fallback_title.as_deref().or(Some("Canvas"))),
-    };
-    let session_id = session_arg.or_else(|| {
-        std::env::var("RETTY_SESSION_ID")
-            .ok()
-            .and_then(|raw| raw.parse().ok())
-    });
-
-    if implicit {
-        ensure_installed(socket)?;
-    }
-    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
-        .map_err(|e| Error::new(e.kind(), format!("view via {}: {e}", socket.display())))?;
-
-    if json {
-        let out = serde_json::json!({
-            "view": note,
-            "warnings": warnings,
-        });
-        println!("{}", serde_json::to_string(&out)?);
-    } else {
-        for warn in &warnings {
-            eprintln!("retty view warning: {warn}");
-        }
-        if note.images.is_empty() {
-            println!("viewed {}  {}", note.id, note.title);
-        } else {
-            println!(
-                "viewed {}  {}  ({} image(s))",
-                note.id,
-                note.title,
-                note.images.len()
-            );
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn bundle_note_images(
-    body: &str,
-    base_dir: &Path,
-) -> (Vec<(crate::NoteImageOffer, std::fs::File)>, Vec<String>) {
-    let mut bundled: Vec<(crate::NoteImageOffer, std::fs::File)> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut total_image_bytes = 0u64;
-    for src in crate::notes::extract_local_images(body) {
-        if bundled.len() >= crate::MAX_NOTE_IMAGES {
-            warnings.push(format!("skipped {src}: exceeded max 16 images"));
-            continue;
-        }
-        let raw_path = src.strip_prefix("file://").unwrap_or(&src);
-        let candidate = Path::new(raw_path);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            base_dir.join(candidate)
-        };
-        let Some(name) = resolved
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            warnings.push(format!("skipped {src}: non-UTF-8 file name"));
-            continue;
-        };
-        if crate::Transfer::check_name(&name).is_err() {
-            warnings.push(format!("skipped {src}: unsafe file name"));
-            continue;
-        }
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&resolved)
-        {
-            Ok(f) => f,
-            Err(err) => {
-                warnings.push(format!("skipped {src}: {err}"));
-                continue;
-            }
-        };
-        let meta = match file.metadata() {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => {
-                warnings.push(format!("skipped {src}: not a regular file"));
-                continue;
-            }
-            Err(err) => {
-                warnings.push(format!("skipped {src}: {err}"));
-                continue;
-            }
-        };
-        let bytes = meta.len();
-        if bytes == 0 || bytes > crate::MAX_NOTE_IMAGE_BYTES {
-            warnings.push(format!("skipped {src}: size outside 1 B..=16 MiB"));
-            continue;
-        }
-        if total_image_bytes.saturating_add(bytes) > crate::MAX_NOTE_TOTAL_IMAGE_BYTES {
-            warnings.push(format!(
-                "skipped {src}: total image budget (32 MiB) exceeded"
-            ));
-            continue;
-        }
-        total_image_bytes = total_image_bytes.saturating_add(bytes);
-        bundled.push((crate::NoteImageOffer { src, name, bytes }, file));
-    }
-    (bundled, warnings)
-}
-
 fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) -> io::Result<()> {
     let json = match args.next() {
         None => false,
@@ -1139,16 +945,12 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         .collect();
     let mut daemon_connected = false;
     let mut daemon_protocol: Option<u32> = None;
-    let mut views_count: Option<usize> = None;
     if let Some(sock) = socket
         && let Ok(mut client) = Client::connect(sock)
         && let Ok(info) = client.hello()
     {
         daemon_connected = true;
         daemon_protocol = Some(info.protocol);
-        if info.supports_notes() {
-            views_count = client.notes().ok().map(|n| n.len());
-        }
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
     let net_driver = std::env::var("RETTY_NET_DRIVER")
@@ -1177,7 +979,6 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "terminal_signals": ["osc-7501", "osc-9-4", "osc-9", "osc-777", "osc-99", "bel"],
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
-            "views_count": views_count,
             "inbox_count": inbox_files.len(),
             "network": {
                 "driver": net_driver,
@@ -1214,9 +1015,6 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             }
         );
         println!("inbox_files: {}", inbox_files.len());
-        if let Some(n) = views_count {
-            println!("views: {n}");
-        }
     }
     Ok(())
 }
@@ -1333,6 +1131,68 @@ mod tests {
         assert!(with_separator.json);
         assert_eq!(with_separator.command, "uname");
         assert_eq!(with_separator.args, vec!["-a"]);
+    }
+
+    #[test]
+    fn subcommand_help_and_skill_export_work_offline() {
+        for argv in [
+            vec!["sessions", "--help"],
+            vec!["observe", "--help"],
+            vec!["skill", "--help"],
+            vec!["context", "--help"],
+            vec!["peers", "--help"],
+            vec!["exec", "--help"],
+            vec!["send", "--help"],
+            vec!["inbox", "--help"],
+            vec!["outbox", "--help"],
+            vec!["cancel", "--help"],
+            vec!["cache", "--help"],
+        ] {
+            assert!(
+                file_cli(argv.into_iter().map(OsString::from)).unwrap(),
+                "expected subcommand help to succeed offline"
+            );
+        }
+        for argv in [
+            vec!["relay", "--help"],
+            vec!["relay", "host", "--help"],
+            vec!["relay", "join", "--help"],
+            vec!["relay", "leave", "--help"],
+            vec!["relay", "policy", "--help"],
+            vec!["relay", "status", "--help"],
+        ] {
+            assert!(
+                relay_cli(argv.into_iter().map(OsString::from), |_| {
+                    panic!("--help must not start or contact daemon")
+                })
+                .unwrap()
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("exported/SKILL.md");
+        assert!(
+            file_cli([
+                OsString::from("skill"),
+                OsString::from("--output"),
+                out.as_os_str().to_os_string(),
+            ])
+            .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            crate::skill::SKILL_MD
+        );
+
+        // Mutually exclusive skill flags are rejected cleanly.
+        assert!(
+            file_cli([
+                OsString::from("skill"),
+                OsString::from("--json"),
+                OsString::from("--path"),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

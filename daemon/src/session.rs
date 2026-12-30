@@ -513,7 +513,8 @@ impl Session {
             return;
         }
         match (mode, upstream) {
-            (RequestedNetMode::Off, _) | (_, None) => {
+            (RequestedNetMode::Off, _) => {
+                // Explicit user opt-out: detach cgroup cleanly and mark NotShared.
                 if lock(&self.network).take().is_some() {
                     self.update(|term| {
                         term.info.network = Some(SessionNetworkInfo {
@@ -529,39 +530,95 @@ impl Session {
                     });
                 }
             }
-            (RequestedNetMode::Auto, Some(addr)) => {
-                let id = self.term().info.id;
-                let (active, info) = runtime.attach_session(id, self.pid, addr, generation);
-                if active.is_some() {
-                    *lock(&self.network) = active;
-                    self.update(|term| term.info.network = Some(info));
-                } else if lock(&self.network).take().is_some() {
+            (RequestedNetMode::Auto, None) => {
+                // Reverse tunnel temporarily missing while Auto sharing stays enabled:
+                // keep the cgroup handle armed (fail-closed via cleared bridge upstream;
+                // never move live PIDs into `detached` to leak direct) and surface StaleUpstream.
+                let was_ebpf = lock(&self.network).is_some()
+                    || self
+                        .term()
+                        .info
+                        .network
+                        .as_ref()
+                        .is_some_and(|n| n.actual_driver == ActualNetDriver::Ebpf);
+                if was_ebpf {
                     self.update(|term| {
+                        let prev_cg = term.info.network.as_ref().and_then(|n| n.cgroup_id);
                         term.info.network = Some(SessionNetworkInfo {
                             requested: RequestedNetMode::Auto,
-                            actual_driver: ActualNetDriver::None,
-                            health: SessionNetHealth::Degraded,
+                            actual_driver: ActualNetDriver::Ebpf,
+                            health: SessionNetHealth::StaleUpstream,
                             capability: SessionNetCapability::None,
-                            reason: info.reason,
-                            upstream_port: Some(addr.port()),
+                            reason: Some(
+                                "shared network reverse tunnel unavailable; waiting to reconnect"
+                                    .into(),
+                            ),
+                            upstream_port: None,
                             upstream_generation: generation,
-                            cgroup_id: None,
+                            cgroup_id: prev_cg,
                         });
                     });
                 }
             }
-            (RequestedNetMode::EnvOnly | RequestedNetMode::Tun, Some(addr)) => {
+            (RequestedNetMode::Auto, Some(addr)) => {
+                let id = self.term().info.id;
+                let (active, info) = runtime.attach_session(id, self.pid, addr, generation);
+                if active.is_some() {
+                    let mut guard = lock(&self.network);
+                    // CRITICAL: Disarm any prior attachment before replacing it so Drop
+                    // never sends `DetachSession` and throws this live session into `detached`.
+                    if let Some(prev) = guard.as_ref() {
+                        prev.disarm();
+                    }
+                    *guard = active;
+                    drop(guard);
+                    self.update(|term| term.info.network = Some(info));
+                } else {
+                    // Re-attach genuinely failed (helper down / build mismatch / error).
+                    // Never send `DetachSession` to drop the live session silently into `detached`;
+                    // disarm any stale handle and explicitly flag `StaleUpstream` for the UI tab.
+                    let had_ebpf = {
+                        let mut guard = lock(&self.network);
+                        if let Some(prev) = guard.take() {
+                            prev.disarm();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let was_auto_or_ebpf = had_ebpf
+                        || self.term().info.network.as_ref().is_some_and(|n| {
+                            n.requested == RequestedNetMode::Auto
+                                || n.actual_driver == ActualNetDriver::Ebpf
+                        });
+                    if was_auto_or_ebpf {
+                        self.update(|term| {
+                            term.info.network = Some(SessionNetworkInfo {
+                                requested: RequestedNetMode::Auto,
+                                actual_driver: ActualNetDriver::None,
+                                health: SessionNetHealth::StaleUpstream,
+                                capability: SessionNetCapability::None,
+                                reason: info.reason,
+                                upstream_port: Some(addr.port()),
+                                upstream_generation: generation,
+                                cgroup_id: None,
+                            });
+                        });
+                    }
+                }
+            }
+            (RequestedNetMode::EnvOnly | RequestedNetMode::Tun, _) => {
                 if lock(&self.network).take().is_some() {
                     self.update(|term| {
                         term.info.network = Some(SessionNetworkInfo {
                             requested: mode,
                             actual_driver: ActualNetDriver::None,
-                            health: SessionNetHealth::Degraded,
+                            health: SessionNetHealth::StaleUpstream,
                             capability: SessionNetCapability::None,
                             reason: Some(
                                 "detached from eBPF; open a new terminal to apply env proxy".into(),
                             ),
-                            upstream_port: Some(addr.port()),
+                            upstream_port: upstream.map(|a| a.port()),
                             upstream_generation: generation,
                             cgroup_id: None,
                         });
@@ -569,6 +626,57 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Flags an eBPF-attached live session as `StaleUpstream` when `retty-net-helper`
+    /// stops or crashes, without moving the live PID into `detached`.
+    pub(crate) fn mark_ebpf_detached(&self, reason: String) {
+        use crate::protocol::{
+            ActualNetDriver, RequestedNetMode, SessionNetCapability, SessionNetHealth,
+            SessionNetworkInfo,
+        };
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
+        let had_ebpf = {
+            let mut guard = lock(&self.network);
+            if let Some(prev) = guard.take() {
+                prev.disarm();
+                true
+            } else {
+                false
+            }
+        };
+        let is_ebpf_working = self.term().info.network.as_ref().is_some_and(|n| {
+            n.actual_driver == ActualNetDriver::Ebpf && n.health == SessionNetHealth::Working
+        });
+        if had_ebpf || is_ebpf_working {
+            self.update(|term| {
+                let prev = term.info.network.as_ref();
+                term.info.network = Some(SessionNetworkInfo {
+                    requested: prev.map_or(RequestedNetMode::Auto, |p| p.requested),
+                    actual_driver: ActualNetDriver::None,
+                    health: SessionNetHealth::StaleUpstream,
+                    capability: SessionNetCapability::None,
+                    reason: Some(reason),
+                    upstream_port: prev.and_then(|p| p.upstream_port),
+                    upstream_generation: prev.map_or(0, |p| p.upstream_generation),
+                    cgroup_id: None,
+                });
+            });
+        }
+    }
+
+    /// Returns true if this live session expects eBPF transparency but is currently not attached.
+    pub(crate) fn needs_ebpf_reattach(&self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.network).is_none()
+            || self.term().info.network.as_ref().is_some_and(|n| {
+                n.requested == crate::protocol::RequestedNetMode::Auto
+                    && n.health != crate::protocol::SessionNetHealth::Working
+            })
     }
 
     /// Locks the terminal for reading; [`Session::update`] lets such callers go first.

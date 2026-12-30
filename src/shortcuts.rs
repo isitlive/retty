@@ -31,7 +31,6 @@ pub enum ShortcutAction {
     ToggleTools,
     NextAttention,
     OpenInbox,
-    ToggleScratchpad,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -55,7 +54,49 @@ where
     Ok(out)
 }
 
+/// Logical UI categories shown in Settings → Shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutGroup {
+    Terminal,
+    Navigation,
+    Search,
+    View,
+}
+
+impl ShortcutGroup {
+    pub fn all() -> &'static [Self] {
+        &[Self::Terminal, Self::Navigation, Self::Search, Self::View]
+    }
+}
+
 impl ShortcutAction {
+    pub fn group(self) -> ShortcutGroup {
+        match self {
+            Self::AddTerminal
+            | Self::CloseTerminal
+            | Self::SplitRight
+            | Self::SplitDown
+            | Self::PrevTerminal
+            | Self::NextTerminal => ShortcutGroup::Terminal,
+            Self::QuickSwitch
+            | Self::ConnectMachine
+            | Self::NewPage
+            | Self::NextAttention
+            | Self::OpenInbox
+            | Self::ToggleTools
+            | Self::OpenSettings => ShortcutGroup::Navigation,
+            Self::Find
+            | Self::FindNext
+            | Self::FindPrev
+            | Self::CommandPrev
+            | Self::CommandNext
+            | Self::CopyCommand
+            | Self::CopyOutput
+            | Self::ClearHistory => ShortcutGroup::Search,
+            Self::ZoomIn | Self::ZoomOut | Self::ZoomReset => ShortcutGroup::View,
+        }
+    }
+
     /// Ordered list of actions shown in Settings → Shortcuts for the current platform.
     pub fn visible() -> &'static [Self] {
         #[cfg(unix)]
@@ -81,7 +122,6 @@ impl ShortcutAction {
                 Self::ToggleTools,
                 Self::NextAttention,
                 Self::OpenInbox,
-                Self::ToggleScratchpad,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -110,7 +150,6 @@ impl ShortcutAction {
                 Self::CopyOutput,
                 Self::ToggleTools,
                 Self::NextAttention,
-                Self::ToggleScratchpad,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -141,7 +180,6 @@ impl ShortcutAction {
             Self::ToggleTools => "toggle_tools",
             Self::NextAttention => "next_attention",
             Self::OpenInbox => "open_inbox",
-            Self::ToggleScratchpad => "toggle_scratchpad",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
@@ -171,7 +209,6 @@ impl ShortcutAction {
             Self::ToggleTools => tr!(@get messages, "tools.toggle"),
             Self::NextAttention => tr!(@get messages, "notify.nextAttention"),
             Self::OpenInbox => tr!(@get messages, "inbox.title"),
-            Self::ToggleScratchpad => tr!(@get messages, "canvas.title"),
             Self::ZoomIn => tr!(@get messages, "settings.larger"),
             Self::ZoomOut => tr!(@get messages, "settings.smaller"),
             Self::ZoomReset => tr!(@get messages, "shortcuts.zoomReset"),
@@ -206,7 +243,6 @@ impl ShortcutAction {
             Self::ToggleTools => cmd_shift(K::Char('b')),
             Self::NextAttention => cmd_shift(K::Char('u')),
             Self::OpenInbox => cmd_shift(K::Char('i')),
-            Self::ToggleScratchpad => cmd_shift(K::Char('e')),
             Self::ZoomIn => cmd(K::Char('=')),
             Self::ZoomOut => cmd(K::Char('-')),
             Self::ZoomReset => cmd(K::Char('0')),
@@ -242,7 +278,6 @@ impl ShortcutAction {
             Self::ToggleTools => ctrl_alt(K::Char('b')),
             Self::NextAttention => ctrl_shift(K::Char('u')),
             Self::OpenInbox => ctrl_shift(K::Char('i')),
-            Self::ToggleScratchpad => ctrl_shift(K::Char('e')),
             Self::ZoomIn => ctrl_shift(K::Char('=')),
             Self::ZoomOut => ctrl_shift(K::Char('-')),
             Self::ZoomReset => ctrl_shift(K::Char('0')),
@@ -740,5 +775,22 @@ mod tests {
                 "duplicate non-mac default {non_mac:?} for {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn shortcut_groups_cover_every_visible_action_exactly_once() {
+        let mut grouped = Vec::new();
+        for &group in ShortcutGroup::all() {
+            let items: Vec<_> = ShortcutAction::visible()
+                .iter()
+                .copied()
+                .filter(|a| a.group() == group)
+                .collect();
+            assert!(!items.is_empty(), "empty shortcut group {group:?}");
+            grouped.extend(items);
+        }
+        assert_eq!(grouped.len(), ShortcutAction::visible().len());
+        let unique: std::collections::HashSet<_> = grouped.into_iter().collect();
+        assert_eq!(unique.len(), ShortcutAction::visible().len());
     }
 }

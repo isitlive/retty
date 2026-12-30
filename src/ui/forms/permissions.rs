@@ -502,12 +502,9 @@ pub(in crate::ui::forms) fn surface(ui: &Ui, state: &AppState, onboarding: bool)
     if !compact {
         top = top.child(summary_pill);
     }
-    top = top.child(el().grow(1.)).child(
-        glyph_button(ui, "close-panel", tr!(ui, "form.close"), &CLOSE, |s, _| {
-            s.dismiss_panel()
-        })
-        .help(format!("{}  Esc", tr!(ui, "form.close"))),
-    );
+    top = top
+        .child(el().grow(1.))
+        .child(close_button(ui, "close-panel", |s, _| s.dismiss_panel()));
 
     let intro = col()
         .w_full()

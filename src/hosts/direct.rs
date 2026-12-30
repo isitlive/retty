@@ -139,12 +139,18 @@ impl Hosts {
                 let error = connection.share_with_proxy(share, proxy).err();
                 source.publish_share(connection);
                 if error.is_none() {
-                    net_helper::spawn_reconfigure_network(
+                    let conn_rev = source.connection_revision.load(Ordering::Acquire);
+                    net_helper::spawn_reconfigure_network_notify(
                         connection.socket(),
                         share_enabled,
                         share_mode,
                         connection.shared_port(),
                         source.share_generation.load(Ordering::Acquire),
+                        host.clone(),
+                        Arc::clone(&source),
+                        conn_rev,
+                        tx.clone(),
+                        waker.clone(),
                     );
                 }
                 drop(slot);

@@ -177,12 +177,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             Some(view),
             |s, _| s.open_inbox(),
         ),
-        item(
-            tr!(@get lang, "canvas.title"),
-            "view-canvas",
-            Some(view),
-            |s, _| s.toggle_scratchpad(),
-        ),
         MenuItem::separator().menu(view),
         item(
             tr!(@get lang, "settings.larger"),
@@ -245,7 +239,6 @@ mod tests {
             assert!(ids.contains("app-about"));
             assert!(ids.contains("app-permissions"));
             assert!(ids.contains("shell-connect-machine"));
-            assert!(ids.contains("view-canvas"));
             assert!(ids.contains("help-guide"));
             assert!(ids.contains("edit-copy-screen"));
             assert!(ids.contains("shell-new-terminal"));

@@ -116,6 +116,17 @@ impl Pool {
             .any(|h| !routing.retiring.contains(&h.path))
     }
 
+    /// Live previous-generation (older build) PTY holders that still own running sessions.
+    pub fn previous(&self) -> Vec<Holder> {
+        let routing = self.routing.lock().unwrap();
+        routing
+            .previous
+            .iter()
+            .filter(|h| !routing.retiring.contains(&h.path))
+            .cloned()
+            .collect()
+    }
+
     /// Whether EOF from this holder should tear down the public service.
     pub fn is_live(&self, path: &Path) -> bool {
         if self.current.path == path {

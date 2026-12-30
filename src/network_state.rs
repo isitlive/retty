@@ -181,7 +181,6 @@ impl ResolvedTerminalNetwork {
     }
 
     /// Whether this remote terminal's spawn-time shared proxy binding is truly stale.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_stale_proxy(&self) -> bool {
         !self.is_local && self.health == TerminalNetHealth::StaleUpstream
     }

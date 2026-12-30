@@ -18,8 +18,7 @@ Retty 使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建，兼顾�
 - **零配置远端部署**：桌面端内置 Linux `x86_64` / `aarch64` 静态 musl daemon，首次连接按 SHA-256 校验上传并原子安装，后续代码变更按构建指纹自动无感升级。
 - **机器、工作区与分屏**　点击机器进入主页，按需创建工作区或临时终端。用 `⌘ K` / `Ctrl Shift K` 切换终端。组合或拆开分屏时，终端中的进程继续运行。
 - **双向文件与剪贴板**　从机器行的文件夹浏览、下载和上传文件，在「传输记录」查看进度。文件传输支持暂停、断点续传与 SHA-256 校验。直接使用 `⌘ V` / `Ctrl Shift V` 粘贴截图或文件时，Retty 会上传到远端缓存并插入路径。
-- **延迟、端口转发与网络共享**　点击机器行的延迟值查看历史、添加转发或开启共享。也可直接点击远程终端中的 `localhost` 链接建立或复用本地转发。
-- **画布**　从终端菜单打开，或运行 `retty view report.md` 在终端旁阅读 Markdown、公式、图表与图片。可在副本上编辑并把反馈发回终端。
+- **延迟、端口转发与网络共享**　在总览右侧的机器面板查看延迟历史、管理端口转发或切换环境变量 / 透明代理共享。也可直接点击远程终端中的 `localhost` 链接建立或复用本地转发。
 - **现代终端协议**：支持 Kitty 键盘协议 / `modifyOtherKeys`（区分 `Shift+Enter` 与 `Enter`）、OSC 8 超链接、OSC 10/11/2031 主题查询、OSC 133 命令块、DEC 2026 同步刷新、DEC 2027 字素簇及 Kitty / iTerm2 / Sixel 内联图片。
 
 ---
@@ -41,8 +40,8 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |
 | --- | --- | --- | --- | --- |
-| macOS | Apple Silicon (`arm64`) / Intel (`x86_64`) | DMG | `tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享） |
-| Linux | `x86_64` / `arm64` | DEB | `tar.gz` | 完整功能（本机与远端托管、画布、文件传输、转发/共享） |
+| macOS | Apple Silicon (`arm64`) / Intel (`x86_64`) | DMG | `tar.gz` | 完整功能（本机与远端托管、多页分屏、文件传输、转发/共享与 Mesh） |
+| Linux | `x86_64` / `arm64` | DEB | `tar.gz` | 完整功能（本机与远端托管、多页分屏、文件传输、转发/共享与 Mesh） |
 | Windows | `x86_64` | 当前用户 MSI | ZIP | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、文件传输与反向共享仅限 Unix 桌面端 |
 
 - **自动更新**：默认后台检查 GitHub Releases（可在「设置 → 外观 → 更多偏好设置」关闭或手动检查），下载前强制校验 SHA-256 摘要，并核对版本与签名。支持命令行 `retty --check-update` 与 `retty --update`。
@@ -67,9 +66,6 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 | 切换窗格 / 调整分隔线 | `⌘ Shift 方向键` / `⌘ Shift ⌥ 方向键` | `Ctrl Shift 方向键` / `Ctrl Shift Alt 方向键` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
 | 查找历史 / 搜索文件传输 | `⌘ F` | `Ctrl Shift F` |
-| 打开 / 收起画布 | `⌘ Shift E` | `Ctrl Shift E` |
-| 全屏 / 并排切换 | `⌥ ⌘ E` | `Ctrl Alt E` |
-| 画布发送并回车 / 仅填入 | `⌘ Enter` / `⌘ Shift Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
 | 打开文件传输（Unix） | `⌘ Shift I` | `Ctrl Shift I` |
 | 命令块导航 / 复制命令或输出（OSC 133） | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |
 
@@ -113,20 +109,16 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 
 ---
 
-## 画布与文件收发
+## CLI 伴生命令与双向文件传输
 
-在运行中的标签按 `⇧ ⌘ E` 或 `Ctrl Shift E` 打开画布。可从终端选区开始，也可以在 macOS 或 Linux 的托管终端中运行以下示例。
+在托管终端内可直接通过 `retty`（或 `"$RETTY_CLI"`）执行无状态命令，无需配置或注册：
 
 ```sh
-retty context --json
-printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
+retty context --json            # 检查会话环境、daemon 状态与代理驱动
+retty skill --output SKILL.md   # 导出当前版本的 Skill 说明文档
+retty peers --json              # 发现同 Relay Hub 上的在线节点
+retty exec gpu-01 -- nvidia-smi # 无需 SSH 直接在授权节点执行命令
 ```
-
-![终端测试输出与画布中的报告](website/public/images/canvas-zh.png)
-
-- 选择「仅填入」可在终端内检查内容。选择「发送并回车」会将内容提交给当前程序，在 Shell 中可能直接执行命令。
-- 超过 2048 个 UTF-8 字节、指定「作为文件」，或程序未启用括号粘贴且文本含换行时，终端收到文件路径。上传中切换标签会取消这次投递。已填入的内容会留在原终端，待发的回车会取消。
-- 收起画布会保留当前标签里的编辑。结束会话或退出应用前请另存重要内容。详细步骤见[画布与文件传输](website/agents/index.md)。
 
 ### 双向文件传输
 

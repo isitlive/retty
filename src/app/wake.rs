@@ -22,7 +22,6 @@ pub fn set_deadline(tx: &mut Tx, key: WakeKey, deadline: Option<f64>) {
 }
 
 pub const IME_RESET: WakeKey = WakeKey::new(1);
-pub const CANVAS_SUBMIT: WakeKey = WakeKey::new(2);
 pub const SYNC_OUTPUT: WakeKey = WakeKey::new(3);
 pub const LINK_FLASH: WakeKey = WakeKey::new(4);
 pub const COMMAND_FLASH: WakeKey = WakeKey::new(5);

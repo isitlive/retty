@@ -456,27 +456,7 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
         },
     );
 
-    rstate
-        .scratchpad
-        .push_artifact(10, "report.md".into(), "before".into(), None, true);
-    rstate
-        .scratchpad
-        .active_source_mut(10)
-        .unwrap()
-        .replace_text_recorded("after");
     let rebuilt = rstate.rebuild_missing_remote_terminal(10, true).unwrap();
-    assert!(rstate.scratchpad.canvas(10).artifacts.is_empty());
-    assert_eq!(
-        rstate
-            .scratchpad
-            .canvas(rebuilt)
-            .active()
-            .unwrap()
-            .source
-            .text,
-        "after"
-    );
-    assert!(!rstate.scratchpad.canvas(11).has_unsent_edits());
     assert_ne!(rebuilt, 10);
     let rview = rstate.pages.get(&rpage_id).unwrap();
     assert_eq!(rview.tabs, vec![rebuilt, 11]);

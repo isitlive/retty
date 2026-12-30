@@ -152,7 +152,6 @@ pub struct AppState {
     pub history_job: Option<crate::history::Task>,
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
-    pub scratchpad: crate::scratchpad::Scratchpad,
     #[cfg(unix)]
     pub(crate) file_send_tx: std::sync::mpsc::Sender<FileSendOutcome>,
     #[cfg(unix)]
@@ -207,9 +206,13 @@ pub struct AppState {
     pub confirm_delete: Option<crate::manage::DeleteTarget>,
     /// Reattaching remote sessions awaiting their first snapshot so offline state seeds silently.
     pub(crate) reattaching_notify_seed: HashSet<usize>,
+    pub main_origin: [f32; 2],
     pub main_width: f32,
     pub main_height: f32,
     divider_start: Option<crate::split::DragStart>,
+    pub(crate) tree_divider_start: Option<crate::split::TreeDragStart>,
+    /// An in-page pane header bar being dragged to re-slice or swap panes.
+    pub(crate) pane_drag: Option<PaneDrag>,
     /// Ask the UI to move keyboard focus to the focused pane on the next frame.
     pub focus_requested: bool,
     /// Each tab owns its selection, including while another tab has keyboard focus.
@@ -259,6 +262,8 @@ pub struct AppState {
     pub(crate) overview_detail_ratio: f32,
     /// Active drag anchor `(start_window_x, start_ratio)` for the Overview split divider.
     pub(crate) overview_detail_drag: Option<(f32, f32)>,
+    /// True while the Overview split divider is actively dragged into its hard min/max stop.
+    pub(crate) overview_detail_at_limit: bool,
     /// Measured outer width of the Overview Graph + Inspector split container.
     pub(crate) overview_split_width: f32,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
@@ -287,6 +292,7 @@ pub struct AppState {
     pub(crate) notify_core: crate::core::notify::NotifyCore,
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
+    pub(crate) notify_preview_step: u8,
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
     pub(crate) last_aux_chime_at: Option<f64>,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
@@ -385,10 +391,30 @@ pub struct Search {
     pub current: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitDropTarget {
+    /// Split one specific pane along Left/Right/Top/Bottom, or Swap on Center.
+    Pane {
+        target_id: usize,
+        edge: crate::split::DropEdge,
+    },
+    /// Slice across the entire terminal page along its outer Left/Right/Top/Bottom perimeter.
+    Outer { edge: crate::split::DropEdge },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PaneDrag {
+    pub source_id: usize,
+    pub window_x: f32,
+    pub window_y: f32,
+    pub active: bool,
+}
+
 pub struct TabDrag {
     pub terminal: usize,
     pub anchor_x: f32,
     pub window_x: f32,
+    pub window_y: f32,
     pub dy: f32,
     pub reordered: bool,
 }
@@ -460,6 +486,7 @@ pub enum Panel {
         y: f32,
     },
     TerminalMenu(usize),
+    SplitComposer,
     Settings(Box<crate::manage::SettingsForm>),
     Permissions {
         onboarding: bool,
@@ -503,7 +530,6 @@ impl AppState {
         {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
-        state.scratchpad.set_waker(wake.clone());
         state.permissions.set_waker(wake.clone());
         state.wake = wake;
         state.persistence = Some(persistence);
@@ -587,7 +613,6 @@ impl AppState {
         let notify_delay_secs = config.notify_delay_secs;
         let notify_scope = config.notify_scope;
         let permissions_checked_version = config.permissions_checked_version.clone();
-        let scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
         #[cfg(unix)]
@@ -622,7 +647,6 @@ impl AppState {
             history_job: None,
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
-            scratchpad,
             #[cfg(unix)]
             file_send_tx,
             #[cfg(unix)]
@@ -663,9 +687,12 @@ impl AppState {
             resize_hint: None,
             confirm_delete: None,
             reattaching_notify_seed: HashSet::new(),
+            main_origin: [0.0, 0.0],
             main_width: 1000.0,
             main_height: 716.0,
             divider_start: None,
+            tree_divider_start: None,
+            pane_drag: None,
             focus_requested: true,
             selections: HashMap::new(),
             command_selection: HashMap::new(),
@@ -692,8 +719,9 @@ impl AppState {
             control_modal: None,
             server_other_modal: None,
             permissions_return_settings: None,
-            overview_detail_ratio: 0.46,
+            overview_detail_ratio: 0.36,
             overview_detail_drag: None,
+            overview_detail_at_limit: false,
             overview_split_width: 0.0,
             control_tab_dir: 0,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
@@ -718,6 +746,7 @@ impl AppState {
             }),
             notify_center: crate::notify::center::NotificationCenter::default(),
             notify_hud: crate::notify::hud::NotificationHud::default(),
+            notify_preview_step: 0,
             chime_player: crate::notify::sound::ChimePlayer::new(false),
             last_aux_chime_at: None,
             notify_push: Default::default(),
@@ -1025,12 +1054,6 @@ impl AppState {
                     self.inbox.watch(
                         &generation.host,
                         &generation.machine_name,
-                        generation.identity.socket.clone(),
-                        force_restart,
-                    );
-                    self.scratchpad.watch(
-                        &generation.host,
-                        &generation.machine_name,
                         generation.identity.socket,
                         force_restart,
                     );
@@ -1038,7 +1061,6 @@ impl AppState {
                 crate::core::host_lifecycle::HostEffect::Detach { host }
                 | crate::core::host_lifecycle::HostEffect::Kill { host, .. } => {
                     self.inbox.disconnect(&host);
-                    self.scratchpad.disconnect(&host);
                 }
             }
         }
@@ -1284,7 +1306,6 @@ impl AppState {
     pub(crate) fn has_modal_overlay(&self) -> bool {
         self.confirm_delete.is_some()
             || self.closing.is_some()
-            || self.scratchpad.closing_document().is_some()
             || self.pending_paste.is_some()
             || self.control_modal.is_some()
             || !matches!(self.panel, Panel::None)
@@ -1298,7 +1319,7 @@ impl AppState {
     }
 
     pub(crate) fn has_blocking_overlay(&self) -> bool {
-        self.has_modal_overlay() || self.scratchpad_open() || self.scratchpad_dock_captures_input()
+        self.has_modal_overlay()
     }
 
     pub(crate) fn pane_unobscured(&self) -> bool {
@@ -1322,7 +1343,6 @@ impl AppState {
     }
 
     pub(crate) fn purge_session_state(&mut self, id: usize, clear_notifications: bool) {
-        self.scratchpad.remove_session(id);
         self.net_ui.remove_terminal(id);
         if self.closing.as_ref().is_some_and(|r| r.id == id) {
             self.closing = None;
@@ -1559,43 +1579,6 @@ impl AppState {
             } else if let Some(message) = confirmation {
                 self.acknowledge(message);
             }
-        }
-        {
-            let drained = self.scratchpad.drain_events();
-            changed |= drained.changed;
-            #[cfg(unix)]
-            if !drained.notes.is_empty() {
-                let sessions: Vec<(usize, String, Option<String>)> = self
-                    .sessions
-                    .iter()
-                    .filter_map(|s| {
-                        let page = self.config.page(&s.page_id)?;
-                        Some((
-                            s.id,
-                            page.machine_id.clone(),
-                            s.daemon_id().map(|id| id.to_string()),
-                        ))
-                    })
-                    .collect();
-                let arrived =
-                    self.scratchpad
-                        .apply_daemon_notes(drained.notes, &sessions, self.focused_id());
-                if !arrived.is_empty() {
-                    let needs_chime = arrived.iter().any(|n| n.background) || !self.window_focused;
-                    if needs_chime {
-                        self.play_attention_chime(crate::core::notify::AlertKind::Bell, clock);
-                    }
-                    if let Some(last_bg) = arrived.into_iter().rev().find(|n| n.background) {
-                        self.acknowledge(tr!("scratchpad.arrived", title = last_bg.title));
-                    }
-                }
-            }
-            #[cfg(unix)]
-            for done in drained.staged {
-                self.finish_staged_injection(done);
-            }
-            changed |= self.tick_canvas_submits(clock);
-            wake::set_deadline(tx, wake::CANVAS_SUBMIT, self.scratchpad.next_submit_due());
         }
         let focused = self.focused_id();
         if self
@@ -1919,19 +1902,6 @@ impl AppState {
             }
             changed = true;
         }
-        if (self.scratchpad_open() || self.scratchpad_dock_visible())
-            && let Some(id) = self.focused_id()
-        {
-            let canvas = self.scratchpad.canvas_mut(id);
-            if (std::mem::take(&mut canvas.reveal_active) || self.focus_requested)
-                && let Some(art) = canvas.active_artifact
-            {
-                tx.scroll_center_unless_visible_in_instant(
-                    "canvas-tabs",
-                    format!("canvas-pill-{art}"),
-                );
-            }
-        }
         if self.focus_requested {
             self.focus_requested = false;
             if self.renaming.is_none()
@@ -1940,20 +1910,7 @@ impl AppState {
                 && self.search.is_none()
                 && !self.confirming_removal()
             {
-                if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
-                    let source = self.focused_id().is_some_and(|id| {
-                        self.scratchpad.canvas(id).view_mode
-                            == crate::scratchpad::ArtifactViewMode::Source
-                    });
-                    let field = if source {
-                        "canvas-source-editor"
-                    } else {
-                        "scratchpad-composer"
-                    };
-                    tx.focus_in(field, "input", false);
-                } else {
-                    tx.focus(pane_name(self.focused_slot()), false);
-                }
+                tx.focus(pane_name(self.focused_slot()), false);
                 if let Some(id) = self.focused_id() {
                     tx.scroll_into_view(format!("terminal-tab-{id}"));
                 }
@@ -1986,8 +1943,10 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn stuck_drag_state(&self) -> Option<&'static str> {
-        if self.divider_start.is_some() {
+        if self.divider_start.is_some() || self.tree_divider_start.is_some() {
             Some("divider_start")
+        } else if self.pane_drag.is_some() {
+            Some("pane_drag")
         } else if self.selection_scroll.is_some() {
             Some("selection_scroll")
         } else if self.pressed_link.is_some() {

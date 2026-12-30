@@ -6,16 +6,16 @@ mod confirm;
 mod forms;
 mod graph_canvas;
 mod home;
-mod icons;
+pub(crate) mod icons;
 #[cfg(unix)]
 mod inbox;
 mod panes;
-mod scratchpad;
 mod switcher;
 mod tabs;
 mod theme;
 mod tools;
 mod tools_network;
+mod tooltip;
 
 use forms::panel;
 use icons::*;
@@ -109,7 +109,8 @@ fn button(ui: &Ui, node: El) -> El {
     }
 }
 
-const TITLEBAR_HEIGHT: f32 = 44.0;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 44.0;
+pub(crate) const SPLIT_GAP: f32 = 8.0;
 const CARD_PAD_X: f32 = 8.0;
 const CARD_PAD_TOP: f32 = 5.0;
 const CARD_PAD_BOTTOM: f32 = 8.0;
@@ -123,7 +124,7 @@ pub const CHROME: rune::Chrome = rune::Chrome {
     ..rune::Chrome::DEFAULT
 };
 /// Pointer travel that turns a tab press into a drag onto the panes.
-const TAB_DROP_DISTANCE: f32 = 36.0;
+pub(crate) const TAB_DROP_DISTANCE: f32 = 36.0;
 
 fn c(value: u32) -> rune::Color {
     rune::Color::srgb(value)
@@ -163,7 +164,7 @@ fn glyph_button(
     image: &'static rune::Icon,
     action: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let label = label.into();
+    let label = tooltip::action(&label.into());
     button(ui, row())
         .key(key.into())
         .role("button")
@@ -174,6 +175,43 @@ fn glyph_button(
         .radius(7.)
         .on_press(action)
         .child(symbol(image, 17., ui.body))
+}
+
+fn glyph_button_tip(
+    ui: &Ui,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    help: impl Into<String>,
+    image: &'static rune::Icon,
+    action: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let label = tooltip::action(&label.into());
+    button(ui, row())
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .help(help.into())
+        .size(30., 30.)
+        .center()
+        .radius(7.)
+        .on_press(action)
+        .child(symbol(image, 17., ui.body))
+}
+
+fn close_button(
+    ui: &Ui,
+    key: impl Into<String>,
+    action: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let label = tr!(ui, "form.close");
+    glyph_button_tip(
+        ui,
+        key,
+        label,
+        tooltip::action_shortcut(label, "Esc"),
+        &CLOSE,
+        action,
+    )
 }
 
 fn text_button(
@@ -199,6 +237,37 @@ fn text_button(
         } else {
             ui.foreground
         }))
+}
+
+/// Interactive SSH terminal keystroke-echo latency thresholds (round-trip time).
+/// Unlike web pages where 200 ms feels snappy, remote terminal typing waits a full
+/// round-trip before every character echoes on screen:
+/// - `< 50 ms`:     imperceptible, feels local; zero hesitation in Vim/TUI.
+/// - `50..120 ms`:  mild elastic echo lag on rapid typing or backspace, still usable.
+/// - `>= 120 ms`:   visible lag trailing keystrokes and sluggish TUI responsiveness.
+const TERMINAL_RTT_NOTICEABLE_MS: u128 = 50;
+const TERMINAL_RTT_SLUGGISH_MS: u128 = 120;
+
+fn terminal_latency_color(ui: &Ui, duration: std::time::Duration) -> rune::Color {
+    let ms = duration.as_millis();
+    if ms >= TERMINAL_RTT_SLUGGISH_MS {
+        ui.danger
+    } else if ms >= TERMINAL_RTT_NOTICEABLE_MS {
+        ui.warning
+    } else {
+        ui.online
+    }
+}
+
+fn terminal_latency_tier_desc(ui: &Ui, duration: std::time::Duration) -> &'static str {
+    let ms = duration.as_millis();
+    if ms >= TERMINAL_RTT_SLUGGISH_MS {
+        tr!(ui, "latency.tierSluggish")
+    } else if ms >= TERMINAL_RTT_NOTICEABLE_MS {
+        tr!(ui, "latency.tierNoticeable")
+    } else {
+        tr!(ui, "latency.tierSmooth")
+    }
 }
 
 fn latency_duration(duration: std::time::Duration) -> String {
@@ -239,10 +308,10 @@ fn latency(
             };
             (
                 format!("{prefix}{value}"),
-                if service == Service::Other || d.as_millis() >= 250 {
+                if service == Service::Other {
                     ui.warning
                 } else {
-                    ui.muted
+                    terminal_latency_color(ui, d)
                 },
             )
         }
@@ -349,15 +418,23 @@ fn card_border_color(ui: &Ui) -> rune::Color {
 }
 
 fn tab_content_transition(ui: &Ui, dir: i8, node: El) -> El {
-    if ui.reduce_motion || dir == 0 {
-        node
-    } else {
-        let dx = (dir as f32) * 18.;
-        node.transition(Transition::offset(dx, 0.).springs(SpringPair::new(
-            Spring::snappy(0.24, 0.05),
-            Spring::smooth(0.14, 0.0),
-        )))
+    if ui.reduce_motion {
+        return node;
     }
+    let mut exit = Transition::opacity();
+    exit.removal.opacity_window = (0.50, 1.0);
+    let transition = if dir == 0 {
+        Transition::asymmetric(Transition::none(), exit)
+    } else {
+        let dx = (dir as f32) * 14.;
+        let mut enter = Transition::offset(dx, 0.).combined(Transition::opacity());
+        enter.insertion.opacity_window = (0.20, 0.90);
+        Transition::asymmetric(enter, exit)
+    };
+    node.transition(transition.springs(SpringPair::new(
+        Spring::smooth(0.20, 0.0),
+        Spring::smooth(0.09, 0.0),
+    )))
 }
 
 /// Full-window opaque overlay matching the entire application window stage (`ui.bg`).
@@ -481,11 +558,12 @@ fn resize_hint(ui: &Ui, state: &AppState) -> Option<El> {
 }
 
 fn notice(ui: &Ui, state: &AppState, modal: bool) -> Option<El> {
-    let dragging = state
-        .tab_drag
-        .as_ref()
-        .is_some_and(|d| !d.reordered && d.dy > TAB_DROP_DISTANCE);
-    let (value, icon, ink) = if dragging {
+    let dragging_without_zone = state.active_split_drop_target().is_none()
+        && state
+            .tab_drag
+            .as_ref()
+            .is_some_and(|d| !d.reordered && d.dy > TAB_DROP_DISTANCE);
+    let (value, icon, ink) = if dragging_without_zone {
         (tr!(ui, "split.drop"), &SPLIT, ui.accent)
     } else {
         let toast = state.notice.as_ref()?;
@@ -574,89 +652,17 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut overlays = Vec::new();
     let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
     let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
-    let tab_scratchpad = scratchpad::view(ui, state, inner_w, &mut overlays);
-    let dock_visible = state.scratchpad_dock_visible();
-    let dock_split = if dock_visible && let Some(focused_id) = state.focused_id() {
-        let ratio = state.scratchpad.dock_ratio(focused_id);
-        let available = (inner_w - DOCK_GAP).max(0.);
-        let dock_width = (available * ratio).clamp(280., (available - 260.).max(280.));
-        let terminal_width = (available - dock_width).max(0.);
-        Some((focused_id, dock_width, terminal_width))
-    } else {
-        None
-    };
-    let main_width = dock_split.map_or(inner_w, |(_, _, terminal_width)| terminal_width);
-    let main_height = inner_h;
-    let panes = panes::workspace(ui, state, main_width, main_height);
-    let panes = if tab_scratchpad.is_some() {
-        panes.inert()
-    } else {
-        panes
-    };
-    let main_content = if let Some((focused_id, dock_width, terminal_width)) = dock_split {
-        let docked_pad = scratchpad::docked_view(ui, state, dock_width, &mut overlays);
-        let left_terminal = col()
-            .key("main")
-            .flex_basis(0.)
-            .grow(1.)
-            .min_w(260.)
-            .min_h(0.)
-            .h_full()
-            .motion(Spring::NONE)
-            .child(panes)
-            .children(link_preview(ui, state))
-            .children(search_bar(ui, state, terminal_width));
-        let divider = el()
-            .key("scratchpad-dock-divider")
-            .w(DOCK_GAP)
-            .h_full()
-            .shrink_by(0.)
-            .motion(Spring::NONE)
-            .center()
-            .radius(4.)
-            .hover(ui.accent.alpha(0.14))
-            .press(ui.accent.alpha(0.22))
-            .cursor(rune::Cursor::ResizeColumn)
-            .preserve_focus_on_press(true)
-            .help(tr!(ui, "scratchpad.dockResize"))
-            .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
-                let current = s.scratchpad.dock_ratio(focused_id);
-                if let Some(next) = s.scratchpad.dock.resize_divider(focused_id, current, drag) {
-                    s.scratchpad.set_dock_ratio(focused_id, next);
-                }
-            })
-            .child(el().w(2.).h(32.).radius(1.).fill(ui.foreground.alpha(0.14)));
-        let right_dock = col()
-            .w(dock_width)
-            .shrink_by(0.)
-            .min_h(0.)
-            .h_full()
-            .motion(Spring::NONE)
-            .children(docked_pad);
-        row()
-            .key("workspace-dock-split")
-            .grow(1.)
-            .min_h(0.)
-            .min_w(0.)
-            .w_full()
-            .motion(Spring::NONE)
-            .on_layout(|s: &mut AppState, r| s.scratchpad.dock.container_width = r[2])
-            .child(left_terminal)
-            .child(divider)
-            .child(right_dock)
-    } else {
-        col()
-            .key("main")
-            .grow(1.)
-            .min_h(0.)
-            .min_w(0.)
-            .w_full()
-            .motion(Spring::NONE)
-            .child(panes)
-            .children(link_preview(ui, state))
-            .children(search_bar(ui, state, inner_w))
-            .children(tab_scratchpad)
-    };
+    let panes = panes::workspace(ui, state, inner_w, inner_h);
+    let main_content = col()
+        .key("main")
+        .grow(1.)
+        .min_h(0.)
+        .min_w(0.)
+        .w_full()
+        .motion(Spring::NONE)
+        .child(panes)
+        .children(link_preview(ui, state))
+        .children(search_bar(ui, state, inner_w));
     let main = col()
         .key("work-stage")
         .grow(1.)
@@ -692,11 +698,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
-            if (s.scratchpad_open() || s.scratchpad_dock_captures_input())
-                && let Some(id) = s.focused_id()
-            {
-                let _ = s.paste_into_scratchpad(id, content);
-            } else if s.terminal_active()
+            if s.terminal_active()
                 && let Some(id) = s.focused_id()
             {
                 s.paste_clipboard(id, content)
@@ -756,11 +758,5 @@ fn panel_heading(ui: &Ui, title: &str, icon: &'static rune::Icon) -> El {
                 .color(ui.foreground),
         )
         .child(el().grow(1.))
-        .child(glyph_button(
-            ui,
-            "close-panel",
-            tr!(ui, "form.close"),
-            &CLOSE,
-            |s, _| s.back(),
-        ))
+        .child(close_button(ui, "close-panel", |s, _| s.back()))
 }

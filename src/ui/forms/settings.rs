@@ -15,6 +15,14 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .gap(9.)
         .child(section_heading(
             ui,
+            "settings-notifications-heading",
+            tr!(ui, "settings.groupAlerts"),
+        ))
+        .child(notify_options_card(ui, form))
+        .child(notify_push::card(ui, state, form))
+        .child(divider(ui))
+        .child(section_heading(
+            ui,
             "settings-input-heading",
             tr!(ui, "settings.groupInput"),
         ))
@@ -92,40 +100,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(update_card(ui, state))
         .child(permissions_card(ui, state))
-        .child(divider(ui))
-        .child(section_heading(
-            ui,
-            "settings-notifications-heading",
-            tr!(ui, "settings.groupAlerts"),
-        ))
-        .child(switch(
-            ui,
-            "setting-notify-hud",
-            tr!(ui, "settings.notifyHud"),
-            tr!(ui, "settings.notifyHudHelp"),
-            form.notify_hud,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.notify_hud = !f.notify_hud;
-                    s.apply_settings_now();
-                }
-            },
-        ))
-        .child(switch(
-            ui,
-            "setting-notify-sound",
-            tr!(ui, "settings.notifySound"),
-            tr!(ui, "settings.notifySoundHelp"),
-            form.notify_sound,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.notify_sound = !f.notify_sound;
-                    s.apply_settings_now();
-                }
-            },
-        ))
-        .child(notify_options_card(ui, form))
-        .child(notify_push::card(ui, state, form))
 }
 
 fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
@@ -255,45 +229,204 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                         .nowrap(),
                 )
         };
+    let delivery_enabled = form.notify_hud || form.notify_sound;
+    let mut delivery_bar = row()
+        .key("settings-notify-delivery-group")
+        .role("radiogroup")
+        .label(tr!(ui, "settings.notifyDelivery"))
+        .w_full()
+        .h(34.)
+        .px(2.)
+        .gap(2.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.hairline);
+    for (key, icon, label, hud, sound) in [
+        (
+            "setting-notify-mode-off",
+            &VOLUME_X,
+            tr!(ui, "settings.notifyModeOff"),
+            false,
+            false,
+        ),
+        (
+            "setting-notify-mode-card",
+            &CARD_NOTIFY,
+            tr!(ui, "settings.notifyModeCard"),
+            true,
+            false,
+        ),
+        (
+            "setting-notify-mode-sound",
+            &VOLUME,
+            tr!(ui, "settings.notifyModeSound"),
+            false,
+            true,
+        ),
+        (
+            "setting-notify-mode-both",
+            &BELL,
+            tr!(ui, "settings.notifyModeBoth"),
+            true,
+            true,
+        ),
+    ] {
+        let active = form.notify_hud == hud && form.notify_sound == sound;
+        let tone = if active {
+            if !hud && !sound {
+                ui.foreground
+            } else {
+                ui.accent
+            }
+        } else {
+            ui.muted
+        };
+        let mut opt = button(ui, row())
+            .key(key)
+            .role("radio")
+            .checked(active)
+            .label(label)
+            .h(28.)
+            .px(6.)
+            .gap(5.)
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .center()
+            .radius(6.)
+            .fill(if active {
+                if !hud && !sound {
+                    ui.field_bg
+                } else {
+                    ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+                }
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.notify_hud = hud;
+                    f.notify_sound = sound;
+                    s.apply_settings_now();
+                }
+            })
+            .child(symbol(icon, 13.5, tone).shrink_by(0.))
+            .child(
+                text(label)
+                    .font(label_font(12., if active { 620. } else { 520. }))
+                    .color(if active {
+                        if !hud && !sound {
+                            ui.foreground
+                        } else {
+                            ui.accent
+                        }
+                    } else {
+                        ui.body
+                    })
+                    .nowrap(),
+            );
+        if active {
+            opt = opt.border(
+                1.,
+                if !hud && !sound {
+                    ui.border
+                } else {
+                    ui.accent.alpha(0.35)
+                },
+            );
+        }
+        delivery_bar = delivery_bar.child(opt);
+    }
+
     col()
         .key("settings-notify-options")
         .w_full()
-        .px(12.)
-        .py(10.)
-        .gap(5.)
+        .px(13.)
+        .py(12.)
+        .gap(10.)
         .radius(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
         .child(
-            text(tr!(ui, "settings.notifyScope"))
-                .font(label_font(13., 600.))
-                .color(ui.foreground),
-        )
-        .child(
-            row()
+            col()
                 .w_full()
                 .gap(6.)
-                .center_y()
-                .flex_wrap()
-                .child(pill(
-                    "setting-notify-scope-all".into(),
-                    tr!(ui, "settings.notifyScopeAll").into(),
-                    form.notify_scope == NotifyScope::All,
-                    Box::new(|f| f.notify_scope = NotifyScope::All),
-                ))
-                .child(pill(
-                    "setting-notify-scope-important".into(),
-                    tr!(ui, "settings.notifyScopeImportant").into(),
-                    form.notify_scope == NotifyScope::ImportantOnly,
-                    Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
-                )),
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(8.)
+                        .child(
+                            text(tr!(ui, "settings.notifyDelivery"))
+                                .font(label_font(13., 620.))
+                                .color(ui.foreground),
+                        )
+                        .child(
+                            text_button(
+                                ui,
+                                "setting-notify-preview",
+                                tr!(ui, "settings.notifyPreview"),
+                                false,
+                                |s, _| s.preview_notification(),
+                            )
+                            .h(26.)
+                            .px(10.)
+                            .disabled(!delivery_enabled)
+                            .opacity(if delivery_enabled {
+                                1.
+                            } else {
+                                0.45
+                            }),
+                        ),
+                )
+                .child(delivery_bar)
+                .child(
+                    text(tr!(ui, "settings.notifyDeliveryHelp"))
+                        .font(label_font(12., 450.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
         )
+        .child(el().w_full().h(1.).fill(ui.hairline))
         .child(
-            text(tr!(ui, "settings.notifyScopeHelp"))
-                .font(label_font(12., 450.))
-                .color(ui.muted)
+            col()
                 .w_full()
-                .wrap_anywhere(),
+                .gap(6.)
+                .opacity(if delivery_enabled { 1. } else { 0.5 })
+                .child(
+                    text(tr!(ui, "settings.notifyScope"))
+                        .font(label_font(13., 600.))
+                        .color(ui.foreground),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .flex_wrap()
+                        .child(pill(
+                            "setting-notify-scope-all".into(),
+                            tr!(ui, "settings.notifyScopeAll").into(),
+                            form.notify_scope == NotifyScope::All,
+                            Box::new(|f| f.notify_scope = NotifyScope::All),
+                        ))
+                        .child(pill(
+                            "setting-notify-scope-important".into(),
+                            tr!(ui, "settings.notifyScopeImportant").into(),
+                            form.notify_scope == NotifyScope::ImportantOnly,
+                            Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
+                        )),
+                )
+                .child(
+                    text(tr!(ui, "settings.notifyScopeHelp"))
+                        .font(label_font(12., 450.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
         )
 }
 
@@ -616,6 +749,46 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                         .color(ui.warning)
                         .nowrap()
                 }))
+                .child(symbol(&RIGHT, 14., ui.muted))
+        })
+        .child({
+            let mode_label = match (form.notify_hud, form.notify_sound) {
+                (true, true) => tr!(ui, "settings.notifyModeBoth"),
+                (true, false) => tr!(ui, "settings.notifyModeCard"),
+                (false, true) => tr!(ui, "settings.notifyModeSound"),
+                (false, false) => tr!(ui, "settings.notifyModeOff"),
+            };
+            let active = form.notify_hud || form.notify_sound;
+            button(ui, row())
+                .key("open-notify-settings")
+                .role("button")
+                .label(tr!(ui, "settings.notifyDelivery"))
+                .h(34.)
+                .w_full()
+                .center_y()
+                .radius(6.)
+                .gap(8.)
+                .px(4.)
+                .on_press(|s: &mut AppState| s.settings_tab(SettingsTab::General))
+                .child(symbol(
+                    &BELL,
+                    15.,
+                    if active { ui.accent } else { ui.muted },
+                ))
+                .child(
+                    text(tr!(ui, "settings.notifyDelivery"))
+                        .font(label_font(13., 550.))
+                        .color(ui.body)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
+                .child(
+                    text(mode_label)
+                        .font(label_font(12., 550.))
+                        .color(if active { ui.accent } else { ui.muted })
+                        .nowrap(),
+                )
                 .child(symbol(&RIGHT, 14., ui.muted))
         })
         .child(
@@ -949,10 +1122,46 @@ pub(super) fn reset_shortcuts(ui: &Ui) -> El {
         .child(text(label).font(label_font(12., 600.)).color(ui.muted))
 }
 
-fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
-    use crate::shortcuts::{ShortcutAction, effective_binding, is_customized};
+fn shortcut_group_card(
+    ui: &Ui,
+    key: impl Into<String>,
+    title: &'static str,
+    icon: &'static rune::Icon,
+    rows: Vec<El>,
+) -> El {
+    let mut card = col()
+        .w_full()
+        .radius(10.)
+        .clip_rounded(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border);
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(el().w_full().h(1.).fill(ui.hairline));
+        }
+        card = card.child(row_el);
+    }
+    col()
+        .key(key.into())
+        .w_full()
+        .gap(7.)
+        .child(
+            row()
+                .w_full()
+                .h(24.)
+                .pl(2.)
+                .gap(7.)
+                .center_y()
+                .child(symbol(icon, 14., ui.accent).shrink_by(0.))
+                .child(text(title).font(label_font(13., 620.)).color(ui.foreground)),
+        )
+        .child(card)
+}
 
-    let mut list = col().w_full().pb(12.).gap(5.0).child(
+fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
+    use crate::shortcuts::{ShortcutAction, ShortcutGroup, effective_binding, is_customized};
+
+    let mut list = col().w_full().pb(16.).gap(16.).child(
         text(tr!(ui, "shortcuts.hint"))
             .font(label_font(12., 450.))
             .color(ui.muted)
@@ -983,94 +1192,127 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
         );
     }
 
-    for &action in ShortcutAction::visible() {
-        let label = action.label(ui.messages);
-        let id = action.id();
-        let recording = form.recording_shortcut == Some(action);
-        let customized = is_customized(&form.shortcuts, action);
-        let binding_text = if recording {
-            tr!(ui, "shortcuts.recording").to_owned()
-        } else {
-            effective_binding(&form.shortcuts, action).display()
+    for &group in ShortcutGroup::all() {
+        let (group_key, group_title, group_icon) = match group {
+            ShortcutGroup::Terminal => (
+                "shortcuts-group-terminal",
+                tr!(ui, "shortcuts.groupTerminal"),
+                &SPLIT,
+            ),
+            ShortcutGroup::Navigation => (
+                "shortcuts-group-navigation",
+                tr!(ui, "shortcuts.groupNavigation"),
+                &GRID,
+            ),
+            ShortcutGroup::Search => (
+                "shortcuts-group-search",
+                tr!(ui, "shortcuts.groupSearch"),
+                &FIND,
+            ),
+            ShortcutGroup::View => (
+                "shortcuts-group-view",
+                tr!(ui, "shortcuts.groupView"),
+                &SLIDERS,
+            ),
         };
-        let pill = button(ui, row())
-            .key(format!("shortcut-bind-{id}"))
-            .role("button")
-            .label(format!("{label}: {binding_text}"))
-            .h(26.)
-            .px(10.)
-            .center_y()
-            .radius(6.)
-            .fill(if recording {
-                ui.accent.alpha(0.18)
-            } else if customized {
-                ui.raised
+        let mut rows = Vec::new();
+        for &action in ShortcutAction::visible()
+            .iter()
+            .filter(|a| a.group() == group)
+        {
+            let label = action.label(ui.messages);
+            let id = action.id();
+            let recording = form.recording_shortcut == Some(action);
+            let customized = is_customized(&form.shortcuts, action);
+            let binding_text = if recording {
+                tr!(ui, "shortcuts.recording").to_owned()
             } else {
-                ui.field_bg
-            })
-            .border(
-                1.,
-                if recording {
-                    ui.accent
+                effective_binding(&form.shortcuts, action).display()
+            };
+            let pill = button(ui, row())
+                .key(format!("shortcut-bind-{id}"))
+                .role("button")
+                .label(format!("{label}: {binding_text}"))
+                .h(26.)
+                .px(10.)
+                .center_y()
+                .radius(6.)
+                .fill(if recording {
+                    ui.accent.alpha(0.18)
                 } else if customized {
-                    ui.accent.alpha(0.45)
+                    ui.raised
                 } else {
-                    ui.border
-                },
-            )
-            .on_press(move |s: &mut AppState| s.start_shortcut_record(action))
-            .child(
-                text(binding_text)
-                    .font(if recording {
-                        label_font(12., 600.)
-                    } else {
-                        type_::MONO_CAPTION
-                    })
-                    .color(if recording {
+                    ui.panel_bg
+                })
+                .border(
+                    1.,
+                    if recording {
                         ui.accent
                     } else if customized {
-                        ui.foreground
+                        ui.accent.alpha(0.45)
                     } else {
-                        ui.muted
-                    })
-                    .nowrap(),
-            );
-        let mut line = row()
-            .key(format!("shortcut-row-{id}"))
-            .w_full()
-            .h(34.0)
-            .gap(8.)
-            .center_y()
-            .child(
-                text(label)
-                    .font(field_font())
-                    .color(ui.foreground)
-                    .min_w(0.)
-                    .grow(1.)
-                    .truncate_fade(),
-            )
-            .child(pill);
-        if customized {
-            line = line.child(
-                glyph_button(
-                    ui,
-                    format!("shortcut-reset-{id}"),
-                    tr!(ui, "shortcuts.reset"),
-                    &RESTORE_TAB,
-                    move |s, _| s.reset_shortcut(action),
+                        ui.border
+                    },
                 )
-                .size(24., 24.),
-            );
+                .on_press(move |s: &mut AppState| s.start_shortcut_record(action))
+                .child(
+                    text(binding_text)
+                        .font(if recording {
+                            label_font(12., 600.)
+                        } else {
+                            type_::MONO_CAPTION
+                        })
+                        .color(if recording {
+                            ui.accent
+                        } else if customized {
+                            ui.foreground
+                        } else {
+                            ui.muted
+                        })
+                        .nowrap(),
+                );
+            let mut line = row()
+                .key(format!("shortcut-row-{id}"))
+                .w_full()
+                .h(40.0)
+                .px(14.)
+                .gap(8.)
+                .center_y()
+                .child(
+                    text(label)
+                        .font(field_font())
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                )
+                .child(pill);
+            if customized {
+                line = line.child(
+                    glyph_button(
+                        ui,
+                        format!("shortcut-reset-{id}"),
+                        tr!(ui, "shortcuts.reset"),
+                        &ROTATE_CCW,
+                        move |s, _| s.reset_shortcut(action),
+                    )
+                    .size(24., 24.),
+                );
+            }
+            rows.push(line);
         }
-        list = list.child(line);
+        if !rows.is_empty() {
+            list = list.child(shortcut_group_card(
+                ui,
+                group_key,
+                group_title,
+                group_icon,
+                rows,
+            ));
+        }
     }
 
-    list = list.child(divider(ui).mt(6.)).child(section_heading(
-        ui,
-        "shortcuts-fixed-heading",
-        tr!(ui, "shortcuts.reference"),
-    ));
-    for (label, mac, linux) in [
+    let fixed_rows: Vec<El> = [
         (tr!(ui, "keys.focus"), "⇧ ⌘ ← ↑ ↓ →", "Ctrl Shift ← ↑ ↓ →"),
         (
             tr!(ui, "keys.resize"),
@@ -1078,26 +1320,44 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
             "Ctrl Shift Alt ← ↑ ↓ →",
         ),
         (tr!(ui, "shortcuts.tabsJump"), "⌘ 1–9", "Ctrl Shift 1–9"),
-    ] {
-        list = list.child(
-            row()
-                .w_full()
-                .h(30.0)
-                .center_y()
-                .child(text(label).font(field_font()).color(ui.muted))
-                .child(el().grow(1.0))
-                .child(
-                    text(if cfg!(target_os = "macos") {
-                        mac
-                    } else {
-                        linux
-                    })
-                    .font(type_::MONO_CAPTION)
-                    .color(ui.faint),
-                ),
-        );
-    }
-    list
+    ]
+    .into_iter()
+    .map(|(label, mac, linux)| {
+        row()
+            .w_full()
+            .h(38.0)
+            .px(14.)
+            .center_y()
+            .child(text(label).font(field_font()).color(ui.body))
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .h(24.)
+                    .px(8.)
+                    .center_y()
+                    .radius(6.)
+                    .fill(ui.panel_bg)
+                    .border(1., ui.hairline)
+                    .child(
+                        text(if cfg!(target_os = "macos") {
+                            mac
+                        } else {
+                            linux
+                        })
+                        .font(type_::MONO_CAPTION)
+                        .color(ui.muted),
+                    ),
+            )
+    })
+    .collect();
+
+    list.child(shortcut_group_card(
+        ui,
+        "shortcuts-fixed-heading",
+        tr!(ui, "shortcuts.reference"),
+        &KEYBOARD,
+        fixed_rows,
+    ))
 }
 
 fn kit(ui: &Ui) -> Kit {

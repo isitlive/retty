@@ -287,3 +287,108 @@ fn focused_terminal_bell_triggers_inner_pulse_and_tab_switch_flies_pill() {
     rt.frame(0.6);
     assert!(rt.state.bell_flash.is_empty());
 }
+
+#[test]
+fn tooltip_governance_rules_hold_across_work_and_control_views() {
+    let mut rt = runtime(state_with_terminal());
+    rt.set_viewport((1280.0, 820.0), 2.0);
+    rt.update(|s, _| {
+        if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == "desktop-zh") {
+            init(s);
+        }
+    });
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    // 1. Work Mode shortcut-backed icon buttons display dynamic shortcut with double-space grammar.
+    let add_help = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("add-terminal"))
+        .and_then(|el| el.help)
+        .expect("add-terminal should have a tooltip");
+    assert!(
+        add_help.contains("  "),
+        "add-terminal tooltip should include dynamic shortcut: {add_help:?}"
+    );
+    assert!(!add_help.ends_with('\n') && !add_help.contains("Esc  Esc"));
+
+    // 2. Wide Control Mode tabs and expanded left rails must NOT echo their full visible labels.
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+    let elements = rt.elements();
+    for tab_key in [
+        "control-tab-graph",
+        #[cfg(unix)]
+        "control-tab-inbox",
+        "control-tab-settings",
+    ] {
+        let el = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(tab_key))
+            .unwrap_or_else(|| panic!("missing {tab_key}"));
+        assert!(
+            el.help.is_none(),
+            "wide control tab {tab_key} must not attach echo tooltip: {:?}",
+            el.help
+        );
+    }
+    let close_help = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("close-panel"))
+        .and_then(|el| el.help.as_deref())
+        .expect("close-panel tooltip");
+    assert_eq!(close_help, "返回终端  Esc");
+    assert!(!close_help.contains("(Esc)"));
+
+    // 3. No element across Overview / Settings → Help / Permissions may have trailing newlines or double Esc.
+    for scene in ["overview-zh", "help-zh", "permissions-zh", "inbox"] {
+        rt.update(|s, _| {
+            s.close_panel();
+            if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == scene) {
+                init(s);
+            }
+        });
+        rt.frame(0.3);
+        let elements = rt.elements();
+        for el in &elements {
+            if let Some(help) = el.help.as_deref() {
+                assert!(
+                    !help.ends_with('\n') && !help.starts_with('\n'),
+                    "scene={scene} key={:?} has stray newline in tooltip: {help:?}",
+                    el.key
+                );
+                assert!(
+                    !help.contains("Esc  Esc") && !help.contains("(Esc)"),
+                    "scene={scene} key={:?} has malformed Esc shortcut: {help:?}",
+                    el.key
+                );
+            }
+        }
+        if scene == "help-zh" {
+            assert!(
+                elements
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some("help-card-principles")),
+                "Settings → Help must render the color & tooltip design principles card"
+            );
+            for key in [
+                "appearance-tab",
+                "servers-tab",
+                "shortcuts-tab",
+                "help-tab",
+                "about-tab",
+            ] {
+                let nav = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    nav.help.is_none(),
+                    "expanded settings nav {key} must not echo label: {:?}",
+                    nav.help
+                );
+            }
+        }
+    }
+}

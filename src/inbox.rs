@@ -63,6 +63,7 @@ impl InboxNotificationSummary {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferSummary {
     pub downloading: usize,
@@ -546,6 +547,7 @@ impl Inbox {
         self.pending_chime.take()
     }
 
+    #[cfg(test)]
     pub fn unread(&self) -> usize {
         self.entries.iter().filter(|e| e.unread).count()
     }
@@ -635,6 +637,7 @@ impl Inbox {
                 .any(|d| matches!(d.status, Delivery::Sending { .. }))
     }
 
+    #[cfg(test)]
     pub fn active_transfer_summary(&self) -> Option<TransferSummary> {
         let mut summary = TransferSummary {
             staging: self.staging_pulls.len(),
@@ -803,6 +806,35 @@ impl Inbox {
             .filter(|d| d.id == file.file.id)?
             .speed
             .bytes_per_second
+    }
+
+    #[cfg(any(test, feature = "tooling"))]
+    pub(crate) fn preview_set_download_speed(
+        &mut self,
+        host: &str,
+        machine: &str,
+        id: TransferId,
+        bytes_per_second: u64,
+    ) {
+        let stop = Arc::new(Stop::default());
+        self.sources.insert(
+            host.to_owned(),
+            Source {
+                socket: PathBuf::new(),
+                machine: machine.to_owned(),
+                stop: stop.clone(),
+                active: Some(Download {
+                    id,
+                    stop,
+                    speed: Speed {
+                        last: None,
+                        bytes_per_second: Some(bytes_per_second),
+                    },
+                }),
+                listed: HashSet::from([id]),
+                confirming: HashSet::new(),
+            },
+        );
     }
 
     pub fn watching(&self, host: &str) -> bool {
@@ -1072,7 +1104,7 @@ impl Inbox {
 
     fn start(&mut self, host: &str, auto: bool) -> bool {
         let source = &self.sources[host];
-        if source.active.is_some() {
+        if source.active.is_some() || source.socket.as_os_str().is_empty() {
             return false;
         }
         let next = self.next_index(host, auto);
@@ -1453,6 +1485,7 @@ impl Inbox {
 
     /// Apply the exact set counted by the button. Newly arrived receipts and
     /// items outside a search must remain unread.
+    #[cfg(test)]
     pub fn mark_read_batch(&mut self, displayed: &[TransferId]) {
         let targets: HashSet<_> = displayed.iter().copied().collect();
         let mut ids = Vec::new();

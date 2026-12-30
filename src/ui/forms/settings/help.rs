@@ -1,85 +1,75 @@
-//! Settings → Help / User Guide (`使用说明`):
-//! Concise bilingual design reference and live global icon/status legend
-//! rendered directly from `src/ui/icons.rs` and `src/ui/tabs.rs` primitives
-//! (single source of truth so legends never drift from live UI).
+//! Settings → Help (`使用说明`):
+//! Calm, single-surface reference built directly from live theme colors and icons
+//! (`src/ui/icons.rs`, `src/ui/tabs.rs`) with zero nested box clutter.
 
 use super::*;
 use crate::ui::tabs::{SignalBadge, idle_icon_sized, signal_icon_sized};
 
-fn card(
+fn section(
     ui: &Ui,
     key: &'static str,
     title: &'static str,
-    icon: &'static rune::Icon,
+    subtitle: Option<&'static str>,
     body: El,
 ) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .px(16.)
-        .py(14.)
-        .gap(10.)
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
-        .child(
-            row()
+    let mut header = col().w_full().gap(2.).child(
+        text(title)
+            .font(label_font(13.5, 640.))
+            .color(ui.foreground)
+            .w_full(),
+    );
+    if let Some(sub) = subtitle {
+        header = header.child(
+            text(sub)
+                .font(label_font(12., 450.))
+                .color(ui.muted)
                 .w_full()
-                .center_y()
-                .gap(8.)
-                .child(symbol(icon, 16., ui.accent).shrink_by(0.))
-                .child(
-                    text(title)
-                        .font(label_font(14.5, 650.))
-                        .color(ui.foreground)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade(),
-                ),
-        )
-        .child(body)
+                .wrap_anywhere(),
+        );
+    }
+    col().key(key).w_full().gap(8.).child(header).child(
+        col()
+            .w_full()
+            .px(16.)
+            .py(12.)
+            .radius(10.)
+            .fill(ui.field_bg)
+            .border(1., ui.border)
+            .child(body),
+    )
 }
 
-fn bullet(ui: &Ui, heading: &'static str, body: &'static str) -> El {
-    col()
+fn note_row(ui: &Ui, heading: &'static str, body: &'static str, divider: bool) -> El {
+    let mut item = col()
         .w_full()
         .gap(3.)
+        .py(8.)
         .child(
             text(heading)
-                .font(label_font(13., 620.))
+                .font(label_font(13., 600.))
                 .color(ui.foreground)
                 .w_full()
                 .wrap_anywhere(),
         )
         .child(
             text(body)
-                .font(label_font(12.5, 450.))
+                .font(label_font(12.25, 450.))
                 .color(ui.muted)
                 .w_full()
                 .wrap_anywhere(),
-        )
+        );
+    if divider {
+        item = item.border_sides([1., 0., 0., 0.], ui.hairline);
+    }
+    item
 }
 
-fn legend_tile(ui: &Ui, glyph: El, title: &'static str, desc: &'static str) -> El {
+fn clean_entry(ui: &Ui, glyph: El, title: &'static str, desc: &'static str) -> El {
     row()
         .w_full()
-        .px(11.)
-        .py(9.)
-        .gap(10.)
-        .center_y()
-        .radius(8.)
-        .fill(ui.raised.alpha(if ui.dark { 0.55 } else { 0.92 }))
-        .border(1., ui.hairline)
-        .child(
-            row()
-                .size(28., 28.)
-                .shrink_by(0.)
-                .center()
-                .radius(7.)
-                .fill(ui.panel_bg)
-                .border(1., ui.hairline)
-                .child(glyph),
-        )
+        .py(6.)
+        .gap(11.)
+        .child(row().size(22., 22.).shrink_by(0.).center().child(glyph))
         .child(
             col()
                 .min_w(0.)
@@ -87,7 +77,7 @@ fn legend_tile(ui: &Ui, glyph: El, title: &'static str, desc: &'static str) -> E
                 .gap(2.)
                 .child(
                     text(title)
-                        .font(label_font(12.5, 620.))
+                        .font(label_font(12.75, 600.))
                         .color(ui.foreground)
                         .w_full()
                         .wrap_anywhere(),
@@ -102,8 +92,8 @@ fn legend_tile(ui: &Ui, glyph: El, title: &'static str, desc: &'static str) -> E
         )
 }
 
-fn legend_grid(key: &'static str, items: Vec<El>, two_col: bool) -> El {
-    let mut grid = col().key(key).w_full().gap(8.);
+fn open_grid(key: &'static str, items: Vec<El>, two_col: bool) -> El {
+    let mut grid = col().key(key).w_full().gap(4.);
     if !two_col {
         for item in items {
             grid = grid.child(item);
@@ -114,7 +104,7 @@ fn legend_grid(key: &'static str, items: Vec<El>, two_col: bool) -> El {
     while let Some(left) = iter.next() {
         let mut pair = row()
             .w_full()
-            .gap(8.)
+            .gap(18.)
             .child(col().flex_basis(0.).grow(1.).min_w(0.).child(left));
         if let Some(right) = iter.next() {
             pair = pair.child(col().flex_basis(0.).grow(1.).min_w(0.).child(right));
@@ -126,267 +116,334 @@ fn legend_grid(key: &'static str, items: Vec<El>, two_col: bool) -> El {
     grid
 }
 
-fn legend_group(
+fn legend_subgroup(
     ui: &Ui,
     key: &'static str,
     title: &'static str,
     items: Vec<El>,
     two_col: bool,
+    divider: bool,
 ) -> El {
-    col()
+    let mut group = col()
         .w_full()
-        .gap(7.)
+        .gap(6.)
+        .py(if divider { 10. } else { 4. })
         .child(
             text(title)
-                .font(label_font(12.5, 640.))
-                .color(ui.body)
+                .font(label_font(11.5, 620.))
+                .color(ui.faint)
                 .w_full(),
         )
-        .child(legend_grid(key, items, two_col))
+        .child(open_grid(key, items, two_col));
+    if divider {
+        group = group.border_sides([1., 0., 0., 0.], ui.hairline);
+    }
+    group
+}
+
+fn color_row(ui: &Ui, swatch: rune::Color, title: &'static str, desc: &'static str) -> El {
+    clean_entry(ui, el().size(10., 10.).radius(5.).fill(swatch), title, desc)
 }
 
 pub(super) fn view(ui: &Ui) -> El {
-    let two_col = ui.panel.width >= 620.;
+    let two_col = ui.panel.width >= 600.;
 
-    let philosophy = card(
-        ui,
-        "help-card-philosophy",
-        tr!(ui, "help.philosophyTitle"),
-        &GRID,
-        col()
-            .w_full()
-            .gap(10.)
-            .child(bullet(
-                ui,
-                tr!(ui, "help.dualPlaneTitle"),
-                tr!(ui, "help.dualPlaneBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.focusInvariantTitle"),
-                tr!(ui, "help.focusInvariantBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.hierarchyTitle"),
-                tr!(ui, "help.hierarchyBody"),
-            )),
-    );
-
-    let notifications = card(
-        ui,
-        "help-card-notifications",
-        tr!(ui, "help.notificationsTitle"),
-        &BELL,
-        col()
-            .w_full()
-            .gap(10.)
-            .child(bullet(
-                ui,
-                tr!(ui, "help.protocolsTitle"),
-                tr!(ui, "help.protocolsBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.desktopAlertsTitle"),
-                tr!(ui, "help.desktopAlertsBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.inAppStatusTitle"),
-                tr!(ui, "help.inAppStatusBody"),
-            )),
-    );
-
-    let organization = card(
-        ui,
-        "help-card-organization",
-        tr!(ui, "help.organizationTitle"),
-        &SLIDERS,
-        col()
-            .w_full()
-            .gap(10.)
-            .child(bullet(
-                ui,
-                tr!(ui, "help.controlTabsTitle"),
-                tr!(ui, "help.controlTabsBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.overviewFlowTitle"),
-                tr!(ui, "help.overviewFlowBody"),
-            ))
-            .child(bullet(
-                ui,
-                tr!(ui, "help.cliToolsTitle"),
-                tr!(ui, "help.cliToolsBody"),
-            )),
-    );
-
-    let net_items = vec![
-        legend_tile(
+    // 1. Color & interaction rules (concise, direct, zero nested box frames).
+    let color_swatches = vec![
+        color_row(
             ui,
-            symbol(&NET_DIRECT, 15., ui.muted),
+            ui.online,
+            tr!(ui, "help.colorGreenTitle"),
+            tr!(ui, "help.colorGreenDesc"),
+        ),
+        color_row(
+            ui,
+            ui.warning,
+            tr!(ui, "help.colorAmberTitle"),
+            tr!(ui, "help.colorAmberDesc"),
+        ),
+        color_row(
+            ui,
+            ui.danger,
+            tr!(ui, "help.colorRedTitle"),
+            tr!(ui, "help.colorRedDesc"),
+        ),
+        color_row(
+            ui,
+            working_color(ui),
+            tr!(ui, "help.colorBlueTitle"),
+            tr!(ui, "help.colorBlueDesc"),
+        ),
+        color_row(
+            ui,
+            ui.accent,
+            tr!(ui, "help.colorAccentTitle"),
+            tr!(ui, "help.colorAccentDesc"),
+        ),
+        color_row(
+            ui,
+            ui.muted,
+            tr!(ui, "help.colorNeutralTitle"),
+            tr!(ui, "help.colorNeutralDesc"),
+        ),
+    ];
+
+    let principles = section(
+        ui,
+        "help-card-principles",
+        tr!(ui, "help.principlesTitle"),
+        Some(tr!(ui, "help.colorRuleBody")),
+        col()
+            .w_full()
+            .gap(4.)
+            .child(open_grid("help-color-swatches", color_swatches, two_col))
+            .child(note_row(
+                ui,
+                tr!(ui, "help.latencyRuleTitle"),
+                tr!(ui, "help.latencyRuleBody"),
+                true,
+            ))
+            .child(note_row(
+                ui,
+                tr!(ui, "help.tooltipRuleTitle"),
+                tr!(ui, "help.tooltipRuleBody"),
+                true,
+            )),
+    );
+
+    // 2. Icons & states (live primitives from icons.rs & tabs.rs).
+    let net_items = vec![
+        clean_entry(
+            ui,
+            symbol(&NET_DIRECT, 16., ui.muted),
             tr!(ui, "help.legendNetDirectTitle"),
             tr!(ui, "help.legendNetDirectDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&NET_PROXY_ENV, 15., ui.online),
+            symbol(&NET_PROXY_ENV, 16., ui.online),
             tr!(ui, "help.legendNetEnvTitle"),
             tr!(ui, "help.legendNetEnvDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&NET_PROXY_TRANSPARENT, 15., ui.accent),
+            symbol(&NET_PROXY_TRANSPARENT, 16., ui.accent),
             tr!(ui, "help.legendNetTransparentTitle"),
             tr!(ui, "help.legendNetTransparentDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&NET_PROXY_STALE, 15., ui.warning),
+            symbol(&NET_PROXY_STALE, 16., ui.danger),
             tr!(ui, "help.legendNetStaleTitle"),
             tr!(ui, "help.legendNetStaleDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&PORT_FORWARD, 15., ui.accent),
+            symbol(&PORT_FORWARD, 15.5, ui.accent),
             tr!(ui, "help.legendPortForwardTitle"),
             tr!(ui, "help.legendPortForwardDesc"),
+        ),
+        clean_entry(
+            ui,
+            symbol(&GLOBE, 15.5, ui.accent),
+            tr!(ui, "help.legendRelayHubTitle"),
+            tr!(ui, "help.legendRelayHubDesc"),
         ),
     ];
 
     let status_items = vec![
-        legend_tile(
+        clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Working, "help-legend-working".into(), 16.),
             tr!(ui, "help.legendWorkingTitle"),
             tr!(ui, "help.legendWorkingDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Blocked, "help-legend-blocked".into(), 16.),
             tr!(ui, "help.legendBlockedTitle"),
             tr!(ui, "help.legendBlockedDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Error, "help-legend-error".into(), 16.),
             tr!(ui, "help.legendErrorTitle"),
             tr!(ui, "help.legendErrorDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Done, "help-legend-done".into(), 16.),
             tr!(ui, "help.legendDoneTitle"),
             tr!(ui, "help.legendDoneDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
             idle_icon_sized(ui, "help-legend-idle".into(), 16.),
             tr!(ui, "help.legendIdleTitle"),
             tr!(ui, "help.legendIdleDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            row()
+            dot(ui.accent),
+            tr!(ui, "help.legendBellTitle"),
+            tr!(ui, "help.legendBellDesc"),
+        ),
+        clean_entry(
+            ui,
+            symbol(&UNPLUG, 15.5, ui.faint),
+            tr!(ui, "help.legendDisconnectedTitle"),
+            tr!(ui, "help.legendDisconnectedDesc"),
+        ),
+        clean_entry(
+            ui,
+            col()
                 .gap(3.)
-                .center_y()
-                .child(dot(ui.online))
-                .child(dot(ui.warning))
-                .child(dot(ui.danger)),
+                .center()
+                .child(
+                    row()
+                        .gap(3.)
+                        .center_y()
+                        .child(dot(ui.online))
+                        .child(dot(ui.warning)),
+                )
+                .child(
+                    row()
+                        .gap(3.)
+                        .center_y()
+                        .child(dot(ui.accent))
+                        .child(dot(ui.faint)),
+                ),
             tr!(ui, "help.badgeMachineTitle"),
             tr!(ui, "help.badgeMachineDesc"),
+        ),
+        clean_entry(
+            ui,
+            text("ms")
+                .font(label_font(11.5, 700.).mono())
+                .color(ui.online)
+                .nowrap(),
+            tr!(ui, "help.legendLatencyTitle"),
+            tr!(ui, "help.legendLatencyDesc"),
         ),
     ];
 
     let object_items = vec![
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&LAPTOP, 15., ui.body),
+            symbol(&LAPTOP, 15.5, ui.body),
             tr!(ui, "help.legendLocalTitle"),
             tr!(ui, "help.legendLocalDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&SERVER, 15., ui.body),
+            symbol(&SERVER, 15.5, ui.body),
             tr!(ui, "help.legendServerTitle"),
             tr!(ui, "help.legendServerDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&FOLDER_OPEN, 15., ui.accent),
+            symbol(&FOLDER_OPEN, 15.5, ui.accent),
             tr!(ui, "help.legendWorkspaceTitle"),
             tr!(ui, "help.legendWorkspaceDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&PROMPT, 15., ui.body),
+            symbol(&PROMPT, 15.5, ui.body),
             tr!(ui, "help.legendTerminalTitle"),
             tr!(ui, "help.legendTerminalDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&SPLIT, 15., ui.accent),
+            symbol(&SPLIT, 15.5, ui.accent),
             tr!(ui, "help.legendSplitTitle"),
             tr!(ui, "help.legendSplitDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&DOCUMENT, 15., ui.accent),
-            tr!(ui, "help.legendCanvasTitle"),
-            tr!(ui, "help.legendCanvasDesc"),
-        ),
-        legend_tile(
-            ui,
-            symbol(&INBOX, 15., ui.body),
+            symbol(&INBOX, 15.5, ui.body),
             tr!(ui, "help.legendFilesTitle"),
             tr!(ui, "help.legendFilesDesc"),
         ),
-        legend_tile(
+        clean_entry(
             ui,
-            symbol(&PLUS, 15., ui.accent),
+            symbol(&PLUS, 15.5, ui.accent),
             tr!(ui, "help.legendAddTitle"),
             tr!(ui, "help.legendAddDesc"),
         ),
     ];
 
-    let legend = card(
+    let legend = section(
         ui,
         "help-card-legend",
         tr!(ui, "help.legendTitle"),
-        &BOOK_OPEN,
+        None,
         col()
             .w_full()
-            .gap(14.)
-            .child(legend_group(
+            .child(legend_subgroup(
                 ui,
                 "help-legend-network",
                 tr!(ui, "help.legendNetworkGroup"),
                 net_items,
                 two_col,
+                false,
             ))
-            .child(legend_group(
+            .child(legend_subgroup(
                 ui,
                 "help-legend-status",
                 tr!(ui, "help.legendStatusGroup"),
                 status_items,
                 two_col,
+                true,
             ))
-            .child(legend_group(
+            .child(legend_subgroup(
                 ui,
                 "help-legend-objects",
                 tr!(ui, "help.legendObjectsGroup"),
                 object_items,
                 two_col,
+                true,
+            )),
+    );
+
+    // 3. Basics & commands (tight, scannable, human prose).
+    let basics = section(
+        ui,
+        "help-card-philosophy",
+        tr!(ui, "help.philosophyTitle"),
+        None,
+        col()
+            .w_full()
+            .child(note_row(
+                ui,
+                tr!(ui, "help.dualPlaneTitle"),
+                tr!(ui, "help.dualPlaneBody"),
+                false,
+            ))
+            .child(note_row(
+                ui,
+                tr!(ui, "help.hierarchyTitle"),
+                tr!(ui, "help.hierarchyBody"),
+                true,
+            ))
+            .child(note_row(
+                ui,
+                tr!(ui, "help.desktopAlertsTitle"),
+                tr!(ui, "help.desktopAlertsBody"),
+                true,
+            ))
+            .child(note_row(
+                ui,
+                tr!(ui, "help.cliToolsTitle"),
+                tr!(ui, "help.cliToolsBody"),
+                true,
             )),
     );
 
     col()
         .key("help-guide")
         .w_full()
-        .gap(16.)
-        .pb(16.)
+        .gap(20.)
+        .pb(20.)
         .child(
             col()
                 .w_full()
@@ -404,8 +461,7 @@ pub(super) fn view(ui: &Ui) -> El {
                         .wrap_anywhere(),
                 ),
         )
-        .child(philosophy)
-        .child(notifications)
-        .child(organization)
+        .child(principles)
         .child(legend)
+        .child(basics)
 }

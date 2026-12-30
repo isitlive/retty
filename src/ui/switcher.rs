@@ -75,106 +75,67 @@ pub(in crate::ui) fn control_header(
     let compact = width < 700.;
     let icon_only = width < 500.;
 
-    #[cfg(unix)]
-    let inbox_count = {
-        let s = state.inbox.notification_summary();
-        s.total() + state.inbox.uploading_count()
-    };
-
-    let tab_item = |key: &'static str,
-                    label: &'static str,
-                    icon: &'static rune::Icon,
-                    count: usize,
-                    tab: ControlTab| {
-        let is_active = active == tab;
-        let tone = if is_active { ui.accent } else { ui.muted };
-        let accessible = if count > 0 {
-            format!("{label} · {count}")
-        } else {
-            label.to_owned()
-        };
-        let mut item = button(ui, row())
-            .key(key)
-            .role("tab")
-            .checked(is_active)
-            .label(accessible)
-            .help(label)
-            .h(30.)
-            .px(if icon_only || compact { 8. } else { 10. })
-            .gap(6.)
-            .center()
-            .radius(7.)
-            .fill(rune::Color::TRANSPARENT)
-            .hover(ui.foreground.alpha(0.055))
-            .shrink_by(0.)
-            .on_press(move |s: &mut AppState| match tab {
-                ControlTab::Graph => s.switch_control_tab(OverviewTab::Graph),
-                #[cfg(unix)]
-                ControlTab::Inbox => s.switch_control_tab(OverviewTab::Inbox),
-                ControlTab::Settings => s.switch_to_settings_tab(),
-            });
-        if is_active {
-            let mut active_pill = col()
-                .key(format!("{key}-pill"))
-                .inert()
-                .absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .radius(7.)
-                .fill(ui.foreground.alpha(0.09));
-            if !ui.reduce_motion {
-                active_pill = active_pill
-                    .matched("control-tab-pill")
-                    .matched_in_place()
-                    .matched_motion(Spring::snappy(0.24, 0.05));
-            }
-            item = item.child(active_pill);
-        }
-        item = item.child(
-            symbol(icon, 14.5, tone)
-                .key(format!("{key}-icon"))
-                .shrink_by(0.),
-        );
-        if !icon_only {
-            item = item.child(
-                text(label)
-                    .key(format!("{key}-label"))
-                    .font(label_font(13., if is_active { 620. } else { 520. }))
-                    .color(if is_active { ui.foreground } else { ui.muted })
-                    .nowrap(),
-            );
-        }
-        if count > 0 {
-            let display = if count > 99 {
-                "99+".to_owned()
-            } else {
-                count.to_string()
-            };
-            item = item.child(
-                row()
-                    .key(format!("{key}-badge"))
-                    .inert()
-                    .shrink_by(0.)
-                    .min_w(18.)
-                    .h(18.)
-                    .px(5.)
+    let tab_item =
+        |key: &'static str, label: &'static str, icon: &'static rune::Icon, tab: ControlTab| {
+            let is_active = active == tab;
+            let tone = if is_active { ui.accent } else { ui.muted };
+            let mut item = tooltip::attach_when(
+                button(ui, row())
+                    .key(key)
+                    .role("tab")
+                    .checked(is_active)
+                    .label(label)
+                    .h(30.)
+                    .px(if icon_only || compact { 8. } else { 10. })
+                    .gap(6.)
                     .center()
-                    .radius(9.)
-                    .fill(if is_active {
-                        ui.accent.alpha(0.22)
-                    } else {
-                        ui.foreground.alpha(0.10)
-                    })
-                    .child(
-                        text(display)
-                            .font(label_font(11., 680.))
-                            .color(if is_active { ui.accent } else { ui.body })
-                            .nowrap(),
-                    ),
+                    .radius(7.)
+                    .clip_rounded(7.)
+                    .fill(rune::Color::TRANSPARENT)
+                    .hover(ui.foreground.alpha(0.055))
+                    .shrink_by(0.)
+                    .on_press(move |s: &mut AppState| match tab {
+                        ControlTab::Graph => s.switch_control_tab(OverviewTab::Graph),
+                        #[cfg(unix)]
+                        ControlTab::Inbox => s.switch_control_tab(OverviewTab::Inbox),
+                        ControlTab::Settings => s.switch_to_settings_tab(),
+                    }),
+                icon_only,
+                label,
             );
-        }
-        item
-    };
+            if is_active {
+                let mut active_pill = col()
+                    .key(format!("{key}-pill"))
+                    .inert()
+                    .absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .radius(7.)
+                    .fill(ui.foreground.alpha(0.09));
+                if !ui.reduce_motion {
+                    active_pill = active_pill
+                        .matched("control-tab-pill")
+                        .matched_in_place()
+                        .matched_motion(Spring::snappy(0.24, 0.05));
+                }
+                item = item.child(active_pill);
+            }
+            item = item.child(
+                symbol(icon, 14.5, tone)
+                    .key(format!("{key}-icon"))
+                    .shrink_by(0.),
+            );
+            if !icon_only {
+                item = item.child(
+                    text(label)
+                        .key(format!("{key}-label"))
+                        .font(label_font(13., if is_active { 620. } else { 520. }))
+                        .color(if is_active { ui.foreground } else { ui.muted })
+                        .nowrap(),
+                );
+            }
+            item
+        };
 
     let mut nav = row()
         .key("control-mode-tabs")
@@ -188,7 +149,6 @@ pub(in crate::ui) fn control_header(
             "control-tab-graph",
             tr!(ui, "control.tabGraph"),
             &GRID,
-            0,
             ControlTab::Graph,
         ));
     #[cfg(unix)]
@@ -197,7 +157,6 @@ pub(in crate::ui) fn control_header(
             "control-tab-inbox",
             tr!(ui, "control.tabInbox"),
             &INBOX,
-            inbox_count,
             ControlTab::Inbox,
         ));
     }
@@ -205,7 +164,6 @@ pub(in crate::ui) fn control_header(
         "control-tab-settings",
         tr!(ui, "control.tabSettings"),
         &SETTINGS,
-        0,
         ControlTab::Settings,
     ));
 
@@ -233,19 +191,13 @@ pub(in crate::ui) fn control_header(
     } else {
         "close-panel"
     };
-    bar.child(glyph_button(
-        ui,
-        close_key,
-        tr!(ui, "form.close"),
-        &CLOSE,
-        move |s, _| {
-            if active == ControlTab::Settings {
-                s.save_settings();
-            } else {
-                s.close_panel();
-            }
-        },
-    ))
+    bar.child(close_button(ui, close_key, move |s, _| {
+        if active == ControlTab::Settings {
+            s.save_settings();
+        } else {
+            s.close_panel();
+        }
+    }))
 }
 
 struct ConnectChoice {
@@ -378,7 +330,7 @@ fn connect_option_row(
 ) -> El {
     let target = item.target.clone();
     let is_raw = matches!(target, ConnectTarget::RawSsh(_));
-    let icon = if is_raw { &LINK } else { &SERVER };
+    let icon = if is_raw { &PLUG } else { &SERVER };
     let online = match &target {
         ConnectTarget::Machine(id) => state.machine_active(id),
         _ => false,
@@ -592,13 +544,9 @@ pub(in crate::ui) fn connect_view(
                 .border_sides([0., 0., 1., 0.], ui.hairline)
                 .child(symbol(&FIND, 16., ui.muted))
                 .child(field)
-                .child(glyph_button(
-                    ui,
-                    "close-panel",
-                    tr!(ui, "form.close"),
-                    &CLOSE,
-                    |s, _| s.dismiss_control_modal(),
-                )),
+                .child(close_button(ui, "close-panel", |s, _| {
+                    s.dismiss_control_modal()
+                })),
         )
         .child(scroller)
         .child(
@@ -665,41 +613,189 @@ fn select_overview_node(s: &mut AppState, next: usize, tx: &mut Tx) {
     }
 }
 
-fn overview_split_divider(ui: &Ui) -> El {
-    el().key("overview-detail-divider")
+/// Hard width bounds `(min_detail, max_detail)` for the Overview right inspector card.
+/// Reserves enough horizontal budget on the left so all three columns and Bezier curves
+/// stay visible and never clip or collapse into list mode while resizing.
+fn overview_detail_bounds(avail: f32) -> (f32, f32) {
+    const MIN_DETAIL: f32 = 320.0;
+    const MAX_DETAIL: f32 = 560.0;
+    const MIN_GRAPH_FOR_TREE: f32 = 580.0;
+    if avail >= MIN_DETAIL + MIN_GRAPH_FOR_TREE {
+        let max_detail = (avail - MIN_GRAPH_FOR_TREE).clamp(MIN_DETAIL, MAX_DETAIL);
+        (MIN_DETAIL, max_detail)
+    } else {
+        let min_detail = 280.0_f32.min((avail * 0.44).max(1.0));
+        let max_detail = (avail - tree::LIST_FALLBACK_WIDTH)
+            .max(min_detail)
+            .min((avail * 0.48).max(min_detail));
+        (min_detail, max_detail)
+    }
+}
+
+fn overview_split_divider(ui: &Ui, state: &AppState) -> El {
+    let dragging = state.overview_detail_drag.is_some();
+    let at_limit = dragging && state.overview_detail_at_limit;
+    let line = if at_limit {
+        el().key("overview-detail-divider-line")
+            .w(2.5)
+            .h_full()
+            .radius(1.25)
+            .fill(ui.danger)
+            .box_shadow(rune::Shadow {
+                blur: 8.0,
+                color: ui.danger.alpha(0.55),
+                ..Default::default()
+            })
+    } else if dragging {
+        el().key("overview-detail-divider-line")
+            .w(2.)
+            .h_full()
+            .radius(1.)
+            .fill(ui.accent.alpha(0.65))
+    } else {
+        el().key("overview-detail-divider-line")
+            .w(2.)
+            .h(36.)
+            .radius(1.)
+            .fill(ui.foreground.alpha(0.16))
+    };
+
+    let mut track = el()
+        .key("overview-detail-divider")
         .motion(Spring::NONE)
         .w(DOCK_GAP)
         .h_full()
         .shrink_by(0.)
         .center()
         .radius(4.)
-        .hover(ui.accent.alpha(0.14))
-        .press(ui.accent.alpha(0.22))
         .cursor(rune::Cursor::ResizeColumn)
         .preserve_focus_on_press(true)
         .help(tr!(ui, "split.resize"))
         .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
             let [wx, _] = drag.window_point();
+            let avail = (s.overview_split_width - DOCK_GAP).max(1.0);
+            let (min_detail, max_detail) = overview_detail_bounds(avail);
             match drag.phase {
                 Phase::Down => {
-                    s.overview_detail_drag = Some((wx, s.overview_detail_ratio));
+                    let current_dw =
+                        (avail * s.overview_detail_ratio).clamp(min_detail, max_detail);
+                    s.overview_detail_drag = Some((wx, current_dw / avail));
+                    s.overview_detail_at_limit = false;
                 }
                 Phase::Move => {
                     if let Some((start_x, start_ratio)) = s.overview_detail_drag {
-                        let avail = (s.overview_split_width - DOCK_GAP).max(1.0);
                         let delta = (start_x - wx) / avail;
-                        s.overview_detail_ratio = (start_ratio + delta).clamp(0.28, 0.62);
+                        let raw_dw = avail * (start_ratio + delta);
+                        let clamped_dw = raw_dw.clamp(min_detail, max_detail);
+                        s.overview_detail_at_limit =
+                            raw_dw < min_detail - 1.0 || raw_dw > max_detail + 1.0;
+                        s.overview_detail_ratio = (clamped_dw / avail).clamp(0.15, 0.70);
                     }
                 }
                 Phase::Up => {
                     s.overview_detail_drag = None;
+                    s.overview_detail_at_limit = false;
                 }
             }
-        })
-        .child(el().w(2.).h(32.).radius(1.).fill(ui.foreground.alpha(0.14)))
+        });
+    if at_limit {
+        track = track.fill(ui.danger.alpha(0.14));
+    } else if dragging {
+        track = track.fill(ui.accent.alpha(0.10));
+    } else {
+        track = track
+            .hover(ui.accent.alpha(0.14))
+            .press(ui.accent.alpha(0.22));
+    }
+    track.child(line)
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn control_primary_card(ui: &Ui, dragging: bool, child: El) -> El {
+    let mut card = col()
+        .key("control-primary-card")
+        .min_w(0.)
+        .grow(1.)
+        .h_full()
+        .min_h(0.)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .fill(ui.panel_bg)
+        .border(1., card_border_color(ui))
+        .child(child);
+    if dragging {
+        card = card.motion(Spring::NONE);
+    }
+    card
+}
+
+pub(in crate::ui) fn control_stage(ui: &Ui, stage_row: El) -> El {
+    col()
+        .key("control-stage")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .fill(ui.bg)
+        .px(CARD_PAD_X)
+        .pt(CARD_PAD_TOP)
+        .pb(CARD_PAD_BOTTOM)
+        .child(stage_row)
+}
+
+#[cfg(unix)]
+fn inbox_view(ui: &Ui, state: &AppState, header: El, overlays: &mut Vec<El>) -> El {
+    let compact_rail = ui.panel.width < 680.;
+    let sidebar_w = if compact_rail { 50. } else { 196. };
+    let mut content_ui = ui.clone();
+    content_ui.panel.width = (ui.panel.width - CARD_PAD_X * 2. - DOCK_GAP - sidebar_w).max(1.);
+    let inbox_card = control_primary_card(
+        ui,
+        false,
+        tab_content_transition(
+            ui,
+            state.control_tab_dir,
+            col()
+                .key("control-body-inbox")
+                .w_full()
+                .h_full()
+                .min_h(0.)
+                .grow(1.)
+                .child(super::inbox::body(&content_ui, state, overlays)),
+        ),
+    );
+    let stage_row = row()
+        .key("control-stage-row")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .child(super::inbox::sidebar(ui, state, compact_rail, sidebar_w))
+        .child(
+            el().key("inbox-rail-gap")
+                .w(DOCK_GAP)
+                .h_full()
+                .shrink_by(0.)
+                .transition(Transition::none()),
+        )
+        .child(inbox_card);
+    let body = col()
+        .key("quick-switcher")
+        .label(tr!(ui, "inbox.title"))
+        .w_full()
+        .h_full()
+        .fill(ui.bg)
+        .focusable(true)
+        .on_key(|s: &mut AppState, e: &KeyEvent, _: &mut Tx| {
+            if e.key == Key::Escape {
+                s.back();
+                return true;
+            }
+            false
+        })
+        .child(header)
+        .child(control_stage(ui, stage_row));
+    full_overlay(ui, state, body)
+}
+
 fn overview_view(
     ui: &Ui,
     state: &AppState,
@@ -722,59 +818,7 @@ fn overview_view(
 
     #[cfg(unix)]
     if tab == OverviewTab::Inbox {
-        let mut inbox_card = col()
-            .key("inbox-primary-card")
-            .w_full()
-            .h_full()
-            .min_h(0.)
-            .grow(1.)
-            .radius(CARD_RADIUS)
-            .clip_rounded(CARD_RADIUS)
-            .fill(ui.panel_bg)
-            .border(1., card_border_color(ui))
-            .child(tab_content_transition(
-                ui,
-                state.control_tab_dir,
-                col()
-                    .key("control-body-inbox")
-                    .w_full()
-                    .min_h(0.)
-                    .grow(1.)
-                    .child(super::inbox::body(ui, state, overlays)),
-            ));
-        if !ui.reduce_motion {
-            inbox_card = inbox_card
-                .matched("control-primary-card")
-                .matched_in_place()
-                .matched_motion(Spring::snappy(0.26, 0.05));
-        }
-        let body = col()
-            .key("quick-switcher")
-            .label(tr!(ui, "inbox.title"))
-            .w_full()
-            .h_full()
-            .fill(ui.bg)
-            .focusable(true)
-            .on_key(|s: &mut AppState, e: &KeyEvent, _: &mut Tx| {
-                if e.key == Key::Escape {
-                    s.back();
-                    return true;
-                }
-                false
-            })
-            .child(header)
-            .child(
-                col()
-                    .key("inbox-stage")
-                    .w_full()
-                    .grow(1.)
-                    .min_h(0.)
-                    .px(CARD_PAD_X)
-                    .pt(CARD_PAD_TOP)
-                    .pb(CARD_PAD_BOTTOM)
-                    .child(inbox_card),
-            );
-        return full_overlay(ui, state, body);
+        return inbox_view(ui, state, header, overlays);
     }
 
     // Graph view (default Control Mode landing surface)
@@ -814,15 +858,13 @@ fn overview_view(
     let detail_full_width = active_inspector.is_some() && split_w < 740.;
     let (graph_w, detail_w) = if active_inspector.is_some() && !detail_full_width {
         let avail = (split_w - DOCK_GAP).max(1.);
-        let max_detail = (avail * 0.62).max(280.).min((avail - 320.).max(260.));
-        let min_detail = 280.0_f32.min(max_detail);
+        let (min_detail, max_detail) = overview_detail_bounds(avail);
         let dw = (avail * state.overview_detail_ratio).clamp(min_detail, max_detail);
         ((avail - dw).max(1.), dw)
     } else {
         (split_w, 0.)
     };
     let narrow = graph_w < tree::LIST_FALLBACK_WIDTH;
-    let card_border = card_border_color(ui);
 
     let graph_card = if detail_full_width {
         None
@@ -903,43 +945,46 @@ fn overview_view(
                 .scroll(rune::ScrollSpec::default())
                 .child(stage)
         };
-        let mut card = col()
-            .key("overview-graph-card")
-            .min_w(0.)
-            .grow(1.)
-            .h_full()
-            .min_h(0.)
-            .radius(CARD_RADIUS)
-            .clip_rounded(CARD_RADIUS)
-            .fill(ui.panel_bg)
-            .border(1., card_border)
-            .child(tab_content_transition(
+        let mut card = control_primary_card(
+            ui,
+            state.overview_detail_drag.is_some(),
+            tab_content_transition(
                 ui,
                 state.control_tab_dir,
                 col()
-                    .key("control-body-graph")
+                    .key("overview-graph-card")
                     .w_full()
+                    .h_full()
                     .min_h(0.)
                     .grow(1.)
                     .child(inner),
-            ));
-        if state.overview_detail_drag.is_some() {
-            card = card.motion(Spring::NONE);
-        } else if !ui.reduce_motion {
-            card = card
-                .matched("control-primary-card")
-                .matched_in_place()
-                .matched_motion(Spring::snappy(0.26, 0.05))
-                .hold_landing_width();
+            ),
+        );
+        if state.overview_detail_drag.is_none() && !ui.reduce_motion {
+            card = card.hold_landing_width();
         }
         Some(card)
     };
 
-    let stage_body = if detail_full_width {
-        tools::inspector_panel(ui, state, active_inspector.unwrap(), true, split_w)
+    let stage_row = if detail_full_width {
+        row()
+            .key("control-stage-row")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .on_layout(|s: &mut AppState, r| {
+                s.overview_split_width = r[2];
+            })
+            .child(tools::inspector_panel(
+                ui,
+                state,
+                active_inspector.unwrap(),
+                true,
+                split_w,
+            ))
     } else {
         let mut split = row()
-            .key("overview-graph-body")
+            .key("control-stage-row")
             .w_full()
             .min_h(0.)
             .grow(1.)
@@ -949,22 +994,13 @@ fn overview_view(
             .children(graph_card);
         if let Some(insp) = active_inspector {
             split = split
-                .child(overview_split_divider(ui))
+                .child(overview_split_divider(ui, state))
                 .child(tools::inspector_panel(ui, state, insp, false, detail_w));
         }
         split
     };
 
-    let main_stage = col()
-        .key("overview-stage")
-        .w_full()
-        .min_h(0.)
-        .grow(1.)
-        .fill(ui.bg)
-        .px(CARD_PAD_X)
-        .pt(CARD_PAD_TOP)
-        .pb(CARD_PAD_BOTTOM)
-        .child(stage_body);
+    let main_stage = control_stage(ui, stage_row);
 
     let body = col()
         .key("quick-switcher")

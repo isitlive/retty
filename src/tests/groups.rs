@@ -162,3 +162,79 @@ fn direct_split_right_down_and_pane_header_popout_close_preserve_siblings() {
     assert_eq!(rt.state.visible_ids(), &[first, fourth]);
     assert_eq!(rt.state.active_group().unwrap().layout, Layout::Rows);
 }
+
+#[test]
+fn bsp_composer_presets_multipage_splits_and_pane_header_drag() {
+    use crate::split::SplitPreset;
+
+    let mut rt = tabs(5);
+    let all_tabs = rt.state.active_view().tabs.clone();
+    let [a, b, c, d, e] = all_tabs[..] else {
+        panic!("expected 5 tabs")
+    };
+
+    // Compose Page 1 with 3 named terminals [a, b, c] via SplitComposer.
+    rt.state.activate_terminal(a);
+    rt.state.open_split_composer();
+    rt.frame(0.5);
+    tap(&mut rt, &format!("split-member-toggle-{b}"));
+    tap(&mut rt, &format!("split-member-toggle-{c}"));
+    assert_eq!(rt.state.visible_ids(), &[a, b, c]);
+
+    // All five 3-pane visual presets work 1-click from the composer.
+    for (suffix, expected) in [
+        ("left-main", SplitPreset::LeftMain),
+        ("right-main", SplitPreset::RightMain),
+        ("bottom-main", SplitPreset::BottomMain),
+        ("top-main", SplitPreset::TopMain),
+        ("columns", SplitPreset::Columns),
+    ] {
+        tap(&mut rt, &format!("split-layout-{suffix}"));
+        let preset = rt
+            .state
+            .active_group()
+            .and_then(|g| g.resolved_tree())
+            .and_then(|t| t.matching_preset());
+        assert_eq!(preset, Some(expected), "preset button {suffix} failed");
+    }
+
+    // Create a second split page in the SAME workspace using unassigned tabs [d, e].
+    tap(&mut rt, "split-composer-new-page");
+    assert_eq!(rt.state.active_view().groups.len(), 2);
+    assert_eq!(rt.state.visible_ids(), &[d, e]);
+    assert_eq!(rt.state.active_view().tabs.len(), 5);
+
+    // Switch back to Split Page 1 (`LeftMain`) and test direct pane-header drag-drop:
+    tap(&mut rt, "split-page-0");
+    tap(&mut rt, "split-layout-left-main");
+    rt.state.close_panel();
+    rt.frame(0.8);
+
+    // 1. Drag `c` (bottom-right) pane header to bottom outer edge -> BottomMain (上二下大)!
+    let (hx, hy) = rt.find(&format!("pane-heading-{c}")).unwrap();
+    let drop_x = rt.state.main_origin[0] + rt.state.main_width * 0.5;
+    let drop_y = rt.state.main_origin[1] + rt.state.main_height - 10.0;
+    rt.pointer_down(hx, hy);
+    rt.pointer_move(drop_x, drop_y);
+    rt.frame(0.9);
+    assert!(rt.find("tab-drop-overlay").is_some());
+    rt.pointer_up(drop_x, drop_y);
+    rt.frame(1.0);
+    let after_outer = rt
+        .state
+        .active_group()
+        .and_then(|g| g.resolved_tree())
+        .and_then(|t| t.matching_preset());
+    assert_eq!(after_outer, Some(SplitPreset::BottomMain));
+
+    // 2. Drag `a` (top-left) pane header onto center of `b` (top-right) -> swaps in place!
+    let (ahx, ahy) = rt.find(&format!("pane-heading-{a}")).unwrap();
+    let b_center_x = rt.state.main_origin[0] + rt.state.main_width * 0.75;
+    let b_center_y = rt.state.main_origin[1] + rt.state.main_height * 0.25;
+    rt.pointer_down(ahx, ahy);
+    rt.pointer_move(b_center_x, b_center_y);
+    rt.frame(1.1);
+    rt.pointer_up(b_center_x, b_center_y);
+    rt.frame(1.2);
+    assert_eq!(rt.state.visible_ids(), &[b, a, c]);
+}

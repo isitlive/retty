@@ -699,19 +699,7 @@ fn readonly_machine_latency(
     let endpoint = state.connection_endpoint(machine)?;
     let snapshot = state.probes.snapshot(&endpoint);
     let (label, color) = match snapshot.as_ref().map(|s| s.reading) {
-        Some(Reading::Timed(d)) => {
-            let ms = d.as_millis();
-            (
-                latency_duration(d),
-                if ms >= 200 {
-                    ui.danger
-                } else if ms >= 80 {
-                    ui.warning
-                } else {
-                    ui.online
-                },
-            )
-        }
+        Some(Reading::Timed(d)) => (latency_duration(d), terminal_latency_color(ui, d)),
         Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
         Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
         Some(Reading::Pending) | None => ("…".to_owned(), ui.faint),
@@ -767,36 +755,42 @@ fn machine_meta_row(ui: &Ui, branch: &MachineBranch) -> Option<El> {
     match branch.net_summary {
         RemoteNetSummary::Off => {}
         RemoteNetSummary::Transparent => {
-            meta = meta
-                .child(symbol(&NET_PROXY_TRANSPARENT, 12., ui.online).shrink_by(0.))
-                .child(
-                    text(tr!(ui, "control.netModeAuto"))
-                        .font(label_font(11.5, 520.))
-                        .color(ui.muted)
-                        .nowrap(),
-                );
+            meta = meta.child(
+                symbol(&NET_PROXY_TRANSPARENT, 13.5, ui.accent)
+                    .help(tooltip::proxy_shield(
+                        ui,
+                        tooltip::ProxyTooltipKind::Transparent,
+                        None,
+                        None,
+                    ))
+                    .shrink_by(0.),
+            );
             need_sep = true;
         }
         RemoteNetSummary::Env => {
-            meta = meta
-                .child(symbol(&NET_PROXY_ENV, 12., ui.online).shrink_by(0.))
-                .child(
-                    text(tr!(ui, "control.netModeEnv"))
-                        .font(label_font(11.5, 520.))
-                        .color(ui.muted)
-                        .nowrap(),
-                );
+            meta = meta.child(
+                symbol(&NET_PROXY_ENV, 13.5, ui.online)
+                    .help(tooltip::proxy_shield(
+                        ui,
+                        tooltip::ProxyTooltipKind::Env,
+                        None,
+                        None,
+                    ))
+                    .shrink_by(0.),
+            );
             need_sep = true;
         }
         RemoteNetSummary::Stale => {
-            meta = meta
-                .child(symbol(&NET_PROXY_STALE, 12., ui.warning).shrink_by(0.))
-                .child(
-                    text(tr!(ui, "control.netModeStale"))
-                        .font(label_font(11.5, 540.))
-                        .color(ui.warning)
-                        .nowrap(),
-                );
+            meta = meta.child(
+                symbol(&NET_PROXY_STALE, 13.5, ui.danger)
+                    .help(tooltip::proxy_shield(
+                        ui,
+                        tooltip::ProxyTooltipKind::Stale,
+                        None,
+                        None,
+                    ))
+                    .shrink_by(0.),
+            );
             need_sep = true;
         }
     }
@@ -868,14 +862,7 @@ fn machine_card(
     };
 
     let add_page_id = branch.id.clone();
-    let tip = {
-        let stats = counts.summary_tooltip(ui);
-        if stats.is_empty() {
-            branch.tooltip.clone()
-        } else {
-            format!("{}\n{stats}", branch.tooltip)
-        }
-    };
+    let tip = tooltip::lines([branch.tooltip.as_str(), counts.summary_tooltip(ui).as_str()]);
     let mut header = row()
         .key(format!("overview-machine-header-{}", branch.id))
         .w_full()
@@ -1010,8 +997,7 @@ fn page_card(
                             600.
                         },
                     ))
-                    .color(ui.foreground)
-                    .help(page.title.clone()),
+                    .color(ui.foreground),
             )
             .child(
                 text(page.cwd.clone())
@@ -1019,18 +1005,23 @@ fn page_card(
                     .min_w(0.)
                     .truncate_fade()
                     .font(label_font(11.5, 450.).mono())
-                    .color(ui.muted)
-                    .help(format!("{}\n{}", page.cwd, page.counts.summary_tooltip(ui))),
+                    .color(ui.muted),
             )
     };
 
     let (fill, border) = node_surface(ui, page.in_focus_chain, selected, page.inspected);
     let add_term_id = page.id.clone();
+    let page_tip = tooltip::lines([
+        page.title.as_str(),
+        page.cwd.as_str(),
+        page.counts.summary_tooltip(ui).as_str(),
+    ]);
     let open_area = row()
         .key(item_key(state, page.nav_idx))
         .role("button")
         .checked(page.inspected)
         .label(format!("{} {}", page.title, page.cwd))
+        .help(page_tip)
         .min_w(0.)
         .grow(1.)
         .h_full()
@@ -1332,8 +1323,8 @@ enum PlacedNode<'a> {
     Terminal(&'a TerminalLeaf),
 }
 
-fn node_spring_transition(ui: &Ui, node: El) -> El {
-    if ui.reduce_motion {
+fn node_spring_transition(ui: &Ui, state: &AppState, node: El) -> El {
+    if ui.reduce_motion || state.control_tab_dir != 0 {
         node
     } else {
         node.transition(
@@ -1557,19 +1548,28 @@ pub(super) fn canvas(
     _viewport_h: f32,
 ) -> BuiltCanvas {
     // Dynamic 1:1 balanced column widths fitting cleanly inside `viewport_w` with zero overflow.
-    let pad_x = if viewport_w >= 760. { 26. } else { 24. };
+    let pad_x = if viewport_w >= 760. {
+        26.
+    } else if viewport_w >= 640. {
+        20.
+    } else {
+        14.
+    };
     let col_gap = if viewport_w >= 960. {
         54.
     } else if viewport_w >= 760. {
         44.
+    } else if viewport_w >= 640. {
+        34.
     } else {
-        36.
+        26.
     };
-    let usable = (viewport_w - pad_x * 2. - col_gap * 2.).max(320.);
+    let usable = (viewport_w - pad_x * 2. - col_gap * 2.).max(300.);
     let budget = usable.min(900.);
-    let machine_w = (budget * 0.30).clamp(140., 256.);
-    let page_w = (budget * 0.32).clamp(144., 268.);
-    let terminal_w = (budget - machine_w - page_w).clamp(144., 340.);
+    let min_col = (budget * 0.28).clamp(96., 140.);
+    let machine_w = (budget * 0.30).clamp(min_col, 256.);
+    let page_w = (budget * 0.32).clamp(min_col, 268.);
+    let terminal_w = (budget - machine_w - page_w).clamp(min_col, 340.);
 
     let mut specs = Vec::new();
     let mut placed = Vec::new();
@@ -1688,7 +1688,7 @@ pub(super) fn canvas(
     let focus_scene = graph_canvas::build_edge_scene(layout.width, layout.height, &focus_edges);
     let mut focus_layer = graph_canvas::edge_layer(&focus_scene, layout.width, layout.height)
         .key("overview-focus-chain-edges");
-    if !ui.reduce_motion && !focus_edges.is_empty() {
+    if !ui.reduce_motion && !focus_edges.is_empty() && state.control_tab_dir == 0 {
         focus_layer = focus_layer.sequence(rune::Sequence::new(EDGE_REVEAL));
     }
 
@@ -1757,6 +1757,7 @@ pub(super) fn canvas(
                 let target = model.nav[page.nav_idx].target.clone();
                 node_spring_transition(
                     ui,
+                    state,
                     row()
                         .key(format!("overview-page-{}", page.id))
                         .absolute(b.x, b.y)
@@ -1769,6 +1770,7 @@ pub(super) fn canvas(
                 let target = model.nav[leaf.nav_idx].target.clone();
                 node_spring_transition(
                     ui,
+                    state,
                     row()
                         .key(format!("overview-terminal-{}", leaf.session_id))
                         .absolute(b.x, b.y)

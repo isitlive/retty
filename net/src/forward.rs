@@ -536,6 +536,7 @@ struct MapState {
     remote_host: String,
     remote_port: u16,
     local_port: u16,
+    bound: bool,
     connector: Mutex<Arc<dyn Connector>>,
     /// Only changed while `stats` is locked.
     closed: AtomicBool,
@@ -597,7 +598,9 @@ impl MapState {
         for conn in conns.values() {
             conn.abort();
         }
-        crate::wake_tcp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port)));
+        if self.bound {
+            crate::wake_tcp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, self.local_port)));
+        }
     }
 }
 
@@ -1093,6 +1096,7 @@ impl ForwardManager {
             remote_host: host,
             remote_port: port,
             local_port,
+            bound: true,
             connector: Mutex::new(connector),
             closed: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
@@ -1151,6 +1155,61 @@ impl ForwardManager {
             Err(e) => mapping.record_error(e.to_string()),
         }
         result
+    }
+
+    /// Inserts an inert in-memory mapping without binding any socket, for UI previews and tests.
+    pub fn insert_preview_mapping(&self, mut spec: Mapping) -> Mapping {
+        struct PreviewConnector;
+        impl Connector for PreviewConnector {
+            fn connect(&self, _host: &str, _port: u16) -> io::Result<RemoteStream> {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "preview mapping has no live transport",
+                ))
+            }
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        spec.id = id;
+        let traffic = TrafficCounters::new(TrafficSource::PortForward);
+        if spec.tx_bytes > 0 {
+            traffic.record_tx(spec.tx_bytes);
+        }
+        if spec.rx_bytes > 0 {
+            traffic.record_rx(spec.rx_bytes);
+        }
+        for _ in 0..spec.failed_connections {
+            traffic.record_failure(crate::traffic::TrafficErrorKind::ConnectionRefused);
+        }
+        let key = (
+            spec.machine_id.clone(),
+            spec.remote_host.clone(),
+            spec.remote_port,
+        );
+        let mapping = Arc::new(MapState {
+            id,
+            machine_id: spec.machine_id,
+            remote_host: spec.remote_host,
+            remote_port: spec.remote_port,
+            local_port: spec.local_port,
+            bound: false,
+            connector: Mutex::new(Arc::new(PreviewConnector)),
+            closed: AtomicBool::new(false),
+            next_conn: AtomicU64::new(1),
+            traffic,
+            stats: Mutex::new(Stats {
+                active: spec.active_connections,
+                total: spec.total_connections,
+                last_used: spec.last_used,
+                pinned: spec.pinned,
+                last_error: spec.last_error,
+                conns: HashMap::new(),
+            }),
+        });
+        let snap = mapping.snapshot();
+        let mut state = lock(&self.inner.state);
+        state.mappings.insert(id, mapping);
+        state.by_key.insert(key, id);
+        snap
     }
 
     /// Snapshots of all mappings, ordered by id.

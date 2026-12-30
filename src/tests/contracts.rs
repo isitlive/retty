@@ -191,10 +191,6 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
                 );
             }
             assert!(
-                !(line.contains("\"note.json\"") && rel != "daemon/src/notes.rs"),
-                "[SINGLE-WRITER FAIL] {rel}:{line_no}: note.json outside daemon/src/notes.rs"
-            );
-            assert!(
                 !(line.contains("\"transfer.json\"") && rel != "daemon/src/transfer.rs"),
                 "[SINGLE-WRITER FAIL] {rel}:{line_no}: transfer.json outside daemon/src/transfer.rs"
             );
@@ -262,7 +258,7 @@ fn workspace_modal_and_stacked_overlays_enforce_zero_pty_leakage() {
 
 #[cfg(unix)]
 #[test]
-fn shell_daemon_osc_quarantine_upgrade_generation_and_canvas_isolation() {
+fn shell_daemon_osc_quarantine_and_upgrade_generation() {
     use crate::core::host_lifecycle::{HostEvent, HostIdentity};
     use crate::core::notify::{AlertKind, SessionActivity};
 
@@ -295,7 +291,6 @@ fn shell_daemon_osc_quarantine_upgrade_generation_and_canvas_isolation() {
     rt.state.activate_terminal(t1);
     rt.frame(0.3);
 
-    let s1 = rt.state.session(t1).unwrap().daemon_id().unwrap();
     let s2 = rt.state.session(t2).unwrap().daemon_id().unwrap();
     let mut client = retty_daemon::Client::connect(&sock).unwrap();
 
@@ -322,17 +317,7 @@ fn shell_daemon_osc_quarantine_upgrade_generation_and_canvas_isolation() {
         }
     }
 
-    // 2. Stateless Canvas note targets ONLY s1 without polluting sibling s2.
-    retty_daemon::Client::post_note(&sock, "Arch".into(), Some(s1), "# Report", &mut []).unwrap();
-    assert!(wait(&mut rt, |s| {
-        s.scratchpad
-            .canvas(t1)
-            .active()
-            .is_some_and(|a| a.title == "Arch")
-    }));
-    assert!(rt.state.scratchpad.canvas(t2).artifacts.is_empty());
-
-    // 3. Same-socket daemon restart advances HostLifecycleCore generation and restores Notes watch.
+    // 2. Same-socket daemon restart advances HostLifecycleCore generation cleanly.
     let local_host = rt
         .state
         .config
@@ -379,17 +364,6 @@ fn shell_daemon_osc_quarantine_upgrade_generation_and_canvas_isolation() {
             .generation
             > gen_v1
     );
-    retty_daemon::Client::post_note(&sock, "Post-Upgrade".into(), None, "after restart", &mut [])
-        .unwrap();
-    assert!(wait(&mut rt, |s| {
-        s.focused_id().is_some_and(|id| {
-            s.scratchpad
-                .canvas(id)
-                .artifacts
-                .iter()
-                .any(|a| a.title == "Post-Upgrade")
-        })
-    }));
     let _ = client2.shutdown(true);
     let _ = server2.join();
 }

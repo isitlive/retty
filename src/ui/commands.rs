@@ -116,29 +116,6 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 s.split_down();
             }),
         ));
-    items = items.child(if has_selection {
-        item(
-            "ctx-open-canvas",
-            tr!(ui, "canvas.openSelection"),
-            String::new(),
-            alive,
-            Box::new(move |s, _| {
-                s.activate_terminal(id);
-                s.open_selection_in_canvas(id);
-            }),
-        )
-    } else {
-        item(
-            "ctx-open-canvas",
-            tr!(ui, "canvas.open"),
-            state.shortcut_label(ShortcutAction::ToggleScratchpad),
-            alive,
-            Box::new(move |s, _| {
-                s.activate_terminal(id);
-                s.toggle_scratchpad();
-            }),
-        )
-    });
     items = items
         .child(sep(ui))
         .child(item(

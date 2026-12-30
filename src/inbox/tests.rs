@@ -938,7 +938,7 @@ fn auto_save_dir_exports_completed_receipt_without_clearing_unread() {
     let exported = export_dir.join(&record.file.name);
     until(|| {
         inbox.poll(true, &mut None);
-        exported.exists()
+        exported.exists() && inbox.confirmation.is_some()
     });
     assert_eq!(fs::read(&exported).unwrap(), payload);
     assert_eq!(inbox.unread(), 1);

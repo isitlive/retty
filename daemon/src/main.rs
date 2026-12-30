@@ -17,19 +17,21 @@ fn main() -> std::io::Result<()> {
         (None, None, None) => retty_daemon::socket_path()?,
         (Some(flag), Some(path), None) if flag == "--socket" => path.into(),
         (Some(flag), Some(path), None) if flag == "--ensure" => return ensure(path.as_ref()),
-        (Some(flag), None, None) if flag == "--version" => {
+        (Some(flag), None, None) if flag == "--version" || flag == "-V" => {
             println!("{}", retty_daemon::build_id());
             return Ok(());
         }
-        (Some(flag), None, None) if flag == "--help" => {
+        (Some(flag), None, None) if flag == "--help" || flag == "-h" => {
             println!("Usage: retty-daemon [--socket PATH | --ensure PATH | --version]");
+            println!();
             println!("{}", retty_daemon::FILE_HELP);
+            println!();
             println!("{}", retty_net::relay::RELAY_HELP);
             return Ok(());
         }
         _ => {
             return Err(Error::other(
-                "usage: retty-daemon [--socket PATH | --ensure PATH | --version]",
+                "usage: retty-daemon [--socket PATH | --ensure PATH | --version | --help]",
             ));
         }
     };

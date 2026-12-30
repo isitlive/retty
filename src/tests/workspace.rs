@@ -708,14 +708,11 @@ fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_str
     rt.state.open_servers_settings();
     rt.frame(0.2);
 
-    assert!(rt.find("servers-topology-metrics").is_none());
+    assert!(rt.find("servers-topology-diagram").is_none());
     press_button(&mut rt, "servers-topology");
     rt.frame(0.33);
-    assert!(rt.find("servers-topology-metrics").is_some());
-    assert!(rt.find("servers-metric-configured").is_some());
-    assert!(rt.find("servers-metric-online").is_some());
-    assert!(rt.find("servers-metric-routes").is_some());
-    assert!(rt.find("servers-metric-indirect").is_some());
+    assert!(rt.find("servers-topology-diagram").is_some());
+    assert!(rt.find("servers-topology-metrics").is_none());
 
     assert!(rt.find("servers-topology-canvas").is_some());
     let local_rect = rt.presented("topo-node-local").unwrap().0;
@@ -1690,9 +1687,8 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
     assert!(rt.find("ctx-paste").is_some());
     assert!(rt.find("ctx-split-right").is_some());
     assert!(rt.find("ctx-split-down").is_some());
-    // Context menu always exposes Copy Screen and Canvas entry.
+    // Context menu exposes Copy Screen, Find, and Clear.
     assert!(rt.find("ctx-copy-screen").is_some());
-    assert!(rt.find("ctx-open-canvas").is_some());
     assert!(rt.find("ctx-find").is_some());
     assert!(rt.find("ctx-clear").is_some());
     assert!(
@@ -2717,7 +2713,7 @@ fn permissions_onboarding_blocks_pty_persists_checked_version_and_roundtrips_fro
 
 #[cfg(unix)]
 #[test]
-fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_canvas() {
+fn attention_hub_and_inbox_open_centered_chime_on_transfers() {
     let mut state = state_with_terminal();
     let remote = config::Machine::ssh("Build 01", "ops@build01.invalid");
     let remote_id = remote.id.clone();
@@ -2725,7 +2721,7 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     state.opened_machines.insert(remote_id.clone());
     let first = state.focused_id().unwrap();
     state.add_terminal();
-    let second = state.focused_id().unwrap();
+    let _second = state.focused_id().unwrap();
     state.activate_terminal(first);
     let machine_id = state.current_machine_id().to_owned();
     state.inbox.entries.push(crate::inbox::Entry {
@@ -2744,20 +2740,6 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
             received_at: Some(1),
         },
     });
-    // Seed an unread Agent Canvas note on the background terminal (`second`).
-    let canvas = state.scratchpad.canvas_mut(second);
-    canvas.artifacts.push(crate::scratchpad::CanvasArtifact {
-        id: 99,
-        title: "Bench Report".into(),
-        original: "# Ready".into(),
-        source: rune::TextEdit::new("# Ready"),
-        host: Some(machine_id.clone()),
-        base_dir: None,
-        daemon_note_id: None,
-        images: Vec::new(),
-    });
-    canvas.active_artifact = Some(99);
-    canvas.unread = 1;
 
     let mut rt = runtime(state);
     rt.set_viewport((1280., 800.), 1.);
@@ -2787,25 +2769,18 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     assert!(rt.state.inspected_machine().is_none());
     assert!(rt.find("inbox-source-strip").is_some());
 
-    // 3. Opening remote file browser inside Files works via flat strip and returns cleanly to history.
-    press_button(&mut rt, "inbox-browse-local");
+    // 3. Opening remote file browser inside Files works via top-level mode switcher and returns cleanly to history.
+    press_button(&mut rt, "inbox-mode-browse");
     rt.frame(2.9);
+    assert!(rt.find("inbox-browse-local").is_some());
+    press_button(&mut rt, "inbox-browse-local");
     rt.frame(3.0);
     assert!(rt.state.inbox.fetch_open);
     press_button(&mut rt, "inbox-mode-history");
     rt.frame(3.05);
     assert!(!rt.state.inbox.fetch_open);
 
-    // 4. Jumping to next attention jumps to the unread Agent Canvas note AND opens Canvas automatically.
-    assert!(rt.state.jump_next_attention());
-    rt.frame(4.1);
-    assert_eq!(rt.state.focused_id(), Some(second));
-    assert!(
-        rt.state.scratchpad_dock_visible() || rt.state.scratchpad_open(),
-        "jumping to an unread Agent Canvas note must open Canvas automatically"
-    );
-
-    // 6. Non-PTY attention chimes honor notify_sound and CHIME_MIN_GAP_SECS rate limiting.
+    // 4. Non-PTY attention chimes honor notify_sound and CHIME_MIN_GAP_SECS rate limiting.
     rt.state.config.notify_sound = true;
     rt.state
         .inbox
@@ -2976,8 +2951,8 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
     ));
     assert!(rt.find("help-guide").is_some());
     assert!(rt.find("help-open-docs").is_none());
+    assert!(rt.find("help-card-principles").is_some());
     assert!(rt.find("help-card-philosophy").is_some());
-    assert!(rt.find("help-card-notifications").is_some());
     assert!(rt.find("help-card-legend").is_some());
     assert!(rt.find("help-legend-working").is_some());
     assert!(rt.find("help-legend-idle").is_some());

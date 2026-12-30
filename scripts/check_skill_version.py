@@ -104,7 +104,7 @@ def check_skill_source(root: Path) -> List[str]:
         "retty_version:",
         "protocol:",
         f"repository: {EXPECTED_REPOSITORY}",
-        "retty view",
+        "retty send",
     )
     return [
         f"daemon/src/skill.rs: missing required binding token `{token}`"

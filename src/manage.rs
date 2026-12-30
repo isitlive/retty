@@ -119,7 +119,7 @@ pub(crate) struct CloseRequest {
 impl CloseRequest {
     pub(crate) fn new(state: &AppState, id: usize) -> Option<Self> {
         let session = state.session(id)?;
-        if !session.alive() && !state.scratchpad.canvas(id).has_unsent_edits() {
+        if !session.alive() {
             return None;
         }
         Some(Self {
@@ -135,7 +135,7 @@ impl CloseRequest {
 
     pub(crate) fn new_from_overview(state: &AppState, id: usize) -> Option<Self> {
         let session = state.session(id)?;
-        if !session.alive() && !state.scratchpad.canvas(id).has_unsent_edits() {
+        if !session.alive() {
             return None;
         }
         Some(Self {
@@ -400,8 +400,6 @@ impl AppState {
         self.control_modal = None;
         self.server_other_modal = None;
         self.panel = Panel::None;
-        self.scratchpad.zoom_target = None;
-        self.scratchpad.drop_hover = false;
         self.focus_form = false;
         self.focus_requested = true;
     }
@@ -474,7 +472,6 @@ impl AppState {
         matches!(&self.panel,Panel::Settings(f) if f.servers.pending_exit.is_some())
             || self.confirm_delete.is_some()
             || self.closing.is_some()
-            || self.scratchpad.closing_document().is_some()
     }
 
     /// Requests deletion of the active server or inspected workspace.
@@ -515,10 +512,6 @@ impl AppState {
                     self.open_control_tab(tab);
                 }
             }
-            return;
-        }
-        if self.scratchpad.finish_document_close(true) {
-            self.focus_canvas_editor();
             return;
         }
         if let Some(request) = self.closing.take() {
@@ -565,10 +558,6 @@ impl AppState {
         if let Panel::Settings(form) = &mut self.panel
             && form.servers.pending_exit.take().is_some()
         {
-            return;
-        }
-        if self.scratchpad.finish_document_close(false) {
-            self.focus_canvas_editor();
             return;
         }
         if self.closing.take().is_some() {
@@ -663,23 +652,6 @@ impl AppState {
                 return;
             }
             self.dismiss_panel();
-            return;
-        }
-        if self.scratchpad_dock_captures_input() {
-            if self.scratchpad.zoom_target.is_some() {
-                self.scratchpad.close_zoom();
-                return;
-            }
-            self.scratchpad.dock.editor_focused = false;
-            self.focus_requested = true;
-            return;
-        }
-        if self.scratchpad_open() {
-            if self.scratchpad.zoom_target.is_some() {
-                self.scratchpad.close_zoom();
-                return;
-            }
-            self.close_scratchpad();
             return;
         }
         self.dismiss_panel();
@@ -976,7 +948,7 @@ impl AppState {
         let Some(session) = self.session(id) else {
             return;
         };
-        if !session.alive() && !self.scratchpad.canvas(id).has_unsent_edits() {
+        if !session.alive() {
             self.close_terminal(id);
             return;
         }
@@ -1029,6 +1001,8 @@ impl AppState {
         if let Panel::Overview { inspector, .. } = &mut self.panel {
             *inspector = None;
         }
+        self.overview_detail_drag = None;
+        self.overview_detail_at_limit = false;
         self.net_ui.close_controls();
     }
 
@@ -1084,7 +1058,8 @@ impl AppState {
             Panel::None
             | Panel::Overview { .. }
             | Panel::CommandMenu { .. }
-            | Panel::TerminalMenu(_) => {}
+            | Panel::TerminalMenu(_)
+            | Panel::SplitComposer => {}
         }
     }
 
@@ -1108,6 +1083,9 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self) {
+        if !self.in_control_mode() {
+            self.control_tab_dir = 0;
+        }
         let return_to_inbox = self.inbox_open();
         self.open_settings_inner(return_to_inbox, None);
     }
@@ -1285,6 +1263,7 @@ impl AppState {
     }
 
     pub fn settings_tab(&mut self, tab: SettingsTab) {
+        self.control_tab_dir = 0;
         if self.control_modal.is_some() {
             self.dismiss_control_modal();
         }
@@ -2493,7 +2472,6 @@ impl AppState {
                 view.tab_meta.insert(new_id, meta);
             }
         }
-        self.scratchpad.replace_session(id, new_id);
         if let Some(resume) = self.pending_resumes.remove(&id) {
             self.pending_resumes.insert(new_id, resume);
         }

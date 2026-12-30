@@ -260,11 +260,8 @@ fn is_terminal_grid_element(el: &ElementInfo) -> bool {
 }
 
 fn is_clipped_canvas_child(el: &ElementInfo, parent: &ElementInfo) -> bool {
-    // rune-mermaid pads SVG edge hit-target boxes (`e:*`) by 12px around bezier curves inside `diagram/fit`,
-    // and `overview-canvas` pans/zooms `overview-tree-canvas` freely inside a soft-clipped infinite viewport.
-    (parent.key.as_deref() == Some("fit") && el.key.as_deref().is_some_and(|k| k.starts_with("e:")))
-        || (parent.key.as_deref() == Some("overview-canvas")
-            && el.key.as_deref() == Some("overview-tree-canvas"))
+    parent.key.as_deref() == Some("overview-canvas")
+        && el.key.as_deref() == Some("overview-tree-canvas")
 }
 
 fn is_floating_layer_root(el: &ElementInfo) -> bool {
@@ -280,11 +277,12 @@ fn is_floating_layer_root(el: &ElementInfo) -> bool {
                 | "drawer"
                 | "scrim"
                 | "image-preview"
-                | "tab-scratchpad-layer"
                 | "search-bar"
                 | "link-preview"
                 | "terminal-resize-hint"
                 | "notice"
+                | "split-composer"
+                | "tab-drop-overlay"
         ) || k.starts_with("session-net-stale-")
             || k.starts_with("scroll-bottom-")
             || k.starts_with("session-status-")
@@ -410,70 +408,6 @@ fn assert_clean_frame(rt: &mut Runtime<AppState>, label: &str, vp: (f32, f32)) {
         "layout audit failed for {label} at {vp:?}:\n{}",
         issues.join("\n")
     );
-}
-
-#[cfg(unix)]
-fn assert_stable_frames(
-    rt: &mut Runtime<AppState>,
-    label: &str,
-    vp: (f32, f32),
-    expect_dock: bool,
-) {
-    // Let initial layout settle, then run 10 consecutive 60Hz frames checking zero
-    // layout violations, zero Canvas Dock/Full oscillation, and <= 0.5px rect drift.
-    for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
-    }
-    let mut prev_mode: Option<(bool, bool)> = None;
-    let mut prev_pane: Option<[f32; 4]> = None;
-    let mut prev_dock: Option<[f32; 4]> = None;
-    for frame_idx in 0..10 {
-        rt.frame(1.0 / 60.0);
-        let elements = rt.elements();
-        let issues = layout_violations(&elements, vp);
-        assert!(
-            issues.is_empty(),
-            "layout audit failed for {label} frame={frame_idx} at {vp:?}:\n{}",
-            issues.join("\n")
-        );
-        let mode = (
-            rt.state.scratchpad_dock_visible(),
-            rt.state.scratchpad_open(),
-        );
-        if expect_dock {
-            assert!(
-                mode.0 && !mode.1 && rt.find("tab-scratchpad-dock").is_some(),
-                "{label} frame={frame_idx} at {vp:?}: expected Docked Canvas (`tab-scratchpad-dock`), got mode={mode:?}"
-            );
-        }
-        if let Some(prev) = prev_mode {
-            assert_eq!(
-                mode, prev,
-                "{label} frame={frame_idx} at {vp:?}: Canvas mode oscillated {prev:?} -> {mode:?}"
-            );
-        }
-        prev_mode = Some(mode);
-        let pane_rect = rt.presented(app::PRIMARY_PANE).map(|(r, _)| r);
-        let dock_rect = rt.presented("tab-scratchpad-dock").map(|(r, _)| r);
-        if let (Some(a), Some(b)) = (prev_pane, pane_rect) {
-            for k in 0..4 {
-                assert!(
-                    (a[k] - b[k]).abs() <= 0.5,
-                    "{label} frame={frame_idx} at {vp:?}: primary pane drifted {a:?} -> {b:?}"
-                );
-            }
-        }
-        if let (Some(a), Some(b)) = (prev_dock, dock_rect) {
-            for k in 0..4 {
-                assert!(
-                    (a[k] - b[k]).abs() <= 0.5,
-                    "{label} frame={frame_idx} at {vp:?}: canvas dock drifted {a:?} -> {b:?}"
-                );
-            }
-        }
-        prev_pane = pane_rect;
-        prev_dock = dock_rect;
-    }
 }
 
 #[test]
@@ -889,84 +823,6 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                     (w, h),
                 );
                 rt.state.close_panel();
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
-    use crate::scratchpad::{ArtifactViewMode, CanvasLayout};
-
-    let sample = "# 自动化排版与几何压测报告\n\n\
-        包含中文、超长不可断链接 https://github.com/anomalyco/rune/issues/11131?parameter=super_long_unbreakable_segment_for_wrap_audit 与行内公式 $E = mc^2$。\n\n\
-        $$\n\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} y_i \\log \\hat{y}_i + \\lambda \\|\\theta\\|_2^2\n$$\n\n\
-        | 模型 | 吞吐 (tok/s) | 备注 |\n\
-        | --- | ---: | --- |\n\
-        | Baseline | 1240.5 | 稳定基线 |\n\
-        | Canary | 1580.2 | 上游 Rune 自动同步校验 |\n\n\
-        ```mermaid\nflowchart LR\n  A[上游 Rune 提交] --> B[无头布局审计]\n  B --> C[自动合并或 Bisect 告警]\n```\n";
-
-    use crate::appearance::Theme;
-    for (theme, dark) in [
-        (Theme::Dark, true),
-        (Theme::Light, false),
-        (Theme::Forest, true),
-        (Theme::System, false),
-        (Theme::System, true),
-    ] {
-        for (w, h) in [
-            (600.0_f32, 480.0_f32),
-            (820.0_f32, 560.0_f32),
-            (960.0_f32, 640.0_f32),
-            (1280.0_f32, 800.0_f32),
-        ] {
-            let mut cfg = local_config();
-            cfg.appearance.theme = theme;
-            cfg.reduce_motion = true;
-            let mut state = AppState::with_config(cfg);
-            let expect_dock_when_requested = w >= crate::scratchpad::DOCK_MIN_WIDTH;
-            state.add_terminal();
-            let tab_id = state.focused_id().unwrap();
-            state.scratchpad.push_artifact(
-                tab_id,
-                "几何回归压测报告".into(),
-                sample.into(),
-                None,
-                true,
-            );
-            state.scratchpad.canvas_mut(tab_id).composer.edit = rune::TextEdit::new(
-                "草稿输入：验证中文、引用与分栏布局无溢出。\n\n- 第一项\n- 第二项",
-            );
-
-            let mut rt = app(AppSpec {
-                setup: Some(setup),
-                poll: Some(poll),
-                on_key: Some(on_key),
-                ..AppSpec::without_init("Retty", (w, h), ui::view)
-            })
-            .with_state(state)
-            .headless_runtime(
-                (w, h),
-                Env {
-                    system_dark: dark,
-                    scale: 2.0,
-                },
-            );
-            for layout in [CanvasLayout::Docked, CanvasLayout::Full] {
-                for mode in [ArtifactViewMode::Read, ArtifactViewMode::Source] {
-                    rt.update(|s, _| {
-                        s.scratchpad.set_layout(tab_id, layout);
-                        s.scratchpad.set_view_mode(tab_id, mode);
-                    });
-                    assert_stable_frames(
-                        &mut rt,
-                        &format!("canvas-{layout:?}-{mode:?}(theme={theme:?},dark={dark})"),
-                        (w, h),
-                        layout == CanvasLayout::Docked && expect_dock_when_requested,
-                    );
-                }
             }
         }
     }

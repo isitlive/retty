@@ -164,8 +164,6 @@ impl AppState {
                 let view = self.pages.entry(page.id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
-                self.scratchpad.retain_delivery_target(Some(id));
-                self.scratchpad.dock.editor_focused = false;
                 self.focus_requested = true;
                 self.acknowledge(tr!("ssh.loginTab"));
             }
@@ -212,8 +210,6 @@ impl AppState {
                 let view = self.pages.entry(page_id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
-                self.scratchpad.retain_delivery_target(Some(id));
-                self.scratchpad.dock.editor_focused = false;
                 self.focus_requested = true;
                 self.notice = None;
                 self.save();
@@ -295,7 +291,6 @@ impl AppState {
                 // The copy starts unpinned and automatic; pinned order is stable.
                 view.tabs.push(new_id);
                 view.active = Some(new_id);
-                self.scratchpad.retain_delivery_target(Some(new_id));
                 self.focus_requested = true;
                 self.notice = None;
                 self.save();
@@ -362,7 +357,6 @@ impl AppState {
             }
             if view.active == Some(id) {
                 view.active = Some(new_id);
-                self.scratchpad.retain_delivery_target(Some(new_id));
             }
             for group in &mut view.groups {
                 if let Some(slot) = group.members.iter_mut().find(|member| **member == id) {
@@ -376,7 +370,6 @@ impl AppState {
                 view.tab_meta.insert(new_id, meta);
             }
         }
-        self.scratchpad.replace_session(id, new_id);
         if let Some(resume) = self.pending_resumes.remove(&id) {
             self.pending_resumes.insert(new_id, resume);
         }
@@ -610,11 +603,6 @@ impl AppState {
         self.show_page(page_id);
         #[cfg(unix)]
         self.resume_page();
-        if let Some(id) = self.focused_id()
-            && (self.scratchpad_open() || self.scratchpad_dock_visible())
-        {
-            self.scratchpad.mark_read(id);
-        }
         self.save();
     }
 
@@ -638,11 +626,7 @@ impl AppState {
         self.close_search();
         self.renaming = None;
         self.tab_renaming = None;
-        if changing {
-            self.scratchpad.retain_delivery_target(None);
-            self.scratchpad.dock.editor_focused = false;
-            self.scratchpad.clear_ui_transient();
-        }
+        let _ = changing;
         #[cfg(unix)]
         {
             let _ = self
@@ -804,10 +788,6 @@ impl AppState {
         let Some(session) = self.session(id) else {
             return;
         };
-        if self.scratchpad.canvas(id).has_unsent_edits() {
-            self.closing = crate::manage::CloseRequest::new(self, id);
-            return;
-        }
         if !session.alive() {
             self.close_terminal(id);
             return;
@@ -872,7 +852,7 @@ impl AppState {
             if self.has_modal_overlay() || !request.valid_for_probe(self) {
                 continue;
             }
-            if busy || self.scratchpad.canvas(request.id).has_unsent_edits() {
+            if busy {
                 if self.closing.is_none() {
                     self.closing = crate::manage::CloseRequest::new(self, request.id);
                     changed = true;

@@ -13,7 +13,6 @@ mod input;
 mod layout_audit;
 mod monkey;
 mod network_ui;
-mod scratchpad;
 mod servers;
 mod sessions;
 #[cfg(unix)]

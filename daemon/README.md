@@ -105,7 +105,7 @@ impl ShutdownHandle {
 
 ## 协议
 
-当前协议版本是 `20`。托管终端中的 `retty view` 向指定会话提交文档副本。程序通过 `retty context --json` 查询会话标识和服务可用性，使用方式见[画布与文件传输](../website/agents/index.md)。
+当前协议版本是 `20`。托管终端内的程序可通过 `retty context --json`、`retty skill`、`retty send` / `inbox` 与 `retty peers` / `exec` 无状态接入，无需注册或修改第三方配置。
 
 协议 9 为创建会话增加可选的 `colors`，通过 `palette` 更新后续查询所用的颜色。数组依次包含前景、背景、光标和 16 个 ANSI 色值，均为 RGB 整数。历史查询可选 `logical`，默认仍按物理行返回。旧 PTY 进程继续存活期间跳过这些扩展。见[终端兼容性](../docs/terminal-compatibility.md)。
 

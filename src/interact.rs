@@ -489,7 +489,6 @@ impl AppState {
                 self.selection_scroll = None;
                 self.pressed_link = None;
                 self.link_hover = None;
-                self.scratchpad.dock.editor_focused = false;
                 self.focus_slot(slot);
                 tx.focus(crate::app::pane_name(slot), false);
                 if let Some(session) = self.session(id)
@@ -1263,7 +1262,6 @@ impl AppState {
             .map(|search| search.edit.text.clone())
             .or_else(|| self.selected_text().filter(|text| !text.contains('\n')))
             .unwrap_or_default();
-        self.scratchpad.dock.editor_focused = false;
         let mut edit = TextEdit::new(text.clone());
         edit.anchor = 0;
         edit.focus = text.len();

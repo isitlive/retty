@@ -19,8 +19,8 @@ Retty 桌面端采用纯 Rust + [Rune](https://github.com/anomalyco/rune) 渲染
 
 **核心立意**：Retty 是一个**跨机器、持久化、专为「人 + 任意 CLI Agent」协作设计的原生终端工作区**。所有演进必须服务于三根不可替代的支柱：
 1. **跨机持久传输与零配置部署**：原生低开销终端渲染 + SSH 自动部署单文件静态 `retty-daemon` + 多节点探测/跳板/镜面反射。
-2. **并排阅读与反馈**。画布按终端隔离 Markdown、公式、图表和图片，文件传输面板用于跨机器收发文件。
-3. **程序接入**。脚本或 CLI Agent 可以调用 `retty view`、`retty send`，并通过 `OSC 7501`、`OSC 9;4` 或 `BEL` 表达状态。
+2. **多页分屏与双向文件传输**：同工作区内自由切分与编排分屏页，文件传输面板支持只读浏览在线机器与 SHA-256 校验收发。
+3. **无状态程序接入**：脚本或 CLI Agent 可直接调用 `retty context`、`retty skill`、`retty send` / `inbox`、`retty peers` / `exec`，并通过 `OSC 7501`、`OSC 9;4` 或 `BEL` 表达状态。
 
 **坚决不做清单（防腐烂红线）**：
 - **不做代码编辑器 / Diff Review / PR 审查面板**：不维护第二套 IDE、语法树或行级审阅系统，专注终端与结构化阅读/表达。
@@ -49,19 +49,19 @@ flowchart TB
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
     TermRT["TerminalRuntime (terminal.rs · retty-vt · DrainBudget · 渲染数据面)"]
     HostRT["HostTransport (hosts.rs · deploy.rs · OpenSSH · retty-net 转发/共享)"]
-    DaemonPort["DaemonClientPort (Notes / Outbox 订阅与 RPC)"]
+    DaemonPort["DaemonClientPort (Outbox 订阅与 RPC)"]
     DiskIO["DiskAdapters (storage.rs · inbox/)"]
-    TimerRT["Timer & Uploader (延迟回车计时 · 远端草稿暂存 · 剪贴板上传)"]
+    TimerRT["Timer & Uploader (延迟回车计时 · 剪贴板上传)"]
   end
 
   DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
   subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Mesh Relay)"]
-    Daemon["4. Retty Daemon (daemon/ · 协议 19 · pty-holder 进程池)"]
-    DaemonDB["Daemon 持久化目录 (notes · outbox · cache)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 20 · pty-holder 进程池)"]
+    DaemonDB["Daemon 持久化目录 (outbox · cache · relay.json)"]
   end
 
-  Agent["5. 外部程序 (retty view / send · OSC)"]
+  Agent["5. 外部程序 (retty send / peers / exec · OSC)"]
 
   UI -- "UserIntent" --> Core
   Core -- "只读状态 / 派生视图" --> UI
@@ -72,7 +72,7 @@ flowchart TB
 
   DiskIO -- "唯一写者" --> DeskDB
   HostRT <-- "SSH ControlMaster / 独立 Forward & SOCKS 通道" --> Daemon
-  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 19)" --> Daemon
+  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 20)" --> Daemon
   TermRT <-- "PTY 帧流 / 输入字节" --> Daemon
 
   Daemon -- "唯一写者" --> DaemonDB
@@ -86,8 +86,8 @@ flowchart TB
 | **1. Rune UI** | [`src/ui/`](../src/ui.rs) | 读取只读状态与派生视图；直读 `TerminalRuntime` 屏幕句柄渲染；将用户操作转为意图；维护纯视觉临时态（弹簧、hover 坐标、IME 组合态） | 禁止直接写磁盘、发 RPC、spawn 线程或直接写 PTY；禁止在 UI 闭包里塞业务修补逻辑 |
 | **2. Desktop Core** | [`core/src/`](../core/src/lib.rs) (`retty-core`) | 纯同步 `step(event, now) -> Vec<Effect>`；维护主机连接代际、粘贴上传守卫、断线重连探活与模态优先级；提供只读派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`；禁止依赖 `rune`/`tokio`/`portable-pty`/`retty-daemon` |
 | **3. Desktop Shell** | [`src/app.rs`](../src/app.rs)、[`src/manage.rs`](../src/manage.rs)、[`src/hosts.rs`](../src/hosts.rs)、[`src/terminal.rs`](../src/terminal.rs) | 执行 Core 下发的 `Effect`（SSH、Daemon RPC/订阅、落盘、上传、定时唤醒、向 PTY 粘贴/发送字节）；管理 `retty-vt` 与 `DrainBudget`；把结果封装为不可变 `Event` 回传 Core | 禁止绕过 Core 的投递守卫或重试决策；禁止把状态机守卫条件重复散落在 `poll()` 或工作线程里 |
-| **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 管理 PTY 生命周期（`pty-holder`）、画布文档、文件队列和缓存 | 禁止修改第三方工具的私有配置或依靠进程名推测程序状态 |
-| **5. 外部程序** | 脚本或 CLI Agent | 使用 `retty context`、`retty view`、`retty send` 与 OSC 状态信号 | 不直接操作 Retty 的内部存储 |
+| **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 管理 PTY 生命周期（`pty-holder`）、文件队列、缓存、Mesh 中继与网络驱动 | 禁止修改第三方工具的私有配置或依靠进程名推测程序状态 |
+| **5. 外部程序** | 脚本或 CLI Agent | 使用 `retty context`、`retty skill`、`retty send` / `inbox`、`retty peers` / `exec` 与 OSC 状态信号 | 不直接操作 Retty 的内部存储 |
 
 ### 2.2 持久化存储「唯一写者」矩阵
 
@@ -95,7 +95,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区并拒绝覆写原字节 |
 | `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/disk.rs`](../src/inbox/disk.rs) / [`src/inbox/changes.rs`](../src/inbox/changes.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256；`sent.json` 损坏时标 `sent_blocked` 拒绝静默覆写 |
-| `daemon.sock.notes/`、`outbox/`、`cache/`、`relay.json` | 各机 Daemon 目录 | [`notes.rs`](../daemon/src/notes.rs) / [`transfer.rs`](../daemon/src/transfer.rs) / [`cache.rs`](../daemon/src/cache.rs) / [`relay_host.rs`](../daemon/src/relay_host.rs) | 校验路径、大小和元数据；`relay.json` 损坏时拒绝覆写原字节。画布本地副本的编辑不会写回这些文件 |
+| `outbox/`、`cache/`、`relay.json`、`SKILL.md` | 各机 Daemon 目录 | [`transfer.rs`](../daemon/src/transfer.rs) / [`cache.rs`](../daemon/src/cache.rs) / [`relay_host.rs`](../daemon/src/relay_host.rs) / [`skill.rs`](../daemon/src/skill.rs) | 校验路径、大小和元数据；`relay.json` 损坏时拒绝覆写原字节 |
 
 ### 2.3 状态四分类红线
 
@@ -110,17 +110,11 @@ flowchart TB
 
 ---
 
-## 3. 无状态画布与四个零 I/O 核心状态机（`core/src/` · `retty-core`）
+## 3. 四个零 I/O 核心状态机（`core/src/` · `retty-core`）
 
 主机生命周期、粘贴上传、通知与恢复由 [`retty-core`](../core/src/lib.rs) 管理，各状态机由 [`core/src/contracts.rs`](../core/src/contracts.rs) 守卫核心边界、版本栅栏与兄弟隔离。
 
-### 3.1 无状态伴生画布（Canvas · `retty view`）
-
-画布的编辑状态属于当前桌面标签。投递使用 [`PasteGuard`](../core/src/paste_guard.rs) 核对目标实例、输入版本、任务编号及焦点。切换终端会撤销待处理的投递，继续编辑会保留新版草稿。
-- 远端/本机进程可通过无状态 CLI `retty view <file>` 或 `cmd | retty view` 直接推送 Markdown、代码、表格、公式、Mermaid 与图片到对应终端旁的画布。
-- Daemon 侧仅保留 `MAX_STORED_NOTES = 32` 的 FIFO 视图存储（[`daemon/src/notes.rs`](../daemon/src/notes.rs)），不绑定 `conversation_key` 或 `binding_id`。
-
-### 3.2 `HostLifecycleCore`（[`core/src/host_lifecycle.rs`](../core/src/host_lifecycle.rs)）
+### 3.1 `HostLifecycleCore`（[`core/src/host_lifecycle.rs`](../core/src/host_lifecycle.rs)）
 
 以显式三态（`Idle` / `Attached` / `Detached`）区分 **接入（`Attach`）**、**后台分离（`Detach`）** 与 **终止任务并断开（`Kill`）**，并为每台主机维护单调递增的不可变代际快照 `HostGeneration { host, machine_name, generation, identity: HostIdentity { socket, daemon_pid, daemon_protocol, daemon_build } }`：
 
@@ -182,9 +176,9 @@ stateDiagram-v2
 - **浮层隔离**：桌面 Shell 通过 `AppState::has_modal_overlay()`（仅模态框）与 `has_blocking_overlay()`（模态框 + Canvas）直接从实时状态派生，避免维护第二份独立状态机。
 - **可选隔离 eBPF 透明网络层**：网络共享底座仍是 SSH `-R` 混合反向代理（[`net/src/proxy.rs`](../net/src/proxy.rs)）。Fake-IP DNS（`198.18.0.0/15`、[`net/src/fake_dns.rs`](../net/src/fake_dns.rs)）、IP 旁路分类与 TCP 透明桥接（[`net/src/transparent.rs`](../net/src/transparent.rs)）及 Daemon 侧客户端（[`daemon/src/net_driver.rs`](../daemon/src/net_driver.rs)）全程 `#![forbid(unsafe_code)]` 且静态 musl 兼容。可选特权辅助进程 [`net-helper/`](../net-helper/src/main.rs) 仅在用户显式 `sudo retty-net-helper install` 时安装，绝不改写全局 `iptables` 或 `/etc/resolv.conf`，通过内核 `SO_PEERCRED` 鉴权并仅挂载在 `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`。
 
-### 3.7 无状态 `retty view` 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
+### 3.6 无状态 CLI 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
 
-Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`retty send` / `inbox`、`retty view`、`retty peers` / `exec`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
+Retty Daemon（协议 `20`）仅提供零绑定、无状态的伴生工具（`retty context`、`retty skill`、`retty sessions` / `observe`、`retty send` / `inbox` / `outbox` / `cancel`、`retty peers` / `exec` / `relay`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
 
 ---
 
@@ -192,12 +186,12 @@ Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`re
 
 | Crate / 目录 | 职责 | 平台支持 |
 | :--- | :--- | :--- |
-| 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、Shell 协调器、终端渲染、画布、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
+| 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、Shell 协调器、终端渲染、多页分屏、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
 | [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的四个控制面状态机 | 全平台 |
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS/HTTP 混合代理、Fake-IP DNS 与透明桥接、Mesh Relay | 全平台 |
 | [`net-helper/`](../net-helper/src/main.rs) (`retty-net-helper`) | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（显式 `sudo retty-net-helper install` 启用、`SO_PEERCRED` 鉴权、零全局路由/DNS 污染） | Linux（其余平台编译为轻量存根） |
-| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `19` 会话守护进程、`pty-holder` 进程池、画布文档存储、`outbox`/`cache`、无特权网络驱动客户端、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `20` 会话守护进程、`pty-holder` 进程池、`outbox`/`cache`、Mesh 中继、无特权网络驱动客户端、CLI 与 Skill 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
 ---
 

@@ -297,26 +297,44 @@ mod workspace {
         id
     }
 
-    // Feed the same VT parser as real sessions, so screenshots exercise font
-    // shaping, split sizing, activity signals, tab titles and the actual grid.
+    // Feed the same VT parser as real sessions, so screenshots and interactive previews exercise
+    // font shaping, split sizing, activity signals, port-forward errors, and Chrome-style transfers.
     pub(super) fn desktop(s: &mut AppState, language: i18n::Language) {
         use crate::core::notify::{AlertItem, AlertKind};
+        use crate::inbox::{Delivery, Dispatch, Entry, Phase as FilePhase, Record};
+        use retty_daemon::{Transfer, TransferId};
+        use retty_net::forward::Mapping;
+
         s.config.appearance.language = language;
         #[cfg(not(test))]
         language.apply();
         let zh = language == i18n::Language::Chinese;
+        let now = Instant::now();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1_760_000_000, |d| d.as_secs());
+
         let prompt = "\x1b[38;2;111;217;190m~/dev/retty \x1b[38;2;172;159;255m main  \x1b[38;2;149;186;248m❯ \x1b[0m";
+        let editor_out = format!(
+            "{prompt}git diff --stat\r\n\
+             \x20src/ui/tools.rs    | 142 ++++++++++++++++++++++-------\r\n\
+             \x20src/ui/inbox.rs    | 168 ++++++++++++++++++++++-------------\r\n\
+             \x20src/ui/tabs.rs     | 214 +++++++++++++++++++++++++++++++++++++++\r\n\
+             \x20src/ui/switcher.rs |  56 ++++++++++--\r\n\
+             \x204 files changed, 488 insertions(+), 92 deletions(-)\r\n\r\n{prompt}"
+        );
         let shell = format!(
             "{prompt}cargo check --workspace\r\n\
-             \x1b[32m    Checking\x1b[0m retty-core v2.1.0\r\n\
-             \x1b[32m    Checking\x1b[0m retty-vt v2.1.0\r\n\
-             \x1b[32m    Checking\x1b[0m retty-net v2.1.0\r\n\
-             \x1b[32m    Checking\x1b[0m retty-daemon v2.1.0\r\n\
-             \x1b[32m    Checking\x1b[0m retty v2.1.0\r\n\
-             \x1b[32m    Finished\x1b[0m `dev` profile in 2.83s\r\n\r\n\
+             \x1b[32m    Checking\x1b[0m retty-core v2.5.0\r\n\
+             \x1b[32m    Checking\x1b[0m retty-vt v2.5.0\r\n\
+             \x1b[32m    Checking\x1b[0m retty-net v2.5.0\r\n\
+             \x1b[32m    Checking\x1b[0m retty-daemon v2.5.0\r\n\
+             \x1b[32m    Checking\x1b[0m retty v2.5.0\r\n\
+             \x1b[32m    Finished\x1b[0m `dev` profile in 2.41s\r\n\r\n\
              {prompt}git status --short\r\n\
-             \x20\x1b[33mM\x1b[0m src/ui/sidebar.rs\r\n\
-             \x20\x1b[33mM\x1b[0m src/ui/tabs.rs\r\n\r\n{prompt}"
+             \x20\x1b[33mM\x1b[0m src/ui/tools.rs\r\n\
+             \x20\x1b[33mM\x1b[0m src/ui/tabs.rs\r\n\
+             \x20\x1b[33mM\x1b[0m src/ui/inbox.rs\r\n\r\n{prompt}"
         );
         let docs = format!(
             "\x1b]7501;state=working\x07{prompt}pnpm docs:dev\r\n\r\n\
@@ -327,46 +345,226 @@ mod workspace {
              \x1b[90m14:26:18\x1b[0m  page reload  guide/start.md\r\n\
              \x1b[90m14:27:32\x1b[0m  hmr update   theme/style.css\r\n"
         );
+        let git_log = format!(
+            "{prompt}git log --oneline -n 6\r\n\
+             \x1b[33m9f2a4c1\x1b[0m feat(ui): split composer & tab drag-to-split\r\n\
+             \x1b[33m6c1e8b0\x1b[0m feat(files): chrome-style download progress cards\r\n\
+             \x1b[33m4b7d2e9\x1b[0m fix(overview): inspector resize limiter with red stop feedback\r\n\
+             \x1b[33m2a5f0c3\x1b[0m refactor(ui): redesign port forward cards and inline error strip\r\n\
+             \x1b[33m1e9b4a7\x1b[0m chore: remove scratchpad canvas & markdown deps\r\n\r\n{prompt}"
+        );
+        let build_err = format!(
+            "\x1b]7501;state=error\x07{prompt}cargo test --test integration\r\n\
+             \x1b[31merror[E0499]\x1b[0m: cannot borrow `*conn` as mutable more than once at a time\r\n\
+             \x1b[36m  --> \x1b[0msrc/relay.rs:184:18\r\n\
+             \x1b[36m   |\x1b[0m\r\n\
+             \x1b[36m182|\x1b[0m     let reader = conn.reader_mut();\r\n\
+             \x1b[36m   |\x1b[0m                  ---- first mutable borrow occurs here\r\n\
+             \x1b[36m184|\x1b[0m     conn.flush_frame()?;\r\n\
+             \x1b[36m   |\x1b[0m     ^^^^ second mutable borrow occurs here\r\n\r\n\
+             \x1b[31merror\x1b[0m: test failed, exited with code 101\r\n{prompt}"
+        );
+        let deploy_blocked = format!(
+            "{BLOCKED}{prompt}./scripts/release.sh v2.5.0\r\n\
+             \x1b[33m⚠\x1b[0m  {}\r\n\
+             {} [y/N]: ",
+            if zh {
+                "即将推送构建产物至生产环境节点 Build 01 (10.0.0.18)"
+            } else {
+                "Ready to push release artifacts to Build 01 (10.0.0.18)"
+            },
+            if zh {
+                "确认继续发布吗？"
+            } else {
+                "Proceed with production deploy?"
+            }
+        );
+
         let selected = add_page(
             s,
             "local",
             "Retty",
             "~/dev/retty",
             &[
-                ("editor", ""),
+                ("editor", &editor_out),
                 ("workspace", &shell),
                 ("docs", &docs),
-                ("git log", ""),
-                ("bench", ""),
+                ("git log", &git_log),
+                ("build", &build_err),
+                ("deploy", &deploy_blocked),
             ],
             1,
         );
         let page = s.pages.get_mut(&selected).unwrap();
-        page.groups.push(crate::split::Group::new(
+        // Multi-page split showcase inside ONE Workspace (`Retty` has 6 named terminals):
+        // - Standalone tab: `editor` (ready to drag onto any pane edge or outer perimeter)
+        // - Split Page 1 (2 panes, side-by-side): `workspace | docs`
+        // - Split Page 2 (3 panes, LeftMain 左大右二): `build | (git log / deploy)`
+        page.groups.push(crate::split::Group::from_preset(
             page.tabs[1..=2].to_vec(),
             page.tabs[1],
-            Default::default(),
+            crate::split::SplitPreset::Columns,
+        ));
+        page.groups.push(crate::split::Group::from_preset(
+            vec![page.tabs[4], page.tabs[3], page.tabs[5]],
+            page.tabs[4],
+            crate::split::SplitPreset::LeftMain,
         ));
         let rune = add_page(
             s,
             "local",
             "Rune",
             "~/dev/rune",
-            &[("examples", ""), ("build", "\x1b]7501;state=error\x07")],
+            &[
+                ("examples", ""),
+                (
+                    "build",
+                    "\x1b]7501;state=error\x07\x1b[31merror\x1b[0m: metal pipeline validation failed (shader bind group mismatch)\r\n",
+                ),
+            ],
             0,
         );
+
+        // Local machine port forwards (healthy pinned + errored local forward).
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: "local".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 8080,
+            local_port: 3000,
+            active_connections: 0,
+            total_connections: 4,
+            failed_connections: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_used: now.checked_sub(Duration::from_secs(45)).unwrap_or(now),
+            pinned: true,
+            last_error: None,
+        });
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: "local".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 15432,
+            local_port: 5432,
+            active_connections: 0,
+            total_connections: 3,
+            failed_connections: 3,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_used: now.checked_sub(Duration::from_secs(12)).unwrap_or(now),
+            pinned: false,
+            last_error: Some(if zh {
+                "本地转发目标 127.0.0.1:15432 拒绝连接（Connection refused），请确认对应服务正在监听。".into()
+            } else {
+                "Local forward target 127.0.0.1:15432 refused connection (Connection refused). Verify the service is listening.".into()
+            }),
+        });
+
+        // Remote 1: Build 01 — connected, multi-route (LAN + WAN), healthy latency, shared network, 3 port forwards, acts as Jump host.
         let mut build = config::Machine::ssh("Build 01", "10.0.0.18");
         build.user = Some("deploy".into());
+        build.share_network = true;
+        build.remote_daemon = true;
+        build.routes.push(config::Route {
+            id: "wan".into(),
+            label: "WAN".into(),
+            host: "build.example.net".into(),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            identity_file: None,
+            proxy_jump: None,
+            relay: None,
+        });
         let host = build.id.clone();
+        let build_rtts = [
+            26, 24, 29, 25, 22, 23, 27, 31, 25, 24, 23, 26, 28, 24, 22, 25, 27, 24, 23, 25, 29, 24,
+            23, 24,
+        ];
         s.probes.insert_for_test(
             Endpoint::machine(&build).unwrap(),
             Service::Ssh,
-            vec![Observation {
-                at: Instant::now(),
-                reading: Reading::Timed(Duration::from_millis(24)),
-            }],
+            build_rtts
+                .iter()
+                .enumerate()
+                .map(|(i, ms)| Observation {
+                    at: now
+                        .checked_sub(Duration::from_secs(((build_rtts.len() - 1 - i) * 2) as u64))
+                        .unwrap_or(now),
+                    reading: Reading::Timed(Duration::from_millis(*ms)),
+                })
+                .collect(),
         );
         s.config.upsert_machine(build);
+        s.hosts.preview_connected(&host);
+        s.preview_traffic(
+            &host,
+            retty_net::TrafficSnapshot {
+                source: retty_net::TrafficSource::ReverseShare,
+                active_conns: 4,
+                total_conns: 186,
+                failed_conns: 1,
+                tx_bytes: 1_420_000,
+                rx_bytes: 28_640_000,
+                idle_for: None,
+                last_error: retty_net::TrafficErrorKind::None,
+            },
+            retty_net::TrafficRates {
+                tx_bytes_per_sec: 48_000,
+                rx_bytes_per_sec: 612_000,
+            },
+        );
+        // Build 01 forwards: 1) Active + pinned, 2) Quiet idle, 3) Errored forward!
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: host.clone(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 5173,
+            local_port: 5173,
+            active_connections: 3,
+            total_connections: 18,
+            failed_connections: 0,
+            tx_bytes: 2_840_000,
+            rx_bytes: 19_400_000,
+            last_used: now,
+            pinned: true,
+            last_error: None,
+        });
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: host.clone(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 5432,
+            local_port: 5432,
+            active_connections: 0,
+            total_connections: 0,
+            failed_connections: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_used: now.checked_sub(Duration::from_secs(180)).unwrap_or(now),
+            pinned: false,
+            last_error: None,
+        });
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: host.clone(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 8080,
+            local_port: 8080,
+            active_connections: 0,
+            total_connections: 5,
+            failed_connections: 4,
+            tx_bytes: 12_400,
+            rx_bytes: 0,
+            last_used: now.checked_sub(Duration::from_secs(8)).unwrap_or(now),
+            pinned: true,
+            last_error: Some(if zh {
+                "远端 127.0.0.1:8080 拒绝连接（channel 3: open failed: connect failed: Connection refused）".into()
+            } else {
+                "Remote 127.0.0.1:8080 refused connection (channel 3: open failed: connect failed: Connection refused)".into()
+            }),
+        });
+
         let releases = add_page(
             s,
             &host,
@@ -383,12 +581,294 @@ mod workspace {
             &[("metrics", "\x1b]7501;state=done\x07")],
             0,
         );
+
+        // Remote 2: GPU Lab — higher latency warning, active training + CUDA OOM error terminal + timed-out forward.
+        let mut gpu = config::Machine::ssh("GPU Lab", "gpu-lab.internal");
+        gpu.user = Some("ml".into());
+        gpu.share_network = true;
+        gpu.remote_daemon = true;
+        let gpu_host = gpu.id.clone();
+        let gpu_rtts = [
+            148, 162, 155, 174, 189, 166, 158, 192, 178, 164, 181, 170, 159, 184, 196, 172, 165,
+            179, 188, 176, 168, 182, 190, 186,
+        ];
+        s.probes.insert_for_test(
+            Endpoint::machine(&gpu).unwrap(),
+            Service::Ssh,
+            gpu_rtts
+                .iter()
+                .enumerate()
+                .map(|(i, ms)| Observation {
+                    at: now
+                        .checked_sub(Duration::from_secs(((gpu_rtts.len() - 1 - i) * 2) as u64))
+                        .unwrap_or(now),
+                    reading: Reading::Timed(Duration::from_millis(*ms)),
+                })
+                .collect(),
+        );
+        s.config.upsert_machine(gpu);
+        s.hosts.preview_connected(&gpu_host);
+        s.forwards.insert_preview_mapping(Mapping {
+            id: 0,
+            machine_id: gpu_host.clone(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 6006,
+            local_port: 6006,
+            active_connections: 0,
+            total_connections: 2,
+            failed_connections: 2,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_used: now.checked_sub(Duration::from_secs(24)).unwrap_or(now),
+            pinned: false,
+            last_error: Some(if zh {
+                "连接远端 TensorBoard (127.0.0.1:6006) 超时（Timed out after 10s）".into()
+            } else {
+                "Timed out connecting to remote TensorBoard 127.0.0.1:6006 after 10s".into()
+            }),
+        });
+        let gpu_train = add_page(
+            s,
+            &gpu_host,
+            if zh { "模型训练" } else { "Training" },
+            "~/experiments/v2",
+            &[
+                (
+                    "train-v2",
+                    "\x1b]7501;state=working\x07\x1b[32mepoch 14/40\x1b[0m  loss=0.1842  lr=2.4e-4  step 1820/2500  \x1b[36m48.2 tok/s\x1b[0m\r\n",
+                ),
+                (
+                    "eval-oom",
+                    "\x1b]7501;state=error\x07\x1b[31mRuntimeError\x1b[0m: CUDA out of memory. Tried to allocate 2.40 GiB (GPU 0; 23.69 GiB total capacity)\r\n",
+                ),
+                (
+                    "proxy-lost",
+                    if zh {
+                        "\x1b[33m[retty]\x1b[0m retty-net-helper 重启失败，当前终端的 eBPF 透明代理已脱落。\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to huggingface.co port 443\x1b[0m\r\n"
+                    } else {
+                        "\x1b[33m[retty]\x1b[0m retty-net-helper restart failed; eBPF proxy detached from this terminal.\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to huggingface.co port 443\x1b[0m\r\n"
+                    },
+                ),
+            ],
+            0,
+        );
+        // Simulate a genuinely detached eBPF session on GPU Lab so its tab displays the explicit
+        // proxy-lost badge (`tab-stale-proxy-{id}`) and top-right stale chip when switched to.
+        if let Some(&stale_tid) = s.pages[&gpu_train].tabs.get(2) {
+            s.net_ui.session_meta.insert(
+                stale_tid,
+                crate::network_state::CachedTerminalNet {
+                    info: crate::network_state::TerminalNetworkInfo {
+                        requested: crate::network_state::TerminalNetRequested::Auto,
+                        actual_driver: crate::network_state::TerminalNetDriver::None,
+                        health: crate::network_state::TerminalNetHealth::StaleUpstream,
+                        capability: crate::network_state::TerminalNetCapability::None,
+                        reason: Some(if zh {
+                            "retty-net-helper 重启后重挂失败，当前会话已脱离 eBPF 代理".into()
+                        } else {
+                            "eBPF re-attach failed after retty-net-helper restart; session detached from proxy".into()
+                        }),
+                        upstream_port: Some(21000),
+                        upstream_generation: 1,
+                        cgroup_id: None,
+                    },
+                    helper_generation: 0,
+                },
+            );
+        }
+
+        // Offline saved machines: Staging 02 via Jump Host (Build 01) + DB Replica via Blind Relay.
+        let mut staging = config::Machine::ssh("Staging 02", "staging-02.internal");
+        staging.user = Some("ops".into());
+        staging.proxy_jump = Some("deploy@10.0.0.18".into());
+        s.config.upsert_machine(staging);
+        let mut replica = config::Machine::ssh("DB Replica", "10.0.1.42");
+        replica.user = Some("dba".into());
+        replica.unified_routes = true;
+        replica.routes = vec![config::Route {
+            id: "relay".into(),
+            label: "Relay".into(),
+            host: "10.0.1.42".into(),
+            user: Some("dba".into()),
+            port: Some(22),
+            identity_file: None,
+            proxy_jump: None,
+            relay: Some(config::RelayRoute {
+                jump_machine_id: None,
+                server: "relay.example.net:7443".into(),
+                node: "db-replica-01".into(),
+                token: "preview-token".into(),
+            }),
+        }];
+        s.config.upsert_machine(replica);
+
+        // Rich Chrome Downloads-style file transfer entries (Receive History + Send History).
+        let mk_id = |n: u128| TransferId::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0000 + n);
+        let dl_active_id = mk_id(1);
+        let dl_paused_id = mk_id(2);
+        let dl_failed_id = mk_id(3);
+        let dl_waiting_id = mk_id(4);
+        let dl_done1_id = mk_id(5);
+        let dl_done2_id = mk_id(6);
+
+        s.inbox.entries = vec![
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_active_id,
+                        name: "training-weights-fp16.safetensors".into(),
+                        bytes: 640 * 1024 * 1024,
+                        sha256: "11".repeat(32),
+                        created_at: now_unix.saturating_sub(42),
+                    },
+                    host: gpu_host.clone(),
+                    machine: "GPU Lab".into(),
+                    received_at: None,
+                },
+                phase: FilePhase::Receiving(294_400_000),
+                unread: false,
+            },
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_paused_id,
+                        name: "dataset-shard-02.tar.zst".into(),
+                        bytes: 1_200 * 1024 * 1024,
+                        sha256: "22".repeat(32),
+                        created_at: now_unix.saturating_sub(180),
+                    },
+                    host: host.clone(),
+                    machine: "Build 01".into(),
+                    received_at: None,
+                },
+                phase: FilePhase::Paused(855_638_016),
+                unread: false,
+            },
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_failed_id,
+                        name: "prod-snapshot-2026.sql.gz".into(),
+                        bytes: 412 * 1024 * 1024,
+                        sha256: "33".repeat(32),
+                        created_at: now_unix.saturating_sub(320),
+                    },
+                    host: host.clone(),
+                    machine: "Build 01".into(),
+                    received_at: None,
+                },
+                phase: FilePhase::Failed(if zh {
+                    "校验失败：远端文件在传输期间发生变化（SHA-256 摘要不匹配），请点击重试重新拉取。".into()
+                } else {
+                    "Verification failed: remote file changed during transfer (SHA-256 digest mismatch). Retry to re-fetch.".into()
+                }),
+                unread: false,
+            },
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_waiting_id,
+                        name: "eval-report-v2.5.pdf".into(),
+                        bytes: 18_600_000,
+                        sha256: "44".repeat(32),
+                        created_at: now_unix.saturating_sub(420),
+                    },
+                    host: gpu_host.clone(),
+                    machine: "GPU Lab".into(),
+                    received_at: None,
+                },
+                phase: FilePhase::Waiting,
+                unread: false,
+            },
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_done1_id,
+                        name: "benchmark-summary.csv".into(),
+                        bytes: 438_272,
+                        sha256: "55".repeat(32),
+                        created_at: now_unix.saturating_sub(900),
+                    },
+                    host: host.clone(),
+                    machine: "Build 01".into(),
+                    received_at: Some(now_unix.saturating_sub(840)),
+                },
+                phase: FilePhase::Received,
+                unread: true,
+            },
+            Entry {
+                record: Record {
+                    file: Transfer {
+                        id: dl_done2_id,
+                        name: "architecture-diagram.png".into(),
+                        bytes: 2_214_592,
+                        sha256: "66".repeat(32),
+                        created_at: now_unix.saturating_sub(3600),
+                    },
+                    host: host.clone(),
+                    machine: "Build 01".into(),
+                    received_at: Some(now_unix.saturating_sub(3550)),
+                },
+                phase: FilePhase::Received,
+                unread: false,
+            },
+        ];
+        s.inbox
+            .preview_set_download_speed(&gpu_host, "GPU Lab", dl_active_id, 18_400_000);
+
+        s.inbox.sent = vec![
+            Dispatch {
+                id: mk_id(101),
+                name: "model-config-bundle.tar.gz".into(),
+                machine: "GPU Lab".into(),
+                status: Delivery::Sending {
+                    sent: 198_400_000,
+                    total: 320_000_000,
+                },
+                time: now_unix.saturating_sub(18),
+                host: gpu_host.clone(),
+                bytes: 320_000_000,
+                source: None,
+                cancel: None,
+                speed: Some(12_600_000),
+            },
+            Dispatch {
+                id: mk_id(102),
+                name: "large-training-cache.parquet".into(),
+                machine: "Build 01".into(),
+                status: Delivery::Failed(if zh {
+                    "远端写入失败：磁盘空间不足（No space left on device: /var/tmp/retty-inbox）"
+                        .into()
+                } else {
+                    "Remote write failed: No space left on device (/var/tmp/retty-inbox)".into()
+                }),
+                time: now_unix.saturating_sub(240),
+                host: host.clone(),
+                bytes: 2_576_980_378,
+                source: None,
+                cancel: None,
+                speed: None,
+            },
+            Dispatch {
+                id: mk_id(103),
+                name: "deploy-release.sh".into(),
+                machine: "Build 01".into(),
+                status: Delivery::Sent("/home/deploy/.retty/inbox/deploy-release.sh".into()),
+                time: now_unix.saturating_sub(1400),
+                host: host.clone(),
+                bytes: 8_602,
+                source: None,
+                cancel: None,
+                speed: None,
+            },
+        ];
+
         s.config.active_page_id = selected;
-        let now = Instant::now();
         for (id, page, tab, kind, age) in [
             (1, performance, 0, AlertKind::Done, 360),
             (2, rune, 1, AlertKind::Error, 115),
-            (3, releases, 0, AlertKind::Blocked, 9),
+            (3, gpu_train, 1, AlertKind::Error, 42),
+            (4, releases, 0, AlertKind::Blocked, 9),
         ] {
             let view = &s.pages[&page];
             let session_id = view.tabs[tab];

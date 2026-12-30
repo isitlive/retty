@@ -168,8 +168,8 @@ impl AppState {
         }
     }
 
-    /// Plays a calm attention chime for non-PTY interrupts (incoming files, transfer failures,
-    /// and Agent tool pushes via `retty view`), honoring user sound/scope preferences and rate limit.
+    /// Plays a calm attention chime for non-PTY interrupts (incoming files and transfer failures),
+    /// honoring user sound/scope preferences and rate limit.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn play_attention_chime(&mut self, kind: AlertKind, clock: f64) {
         if !self.config.notify_sound || !self.config.notify_scope.allows(kind) {
@@ -185,16 +185,12 @@ impl AppState {
     }
 
     fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
-        let open_canvas = self.scratchpad.unread(session_id) > 0;
         self.notify_center.mark_session_read(session_id);
         if self.config.page(page_id).is_some() {
             self.select_page(page_id);
         }
         if self.session(session_id).is_some() {
             self.activate_terminal(session_id);
-            if open_canvas && !self.scratchpad_dock_visible() && !self.scratchpad_open() {
-                self.open_scratchpad();
-            }
         }
     }
 
@@ -229,7 +225,6 @@ impl AppState {
         if activity == SessionActivity::Error || alert_kind == Some(AlertKind::Error) {
             return Some(AlertKind::Error);
         }
-        let has_unread_pad = self.scratchpad.unread(sid) > 0;
         #[cfg(unix)]
         let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
             matches!(st, retty_daemon::program::State::Done)
@@ -237,7 +232,7 @@ impl AppState {
         });
         #[cfg(not(unix))]
         let has_unseen_done = false;
-        if has_unread_pad || has_unseen_done || alert_kind == Some(AlertKind::Done) {
+        if has_unseen_done || alert_kind == Some(AlertKind::Done) {
             return Some(AlertKind::Done);
         }
         let has_unseen_bell =
@@ -281,7 +276,7 @@ impl AppState {
 
     /// Priority-ordered attention sessions across all pages (excluding the currently focused tab):
     /// `0` = Blocked (approval/input needed), `1` = Error,
-    /// `2` = Unread Scratchpad reply or Done/active alert, `3` = Unseen terminal bell.
+    /// `2` = Unseen Done/active alert, `3` = Unseen terminal bell.
     pub fn attention_candidates(&self) -> Vec<(u8, String, usize)> {
         if self.attention_summary().is_none() {
             return Vec::new();
@@ -437,12 +432,54 @@ impl AppState {
     }
 
     pub(crate) fn refresh_notify_hud(&mut self) {
-        let dark =
-            crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
-        let lang = self.config.appearance.language.messages();
+        let appearance = self.appearance().clone();
+        let dark = crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
+        let lang = appearance.language.messages();
         let alerts = self.notify_core.active_alerts();
         let extra = self.notify_center.hidden_unread_count(alerts);
-        self.notify_hud.sync(alerts, extra, dark, lang);
+        self.notify_hud.sync(alerts, extra, &appearance, dark, lang);
+    }
+
+    /// Triggers an immediate sample notification respecting the current delivery mode
+    /// (Card only, Sound only, or Card + Sound) so users can inspect HUD & chime live.
+    pub fn preview_notification(&mut self) {
+        let (hud_on, sound_on, appearance) = match &self.panel {
+            crate::app::Panel::Settings(form) => {
+                (form.notify_hud, form.notify_sound, form.appearance.clone())
+            }
+            _ => (
+                self.config.notify_hud,
+                self.config.notify_sound,
+                self.config.appearance.clone(),
+            ),
+        };
+        if !hud_on && !sound_on {
+            self.warn(tr!("settings.notifyPreviewOffHint"));
+            return;
+        }
+        let step = self.notify_preview_step;
+        self.notify_preview_step = step.wrapping_add(1);
+        let (kind, machine, tab) = match step % 3 {
+            0 => (AlertKind::Blocked, "Build 01", "deploy"),
+            1 => (AlertKind::Error, "GPU Lab", "eval-oom"),
+            _ => (AlertKind::Done, "Retty", "cargo test"),
+        };
+        if hud_on {
+            let dark =
+                crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
+            let lang = appearance.language.messages();
+            self.notify_hud.show_preview(
+                kind,
+                machine.to_owned(),
+                tab.to_owned(),
+                &appearance,
+                dark,
+                lang,
+            );
+        }
+        if sound_on {
+            self.chime_player.play(kind);
+        }
     }
 
     pub(crate) fn short_notification_title(
@@ -630,8 +667,8 @@ impl AppState {
     }
 
     pub(super) fn apply_notify_effects(&mut self, effects: Vec<NotifyEffect>, tx: Option<&mut Tx>) {
-        let dark =
-            crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
+        let appearance = self.appearance().clone();
+        let dark = crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
         let now = Instant::now();
         let mut min_wake: Option<std::time::Duration> = None;
         for effect in effects {
@@ -639,8 +676,9 @@ impl AppState {
                 NotifyEffect::SyncHud(alerts) => {
                     self.notify_center.record_alerts(&alerts, now);
                     let extra = self.notify_center.hidden_unread_count(&alerts);
-                    let lang = self.config.appearance.language.messages();
-                    self.notify_hud.sync(&alerts, extra, dark, lang);
+                    let lang = appearance.language.messages();
+                    self.notify_hud
+                        .sync(&alerts, extra, &appearance, dark, lang);
                 }
                 NotifyEffect::PlayChime(kind) => {
                     self.last_aux_chime_at = Some(self.last_clock);

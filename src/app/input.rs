@@ -234,10 +234,6 @@ impl AppState {
 
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        // Ignore any late key events routed to the pane while its editor takes focus.
-        if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
-            return false;
-        }
         if self.closing.is_some() {
             return true;
         }
@@ -570,7 +566,6 @@ impl AppState {
             }
             #[cfg(unix)]
             ShortcutAction::OpenInbox => self.open_files(),
-            ShortcutAction::ToggleScratchpad => self.toggle_scratchpad(),
             ShortcutAction::NextTerminal => self.cycle_terminal(1),
             ShortcutAction::PrevTerminal => self.cycle_terminal(-1),
             _ => return false,
@@ -647,7 +642,6 @@ impl AppState {
                 &self.config.shortcuts,
                 event,
                 &[
-                    ShortcutAction::ToggleScratchpad,
                     ShortcutAction::QuickSwitch,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::NextAttention,
@@ -658,10 +652,6 @@ impl AppState {
                 ],
             ) {
                 match action {
-                    ShortcutAction::ToggleScratchpad => {
-                        self.close_panel();
-                        return self.dispatch_shortcut(action, tx);
-                    }
                     ShortcutAction::QuickSwitch if self.overview_graph_open() => {
                         self.close_panel();
                         return true;
@@ -773,73 +763,6 @@ impl AppState {
                 return false;
             }
         }
-        if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
-            use crate::shortcuts::ShortcutAction;
-            if self.scratchpad.zoom_target.is_some() {
-                if let Some(close) = self.scratchpad.lightbox.on_key(event) {
-                    if close {
-                        self.scratchpad.close_zoom();
-                    }
-                    return true;
-                }
-                return false;
-            }
-            if event.key == Key::Escape {
-                self.back();
-                return true;
-            }
-            if event.mods.cmd
-                && event.key == Key::Enter
-                && let Some(id) = self.focused_id()
-            {
-                if self.scratchpad.canvas(id).view_mode
-                    == crate::scratchpad::ArtifactViewMode::Source
-                {
-                    self.send_canvas_diff(!event.mods.shift);
-                    return true;
-                }
-                if self.scratchpad.can_shortcut_inject(id) {
-                    if event.mods.shift {
-                        self.inject_scratchpad_only();
-                    } else {
-                        self.inject_scratchpad();
-                    }
-                    return true;
-                }
-            }
-            if let Some(action) = crate::shortcuts::match_action(
-                &self.config.shortcuts,
-                event,
-                &[
-                    ShortcutAction::ToggleScratchpad,
-                    ShortcutAction::Find,
-                    ShortcutAction::AddTerminal,
-                    ShortcutAction::ToggleTools,
-                    ShortcutAction::OpenSettings,
-                    ShortcutAction::QuickSwitch,
-                    ShortcutAction::ConnectMachine,
-                    ShortcutAction::NextAttention,
-                    #[cfg(unix)]
-                    ShortcutAction::OpenInbox,
-                    ShortcutAction::NextTerminal,
-                    ShortcutAction::PrevTerminal,
-                ],
-            ) {
-                return match action {
-                    ShortcutAction::Find if !self.scratchpad_dock_visible() => true,
-                    _ => self.dispatch_shortcut(action, tx),
-                };
-            }
-            let linux_shortcut = !cfg!(target_os = "macos") && event.mods.ctrl && event.mods.cmd;
-            if linux_shortcut && !event.mods.shift {
-                return false;
-            }
-            if let rune::Key::Command(digit @ '1'..='9') = event.key {
-                self.activate_index(digit as usize - '1' as usize);
-                return true;
-            }
-            return false;
-        }
         if self.search.is_none()
             && let Some(action) =
                 crate::command_blocks::shortcut_with(event, &self.config.shortcuts)
@@ -886,7 +809,6 @@ impl AppState {
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
-                    ShortcutAction::ToggleScratchpad,
                     ShortcutAction::NextTerminal,
                     ShortcutAction::PrevTerminal,
                 ],

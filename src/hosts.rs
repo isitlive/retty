@@ -1603,6 +1603,7 @@ impl AppState {
                                 name = machine_name,
                                 route = switched.route_label
                             ));
+                            self.reconfigure_host_network(&host);
                         }
                     }
                     if let Some(previous) = switched.previous {
@@ -1743,6 +1744,7 @@ impl AppState {
                                 self.auto_rebuilt_remote.remove(&id);
                                 self.notify_session_removed(id);
                                 self.reattaching_notify_seed.insert(id);
+                                self.reconfigure_host_network(&host);
                             } else if self.config.auto_resume_sessions {
                                 self.run_pending_resume(id);
                             }

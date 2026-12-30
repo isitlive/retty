@@ -121,7 +121,8 @@ fn closing_the_window_keeps_daemon_terminals_and_reopening_reattaches_them() {
 
     // Editing the old pair does not recreate a PTY. A third member's
     // identity, both proportions and zoom must round-trip through disk.
-    window.state.open_right();
+    window.state.activate_terminal(secondary.unwrap());
+    window.state.split_down();
     window.frame(2.0);
     window.frame(2.4);
     let third = window.state.focused_id().unwrap();
@@ -157,7 +158,7 @@ fn closing_the_window_keeps_daemon_terminals_and_reopening_reattaches_them() {
         .iter()
         .map(|&id| window.state.session(id).unwrap().daemon_id().unwrap())
         .collect();
-    assert_eq!(ids, [main_daemon_id, third_daemon_id, right_daemon_id]);
+    assert_eq!(ids, [main_daemon_id, right_daemon_id, third_daemon_id]);
     assert_eq!(window.state.active_group().unwrap().sizes, proportions);
 
     // Closing tabs ends the daemon sessions.
@@ -366,11 +367,6 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     assert_eq!(window.state.inspected_machine(), Some(machine_id.as_str()));
     assert!(window.find("tools").is_some());
     assert!(window.find(&format!("forward-{}", mapping.id)).is_some());
-    assert!(
-        window
-            .find(&format!("forward-pin-{}", mapping.id))
-            .is_some()
-    );
     assert!(
         window
             .find(&format!("forward-close-{}", mapping.id))

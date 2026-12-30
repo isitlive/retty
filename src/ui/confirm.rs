@@ -17,13 +17,6 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
             action: tr!(ui, "servers.discard"),
         });
     }
-    if let Some(document) = state.scratchpad.closing_document() {
-        return Some(Prompt {
-            title: tr!(ui, "canvas.discardTitle", name = document.title),
-            message: tr!(ui, "canvas.discardHelp").into(),
-            action: tr!(ui, "canvas.discard"),
-        });
-    }
     let delete = tr!(ui, "form.delete");
     if let Some(request) = &state.closing {
         if !request.valid(state) {
@@ -31,28 +24,13 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
         }
         let id = request.id;
         let session = state.session(id)?;
-        if !session.alive() {
-            return Some(Prompt {
-                title: tr!(
-                    ui,
-                    "canvas.discardTitle",
-                    name = ui.titles.get(&id).unwrap_or(&session.shell_name)
-                ),
-                message: tr!(ui, "canvas.discardTabHelp").into(),
-                action: tr!(ui, "canvas.discard"),
-            });
-        }
         return Some(Prompt {
             title: tr!(
                 ui,
                 "terminal.endTitle",
                 name = ui.titles.get(&id).unwrap_or(&session.shell_name)
             ),
-            message: if state.scratchpad.canvas(id).has_unsent_edits() {
-                tr!(ui, "canvas.endHelp").into()
-            } else {
-                tr!(ui, "terminal.endHelp").into()
-            },
+            message: tr!(ui, "terminal.endHelp").into(),
             action: tr!(ui, "terminal.end"),
         });
     }

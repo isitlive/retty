@@ -120,21 +120,24 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
         let active =
             current == tab || (current == SettingsTab::General && tab == SettingsTab::Appearance);
         let tone = if active { ui.accent } else { ui.muted };
-        let mut item = button(ui, row())
-            .key(key)
-            .role("tab")
-            .checked(active)
-            .label(label)
-            .help(label)
-            .w_full()
-            .h(34.)
-            .px(if compact_rail { 0. } else { 10. })
-            .gap(9.)
-            .center_y()
-            .radius(7.)
-            .fill(rune::Color::TRANSPARENT)
-            .hover(ui.foreground.alpha(0.055))
-            .on_press(move |s: &mut AppState| s.settings_tab(tab));
+        let mut item = tooltip::attach_when(
+            button(ui, row())
+                .key(key)
+                .role("tab")
+                .checked(active)
+                .label(label)
+                .w_full()
+                .h(34.)
+                .px(if compact_rail { 0. } else { 10. })
+                .gap(9.)
+                .center_y()
+                .radius(7.)
+                .fill(rune::Color::TRANSPARENT)
+                .hover(ui.foreground.alpha(0.055))
+                .on_press(move |s: &mut AppState| s.settings_tab(tab)),
+            compact_rail,
+            label,
+        );
         if active {
             let mut active_pill = col()
                 .key(format!("{key}-pill"))
@@ -176,10 +179,21 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
         nav = nav.child(item);
     }
     if !ui.reduce_motion {
-        nav = nav.transition(Transition::offset(-14., 0.).springs(SpringPair::new(
-            Spring::snappy(0.25, 0.05),
-            Spring::smooth(0.15, 0.0),
-        )));
+        nav = nav
+            .transition(
+                Transition::asymmetric(
+                    Transition::offset(-14., 0.).combined(Transition::opacity()),
+                    Transition::offset(-10., 0.).combined(Transition::opacity()),
+                )
+                .springs(SpringPair::new(
+                    Spring::smooth(0.22, 0.0),
+                    Spring::smooth(0.09, 0.0),
+                )),
+            )
+            .transition_opacity_motion(
+                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.08, rune::Easing::EASE_IN),
+            );
     }
     nav
 }
@@ -284,31 +298,32 @@ pub(in crate::ui::forms) fn surface(
         .min_h(0.)
         .grow(1.)
         .child(pane);
-    if !ui.reduce_motion {
-        pane_wrap = pane_wrap.transition(Transition::offset(0., 8.).springs(SpringPair::new(
-            Spring::snappy(0.22, 0.04),
-            Spring::smooth(0.14, 0.0),
-        )));
+    if !ui.reduce_motion && state.control_tab_dir == 0 {
+        pane_wrap = pane_wrap
+            .transition(
+                Transition::asymmetric(
+                    Transition::offset(0., 6.).combined(Transition::opacity()),
+                    Transition::opacity(),
+                )
+                .springs(SpringPair::new(
+                    Spring::smooth(0.18, 0.0),
+                    Spring::smooth(0.08, 0.0),
+                )),
+            )
+            .transition_opacity_motion(
+                rune::Curve::tween(0.13, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.08, rune::Easing::EASE_IN),
+            );
     }
 
-    let mut right_pane = col()
-        .key("settings-content")
-        .min_w(0.)
-        .grow(1.)
+    let mut settings_body = col()
+        .key("control-body-settings")
+        .w_full()
         .h_full()
         .min_h(0.)
-        .radius(CARD_RADIUS)
-        .clip_rounded(CARD_RADIUS)
-        .fill(ui.panel_bg)
-        .border(1., card_border_color(ui));
-    if !ui.reduce_motion {
-        right_pane = right_pane
-            .matched("control-primary-card")
-            .matched_in_place()
-            .matched_motion(Spring::snappy(0.26, 0.05));
-    }
+        .grow(1.);
     if let Some(err) = form.error.as_ref() {
-        right_pane = right_pane.child(
+        settings_body = settings_body.child(
             hint(cui, err.clone())
                 .key("field-error")
                 .color(cui.warning)
@@ -316,35 +331,35 @@ pub(in crate::ui::forms) fn surface(
                 .pt(8.),
         );
     }
-    right_pane = right_pane.child(tab_content_transition(
+    settings_body = settings_body.child(pane_wrap);
+
+    let right_pane = super::super::super::switcher::control_primary_card(
         ui,
-        state.control_tab_dir,
-        col()
-            .key("control-body-settings")
-            .w_full()
-            .min_h(0.)
-            .grow(1.)
-            .child(pane_wrap),
-    ));
+        false,
+        tab_content_transition(ui, state.control_tab_dir, settings_body),
+    );
+
+    let stage_row = row()
+        .key("control-stage-row")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .child(left_nav(ui, form.tab, compact_rail, sidebar_w))
+        .child(
+            el().key("settings-rail-gap")
+                .w(DOCK_GAP)
+                .h_full()
+                .shrink_by(0.)
+                .transition(Transition::none()),
+        )
+        .child(right_pane);
 
     let root = col()
-        .key("section-settings")
+        .key("quick-switcher")
         .w_full()
         .h_full()
         .fill(ui.bg)
         .child(header)
-        .child(
-            row()
-                .key("settings-body")
-                .w_full()
-                .min_h(0.)
-                .grow(1.)
-                .px(CARD_PAD_X)
-                .pt(CARD_PAD_TOP)
-                .pb(CARD_PAD_BOTTOM)
-                .gap(DOCK_GAP)
-                .child(left_nav(ui, form.tab, compact_rail, sidebar_w))
-                .child(right_pane),
-        );
+        .child(super::super::super::switcher::control_stage(ui, stage_row));
     full_overlay(ui, state, root)
 }

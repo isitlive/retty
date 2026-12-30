@@ -10,33 +10,14 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
         .w_full()
         .h(38.)
         .center_y()
-        .gap(9.);
-    if topology {
-        bar = bar.child(glyph_button(
-            ui,
-            "back-servers",
-            tr!(ui, "settings.servers"),
-            &BACK,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.servers.topology = false;
-                    f.servers.reveal = f.servers.selected().map(str::to_string);
-                }
-            },
-        ));
-    }
-    bar = bar
+        .gap(10.)
         .child(
-            text(if topology {
-                tr!(ui, "servers.topologyTitle")
-            } else {
-                tr!(ui, "settings.servers")
-            })
-            .font(label_font(if small { 16. } else { 20. }, 650.))
-            .color(ui.foreground)
-            .min_w(0.)
-            .shrink()
-            .truncate_fade(),
+            text(tr!(ui, "settings.servers"))
+                .font(label_font(if small { 16. } else { 20. }, 650.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .shrink()
+                .truncate_fade(),
         )
         .child(
             text(count.to_string())
@@ -47,23 +28,93 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
                 .py(2.)
                 .radius(6.)
                 .fill(ui.raised),
-        )
-        .child(el().grow(1.));
+        );
+
+    // Prominent 2-way segmented view switcher: Server List | Network Topology
+    let view_seg = row()
+        .key("servers-view-switch")
+        .role("radiogroup")
+        .h(32.)
+        .px(2.)
+        .gap(2.)
+        .center_y()
+        .shrink_by(0.)
+        .radius(8.)
+        .fill(ui.field_bg)
+        .border(1., ui.hairline)
+        .child({
+            let active = !topology;
+            button(ui, row())
+                .key("back-servers")
+                .role("radio")
+                .checked(active)
+                .label(tr!(ui, "servers.viewList"))
+                .h(26.)
+                .px(10.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(if active {
+                    ui.raised
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(|s: &mut AppState| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        f.servers.topology = false;
+                        f.servers.reveal = f.servers.selected().map(str::to_string);
+                    }
+                })
+                .child(symbol(
+                    &SERVER,
+                    13.5,
+                    if active { ui.accent } else { ui.muted },
+                ))
+                .child(
+                    text(tr!(ui, "servers.viewList"))
+                        .font(label_font(12., if active { 620. } else { 520. }))
+                        .color(if active { ui.foreground } else { ui.muted })
+                        .nowrap(),
+                )
+        })
+        .child({
+            let active = topology;
+            button(ui, row())
+                .key("servers-topology")
+                .role("radio")
+                .checked(active)
+                .label(tr!(ui, "servers.topologyTitle"))
+                .h(26.)
+                .px(10.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(if active {
+                    ui.raised
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(|s: &mut AppState| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        f.servers.topology = true;
+                    }
+                })
+                .child(symbol(
+                    &LINK,
+                    13.5,
+                    if active { ui.accent } else { ui.muted },
+                ))
+                .child(
+                    text(tr!(ui, "servers.topologyTitle"))
+                        .font(label_font(12., if active { 620. } else { 520. }))
+                        .color(if active { ui.foreground } else { ui.muted })
+                        .nowrap(),
+                )
+        });
+
+    bar = bar.child(view_seg).child(el().grow(1.));
     if topology {
         return bar;
-    }
-    if count > 0 {
-        bar = bar.child(glyph_button(
-            ui,
-            "servers-topology",
-            tr!(ui, "servers.topologyTitle"),
-            &LINK,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.servers.topology = true;
-                }
-            },
-        ));
     }
     for (key, image, label, import) in [
         (
@@ -74,27 +125,31 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
         ),
         ("add-machine", &PLUS, tr!(ui, "machine.add"), false),
     ] {
-        let control = button(ui, row())
-            .role("button")
-            .key(key)
-            .label(label)
-            .help(label)
-            .focusable(true)
-            .gap(7.)
-            .px(11.)
-            .h(34.)
-            .center_y()
-            .radius(8.)
-            .fill(ui.raised)
-            .on_press(move |s: &mut AppState| {
-                if import {
-                    s.open_import()
-                } else {
-                    s.open_machine_form(None)
-                }
-            })
-            .child(symbol(image, 15., ui.body));
-        bar = bar.child(if small && import {
+        let icon_only = small && import;
+        let control = tooltip::attach_when(
+            button(ui, row())
+                .role("button")
+                .key(key)
+                .label(label)
+                .focusable(true)
+                .gap(7.)
+                .px(11.)
+                .h(34.)
+                .center_y()
+                .radius(8.)
+                .fill(ui.raised)
+                .on_press(move |s: &mut AppState| {
+                    if import {
+                        s.open_import()
+                    } else {
+                        s.open_machine_form(None)
+                    }
+                })
+                .child(symbol(image, 15., ui.body)),
+            icon_only,
+            label,
+        );
+        bar = bar.child(if icon_only {
             control
         } else {
             control.child(text(label).font(label_font(12., 590.)).color(ui.foreground))
@@ -287,7 +342,7 @@ fn machine_row(
         .role("button")
         .checked(current)
         .label(format!("{name} · {subtitle} · {phase}"))
-        .help(format!("{name}  {phase}\n{subtitle}"))
+        .help(tooltip::status(&name, Some(phase), [&subtitle]))
         .h(52.)
         .w_full()
         .center_y()
@@ -441,7 +496,6 @@ pub(in crate::ui::forms) fn view(ui: &Ui, state: &AppState, form: &SettingsForm)
         return root.child(
             col()
                 .key("topology-scroll")
-                .scroll(rune::ScrollSpec::default())
                 .w_full()
                 .min_h(0.)
                 .grow(1.)

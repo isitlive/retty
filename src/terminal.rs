@@ -861,6 +861,13 @@ impl TerminalSession {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn set_daemon_network(&mut self, network: retty_daemon::SessionNetworkInfo) {
+        if let Backend::Daemon(session) = &mut self.backend {
+            session.set_network(Some(network));
+        }
+    }
+
     /// The daemon's identifier for this session, when it lives there.
     #[cfg(unix)]
     pub fn daemon_id(&self) -> Option<retty_daemon::SessionId> {
@@ -899,11 +906,6 @@ impl TerminalSession {
                 .is_none_or(|pid| pid <= 0 || Some(pid as u32) != self.pid);
         }
         true
-    }
-
-    /// A conservative local hint only. The PTY cannot expose an application's line buffer.
-    pub(crate) fn has_pending_input(&self) -> bool {
-        self.pending_input.get() != 0
     }
 
     pub fn send(&self, bytes: impl Into<Vec<u8>>) {

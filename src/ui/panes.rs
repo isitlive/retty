@@ -289,7 +289,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             if s.ime_owns_pointer(id, tx) {
                 return;
             }
-            s.scratchpad.dock.editor_focused = false;
             s.focus_slot(slot);
             tx.focus(crate::app::pane_name(slot), false);
             s.open_command_menu(id, press.x, press.y);
@@ -821,8 +820,6 @@ pub(super) fn empty_page(ui: &Ui) -> El {
         ))
 }
 
-const SPLIT_GAP: f32 = 8.0;
-
 fn card_border(ui: &Ui, focused_split: bool) -> rune::Color {
     if focused_split {
         ui.accent.alpha(if ui.dark { 0.48 } else { 0.58 })
@@ -862,6 +859,9 @@ const FOCUS: &[rune::Beat] = &[
 fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, pane_w: f32) -> El {
     let group = state.active_group();
     let focused_split = group.is_some_and(|g| visible_len > 1 && g.focus == id);
+    let dragging_this_pane = state
+        .pane_drag
+        .is_some_and(|p| p.active && p.source_id == id);
     let mut wrap = col()
         .key(format!("surface-{id}"))
         .min_h(0.)
@@ -872,6 +872,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
         .clip_rounded(CARD_RADIUS)
         .border(1., card_border(ui, focused_split))
         .motion(Spring::NONE)
+        .opacity(if dragging_this_pane { 0.58 } else { 1.0 })
         .fill(c(ui.terminal.background));
     #[cfg(unix)]
     {
@@ -907,10 +908,56 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                 s.open_terminal_menu(id);
             })
             .on_press(move |s: &mut AppState| {
-                s.focus_terminal_from_dock();
                 s.activate_terminal(id);
             })
             .on_double_press(move |s: &mut AppState| s.toggle_zoom(id));
+        if visible_len > 1 {
+            header = header
+                .cursor(if dragging_this_pane {
+                    rune::Cursor::Grabbing
+                } else {
+                    rune::Cursor::Grab
+                })
+                .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+                    let [window_x, window_y] = drag.window_point();
+                    match drag.phase {
+                        Phase::Down => {
+                            s.pane_drag = Some(crate::app::PaneDrag {
+                                source_id: id,
+                                window_x,
+                                window_y,
+                                active: false,
+                            });
+                        }
+                        Phase::Move => {
+                            if let Some(p) = s.pane_drag.as_mut()
+                                && p.source_id == id
+                            {
+                                p.window_x = window_x;
+                                p.window_y = window_y;
+                                if drag.dx.hypot(drag.dy) > 10.0 {
+                                    p.active = true;
+                                }
+                            }
+                        }
+                        Phase::Up => {
+                            let drop_target = s.active_split_drop_target().map(|(_, t, _)| t);
+                            let finished = s.pane_drag.take();
+                            if drag.cancelled() {
+                                return;
+                            }
+                            if finished.is_some_and(|p| p.active)
+                                && let Some(target) = drop_target
+                            {
+                                tx.animated();
+                                s.apply_split_drop(id, target);
+                            } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
+                                s.activate_terminal(id);
+                            }
+                        }
+                    }
+                });
+        }
         if pane_w >= 100. {
             let status = tabs::signal(ui, state, std::iter::once(id), format!("pane-signal-{id}"))
                 .unwrap_or_else(|| tabs::idle_icon(ui, format!("pane-idle-{id}")));
@@ -1064,17 +1111,17 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .py(10.)
             .motion(Spring::NONE)
             .on_press(move |s: &mut AppState| {
-                s.focus_terminal_from_dock();
                 s.focus_slot(slot);
             })
             .child(grid(ui, state, slot, id)),
     )
 }
 
-use crate::split::{Axis, Divider};
+use crate::split::{DropEdge, SplitAxis, SplitNode};
 
-fn divider(ui: &Ui, divider: Divider) -> El {
-    let vertical = divider.vertical();
+fn tree_divider(ui: &Ui, root_axis: SplitAxis, path: Vec<u8>, axis: SplitAxis, span_px: f32) -> El {
+    let vertical = axis == SplitAxis::Horizontal;
+    let key = crate::split::divider_key_in_tree(root_axis, &path, axis);
     let area = if vertical {
         el().w(SPLIT_GAP).h_full().shrink_by(0.)
     } else {
@@ -1085,7 +1132,7 @@ fn divider(ui: &Ui, divider: Divider) -> El {
     } else {
         el().h(2.).w(32.).radius(1.)
     };
-    area.key(divider.key())
+    area.key(key)
         .motion(Spring::NONE)
         .center()
         .radius(4.)
@@ -1098,8 +1145,194 @@ fn divider(ui: &Ui, divider: Divider) -> El {
         })
         .preserve_focus_on_press(true)
         .help(tr!(ui, "split.resize"))
-        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| s.resize_split(divider, drag))
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+            s.resize_tree_split(path.clone(), span_px, drag);
+        })
         .child(rule.fill(ui.foreground.alpha(0.14)))
+}
+
+fn tab_drop_overlay(ui: &Ui, state: &AppState, main_width: f32, main_height: f32) -> Option<El> {
+    let (_source_id, target, [x, y, w, h]) = state.active_split_drop_target()?;
+    if main_width < 40. || main_height < 40. || w < 12. || h < 12. {
+        return None;
+    }
+    let label = match target {
+        crate::app::SplitDropTarget::Pane {
+            edge: DropEdge::Center,
+            ..
+        } => tr!(ui, "split.swap"),
+        crate::app::SplitDropTarget::Pane {
+            edge: DropEdge::Left,
+            ..
+        } => tr!(ui, "split.dropLeft"),
+        crate::app::SplitDropTarget::Pane {
+            edge: DropEdge::Right,
+            ..
+        } => tr!(ui, "split.dropRight"),
+        crate::app::SplitDropTarget::Pane {
+            edge: DropEdge::Top,
+            ..
+        } => tr!(ui, "split.dropTop"),
+        crate::app::SplitDropTarget::Pane {
+            edge: DropEdge::Bottom,
+            ..
+        } => tr!(ui, "split.dropBottom"),
+        crate::app::SplitDropTarget::Outer {
+            edge: DropEdge::Left,
+        } => tr!(ui, "split.dropOuterLeft"),
+        crate::app::SplitDropTarget::Outer {
+            edge: DropEdge::Right | DropEdge::Center,
+        } => tr!(ui, "split.dropOuterRight"),
+        crate::app::SplitDropTarget::Outer {
+            edge: DropEdge::Top,
+        } => tr!(ui, "split.dropOuterTop"),
+        crate::app::SplitDropTarget::Outer {
+            edge: DropEdge::Bottom,
+        } => tr!(ui, "split.dropOuterBottom"),
+    };
+    let mut zone_box = row()
+        .key("tab-drop-overlay")
+        .inert()
+        .motion(Spring::NONE)
+        .absolute(x, y)
+        .size(w, h)
+        .center()
+        .radius(CARD_RADIUS)
+        .fill(ui.accent.alpha(if ui.dark { 0.14 } else { 0.10 }))
+        .border(2., ui.accent)
+        .border_dash(8., 5.)
+        .child(
+            row()
+                .key("notice")
+                .h(34.)
+                .px(14.)
+                .gap(7.)
+                .center_y()
+                .radius(9.)
+                .fill(ui.raised.alpha(if ui.dark { 0.96 } else { 0.98 }))
+                .border(1., ui.accent.alpha(0.45))
+                .box_shadow(rune::Shadow {
+                    y: 4.,
+                    blur: 14.,
+                    color: c(0x050615).alpha(0.24),
+                    ..Default::default()
+                })
+                .child(symbol(&SPLIT, 15., ui.accent))
+                .child(
+                    text(label)
+                        .font(label_font(12.5, 620.))
+                        .color(ui.foreground)
+                        .nowrap(),
+                ),
+        );
+    if !ui.reduce_motion {
+        zone_box = zone_box.looping(rune::LoopSpec::dash_phase(0.75));
+    }
+    Some(zone_box)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_split_node(
+    ui: &Ui,
+    state: &AppState,
+    root_axis: SplitAxis,
+    node: &SplitNode<usize>,
+    path: Vec<u8>,
+    width: f32,
+    height: f32,
+    visible: &[usize],
+) -> El {
+    match node {
+        SplitNode::Leaf { id } => {
+            let slot = visible.iter().position(|&v| v == *id).unwrap_or(0);
+            pane(ui, state, slot, *id, visible.len(), width)
+        }
+        SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let frac = f32::from(*ratio) / 1000.0;
+            let mut left_path = path.clone();
+            left_path.push(0);
+            let mut right_path = path.clone();
+            right_path.push(1);
+            let node_key = if path.is_empty() {
+                "split-root".to_owned()
+            } else {
+                let bits: String = path
+                    .iter()
+                    .map(|b| if *b == 0 { '0' } else { '1' })
+                    .collect();
+                format!("split-node-{bits}")
+            };
+            match axis {
+                SplitAxis::Horizontal => {
+                    let avail = (width - SPLIT_GAP).max(1.);
+                    let w1 = avail * frac;
+                    let w2 = (avail - w1).max(1.);
+                    let first_el = render_split_node(
+                        ui, state, root_axis, first, left_path, w1, height, visible,
+                    )
+                    .flex_basis(0.)
+                    .grow(f32::from(*ratio))
+                    .min_w(0.)
+                    .h_full();
+                    let second_el = render_split_node(
+                        ui, state, root_axis, second, right_path, w2, height, visible,
+                    )
+                    .flex_basis(0.)
+                    .grow(f32::from(1000u16.saturating_sub(*ratio)))
+                    .min_w(0.)
+                    .h_full();
+                    row()
+                        .key(node_key)
+                        .motion(Spring::NONE)
+                        .min_w(0.)
+                        .min_h(0.)
+                        .flex_basis(0.)
+                        .grow(1.)
+                        .w_full()
+                        .h_full()
+                        .child(first_el)
+                        .child(tree_divider(ui, root_axis, path, *axis, avail))
+                        .child(second_el)
+                }
+                SplitAxis::Vertical => {
+                    let avail = (height - SPLIT_GAP).max(1.);
+                    let h1 = avail * frac;
+                    let h2 = (avail - h1).max(1.);
+                    let first_el = render_split_node(
+                        ui, state, root_axis, first, left_path, width, h1, visible,
+                    )
+                    .flex_basis(0.)
+                    .grow(f32::from(*ratio))
+                    .min_h(0.)
+                    .w_full();
+                    let second_el = render_split_node(
+                        ui, state, root_axis, second, right_path, width, h2, visible,
+                    )
+                    .flex_basis(0.)
+                    .grow(f32::from(1000u16.saturating_sub(*ratio)))
+                    .min_h(0.)
+                    .w_full();
+                    col()
+                        .key(node_key)
+                        .motion(Spring::NONE)
+                        .min_w(0.)
+                        .min_h(0.)
+                        .flex_basis(0.)
+                        .grow(1.)
+                        .w_full()
+                        .h_full()
+                        .child(first_el)
+                        .child(tree_divider(ui, root_axis, path, *axis, avail))
+                        .child(second_el)
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height: f32) -> El {
@@ -1112,6 +1345,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
         .w_full()
         .on_layout(|s: &mut AppState, r| {
             let before = s.focused_slot();
+            s.main_origin = [r[0], r[1]];
             s.main_width = r[2];
             s.main_height = r[3];
             if s.focused_slot() != before {
@@ -1132,68 +1366,29 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
         ));
     }
     let visible = state.visible_ids_for(main_width, main_height);
-    if let Some(g) = state.active_group().filter(|_| visible.len() > 1) {
-        let cols = g.layout.columns(visible.len());
-        let avail_w = (main_width - cols.saturating_sub(1) as f32 * SPLIT_GAP).max(0.);
-        let col_min_w = if cols > 1 {
-            crate::split::MIN_WIDTH.min((avail_w / cols as f32).floor().max(0.))
-        } else {
-            0.
+    panes = if let Some(tree) = state
+        .active_group()
+        .filter(|_| visible.len() > 1)
+        .and_then(|g| g.resolved_tree())
+    {
+        let root_axis = match &tree {
+            SplitNode::Split { axis, .. } => *axis,
+            SplitNode::Leaf { .. } => SplitAxis::Horizontal,
         };
-        let avail_h = main_height.max(0.);
-        let total_col_weight: f32 = (0..cols)
-            .map(|i| g.sizes.weight(Axis::Columns, i) as f32)
-            .sum::<f32>()
-            .max(1e-6);
-        for (i, range) in g.layout.ranges(visible.len()).enumerate() {
-            if i > 0 {
-                panes = panes.child(divider(
-                    ui,
-                    Divider {
-                        axis: Axis::Columns,
-                        index: i - 1,
-                    },
-                ))
-            }
-            let col_w = (avail_w * (g.sizes.weight(Axis::Columns, i) as f32 / total_col_weight))
-                .max(col_min_w)
-                .min(avail_w);
-            let mut column = col()
-                .key(format!("column-{i}"))
-                .motion(Spring::NONE)
-                .min_w(col_min_w)
-                .h_full()
-                .flex_basis(0.)
-                .grow(g.sizes.weight(Axis::Columns, i) as f32);
-            let rows = range.len();
-            let row_avail_h = (avail_h - rows.saturating_sub(1) as f32 * SPLIT_GAP).max(0.);
-            let min_height = if rows > 1 {
-                crate::split::MIN_HEIGHT.min((row_avail_h / rows as f32).floor().max(0.))
-            } else {
-                0.
-            };
-            for (j, slot) in range.enumerate() {
-                if j > 0 {
-                    column = column.child(divider(
-                        ui,
-                        Divider {
-                            axis: Axis::Rows(i),
-                            index: j - 1,
-                        },
-                    ))
-                }
-                column = column.child(
-                    pane(ui, state, slot, visible[slot], visible.len(), col_w)
-                        .min_h(min_height)
-                        .grow(g.sizes.weight(Axis::Rows(i), j) as f32),
-                );
-            }
-            panes = panes.child(column);
-        }
-        panes
+        panes.child(render_split_node(
+            ui,
+            state,
+            root_axis,
+            &tree,
+            Vec::new(),
+            main_width,
+            main_height,
+            visible,
+        ))
     } else if let Some(&id) = visible.first() {
         panes.child(pane(ui, state, 0, id, visible.len(), main_width))
     } else {
         panes.child(empty_page(ui))
-    }
+    };
+    panes.children(tab_drop_overlay(ui, state, main_width, main_height))
 }

@@ -126,7 +126,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, machine: &Machine, width: f32, hei
             ui,
             "home-reconnect",
             tr!(ui, "terminal.reconnect"),
-            &RESTORE_TAB,
+            &REFRESH,
             move |s, _| s.connect_machine(&id),
         ))
     } else {

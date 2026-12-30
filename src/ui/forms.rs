@@ -630,7 +630,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                         ui,
                                         format!("gen-relay-token-{i}"),
                                         tr!(ui, "machine.relayGenToken"),
-                                        &RESTORE_TAB,
+                                        &REFRESH,
                                         move |s, _| s.regenerate_relay_token(i),
                                     )
                                     .size(28., 28.),
@@ -785,13 +785,7 @@ fn add_server_surface(
                 .grow(1.)
                 .truncate_fade(),
         )
-        .child(glyph_button(
-            ui,
-            "close-panel",
-            tr!(ui, "form.close"),
-            &CLOSE,
-            |s, _| s.dismiss_panel(),
-        ));
+        .child(close_button(ui, "close-panel", |s, _| s.dismiss_panel()));
     let mut page = col()
         .key("server-form-body")
         .w_full()
@@ -836,6 +830,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         Panel::Overview { .. } => Some(super::switcher::view(ui, state, overlays)),
         Panel::CommandMenu { .. } => super::commands::menu(ui, state),
         Panel::TerminalMenu(_) => super::tabs::menu(ui, state),
+        Panel::SplitComposer => super::tabs::split_composer(ui, state),
         Panel::Settings(form) => Some(settings::surface(ui, state, form, overlays)),
         Panel::Permissions { onboarding } => Some(permissions::surface(ui, state, *onboarding)),
     }

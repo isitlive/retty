@@ -15,8 +15,10 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -203,6 +205,10 @@ impl HelperOrigDstResolver {
         }
     }
 
+    fn reset_connection(&self) {
+        *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn lookup_binary_once(&self, client_port: u16, family: Option<u8>) -> io::Result<SocketAddr> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -299,6 +305,7 @@ struct SharedStack {
     pool: Arc<Mutex<FakeDnsPool>>,
     dns: FakeDnsServer,
     bridge: TransparentBridge,
+    resolver: Arc<HelperOrigDstResolver>,
     running_build: Option<String>,
     expected_build: String,
     ipv6_ready: bool,
@@ -364,7 +371,7 @@ impl SharedNetRuntime {
         let bridge = TransparentBridge::start_dynamic(
             Arc::new(RwLock::new(Some(upstream))),
             Arc::clone(&pool),
-            resolver,
+            Arc::clone(&resolver) as Arc<dyn OrigDstResolver>,
             probe.ipv6_ready,
         )
         .map_err(|err| format!("transparent bridge start failed: {err}"))?;
@@ -386,6 +393,7 @@ impl SharedNetRuntime {
             pool,
             dns,
             bridge,
+            resolver,
             running_build: probe.running_build,
             expected_build: probe.expected_build,
             ipv6_ready: ipv6_listeners_ready,
@@ -405,6 +413,28 @@ impl SharedNetRuntime {
         {
             existing.bridge.set_upstream(None);
         }
+    }
+
+    /// Drops any cached Unix socket connection to `retty-net-helper` after a helper restart.
+    pub(crate) fn reset_helper_connection(&self) {
+        if let Some(existing) = self
+            .stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            existing.resolver.reset_connection();
+        }
+    }
+
+    /// Lightweight `(dev, ino)` fingerprint of the helper Unix socket to detect restarts.
+    pub(crate) fn helper_socket_identity(&self) -> Option<(u64, u64)> {
+        let meta = std::fs::metadata(&self.socket).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    pub(crate) fn is_helper_ready(&self) -> bool {
+        probe_helper_at(&self.socket).helper_ready
     }
 
     pub(crate) fn attach_session(
@@ -480,17 +510,28 @@ pub struct PreparedSessionNetwork {
 pub struct ActiveSessionNetwork {
     session_id: String,
     socket: PathBuf,
+    disarmed: AtomicBool,
     _stack: Arc<SharedStack>,
+}
+
+impl ActiveSessionNetwork {
+    /// Prevents `Drop` from calling `DetachSession` when this handle is being replaced
+    /// by a fresh re-attachment for the same live session.
+    pub(crate) fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for ActiveSessionNetwork {
     fn drop(&mut self) {
-        let _ = rpc_call(
-            &self.socket,
-            &HelperRequest::DetachSession {
-                session_id: self.session_id.clone(),
-            },
-        );
+        if !self.disarmed.load(Ordering::Acquire) {
+            let _ = rpc_call(
+                &self.socket,
+                &HelperRequest::DetachSession {
+                    session_id: self.session_id.clone(),
+                },
+            );
+        }
     }
 }
 
@@ -776,6 +817,7 @@ impl PreparedSessionNetwork {
                     Some(ActiveSessionNetwork {
                         session_id: pending.session_id,
                         socket: pending.socket,
+                        disarmed: AtomicBool::new(false),
                         _stack: pending.stack,
                     }),
                     self.network,
@@ -1266,6 +1308,11 @@ mod tests {
             ports[0], ports[1],
             "both sessions must reuse one shared stack"
         );
+        // Re-attaching an already-attached session must disarm the old handle so Drop
+        // never sends DetachSession and throws the live session into `detached`.
+        let old_a1 = a1.unwrap();
+        old_a1.disarm();
+        drop(old_a1);
         runtime.clear_upstream();
         assert_eq!(
             runtime
@@ -1278,7 +1325,6 @@ mod tests {
                 .upstream(),
             None
         );
-        drop(a1);
         drop(a2);
 
         stop.store(true, Ordering::Relaxed);

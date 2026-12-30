@@ -1,13 +1,11 @@
 //! Node 4 (Retty Daemon) & Node 5 (CLI) Authority, Isolation & Blast-Radius Contracts.
 //!
-//! Exercises the real Protocol 19 Unix-socket daemon and real `retty-daemon` CLI binary across:
-//! 1. Stateless `retty view` safety, symlink rejection, FIFO cap, and sibling session isolation.
-//! 2. Outbox path-traversal safety, SHA-256 integrity, and sibling transfer isolation.
+//! Exercises the real Unix-socket daemon and real `retty-daemon` CLI binary across:
+//! 1. Outbox path-traversal safety, SHA-256 integrity, and sibling transfer isolation.
 
 use retty_daemon::{Client, CreateSpec, SessionId, Size};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,19 +39,6 @@ impl Daemon {
         Client::connect(&self.socket).unwrap()
     }
 
-    fn cli(&self, session_id: Option<SessionId>) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_retty-daemon"));
-        cmd.env("RETTY_SOCKET", &self.socket)
-            .env("RETTY_CLI", env!("CARGO_BIN_EXE_retty-daemon"))
-            .env("TERM_PROGRAM", "Retty")
-            .env_remove("RETTY_SESSION_ID")
-            .env_remove("RETTY_SESSION");
-        if let Some(sid) = session_id {
-            cmd.env("RETTY_SESSION_ID", sid.to_string());
-        }
-        cmd
-    }
-
     fn spawn_pty(&self, cwd: &Path) -> SessionId {
         self.client()
             .create(CreateSpec {
@@ -76,76 +61,6 @@ impl Drop for Daemon {
             let _ = handle.join();
         }
     }
-}
-
-#[test]
-fn daemon_view_stateless_integrity_and_sibling_isolation() {
-    let daemon = Daemon::start();
-    let cwd = tempfile::tempdir().unwrap();
-    let s1 = daemon.spawn_pty(cwd.path());
-    let s2 = daemon.spawn_pty(cwd.path());
-
-    // Push a valid Markdown view with one real image and one symlink escape attempt.
-    let png = cwd.path().join("chart.png");
-    let png_bytes = include_bytes!("../../assets/tray-18.png");
-    fs::write(&png, png_bytes).unwrap();
-    let link = cwd.path().join("escape.png");
-    std::os::unix::fs::symlink(&png, &link).unwrap();
-    let md = cwd.path().join("report.md");
-    fs::write(
-        &md,
-        "# Report\n\n![Chart](./chart.png)\n![Escape](./escape.png)\n",
-    )
-    .unwrap();
-
-    let out1 = daemon
-        .cli(Some(s1))
-        .args(["view", md.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        out1.status.success(),
-        "retty view failed: {}",
-        String::from_utf8_lossy(&out1.stderr)
-    );
-    let parsed1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
-    assert_eq!(parsed1["warnings"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed1["view"]["session_id"], s1.to_string());
-    assert_eq!(parsed1["view"]["images"].as_array().unwrap().len(), 1);
-
-    // Push a second view targeting sibling session s2.
-    let out2 = daemon
-        .cli(Some(s2))
-        .args(["view", md.to_str().unwrap(), "--title", "S2 Copy", "--json"])
-        .output()
-        .unwrap();
-    assert!(out2.status.success());
-
-    // Closing s1 does not disturb s2 or stored view history.
-    let mut client = daemon.client();
-    client.close(s1).unwrap();
-    let notes = client.notes().unwrap();
-    assert_eq!(notes.len(), 2);
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.session_id == Some(s2) && n.title == "S2 Copy")
-    );
-
-    // Push past MAX_STORED_NOTES (32) in-process and verify deterministic FIFO cap.
-    for i in 0..34 {
-        Client::post_note(
-            &daemon.socket,
-            format!("Item {i}"),
-            Some(s2),
-            "item body",
-            &mut [],
-        )
-        .unwrap();
-    }
-    let capped = client.notes().unwrap();
-    assert_eq!(capped.len(), 32);
-    assert_eq!(capped[0].title, "Item 33");
 }
 
 #[test]
