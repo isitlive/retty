@@ -4,31 +4,31 @@ layout: home
 hero:
   name: Retty
   text: Local and remote terminals in one window
-  tagline: Reconnect to running sessions. Use Canvas to read reports and draft feedback alongside your terminal.
+  tagline: Native Rust + Rune GPU workspace.<br>Zero-config static daemon for persistent sessions, separated Work & Control planes.
   image:
-    src: /images/canvas-en.png
-    alt: A Retty terminal showing test output beside a report table and a feedback draft in Canvas
+    src: /images/workspace-zh.png
+    alt: Retty native terminal workspace with multi-pane splits
   actions:
     - theme: brand
       text: Get started
       link: /en/getting-started
     - theme: alt
-      text: Try Canvas
+      text: CLI & File Transfers
       link: /en/agents/
 
 features:
-  - title: Resume a session
-    details: Retty can install its session service over SSH on supported Linux hosts. Managed tasks keep running when you close the window.
+  - title: Survive disconnects and live upgrades
+    details: Automatically deploys an embedded static musl daemon (Protocol 21) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
     link: /en/guide/remote-daemon
-    linkText: Reconnect to a host
-  - title: Find a terminal
-    details: Browse terminals by machine and workspace in Overview. Select a question mark on a tab to return to the program waiting for input.
+    linkText: Remote sessions
+  - title: Dual-plane workspace & BSP splits
+    details: Full-width Work Mode with arbitrary recursive BSP splits and 6 visual presets. Press ⌘K to open Control Mode for Overview, Files, Settings, and redacted Debug Logs.
     link: /en/guide/workspace
     linkText: Organize your workspace
-  - title: Preview remote services
-    details: Click a localhost link in remote output to open it in your browser. Retty sets up the port forward and releases it when idle.
+  - title: Forwarding, transparent proxy & Mesh
+    details: Click remote localhost links to open auto-reaping tunnels; share your local network via Env or optional hot-reloading cgroup v2 eBPF, and connect via Blind Relay.
     link: /en/guide/networking
-    linkText: Configure forwarding
+    linkText: Configure networking
 ---
 
 <div class="retty-install-strip">
@@ -39,16 +39,23 @@ features:
 
 <div class="vp-doc retty-home-guide">
 
-## Read a report beside your terminal
+## Stateless CLI & bidirectional file transfers
 
-Try this in a managed terminal on macOS or Linux.
+Inside any managed terminal on macOS or Linux, scripts and CLI agents can use Retty's built-in commands without plugins or private config edits:
 
 ```sh
-printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
+# Inspect session environment, daemon protocol, and active network driver
+retty context --json
+
+# Queue files to the desktop inbox (offline-safe, SHA-256 verified resume)
+retty send ./report.pdf
+
+# Discover peers connected to the same relay hub
+retty peers --json
 ```
 
-Write feedback below the report. Choose **Fill only** to review it in your terminal. **Send ↵** submits it to the running program. Follow the [Canvas and file transfers guide](/en/agents/) for the full example.
+See [CLI Companion & File Transfers](/en/agents/) for the full command set, Files browser, and `OSC 7501` status signals.
 
-[Design choices](/en/philosophy) · [Terminal features](/en/guide/terminal-protocols) · [Architecture and privacy](/en/architecture) · [FAQ](/en/faq)
+[Design philosophy](/en/philosophy) · [Terminal protocols & perf](/en/guide/terminal-protocols) · [Architecture & privacy](/en/architecture) · [FAQ](/en/faq)
 
 </div>

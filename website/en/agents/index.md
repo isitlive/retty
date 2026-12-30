@@ -1,74 +1,102 @@
-# Canvas and file transfers
+# CLI Companion & File Transfers
 
-Read a report alongside the program that produced it, then draft a reply. If you used **Scratchpad** in an earlier version, look for **Canvas** (画布). Shell scripts and CLI agents can use the same commands without registration or changes to their configuration.
+Retty exposes a zero-binding, stateless CLI (`retty` or `"$RETTY_CLI"`) alongside standard terminal status sequences so scripts and any CLI agent can inspect session state, transfer files, and collaborate across machines without plugins or config-file edits.
 
-## Open Canvas
+---
 
-Right-click a running terminal tab and open **Canvas**, or press `⇧ ⌘ E` on macOS or `Ctrl Shift E` on Linux and Windows. You can also select terminal text and send it to Canvas from the context menu. When the window gets too narrow, Canvas temporarily fills the workspace. Hide the sidebar or widen the window to restore the split.
+## Environment Discovery & Version-Bound Skill
 
-| Action | macOS | Linux / Windows |
-| --- | --- | --- |
-| Show or hide Canvas | `⇧ ⌘ E` | `Ctrl Shift E` |
-| Switch between full and split view | `⌥ ⌘ E` | `Ctrl Alt E` |
-| Fill only, for review | `⇧ ⌘ Enter` | `Ctrl Shift Enter` |
-| Send and press Enter | `⌘ Enter` | `Ctrl Enter` |
-
-In a draft, `Enter` inserts a line break and `Tab` indents. Press `F6` to switch between the editor and toolbar. Use `Tab` or `Shift Tab` to choose an action and `Enter` to activate it.
-
-In split view, press `Esc` once or click the terminal to return keyboard input to it. In full view, `Esc` hides Canvas. View and customize the layout shortcuts under **Settings → Shortcuts**.
-
-## Review a test report
-
-Run this example in a **managed Retty terminal on macOS or Linux**. Local Windows terminals and direct SSH sessions also support editing in Canvas and sending selections to it. Remote CLI commands require the corresponding service on the target host.
-
-### 1. Check the session
+Inside any managed terminal on macOS or Linux, Retty sets `RETTY_SOCKET` and `RETTY_CLI`, and prepends `~/.retty/remote/bin` to `PATH`:
 
 ```sh
+# Inspect session context, daemon protocol version, session_id, and active network driver
 retty context --json
+
+# Print or export the version-bound SKILL.md bundled with this build
+retty skill
+retty skill --json
+retty skill --path
+retty skill --output ./SKILL.md
 ```
 
-Check that `in_retty` and `daemon_connected` are `true` and that `session_id` identifies the intended terminal. If `retty` is missing from your path, use `"$RETTY_CLI"` to invoke the executable supplied by your session. Run `retty skill` to see the commands supported by your build.
+Processes outside a managed shell can invoke `~/.retty/remote/daemon <subcommand>` directly or target a daemon via `--socket PATH` / `RETTY_SOCKET`.
 
-### 2. Display a report with retty view
+---
 
-```sh
-demo=$(mktemp -d)
-printf '# Build report\n\n| Check | Result |\n| --- | --- |\n| Unit tests | Passed |\n| Packaging | Pending |\n' > "$demo/report.md"
-retty view "$demo/report.md"
-```
+## Bidirectional File Transfers
 
-Canvas renders the table. Quote a paragraph in **Read** mode or edit a copy in **Source** mode. If you are already editing another document, click the document count and select `report.md`. A dot marks edited documents. You can undo a reset, and Retty asks before discarding changes.
+Press `⌘ Shift I` (`Ctrl Shift I` on Linux) or switch to **Files** in Control Mode. The left rail switches between two focused views:
 
-You can also pipe output directly with `printf '# Summary\n\nAll checks passed.\n' | retty view --title Summary`. The target defaults to the current terminal. To choose another, check its identifier with `retty sessions` and use `retty view --session UUID FILE`. Review local images linked from Markdown before sending the file, as Retty bundles them with the report.
+- **Transfer History**: unified Received and Sent cards with pause, SHA-256 verified resume, batch export, failure retry, and one-click copy of remote paths.
+- **File Browser**: lists every connected managed host for read-only directory browsing, multi-directory download, multiline path pull, and drag-and-drop / multi-host upload (small files `≤ 16 MiB` prioritized, up to `4 GiB` per file).
 
-### 3. Check where your feedback goes
-
-**Choose Fill only when trying this in a shell.** Draft `echo reviewed` and fill it into the terminal. Inspect it before pressing Enter yourself. When a program is waiting for your reply, **Send** also presses Enter. The Source actions **Send diff** and **Send full** press Enter too. These actions send input to the current program and leave the original file on disk unchanged.
-
-- Canvas inserts a file path when you choose **As file**, when the draft exceeds 2048 UTF-8 bytes, or when it contains a line break and bracketed paste is off. This includes trailing line breaks and separators added for attachments.
-- You can edit the next draft during an upload. Switching terminals or cancelling the upload stops pending Canvas delivery. If text has already reached the terminal, switching tabs or typing into that terminal cancels the delayed Enter. The inserted text stays in the original terminal.
-- Your edits live in the current desktop session. Hiding Canvas keeps them available. Save important work separately before ending the session or quitting the app. Each tab holds up to 16 open documents and up to 16 waiting reports when all slots are protected. Close a document to make room.
-
-### 4. Retrieve the original file
+### Sending from Remote to Desktop (`retty send` / `outbox` / `cancel`)
 
 ```sh
-retty send -- "$demo/report.md"
+# Queue one or more files for the desktop inbox (offline-safe, SHA-256 verified resume)
+retty send ./report.pdf
+retty send --json -- "results 01.csv" ./chart.png
+
+# Inspect queued outbound files not yet acknowledged by the desktop
 retty outbox --json
+
+# Withdraw a queued copy from the outbox
+retty cancel --json <TRANSFER_ID>
 ```
 
-Choose the folder on the machine row and open **Transfer history**, or press `⇧ ⌘ I` on macOS or `Ctrl Shift I` on Linux. Find `report.md` under **Received** and save a copy. To save a copy automatically, choose a folder under **Settings → Appearance → More preferences**.
+Receiving files never steals terminal focus and never executes or parses untrusted content. Configure an optional auto-save directory under **Settings → Appearance → More preferences**.
 
-## Send a file from the desktop to a host
-
-Open the folder on the target machine row, then select **Upload** or drag files into the panel. Add files and check the destination machines before sending. Click the progress indicator for active jobs. Use **Transfer history → Sent** to retry a failed upload or copy the destination path. Run `retty inbox --json` on the receiving machine to list delivered files. To withdraw a pending transfer to the desktop, check its ID with `retty outbox --json` and use `retty cancel TRANSFER_ID`.
-
-## Signal a task that needs attention
-
-Programs can use OSC 7501 to request input and clear the signal. Clicking the question mark on a tab takes you to that terminal.
+### Desktop-to-Remote Inbox (`retty inbox`) & Clipboard Cache (`retty cache put`)
 
 ```sh
+# List verified files delivered by the desktop under ~/.retty/inbox/<id>/
+retty inbox --json
+
+# Stream stdin into the temporary cache ~/.retty/cache/ (8 GiB cap, pruned after 24h)
+retty cache put --json --name clipboard.png < ./clipboard.png
+```
+
+Pasting a screenshot or local file with `⌘ V` / `Ctrl Shift V` inside a remote managed terminal uploads through the isolated cache path and lets `PasteUploadCore` verify focus, session instance, and input version before inserting the path (never submitting Enter automatically).
+
+---
+
+## Session Observation & Cross-Machine Mesh
+
+```sh
+# List hosted terminal sessions on the current host
+retty sessions --json
+
+# Follow a terminal screen read-only (no input, no resize; Ctrl+C to leave)
+retty observe <SESSION_ID>
+
+# Discover online peers on connected relay hubs
+retty peers --json
+
+# Run a command on an authorized peer without SSH keys between servers
+retty exec <NODE> --cwd /workspace --timeout 60 --json -- nvidia-smi
+
+# Send a file directly to another online peer
+retty send --to <NODE> -- ./artifact.tar.gz
+
+# Inspect or update daemon-hosted Blind Relay and mesh permissions
+retty relay status --json
+retty relay policy --allow-send --no-exec --json
+```
+
+See [Port Forwarding, Sharing & Mesh](/en/guide/networking#blind-relay-topology-cross-machine-mesh) for Blind Relay setup and mesh authorization details.
+
+---
+
+## Program Status Signals (`OSC 7501` & Friends)
+
+Any script or CLI agent can surface structured status badges and background alerts using standard terminal sequences:
+
+```sh
+# Mark session as waiting for user input (amber breathing question mark; jump via ⌘ Shift U / Ctrl Shift U)
 printf '\033]7501;state=blocked:kind=question\007'
+
+# Clear once done or back to normal
 printf '\033]7501;state=clear\007'
 ```
 
-See [networking and mesh](/en/guide/networking) for transfers between hosts and [troubleshooting](/en/faq) for connection problems.
+Retty recognizes `OSC 7501`, `OSC 9;4`, `OSC 9`, `OSC 777`, `OSC 99`, and `BEL`. Desktop HUD cards display only trusted machine names, tab titles, and typed status badges—never raw untrusted terminal text.

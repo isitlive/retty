@@ -1,77 +1,82 @@
 # Port Forwarding, Sharing & Mesh
 
-Retty's networking layer combines `#![forbid(unsafe_code)]` crate `retty-net` with the optional, isolated Linux cgroup v2 eBPF helper `retty-net-helper`, covering local port forwarding, per-machine network sharing, and cross-machine peer mesh without manual tunnel scripts.
+Retty's networking stack combines the `#![forbid(unsafe_code)]` pure Rust crate `retty-net` with the optional isolated Linux cgroup v2 eBPF helper `retty-net-helper` (Protocol `2`), making remote service previews, local network sharing, and Blind Relay / Mesh connectivity effortless defaults.
+
+---
+
+## Network Icons & Live Top-Bar Status
+
+Work Mode always displays a passive status chip on the right side of the top bar reflecting the focused terminal's **actual outbound driver and health** (never guessing from a machine preference alone). Control Mode Overview and Settings → Help share the exact same optical-size silhouettes:
+
+| Status | Meaning |
+| --- | --- |
+| **Direct** | Remote programs access the internet directly through the server's own network |
+| **Env proxy** | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` are active for proxy-aware tools |
+| **Transparent** | Session-scoped cgroup v2 eBPF redirects traffic transparently without proxy env vars |
+| **Proxy stale** | Previously active proxy tunnel or helper became unavailable |
+| **Proxy failed** | Network sharing was requested but could not attach (details appear in the top error strip and inspector) |
+| **Port forward / Blind relay** | Orthogonal to outbound proxy mode—showing active local port maps and Blind Relay hop topology |
 
 ---
 
 ## On-Demand & Manual Port Forwarding
 
-When remote output prints `http://localhost:3000`, `http://127.0.0.1:8080`, `http://0.0.0.0:5173`, `http://[::1]:8000`, or an `OSC 8` hyperlink targeting loopback:
+When a remote terminal prints `http://localhost:3000`, `http://127.0.0.1:8080`, `http://0.0.0.0:5173`, `http://[::1]:8000`, or an `OSC 8` loopback link:
 
-1. Click the link (or `⌘/Ctrl + Click` when configured) and Retty classifies the loopback target automatically.
-2. Retty binds exclusively on desktop `127.0.0.1`, preferring the same remote port and falling back to an OS-assigned port if busy—without probing whatever local service already owns that port.
-3. Traffic tunnels over a dedicated network OpenSSH ControlMaster (separated from interactive terminal and file channels) via `ssh -W`, opening your browser to the rewritten URL while preserving path, query string, fragment, and optionally `localhost` hostname for TLS certificates and cookies.
+1. Click the link (or `⌘/Ctrl + Click` when modifier-click is enabled) to identify the loopback target;
+2. Retty binds `127.0.0.1` exclusively on the matching local port when free (falling back to an OS-assigned port without probing existing local services);
+3. Traffic tunnels via `ssh -W` over a dedicated network ControlMaster (isolated from terminal and file channels) and opens in your browser with the full path, query string, and fragment preserved.
 
-### Manual Port Forwarding (Databases, RPC & Non-HTTP Services)
+### Manual Forwards (Databases, RPCs, Custom Ports)
 
-Click the signal bars or latency on a machine row to see recent measurements. Click `+` next to **Port forwarding** to map a service such as PostgreSQL or Redis.
+Press `⌘ Shift B` (`Ctrl Alt B` on Linux/Windows) or select the remote machine card in Control Mode **Overview** to open the right-side inspector, then click `+` next to **Port forwards**:
 
-- Enter a remote `<port>` or `<host>:<port>` (e.g. `5432` or `10.0.0.8:6379`) plus an optional pinned local port (leave blank for auto).
-- Manual forwards start **pinned** automatically so they stay open across idle periods, and enforce strict self-loop guards against forwarding a local listener back onto itself.
-
-### Auto-Reap Lease Policy
-
-| Parameter | Default | Behavior |
-| --- | --- | --- |
-| Idle lease | `15 min` | Unpinned tunnels with zero active connections close automatically after idle expiry |
-| Reap interval | `5 s` | Low-overhead background sweep |
-| Half-close grace | `30 s` | After one side sends EOF, the peer gets at most 30 s before cleanup |
-
-- Long-lived WebSocket, SSE, and HTTP keep-alive connections keep their tunnel alive continuously.
-- Pin frequently used tunnels in the forwarding drawer so they never expire.
-- New SSH connections enable lossless OpenSSH compression by default (set `RETTY_SSH_COMPRESSION=0` to disable).
+- Enter a remote port or `host:port` (e.g. `5432` or `10.0.0.8:6379`) and an optional local port;
+- Manually added forwards default to **Pinned** (exempt from idle reaping) and include loopback self-forwarding protection;
+- Idle policy: unpinned mappings with zero active connections are reaped after **`15 minutes`** (checked every `5 s`, half-close grace `30 s`); WebSockets, SSE, and HTTP keep-alive stay alive as long as connections remain open;
+- New SSH connections request lossless compression by default (disable with `RETTY_SSH_COMPRESSION=0`).
 
 ---
 
-## Per-Machine Local Network Sharing
+## Optional Local Network Sharing (Env & eBPF Transparent Proxy)
 
-Click the latency on a machine row and enable **Share local network** to let remote tools reach the internet through your desktop's network via SSH `-R` reverse mixed proxy (deterministic per-machine remote port in `127.0.0.1:20000..30000`, warnings only on failure—never drops the shell).
+In the remote machine inspector, pick a per-host sharing mode: **Direct / Env / Auto (Transparent first)**.
 
-Driver selection is decided by `retty-daemon` probing `retty-net-helper`:
+- Retty establishes a reverse mixed SOCKS5 + HTTP CONNECT proxy over SSH `-R` (default port stably mapped per machine in `127.0.0.1:20000..30000`, with automatic fallback negotiation if occupied; failures warn without disconnecting shells).
+- The active driver is chosen by `retty-daemon` based on live `retty-net-helper` capability probes:
 
-| Driver | Mechanism | Privileges | Best for |
+| Driver | Mechanism | Privilege | Best for |
 | --- | --- | --- | --- |
-| **`Env` (default unprivileged fallback)** | Injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (`socks5h://127.0.0.1:<port>`) and `NO_PROXY` into managed sessions | None | Standard Linux/macOS hosts running `curl`, Git, Go, Python, Node, etc. |
-| **`eBPF` (optional Linux transparent bridge)** | Uses `retty-net-helper` to attach per-session cgroup BPF redirection + Fake-IP DNS (`198.18.0.0/15`) | Explicit one-time `sudo retty-net-helper install` | Binaries or build tools that ignore proxy env vars, without affecting non-Retty processes |
+| **`Env` (unprivileged default)** | Injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (`socks5h://127.0.0.1:<port>`), and `NO_PROXY` | Zero root | Standard Linux/macOS hosts; works with `curl`, Git, Go, Python, Node, and proxy-aware tools |
+| **`eBPF` (optional Linux transparent)** | Session-scoped cgroup v2 BPF redirect via `retty-net-helper` (Protocol `2`) + dual-stack Fake-IP DNS (`198.18.0.0/15` & `2001:2:0:7e77::/64`) + binary `LookupOrigDst` (`0xB1`) | Explicit `sudo retty-net-helper install` | Binaries, SDKs, and build tools that ignore proxy env vars—without touching other host processes |
 
-::: warning Why `Auto` never silently falls back to global TUN
-Under `Auto`, `retty-daemon` upgrades to session-scoped `eBPF` only when an installed `retty-net-helper` probes healthy, and otherwise degrades cleanly to unprivileged `Env`. It never silently activates global TUN so `sudo`, host `127.0.0.1` semantics, and existing VPNs/proxies (such as Tailscale or `dae`) remain intact.
+::: warning Why `Auto` never silently falls back to a global TUN
+In `Auto` mode, `retty-daemon` uses session-scoped eBPF only when a protocol-compatible `retty-net-helper` is installed and ready; otherwise it degrades gracefully to unprivileged `Env` and **never creates a host-wide TUN interface** that could break `sudo`, host loopback semantics, or existing VPNs like Tailscale.
 :::
 
-### Isolation Guarantees (`retty-net-helper`)
+### Installing, Hot-Reloading & Managing `retty-net-helper`
 
-- Separate Linux binary, completely decoupled from `retty-daemon`; enabled only via explicit `sudo retty-net-helper install` (never invokes a distro package manager).
-- **Never modifies global `iptables`, `nftables`, or `/etc/resolv.conf`**.
-- Scopes all BPF hooks strictly to `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`, bypassing loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges, link-local, and multicast by default.
-- Authorizes every RPC via kernel `SO_PEERCRED` and `/proc/<pid>` UID verification.
+Desktop installers bundle static musl `retty-net-helper` binaries for Linux `x86_64` and `aarch64`:
+
+- **Machine Inspector Component Card**: view live `retty-net-helper` status, protocol version, and capabilities (`eBPF`, `IPv6`, `binary_lookup`, `hot_reload`), then stage the binary over SSH and run an explicit, visible `sudo` install, upgrade, or uninstall right in a terminal tab.
+- **Zero-downtime in-place hot reload**: upgrading a running `retty-net-helper` deterministically compiles the BPF object and uses the `Reload` RPC to hand off the listening socket FD, reuse pinned BPF maps, and drain in-flight requests **without dropping active terminal connections**. Even after a full service restart, live `pty-holder` sessions auto-reattach.
+- **Strict isolation**: never modifies global `iptables`, `nftables`, or `/etc/resolv.conf`; scoped solely to `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`; bypasses loopback, RFC1918 private ranges, link-local, and multicast; enforces kernel `SO_PEERCRED` UID checks on every RPC.
 
 #### Prerequisites
 
-`sudo retty-net-helper install` verifies these 6 Linux prerequisites before modifying anything and exits with a diagnostic if any are missing:
+`sudo retty-net-helper install` verifies six Linux prerequisites up front and never invokes a package manager automatically:
 
-| Prerequisite | Checked Path / Requirement | Purpose |
+| Prerequisite | Path / requirement | Purpose |
 | --- | --- | --- |
 | **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | Unified cgroup v2 hierarchy (default on modern systemd distros) |
-| **bpffs** | `/sys/fs/bpf` | Mounted BPF filesystem directory |
-| **`clang`** | `/usr/bin/clang` or `/usr/local/bin/clang` | Compiles the session cgroup eBPF object at install time |
-| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, `/usr/bin/bpftool`, or `/usr/local/{sbin,bin}/bpftool` | Loads, attaches, and detaches cgroup BPF programs (`bpftool v5.15+`) |
-| **Linux UAPI headers** | `/usr/include/linux/bpf.h` | Provides kernel BPF structs and constants |
-| **systemd** | `/usr/bin/systemctl` or `/bin/systemctl` | Manages the `retty-net-helper` systemd unit |
-
-Install the toolchain per distribution:
+| **bpffs** | `/sys/fs/bpf` | Mounted BPF filesystem |
+| **`clang`** | `/usr/bin/clang` or `/usr/local/bin/clang` | Deterministic compilation of the embedded cgroup eBPF object |
+| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, `/usr/bin/bpftool`, or `/usr/local/{sbin,bin}/bpftool` | Loads and attaches cgroup BPF programs (`bpftool v5.15+`) |
+| **Linux UAPI headers** | `/usr/include/linux/bpf.h` | Kernel BPF structs and constants |
+| **systemd** | `/usr/bin/systemctl` or `/bin/systemctl` | Manages `retty-net-helper.service` |
 
 ```bash
-# Ubuntu (install linux-tools-$(uname -r) too; linux-tools-common alone only installs a kernel-matched wrapper)
+# Ubuntu (install linux-tools-$(uname -r) as well as linux-tools-common)
 sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
 
 # Debian 12+
@@ -82,31 +87,54 @@ sudo dnf install -y clang kernel-headers bpftool
 
 # Arch Linux
 sudo pacman -S clang linux-api-headers bpf
-```
 
-Verify `bpftool` runs and install (or uninstall anytime):
-
-```bash
+# Verify, install, inspect, or uninstall
 bpftool --version
 sudo retty-net-helper install
-
-# Remove the systemd service and pinned BPF maps/programs
+retty-net-helper status --json
 sudo retty-net-helper uninstall
 ```
 
-::: tip Custom `bpftool` paths & custom Ubuntu kernels
-- `retty-net-helper` checks `/usr/sbin`, `/sbin`, `/usr/bin`, `/usr/local/sbin`, and `/usr/local/bin` for `bpftool` (not arbitrary `PATH` entries). If your `bpftool` lives elsewhere, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`.
-- On Ubuntu with custom/cloud kernels where no exact `linux-tools-$(uname -r)` package exists, install `linux-tools-generic`, symlink `/usr/lib/linux-tools/*/bpftool` to `/usr/sbin/bpftool`, and confirm `bpftool --version` succeeds.
+::: tip Custom `bpftool` paths & cloud kernels
+- `retty-net-helper` checks only standard system bin directories (never arbitrary `PATH` entries). If `bpftool` lives elsewhere, symlink it: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`.
+- On Ubuntu hosts with custom/cloud kernels missing an exact `linux-tools-$(uname -r)`, install `linux-tools-generic`, symlink `/usr/lib/linux-tools/*/bpftool` to `/usr/sbin/bpftool`, and confirm `bpftool --version` works.
 :::
 
 ---
 
-## Cross-Machine Peer Mesh
+## Blind Relay, Topology & Cross-Machine Mesh
 
-When multiple managed servers connect to Retty (or via Mesh Relay), inspect peers, run remote commands, or transfer files peer-to-peer without configuring server-to-server SSH keys:
+**Settings → Servers** renders a live topology diagram covering direct routes, parallel fallback routes, multi-hop `ProxyJump`, and **Blind Relay** hubs. Blind relays forward end-to-end encrypted SSH bytes without being able to read session contents.
+
+### Daemon-Hosted or Standalone Blind Relay
 
 ```bash
+# Generate a high-entropy shared token
+retty relay token
+
+# Option 1: Manage the daemon's built-in hub, agents, and mesh permissions
+retty relay host --listen 0.0.0.0:7443 --token "$TOKEN"
+retty relay join --server hub.example.com:7443 --node gpu-01 --token "$TOKEN" --allow-send --no-exec
+retty relay policy --allow-exec --json
+retty relay status --json
+
+# Option 2: Run standalone relay server, outbound agent, or OpenSSH ProxyCommand
+retty relay serve --listen 0.0.0.0:7443 --token "$TOKEN"
+retty relay agent --server hub.example.com:7443 --node gpu-01 --target 127.0.0.1:22 --token "$TOKEN"
+retty relay connect --server hub.example.com:7443 --node gpu-01 --token "$TOKEN"
+```
+
+### Peer Discovery, Authorized `exec` & Peer-to-Peer `send`
+
+Hosts sharing a relay hub can discover peers, transfer files directly, and run authorized commands without distributing SSH keys between servers (`allow_exec` defaults to `false`; enable explicitly via `retty relay policy --allow-exec`):
+
+```bash
+# List online peers
 retty peers --json
-retty exec <node> -- nvidia-smi
-retty send --to <node> -- ./checkpoint.pt
+
+# Execute on an authorized peer
+retty exec gpu-01 --cwd /workspace --timeout 60 --json -- nvidia-smi
+
+# Stream a file directly to another peer
+retty send --to gpu-01 -- ./checkpoint.pt
 ```

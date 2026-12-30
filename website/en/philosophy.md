@@ -1,50 +1,55 @@
 # Design Philosophy & Non-Goals
 
-Retty has a clear scope: **a cross-machine, persistent, native terminal workspace built for humans collaborating with any CLI agent**. Every feature is judged by whether it removes friction from high-frequency daily terminal work without turning the terminal into a bloated second IDE.
+Retty has one clear focus: **a native, cross-machine, persistent terminal workspace built for humans and any CLI agent working side by side**. Every design decision follows the 80/20 rule—making the paths you repeat dozens of times a day fast, reliable, and low-overhead rather than turning a terminal into a second IDE.
 
 ---
 
 ## Three Core Pillars
 
-### 1. Persistent cross-machine transport with zero remote setup
+### 1. Persistent cross-machine sessions with zero remote setup
 
-The desktop client renders natively on the GPU with Rust and [Rune](https://github.com/anomalyco/rune)—no Electron, no WebView. When connecting over SSH, Retty reuses system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` or `aarch64`):
+The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune) for native GPU rendering—no Electron and no WebView. When connecting to a Linux host over SSH, Retty reuses your system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` / `aarch64`, Protocol `21`):
 
-- **No remote prerequisites**: no Rust toolchain, no `root`, no `systemd` unit, and no edits to `.bashrc` or `.zshrc`.
-- **Private attack surface**: the daemon listens only on a private Unix socket under `~/.retty/remote/` and never opens a public TCP port.
-- **True session continuity**: closing windows, sleeping your laptop, or switching Wi-Fi leaves remote shells untouched. Reconnecting reattaches the exact PTY, working directory, and 4,000-line scrollback without replaying init commands or uncommitted input.
+- **Zero remote prerequisites**: no Rust toolchain, no `root`, no `systemd` service, and no edits to `.bashrc` or `.zshrc`;
+- Listens only on a private Unix socket under `~/.retty/remote/` with no public TCP ports;
+- Closing the window, sleeping your laptop, or switching networks never kills remote shells—reconnecting restores the live session, working directory, and configurable scrollback (`4,000` lines default, up to `100,000`) without replaying init commands or uncommitted input.
 
-### 2. Keep the terminal visible
+### 2. Dual-plane clarity, BSP splits, and bidirectional file delivery
 
-Terminal output works well for logs. Formatted tables, formulas, diagrams, and longer reports are easier to review in [Canvas](/en/agents/). Open it next to the terminal, quote a passage, then check where your feedback will go. **Fill only** lets you review the text or file path before submitting it.
+Stay focused when typing and manage everything cleanly when switching context:
 
-The [workspace overview](/en/guide/workspace) shows which terminal needs input. You can keep working in the current tab until you decide to switch.
+- **Work Mode (Use Plane)** gives terminals 100% of the window width with arbitrary recursive BSP splits and a visual 6-preset split composer;
+- **Control Mode (Control Plane)** consolidates the Overview graph, remote component health, read-only remote file browsing, SHA-256 verified file transfers, Settings, and redacted Debug Logs into one full-screen surface that never disturbs background terminal focus.
 
-### 3. Use the same interface for scripts and CLI agents
+### 3. One stateless interface for scripts and CLI agents
 
-A tool can inspect the current session with `retty context --json`, display a document with `retty view`, transfer a file with `retty send`, or report task status through OSC. Retty leaves third-party configuration and private conversation files alone.
+Programs inspect their environment via `retty context --json`, fetch version-bound docs via `retty skill`, transfer files via `retty send` / `inbox`, collaborate across hosts via `retty peers` / `exec`, and report progress via standard `OSC 7501` / `OSC 9;4` / `BEL`. Retty never parses third-party private transcripts or mutates agent config files.
 
 ---
 
-## Object Model: Exactly Three Layers
+## Why Only Three Object Layers
+
+Both the UI and configuration stay strictly on three levels:
 
 ```text
-Machine A (local or SSH host)     ← shared SSH ControlMaster, daemon, and network settings
-  ├─ Ungrouped terminals          ← ready immediately, no setup required
-  ├─ Workspace "Backend Dev"           ← shared cwd, env vars, tab order, and split layout
-  └─ Workspace "Training"              ← switch, restore, or rebuild as a unit
+Machine A (local or SSH host)     ← Shared SSH ControlMaster, daemon, routes & network settings
+  ├─ Default workspace            ← Quick terminals with zero upfront organization
+  ├─ Workspace "App Dev"          ← Shared root dir, env vars, tab order & BSP split layout
+  └─ Workspace "Training"         ← Switch, resume, or rebuild as a unit
 ```
 
-- **Machine**: execution environment, SSH multiplexing, daemon lifecycle, port forwarding, and network sharing.
-- **Workspace**: a persistent workspace on one machine sharing root directory, declarative env vars, tab ordering, and split geometry.
-- **Terminal**: an independent PTY, shell, and process tree. A top-bar **Tab** represents either one terminal or a dynamically combined split group.
+- **Machine** owns connection identity, SSH / multi-route / Blind Relay settings, daemon & `retty-net-helper` lifecycle, port forwards, and network sharing.
+- **Workspace** owns a group of terminals sharing a directory and environment, plus tab order and BSP split proportions.
+- **Terminal** is an independent PTY, shell, and process tree; a top-bar **Tab** represents either a single terminal or a composed split group.
 
 ---
 
-## Explicit Non-Goals (Anti-Rot Guardrails)
+## Explicit Non-Goals
 
-1. **No code editor, diff viewer, or PR review panel**: Retty does not maintain a second IDE or syntax-tree review surface.
-2. **No Git worktree manager**: branch and worktree isolation stay in Git or the agent; Retty carries PTYs and directory context faithfully.
-3. **No heavyweight multi-agent orchestrator CLI**: no task queues or scheduling trees—agents orchestrate themselves on top of Retty's terminal and protocol primitives.
-4. **No built-in browser or WebView**: pure native Rust + Rune rendering keeps startup instant and RSS bounded.
-5. **Zero vendor hardcoding or third-party config mutation**: all agent integrations go through canonical payload fields and open CLI / OSC contracts.
+To keep native startup latency, low memory usage, and clean architecture boundaries, Retty commits to five non-goals:
+
+1. **No code editor / diff review / PR review panel**: leave syntax trees and code review to dedicated editors and review tools.
+2. **No Git worktree manager**: branch and worktree isolation belong to Git or the agent; Retty faithfully hosts PTYs and working directories.
+3. **No heavyweight multi-agent orchestrator CLI**: Retty provides the terminal and stateless protocol foundation while agents stay autonomous.
+4. **No embedded browser or WebView**: keep full-stack native GPU rendering and bounded memory.
+5. **No vendor hardcoding and no edits to third-party agent configs**: every integration uses open CLI and OSC protocols.

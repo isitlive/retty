@@ -1,54 +1,70 @@
 # retty-net
 
-Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/design.md` 第 9、10 节）。使用标准库线程和 socket2，无异步运行时，`#![forbid(unsafe_code)]`。
+Retty 的纯 Rust 网络算子库，覆盖终端链接识别、按需 SSH 端口转发、反向混合代理共享、双栈 Fake-IP DNS、透明 TCP 桥接、Blind Relay / Mesh 与脱敏诊断日志。全程 `#![forbid(unsafe_code)]`，使用标准库线程与 `socket2`，无异步运行时依赖，天然兼容全平台与 Linux 静态 musl。
 
-## 模块
+---
 
-### `links`：终端文本中的链接
+## 模块地图
 
-- `links_in(line)` / `link_at(line, column)`：找出一行中的 URL（返回字节区间）；`column` 是字符下标，宽字符到单元格的换算由调用方完成。
-- 识别 `scheme://…`（http、https、file、ftp、ssh、git、ws、vscode 等任意 ≥2 字符的 scheme）以及 `mailto:`、`magnet:` 等少数无 `//` 的 scheme。
-- 空白、控制字符、`<`、`>`、`"`、反引号、`|`、`\`、制表符边框（TUI 边框）与全角中文标点会结束 URL；末尾的 `. , ; : ! ? *` 会被去掉，`' ) ] }` 仅在不配对时去掉（Wikipedia 式的 `…_(language)` 会保留括号）。
-- `classify(url)`：http/https 且主机为 `localhost`、`127.0.0.0/8`、`0.0.0.0`、`::1`、`::`、`::ffff:127.x` 时为 `Target::Loopback`，缺省端口按 scheme 取 80/443。`Target::connect_host()` 把 `0.0.0.0`/`::` 映射为对应的 loopback 地址，用于远端连接。
-- `rewrite(target, local_port)`：生成 `scheme://127.0.0.1:<local_port><rest>`，路径、查询参数、fragment 原样保留（用户信息会被丢弃）。
+### 1. `links` — 终端链接识别与回环重写
+- `links_in(line)` / `link_at(line, column)`：识别 `scheme://…`（任意 ≥2 字符 scheme，含 `http`、`https`、`ws`、`file`、`ssh`、`vscode` 等）以及 `mailto:` / `magnet:`，正确剔除 TUI 制表符边框、中文全角标点与不配对尾括号（保留 Wikipedia 风格配对括号）。
+- `classify(url)`：将 `localhost`、`127.0.0.0/8`、`0.0.0.0`、`::1`、`::`、`::ffff:127.x` 归类为 `Target::Loopback`（默认端口 80/443），`Target::connect_host()` 将 `0.0.0.0` / `::` 映射为真实回环地址。
+- `rewrite(target, local_port)`：改写为 `scheme://127.0.0.1:<local_port><rest>`，完整保留路径、查询参数与 fragment（丢弃 userinfo）。
 
-### `forward`：按需转发与自动回收
+### 2. `forward` — 按需端口转发与自动回收
+- `ForwardManager::ensure(machine_id, connector, host, port)`：按 `(machine_id, host, port)` 幂等复用监听；在 `127.0.0.1` 上优先独占绑定远端同号端口（通过 `socket2` 避免探测本机其他服务），冲突时交由系统分配空闲端口。
+- 每条入站 TCP/WebSocket 连接由 `Connector` 打开独立通道（`SshConnector` 走独立网络 ControlMaster 上的 `ssh -W host:port`，`TcpConnector` 用于本机与测试）。
+- **回收策略**：同时满足「无活动连接」「未固定（`set_pinned`）」「空闲超过租期」时自动回收：
+  | 参数 | 默认值 |
+  | --- | --- |
+  | 空闲租期 `DEFAULT_IDLE_LEASE` | 15 分钟 |
+  | 后台回收间隔 `DEFAULT_REAP_INTERVAL` | 5 秒 |
+  | 半关闭宽限 `HALF_CLOSE_GRACE` | 30 秒 |
 
-- `ForwardManager::ensure(machine_id, connector, host, port)`：点击链接时调用。以 (Machine, 主机, 端口) 为身份复用映射；新建时在 `127.0.0.1` 上监听，优先直接绑定远端同号端口，若已占用则由系统分配，避免向占用端口的其他服务发起探测连接。并发调用同一目标只会创建一个监听。重复调用会刷新使用时间，并替换 connector（例如 SSH 重连后）。
-- 托管机器按需建立独立的网络 ControlMaster，端口转发和反向 SOCKS 共用它。终端和文件走另一条连接。普通 SSH 保留一次交互登录。新建连接默认请求 OpenSSH 压缩，启动时可用 `RETTY_SSH_COMPRESSION=0` 关闭。
-- 每个被接受的本地连接都会通过 `Connector` 单独打开一条到远程服务的字节流。`SshConnector` 使用 `ssh -W host:port`，经由 OpenSSH ControlMaster（`ControlMaster=auto`、`ControlPersist=10m`）多路复用，因此 Retty 能看到每一条 TCP/WebSocket 连接。`TcpConnector` 直接连接（本机与测试使用）。
-- 失败处理：连接打不开时记录 `last_error`（例如 “remote service refused the connection (…stdio forwarding failed)” 或 ssh 的 stderr），并关闭浏览器一侧的 socket。下一条收到数据的连接会清除该错误。`probe(id, wait)` 可主动检查远端是否可达。
-- 关闭：`close(id)`、`close_machine(machine_id)`（SSH 断线或移除 Machine 时）、`shutdown()`（最后一个句柄 Drop 时也会执行）都会停止监听，并中断活动连接（关闭 socket，kill 并回收 ssh 子进程）。
+### 3. `share` — 反向代理通道与环境变量共享
+- `default_share_port(machine_id)`：基于 FNV-1a 将每台主机稳定映射到 `20000..30000` 端口段；远端端口被占用时桌面端支持自动协商回退端口。
+- `NetworkShare`：生成 OpenSSH 反向转发参数（`-R 127.0.0.1:PORT` + `-o ExitOnForwardFailure=no`，以及热切换 `-O forward` / `-O cancel`），失败仅告警不断开主会话。
+- `env()` / `env_for_port(port)`：生成 `HTTP_PROXY` / `HTTPS_PROXY`（`http://127.0.0.1:PORT`）、`ALL_PROXY`（`socks5h://127.0.0.1:PORT`）及大小写等价变量与 `NO_PROXY=localhost,127.0.0.1,::1`。
 
-#### 回收策略
+### 4. `proxy` — 反向混合代理（SOCKS5 + HTTP/CONNECT）
+- `MixedProxy`：桌面端在本地环回地址提供轻量混合代理（自动嗅探首字节区分 SOCKS5 与 HTTP / `CONNECT`），供 SSH `-R` 反向隧道将远端流量回传本机网络出口，并统计实时连接数与收发字节计数。
 
-| 项 | 默认值 |
-| --- | --- |
-| 空闲租期 `DEFAULT_IDLE_LEASE` | 15 分钟 |
-| 后台回收间隔 `DEFAULT_REAP_INTERVAL` | 5 秒 |
-| 半关闭宽限 `HALF_CLOSE_GRACE` | 30 秒 |
+### 5. `fake_dns` — 双栈 Fake-IP DNS 引擎
+- 为远端透明代理会话提供受控私有 DNS 解析，将外部域名映射到受控地址池并维持双向 TTL 映射，绝不污染系统 `/etc/resolv.conf`：
+  - IPv4 池：`198.18.0.0/15`（RFC 2544 基准测试网段）
+  - IPv6 池：`2001:2:0:7e77::/64`（RFC 5180 基准测试网段）
 
-- 只有满足 **无活动连接**、**未固定**、**距最近一次使用超过租期** 三个条件的映射才会被回收。“使用”包括创建、`ensure`、连接建立和连接结束。
-- 长连接（WebSocket、SSE、keep-alive）在打开期间始终保持映射。
-- `set_pinned(id, true)` 固定的映射永不回收；取消固定会重新计算一个完整租期。
-- 一个方向收到 EOF 后，另一方向最多再保持 30 秒，避免对端不关闭导致连接永久计入活动数。
+### 6. `transparent` — 双栈透明 TCP 桥接与旁路分类
+- 配合远端 `retty-daemon`（`net_driver`）与可选 Linux cgroup v2 eBPF 辅助进程 `retty-net-helper`（协议 `2`），接收被 cgroup eBPF 重定向的 TCP 连接。
+- 通过 `retty-net-helper` 高速二进制 `LookupOrigDst`（`0xB1`）查回真实目标 IP/端口，若命中 Fake-IP 池则反查域名并通过反向混合代理以域名方式出站（实现远端无 DNS 泄漏的完整透明代理）；私有局域网与回环地址按旁路规则直连。
 
-线程模型：每个映射一个 accept 线程（阻塞 accept，关闭时通过自连接唤醒），每条连接两个搬运线程，外加一个后台回收线程。
+### 7. `relay` — Blind Relay 与跨机 Mesh 传输
+- 纯中继转发协议（端到端加密负载对中继节点不可见），供内网穿透、跳板路由与 `retty peers` / `retty exec` / `retty send --to` 使用。
+- 内置独立 CLI（同时挂接在 `retty relay ...` 与 `retty-daemon relay ...`）：
+  - `retty relay token`：生成高熵随机共享密钥
+  - `retty relay serve --listen ADDR:PORT [--token TOKEN]`：启动独立盲中继节点
+  - `retty relay agent --server HOST:PORT --node ID [--target HOST:PORT]`：注册内网出站节点
+  - `retty relay connect --server HOST:PORT --node ID`：作为 OpenSSH `ProxyCommand` 透明桥接 stdio
 
-### `share`：可选的本地网络共享
+### 8. `diag` — 脱敏诊断日志与滚动文件写者
+- 全 workspace 共享的结构化诊断日志基座（`retty`、`retty-daemon`、`retty-net`、`retty-net-helper` 统一接入）：
+  - `parse_env_level` / `RETTY_LOG`：支持 `error` / `warn` / `info` / `debug` / `trace` / `off`；
+  - `redact_text`：自动脱敏 `Authorization: Basic/Bearer`、`Cookie`、`token=`、`password=`、`secret=`、URL `user:pass@host` / `token@host` 等凭据；
+  - `RollingFileWriter` & `read_tail_lines`：单行原子追加、大小阈值滚动备份（含跨文件重命名失败回退）及 UTF-8 容错尾部读取。
 
-- `NetworkShare::ssh_args()`：`-R 127.0.0.1:PORT -o ExitOnForwardFailure=no`，即 OpenSSH 反向动态转发（远端 loopback 上的 SOCKS5 入口，需要客户端 OpenSSH ≥ 7.6）。转发失败只会警告，不会断开会话。
-- `control_args(enable)`：在已运行的 ControlMaster 上用 `-O forward` / `-O cancel` 增删该转发。
-- `env()`：`HTTP_PROXY`/`HTTPS_PROXY` 设为 `http://127.0.0.1:PORT`，`ALL_PROXY` 设为 `socks5h://127.0.0.1:PORT`（大小写两种形式），`NO_PROXY`/`no_proxy=localhost,127.0.0.1,::1`。
-- `default_share_port(machine_id)`：基于 FNV-1a，每个 Machine 稳定落在 20000..30000。
+---
 
 ## 限制与注意事项
 
-- **只绑定 IPv4 loopback**：本地监听只在 `127.0.0.1` 上，`rewrite` 也总是生成 `127.0.0.1`。
-- **HTTPS 与主机名**：主机仍是 loopback，转发是纯 TCP，TLS 端到端不受影响；但 `rewrite` 把 `localhost` 改写成 `127.0.0.1` 后，只签发给 `localhost` 的证书会出现名称不匹配。基于主机名的 cookie、OAuth 回调地址、`*.localhost` 子域名同理（子域名不被识别为 loopback）。端口变化（原端口被占用时）也可能影响把端口写死在重定向或 CORS 配置里的应用。
-- **远程端口检测**：`ssh -W` 在通道打开前不会给出信号，因此“远程服务拒绝连接”只能在第一条连接（或 `probe`）结束时得知；成功的 `probe` 总会等待完整的 `wait` 时长。
-- **ssh 前提**：`SshConnector` 假设 Machine 的 ControlMaster 已由主会话建立（或可用密钥免交互登录）；没有 TTY 时无法输入密码。若 master 由 `ssh -W` 首次启动，它会以 `ControlPersist=10m` 在后台存活。`-W` 主机名在远端解析（`localhost` 可能先尝试 `::1`）。
-- **端口占用判断** 通过 socket2 独占绑定回环地址。同端口被占用时交给系统分配新端口，不向本机已有服务发送探测连接。
-- **崩溃遗留**：所有资源属于进程本身，客户端崩溃时由操作系统回收监听；后台的 ControlMaster 会按 `ControlPersist` 自行退出。
-- **网络共享**：只对读取代理环境变量的工具生效。服务器 `AllowTcpForwarding no` 或远端端口被占用时转发会失败（只有警告）。
-- 未识别不带 scheme 的 `localhost:8080`。
+- **端口转发仅绑定 IPv4 loopback**：本地监听固定在 `127.0.0.1`，`rewrite` 也会将 `localhost` 改写为 `127.0.0.1`；仅签发给 `localhost` 的 TLS 证书或严格校验 `localhost` 的 OAuth/Cookie 回调可能受影响。
+- **不识别无 scheme 的裸地址**：如裸文本 `localhost:8080` 不会被 `links_in` 自动识别为链接。
+- **环境变量共享与透明代理的区别**：`Env` 模式仅对读取代理环境变量的程序生效；如需覆盖忽略代理变量的程序（如部分 Go/Rust 二进制、容器或 SDK），可在 Linux 服务器启用可选的 `retty-net-helper` 透明代理。
+
+---
+
+## 测试
+
+```sh
+cargo clippy -p retty-net --all-targets --locked -- -D warnings
+cargo test -p retty-net --locked
+```

@@ -4,9 +4,9 @@
 
 ## 一、Workspace 地图
 
-- `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore`）。
+- `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`）。
 - `src/`（`retty`）：Rune 桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，持有 `retty-vt` 与 GPU 渲染数据面）。
-- `daemon/`（`retty-daemon`）：协议 21 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir`）、`pty-holder`、无状态 Canvas 文档（`notes`）/ `outbox` / `cache`、Mesh Relay、`net_driver` 与 CLI。
+- `daemon/`（`retty-daemon`）：协议 21 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir`）、`pty-holder`、`outbox` / `cache` / `inbox`、Mesh Relay、`net_driver` 与 CLI。
 - `vt/`（`retty-vt`）：零 UI 依赖 VT100/ANSI/OSC 解析器与软折行重排（算子层）。
 - `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享、Fake-IP DNS / 透明桥接与 Mesh Relay（算子层）。
 - `net-helper/`（`retty-net-helper`）：可选、独立隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（仅由用户显式 `sudo retty-net-helper install` 安装，`SO_PEERCRED` 鉴权，不修改全局 `iptables` / `/etc/resolv.conf`）。
@@ -20,7 +20,7 @@
    - 派生状态一律现场计算，不存第二份可变副本。
 2. **高危核心显式状态、版本栅栏、单写者与损坏免疫**
    - 异步/定时回调必带不可变版本栅栏（`PasteGuard` / `HostGeneration` / `probe_id`），过期回调静默丢弃。
-   - 持久文件（DeskDB：`config.json` / `state.json` / `sent.json` / `receipt.json`；DaemonDB：`note.json` / `transfer.json` / `relay.json`）只允许唯一写者通过「唯一临时文件 → `fsync` → 原子改名 → 父目录 `fsync`」写入；读到损坏文件必须拒绝静默覆写原字节。
+   - 持久文件（DeskDB：`config.json` / `state.json` / `sent.json` / `receipt.json` / `logs/retty.log`；DaemonDB：`transfer.json` / `relay.json` / `SKILL.md`）只允许唯一写者通过「唯一临时文件 → `fsync` → 原子改名 → 父目录 `fsync`」写入（滚动日志采用受控单写者追加）；读到损坏文件必须拒绝静默覆写原字节。
    - 零厂商硬编码：严禁在 `daemon/src/` 硬编码第三方 Agent 私有环境变量、路径或 transcript 启发式规则，严禁修改第三方 Agent 私有配置。
 3. **机械门禁与人审红线**
    - 架构纯度、单写者、零厂商硬编码与 Skill 版本一致全部由测试与 CI 机械守护。
@@ -31,7 +31,7 @@
 
 - **普通层（UI 样式/弹簧动画/排版/薄胶水）**：守住 `src/ui/` 不直接写盘或发 RPC。
 - **算子层（`vt/`、`net/`、协议编解码、图形/Markdown 提取）**：用差分/兼容测试、`cargo-fuzz` 与真实接缝测试覆盖。
-- **高危核心层（`core/src/`、`daemon/src/{notes,transfer,relay_host}.rs`）**：边界/状态机契约测试 + 虚拟时钟未到点与到点边界 + 兄弟零串扰 + 损坏免疫。
+- **高危核心层（`core/src/`、`daemon/src/{transfer,relay_host}.rs`）**：边界/状态机契约测试 + 虚拟时钟未到点与到点边界 + 兄弟零串扰 + 损坏免疫。
 - **接缝层（Seam：OpenSSH / X11 / IME / Win32 ConPTY / 弱网限速）**：由 `scripts/test-*.{sh,py,ps1}` 单独兜底。
 
 ## 四、验证命令

@@ -1,47 +1,45 @@
 # Install, Update & Quick Start
 
-Retty ships native installers and portable archives for **macOS (`arm64` / `x86_64`)**, **Linux (`x86_64` / `arm64`)**, and **Windows (`x86_64`)**, each accompanied by individual `.sha256` sidecars and a release `SHA256SUMS.txt`.
+## Platform Matrix
 
-| Platform | Architecture | Installer | Portable | Support scope |
-| --- | --- | --- | --- | --- |
-| **macOS** | `arm64` / `x86_64` | `Retty-<ver>-<arch>.dmg` | `retty-macos-<arch>.tar.gz` | Full feature set (local & remote daemons, Canvas, Files, forwarding/sharing, Mesh) |
-| **Linux** | `x86_64` / `arm64` | `retty_<ver>_<amd64\|arm64>.deb` | `retty-linux-<arch>.tar.gz` | Full feature set + optional `retty-net-helper` Linux cgroup v2 eBPF bridge |
-| **Windows** | `x86_64` | `Retty-<ver>-windows-x86_64.msi` | `Retty-<ver>-windows-x86_64.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; managed daemon, Files, and reverse sharing are Unix desktop only |
+| Platform | Architectures | Recommended install | Capabilities |
+| --- | --- | --- | --- |
+| **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | Homebrew Cask / one-line script / DMG | Full suite (local & remote daemons, BSP splits, file transfers, forwarding/sharing/eBPF management, Mesh) |
+| **Linux** | `x86_64` / `arm64` | `.deb` package / `.tar.gz` archive | Full suite (`.deb` bundles `retty`, `retty-daemon`, and `retty-net-helper`) |
+| **Windows** | `x86_64` | Per-user `.msi` / portable `.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; hosted daemon, file transfers, and reverse sharing are Unix desktop only |
 
 ---
 
-## macOS (Homebrew Recommended / One-Line Script)
-
-macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `.dmg` in a browser attaches `com.apple.quarantine` and triggers Gatekeeper warnings.
+## macOS (Recommended: Homebrew Cask)
 
 ### Option 1: Homebrew Cask (Recommended)
 
-Install from the official tap [isitlive/homebrew-tap](https://github.com/isitlive/homebrew-tap). Homebrew verifies the pinned dual-arch SHA-256, installs `/Applications/Retty.app`, links the `retty` CLI onto your `PATH`, and clears quarantine after verification:
+Installs `Retty.app` and the `retty` CLI in one step with SHA-256 verification and clean upgrades:
 
 ```bash
+# Install
 brew install --cask isitlive/tap/retty
 
 # Upgrade later
 brew upgrade --cask retty
 
-# Uninstall (leaves settings and background daemons untouched)
+# Uninstall (never deletes ~/.config/retty or running daemons)
 brew uninstall --cask retty
 ```
 
-### Option 2: Zero-Dependency Installer Script
+### Option 2: One-Line Terminal Installer (No Homebrew Required)
 
-If you do not use Homebrew, install or update in place with the public script:
+Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/scripts/install-macos.sh)
 
 ```bash
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/scripts/install-macos.sh). The script:
-
-1. Detects `arm64` vs `x86_64` and queries the official `isitlive/retty` latest stable release over HTTPS (rejecting drafts and prereleases).
-2. Skips work if `/Applications/Retty.app` already matches the latest version.
-3. Downloads `.dmg` and `.sha256`, verifying both the SHA-256 sidecar and the GitHub API digest.
-4. Verifies the desktop GUI window is closed (**background `retty --daemon` processes and persistent shells remain untouched**), runs `codesign --verify --deep --strict`, and atomically swaps `Retty.app` with rollback on failure.
+The script:
+1. Detects `arm64` / `x86_64` and resolves the latest GitHub Release;
+2. Downloads `Retty-<version>-macos-<arch>.tar.gz` and its `.sha256` checksum;
+3. Verifies integrity with `shasum -a 256` (aborting on mismatch);
+4. Atomically installs `/Applications/Retty.app` (falling back to `~/Applications/Retty.app`) and clears browser quarantine;
 5. Symlinks `Retty.app/Contents/MacOS/retty` to `/usr/local/bin/retty` (falling back to `~/.local/bin/retty`).
 
 ### Useful options
@@ -92,70 +90,47 @@ Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upg
 Get-FileHash .\Retty-2.7.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
-::: info Built-in updater
-Retty checks GitHub Releases in the background by default (configurable under **Settings → Appearance → More preferences**) and verifies SHA-256 digests, versions, and signatures before applying updates. You can also run:
+::: info Built-in updater & debug launch
+Retty checks GitHub Releases in the background by default (configurable under **Settings → Appearance → More preferences**) and verifies SHA-256 digests and versions before applying updates. Useful CLI flags:
 ```bash
-retty --check-update
-retty --update
+retty --check-update     # check GitHub Releases for updates
+retty --update           # download, verify, and apply updates
+retty --debug            # enable redacted disk logs (logs/retty.log), equivalent to RETTY_LOG=debug
 ```
 :::
 
 ---
 
-## Building from Source
+## First 5 Minutes
 
-Requires a recent stable Rust toolchain (`--locked` against `Cargo.lock`). macOS needs Xcode Command Line Tools; Linux DEB packaging needs `dpkg-dev` and `desktop-file-utils`; Windows MSI packaging needs Rust MSVC, Windows SDK, and WiX 3.
-
-```bash
-git clone https://github.com/isitlive/retty.git
-cd retty
-
-# Build and launch immediately (macOS / Linux)
-./run.sh
-
-# Build installers and SHA-256 checksums only
-./scripts/build-macos.sh --dmg
-./scripts/build-linux.sh
-./scripts/build-windows.ps1
-```
-
----
-
-## First session
-
-1. **Open a terminal.** Start in a local shell. Use `⌘ T` or `Ctrl Shift T` to open a new tab.
-2. **Open a machine.** Click `+` beside Machines to add or find a host. Select a machine, then choose **New workspace** or **New temporary terminal**. For imported SSH aliases, confirm the address, user, port and key in **Settings → Servers**.
-3. **Switch terminals.** Press `⌘ K` or `Ctrl Shift K`, select a terminal and press Enter. Use `⌘ D` or `Ctrl Shift D` to split right.
-4. **Open Canvas.** Use `⇧ ⌘ E` or `Ctrl Shift E`. Try this command in a managed terminal on macOS or Linux. You can also right-click a selection in the terminal to send it to Canvas.
-
-```sh
-printf '# Build report\n\n8 tests passed.\n' | retty view --title report.md
-```
-
-**Fill only** lets you inspect your feedback in the terminal. **Send ↵** submits it to the running program. Check the tab and program first. Continue with [Canvas and file transfers](/en/agents/) to retrieve a report.
+1. **Start straight in Work Mode**: launch opens a full-width local terminal immediately.
+2. **Connect a remote server**: press `⌘ Shift O` (`Ctrl Shift O` on Linux/Windows) or open Control Mode Overview with `⌘ K` (`Ctrl Shift K`) → **+ Connect machine**, or batch-import aliases from `~/.ssh/config` (including `Include`) under **Settings → Servers**.
+3. **Auto-deploy & inspect components**: on first Linux SSH connect, Retty verifies and deploys its embedded static musl `retty-daemon`. Select a remote machine card in Overview to view live latency, port forwards, network sharing, and remote component status in the right-side inspector.
+4. **Split panes freely**: press `⌘ D` / `⌘ Shift D` (`Ctrl Shift D` / `Ctrl Alt D`) to split right or down, or open the top-bar Split Composer to apply one of 6 layout presets.
+5. **Transfer files & use CLI commands**: press `⌘ Shift I` (`Ctrl Shift I`) to browse remote directories and send/receive files, or run `retty send ./report.pdf` and `retty context --json` right inside any managed terminal.
 
 ---
 
 ## Essential Shortcuts
 
-You can search and rebind app actions and check for conflicts in **Settings → Shortcuts** (core shell control chords such as bare `Ctrl+C`, `Ctrl+D`, and `Ctrl+Z` remain protected).
+All shortcuts can be customized with conflict detection under **Settings → Shortcuts**:
 
 | Action | macOS | Linux / Windows |
 | --- | --- | --- |
-| Settings | `⌘ ,` | `Ctrl ,` |
-| Workspace overview | `⌘ K` | `Ctrl Shift K` |
-| Clear terminal scrollback | `⇧ ⌘ K` | `Ctrl Alt K` |
+| Open Overview (Control Mode) | `⌘ K` | `Ctrl Shift K` |
+| Connect / pick machine | `⌘ Shift O` | `Ctrl Shift O` |
+| Toggle machine inspector | `⌘ Shift B` | `Ctrl Alt B` |
+| Open Settings | `⌘ ,` | `Ctrl ,` |
 | New workspace | `⌘ N` | `Ctrl Shift N` |
 | New / close terminal | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `Ctrl Shift W` |
-| Switch tabs | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
-| Direct split right / split down | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
-| Combine or adjust split panes | `⌘ D` | `Ctrl Shift D` |
-| Move pane focus / resize divider | `⌘ Shift Arrows` / `⌘ Shift ⌥ Arrows` | `Ctrl Shift Arrows` / `Ctrl Shift Alt Arrows` |
-| Toggle sidebar / activity drawer | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
-| Notifications / jump to next attention | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
-| Paste text, screenshot, or file | `⌘ V` | `Ctrl Shift V` |
-| Find / next & previous match | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
-| Open or close Canvas / switch full and side by side | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
-| Canvas send with Enter / fill only | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| Open Files (Unix) | `⇧ ⌘ I` | `Ctrl Shift I` |
-| Command blocks: jump / copy command or output | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |
+| Previous / next tab | `⌘ [` / `⌘ ]` | `Ctrl Shift [` / `Ctrl Shift ]` |
+| Split right / split down | `⌘ D` / `⌘ Shift D` | `Ctrl Shift D` / `Ctrl Alt D` |
+| Focus pane / resize divider | `⌘ Shift Arrows` / `⌘ Shift ⌥ Arrows` | `Ctrl Shift Arrows` / `Ctrl Shift Alt Arrows` |
+| Clear terminal history | `⌘ Shift K` | `Ctrl Alt K` |
+| Find / next / previous | `⌘ F` / `⌘ G` / `⌘ Shift G` | `Ctrl Shift F` / `Ctrl Shift G` / `Ctrl Alt G` |
+| Command block navigation (OSC 133) | `⌘ ↑` / `⌘ ↓` | `Ctrl Alt ↑` / `Ctrl Alt ↓` |
+| Copy command / output (OSC 133) | `⇧ ⌥ ⌘ C` / `⇧ ⌥ ⌘ O` | `Ctrl Shift Alt C` / `Ctrl Shift Alt O` |
+| Jump to next attention terminal | `⌘ Shift U` | `Ctrl Shift U` |
+| Open File Transfers (Unix) | `⌘ Shift I` | `Ctrl Shift I` |
+| Paste text, screenshot, or files | `⌘ V` | `Ctrl Shift V` |
+| Zoom in / out / reset | `⌘ =` / `⌘ -` / `⌘ 0` | `Ctrl Shift =` / `Ctrl Shift -` / `Ctrl Shift 0` |

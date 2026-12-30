@@ -54,13 +54,13 @@ export default defineConfig({
     root: {
       label: '简体中文',
       lang: 'zh-CN',
-      description: '面向本地与云服务器的原生终端工作区：零配置远端托管、持久会话、灵活分屏、画布与文件收发箱。',
+      description: '面向本地与云服务器的原生终端工作区：零配置静态 daemon、持久会话、BSP 多页分屏、文件收发、透明代理与无状态 CLI。',
       themeConfig: {
         nav: [
           { text: '设计理念', link: '/philosophy' },
           { text: '快速开始', link: '/getting-started' },
           { text: '使用指南', link: '/guide/workspace' },
-          { text: '画布', link: '/agents/' },
+          { text: 'CLI 与文件传输', link: '/agents/' },
           { text: '架构与隐私', link: '/architecture' },
           { text: '下载', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
@@ -75,16 +75,16 @@ export default defineConfig({
           {
             text: '使用指南',
             items: [
-              { text: '机器、工作区、分屏与通知', link: '/guide/workspace' },
+              { text: '工作区、分屏、设置与日志', link: '/guide/workspace' },
               { text: '远端托管、重连与升级', link: '/guide/remote-daemon' },
               { text: '端口转发、网络共享与 Mesh', link: '/guide/networking' },
               { text: '终端协议、内联图片与性能', link: '/guide/terminal-protocols' },
             ],
           },
           {
-            text: '画布与工程',
+            text: 'CLI 与工程架构',
             items: [
-              { text: '画布与文件收发箱', link: '/agents/' },
+              { text: 'CLI 伴生命令与文件收发箱', link: '/agents/' },
               { text: '五节点架构、状态护栏与隐私', link: '/architecture' },
               { text: '常见问题与排障（FAQ）', link: '/faq' },
             ],
@@ -109,13 +109,13 @@ export default defineConfig({
       lang: 'en-US',
       link: '/en/',
       description:
-        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, split panes, Canvas, and file transfers.',
+        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, BSP split panes, file transfers, transparent proxy, and stateless CLI.',
       themeConfig: {
         nav: [
           { text: 'Philosophy', link: '/en/philosophy' },
           { text: 'Get Started', link: '/en/getting-started' },
           { text: 'User Guide', link: '/en/guide/workspace' },
-          { text: 'Canvas', link: '/en/agents/' },
+          { text: 'CLI & Files', link: '/en/agents/' },
           { text: 'Architecture', link: '/en/architecture' },
           { text: 'Releases', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
@@ -130,16 +130,16 @@ export default defineConfig({
           {
             text: 'User Guide',
             items: [
-              { text: 'Workspaces, Splits & Alerts', link: '/en/guide/workspace' },
+              { text: 'Workspaces, Splits, Settings & Logs', link: '/en/guide/workspace' },
               { text: 'Remote Sessions & Updates', link: '/en/guide/remote-daemon' },
               { text: 'Port Forwarding, Sharing & Mesh', link: '/en/guide/networking' },
               { text: 'Terminal Protocols, Graphics & Perf', link: '/en/guide/terminal-protocols' },
             ],
           },
           {
-            text: 'Canvas & Internals',
+            text: 'CLI & Internals',
             items: [
-              { text: 'Canvas & File Transfers', link: '/en/agents/' },
+              { text: 'CLI Companion & File Transfers', link: '/en/agents/' },
               { text: '5-Node Architecture & Privacy', link: '/en/architecture' },
               { text: 'FAQ & Troubleshooting', link: '/en/faq' },
             ],

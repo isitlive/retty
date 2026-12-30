@@ -1,77 +1,86 @@
-# Workspaces, splits and alerts
+# Workspaces, Splits, Settings & Logs
 
-A workspace groups related terminals on one machine. For a quick task, open a tab in the default workspace.
+## Dual-Plane Design: Work Mode vs Control Mode
 
-## Workspace overview
+Retty strictly separates terminal use from cross-machine management so there is no permanent sidebar eating horizontal space and no accidental focus steal:
 
-Open **Overview** in the sidebar or press `⌘ K` / `Ctrl Shift K`. Machines, workspaces and terminals appear in three columns or in a grouped list in narrow windows. Click a status count to cycle through matches. Use the arrow keys to select an item, Enter to open it, Tab to find tasks requiring attention and Esc to return.
-
-<RettyShot
-  src="/images/overview-en.png"
-  alt="Workspace overview with two machines and 11 terminals"
-  caption="The review terminal is waiting for input while docs is running. Click a terminal to return to its session."
-/>
-
-## Machines and SSH import
-
-Click `+` beside Machines to add or find a host. Select its name to open the machine home and choose **New workspace** or **New temporary terminal**. Opening the machine may connect to the server. The shell starts when you explicitly create a terminal.
-
-- **Folder** opens the file browser, uploads, downloads and transfer history on managed hosts.
-- **Signal bars and latency** open the latency chart, network sharing, port forwarding and disconnect controls.
-- **Edit server** is available by right-clicking a machine name or under **Settings → Servers**. With more than eight servers, press `/` to search names, aliases, addresses, usernames and ports. Use the arrow keys and Enter to select a result.
-
-Importing `~/.ssh/config` reads literal `Host` aliases, `HostName` addresses and optional `IdentityFile` suggestions, including entries from `Include`. Expand the filtered group to opt into entries for services such as GitHub and GitLab.
-
-Set the username, port, jump host and additional routes in Retty. A route key takes precedence over a server key, then the default key. Leave all three blank to let OpenSSH choose. Saving definitions alone never logs in.
-
-## Organize a project
-
-Name the workspace and choose its directory. It can stay empty until you need a terminal for a development server, logs or tests.
-
-- **Inherited defaults**: new terminals inside a workspace inherit its working directory (`cwd`), declarative environment variables, and optional init commands.
-- **Preserved layout**: tab ordering, split groupings, pane focus, divider ratios, and zoomed-pane state persist across restarts.
-- **Restore vs. rebuild**: reconnecting reattaches live `retty-daemon` sessions without replaying init commands; explicit rebuild actions appear only when a session has actually exited or vanished.
-
-## Split panes and tab order
-
-- Press `⌘ D` / `Ctrl Shift D` to split right or `⇧ ⌘ D` / `Ctrl Alt D` to split down. Drag an existing tab down onto a pane to combine them.
-- Hover over a pane heading to move it to a separate tab, zoom it or close it. Moving it to a separate tab keeps its terminal running.
-- **Horizontal tab drag-to-reorder**: drag tabs horizontally along the tab strip to reorder them (respecting the pinned/unpinned boundary and moving split groups as a unit), while dragging downward past the tab bar still creates a split.
-- Navigate panes with `⌘ Shift Arrows` / `Ctrl Shift Arrows`, resize dividers with `⌘ Shift ⌥ Arrows` / `Ctrl Shift Alt Arrows`, or zoom a single pane temporarily.
+- **Work Mode (Use Plane)**: terminals occupy 100% of the window width. The 44 pt top bar holds a compact Control Mode breadcrumb `[⊞ Machine · Workspace]` (with an attention indicator dot), the current workspace's tab strip + Split Composer button, and passive right-side telemetry showing the focused terminal's **actual outbound proxy status** (`Direct` / `Env` / `Transparent` / `Stale` / `Failed` / `Unknown`) and **live RTT latency**.
+- **Control Mode (Control Plane)**: press `⌘ K` (`Ctrl Shift K` on Linux/Windows) or click the top-left breadcrumb to open a full-screen surface with three equal top tabs: **Overview · Files · Settings**. Pressing `Esc` unwinds layers cleanly back to the exact terminal you left.
 
 ---
 
-## Clipboard Images, Drag-and-Drop & Safe Paste
+## Overview Graph & Unified Machine Inspector
 
-- **Screenshot & file paste (`⌘ V` / `Ctrl Shift V`)**: pasting an image or file into a remote terminal uploads it in the background to `~/.retty/cache/` (8 GiB cap, 24-hour auto-cleanup) and inserts the remote path.
-- **Stale-paste guard (`PasteGuard`)**: if you switch tabs, keep typing, or enter IME composition before an upload completes, Retty never injects the path into the wrong cursor position—it queues a deferred insert button in the tab bar instead.
-- **Multiline paste.** Ordinary terminal pastes follow your confirmation preference under **Settings → Appearance → More preferences**. When the foreground program has bracketed paste off, [Canvas](/en/agents/) uses a file path for text containing a line break, including when you choose **Fill only**.
+Control Mode **Overview** displays online machines, workspaces, and terminals as a clean 3-tier tree:
 
-## Alerts and task status
-
-Programs can signal their status via `OSC 7501`, `OSC 9;4`, or the terminal bell. Open Alerts with `⇧ ⌘ M` or `Ctrl Shift M`. Press `⇧ ⌘ U` or `Ctrl Shift U` to jump to the next task waiting for input.
-
-Click a tab to switch terminals. Hover over the left edge of the active tab for the menu, or right-click a tab. The close control appears on the right. The bell lists terminal alerts, unread files and transfers requiring a decision. Click the progress indicator to see active transfers.
-
-### Workspace, Tab & Machine Status Badges
-
-Workspace rows and tabs display the highest-priority signal in this order — blocked, error, done, working. Each split pane and each terminal in Overview shows its own status.
-
-| Location | Visual cue | Meaning | Cleared when |
-| --- | --- | --- | --- |
-| Workspace row / Tab | Blue spinner or a waveform with reduced motion | Running (`Working`) | Status changes or clears |
-| Workspace row / Tab | Green check (`✓`) | Background task or agent reply finished (`Done`, unread) | Session is focused |
-| Workspace row / Tab | Red warning triangle (`!`) | Program error (`Error`) | Seen or recovered |
-| Workspace row / Tab | Pulsing amber dot or a question mark with reduced motion | Program or agent blocked awaiting user input/approval (`Blocked`, highest priority) | User responds, work resumes, or cleared |
-| Tab only | Pulsing violet dot | Unfocused tab received terminal `BEL` | Tab is focused |
-| Tab only | Disconnected plug | Session exited, disconnected, or missing (not connecting) | Rebuilt or closed |
-| Sidebar machine row | Green / Amber / Red / Gray dot | Online (`<200ms`) / Connecting or high RTT (`≥200ms`) / Timeout or unreachable / No live terminals | Updated live by probes |
+- The active Work Mode path (`Machine ↔ Workspace ↔ Focused Terminal`) is highlighted end-to-end;
+- Hovering a node reveals a `+` action to grow a workspace or terminal in place, while `+ Connect machine` and a collapsible **Offline** list sit neatly at the bottom of column 1;
+- Clicking any remote machine card (or pressing `⌘ Shift B` / `Ctrl Alt B` from Work Mode) opens a full-height, resizable **right-side machine inspector** with:
+  - Live latency chart and 3-tier coloring (`< 50 ms` green / `50–120 ms` amber / `≥ 120 ms` red);
+  - 3-state local network sharing switch (**Direct / Env / Auto**) and per-terminal active driver breakdown;
+  - Port forwarding list and manual `+` forward creation;
+  - Multi-route / Blind Relay switching;
+  - **Remote components card**: live status and protocol capabilities for `retty-daemon` and `retty-net-helper`, with one-click daemon reinstall (`--ensure --restart`) and visible-terminal `sudo` install/upgrade/uninstall for `retty-net-helper`.
 
 ---
 
-## Settings Organization, Shortcuts & Themes
+## Recursive BSP Splits & Split Composer
 
-Settings contains Appearance, Servers, Shortcuts and About. Open **Appearance → More preferences** to change window recovery, automatic downloads, notifications and network options.
+A workspace supports arbitrarily nested Binary Space Partitioning (BSP) split trees:
 
-- **Custom shortcuts**: rebind any action in **Settings → Shortcuts** with conflict detection and terminal control-key protection.
-- **Theme sync**: follows Dark/Light/Forest or System appearance and notifies theme-aware CLI tools (Claude Code, Neovim, Codex) via `OSC 10/11/2031`.
+- **Direct splits**: press `⌘ D` / `⌘ Shift D` (`Ctrl Shift D` / `Ctrl Alt D`) to split right or down, or use a tab's context menu;
+- **Split Composer**: open the top-bar split button to apply 6 visual presets (`Left + 2 Right`, `2 Left + Right`, `Top + 2 Bottom`, `2 Top + Bottom`, `Columns`, `2×2 Grid`), reorder panes, equalize proportions, or ungroup;
+- **Drag to split or swap**: drag any tab onto a pane's edges or center to re-slice or swap without interrupting running shells;
+- **Responsive fallback**: drag dividers to resize, double-click to equalize, or zoom a single pane; narrow windows temporarily focus the active pane and restore the full split tree once widened.
+
+---
+
+## Program Status Badges, Focused Bell & Non-Intrusive Alerts
+
+Retty reads `OSC 7501`, `OSC 9;4`, `OSC 9 / 777 / 99`, and `BEL`, routing all signals through zero-I/O `NotifyCore`:
+
+| State | Visual cue | Behavior |
+| --- | --- | --- |
+| **Working** | Accent spinner | Task is actively running |
+| **Blocked** | Amber breathing question-mark circle | Program needs user input or approval (highest priority; press `⌘ Shift U` / `Ctrl Shift U` to jump directly) |
+| **Error** | Danger alert icon | Program reported a failure |
+| **Done** | Green checkmark | Background task finished; clears automatically when you return |
+| **BEL** | Accent breathing bell icon | Terminal bell; **focused-terminal bells also route through `NotifyCore`** (visual pulse + optional chime, no redundant HUD card) |
+
+- **Settle-delay denoising**: background completions wait `5 s` by default (`1 s` debounce for `Blocked` / `Error`) and cancel silently if the session resumes working or you switch to it.
+- **Security**: desktop HUD cards render only trusted machine names, tab titles, and typed status badges—never raw untrusted terminal text. Optional webhook and local command hooks are supported.
+
+---
+
+## Paste Protection & Clipboard Upload
+
+- **Multiline paste confirmation**: when a program has not enabled bracketed paste and clipboard text contains newlines, a non-focus-stealing preview prevents accidental immediate execution (toggleable under **Settings → Appearance**).
+- **Screenshot & file paste**: pressing `⌘ V` / `Ctrl Shift V` in a managed remote terminal uploads clipboard images or local files to `~/.retty/cache/` and lets `PasteUploadCore` verify focus, session instance, and input version before inserting the remote path (never pressing Enter automatically).
+- **No middle-click paste**: intentionally omitted to prevent accidental command injection into remote shells.
+
+---
+
+## Unified Top-Center Error Strip & Debug Logs
+
+- **Floating top-center error strip**: all host, proxy, port-forward, and component errors aggregate into a single top-center banner deduplicated by source, with per-item dismiss, dismiss-all, one-click Copy, and direct jump to **Settings → Logs**.
+- **Settings → Logs**:
+  - Inspect active errors and the latest 600 redacted in-memory log entries (with an **Errors only** filter);
+  - Toggle persistent rolling file logging to `<config_dir>/logs/retty.log` (2 MiB + 1 backup), or start with `retty --debug` / `RETTY_LOG=debug`;
+  - Click **Copy diagnostic report** to export environment metadata, machine status, active errors, and recent logs with tokens, passwords, `Authorization`, `Cookie`, and URL credentials automatically redacted.
+
+---
+
+## Settings Overview
+
+Control Mode **Settings** organizes six tabs in a left rail:
+
+1. **Appearance**: Dark / Light / Forest / System themes, accent color, bundled Manrope & JetBrainsMonoNL Nerd Font Mono, font size, **line height (`1.00–2.00`, re-measuring PTY rows immediately)**, **cursor shape & blink**, multiline paste confirmation, and a live preview. **More preferences** exposes:
+   - **Notifications**: HUD, chime, scope (All / Important only), focused-terminal bell sound, webhook / local command hooks;
+   - **Input**: OSC 52 writes, copy-on-select, **scroll speed (`1–20` lines)**, auto-save inbox directory;
+   - **Terminal**: **scrollback depth (`500–100,000` lines, default `4,000`)**, `scroll_on_input`, `Option as Meta`, modifier-click for links, double-click `word_chars`;
+   - **Window**: system tray, automatic update checks, and OS permissions check.
+2. **Servers**: network topology diagram (direct, multi-route, multi-hop `ProxyJump`, Blind Relay hubs), server directory, and `~/.ssh/config` import.
+3. **Shortcuts**: full keybinding customization across Terminal / Navigation / Search / View groups with conflict checks.
+4. **Help**: dual-plane concepts, latency tiers, notification rules, and live icon legend rendered with real UI primitives.
+5. **Logs**: active errors, redacted log stream, file logging toggle, and diagnostic report export.
+6. **About**: brand mark, version, and repository details.

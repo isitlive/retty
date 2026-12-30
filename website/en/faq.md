@@ -2,11 +2,11 @@
 
 ## Installation & Platforms
 
-### macOS says Retty is "damaged" or from an unidentified developer
+### macOS says the app is "damaged" or from an unidentified developer?
 
-macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `.dmg` in a browser attaches `com.apple.quarantine`, causing Gatekeeper to block launch.
+Current macOS releases use ad-hoc signing (not notarized with an Apple Developer ID), so browser-downloaded `.dmg` files carry `com.apple.quarantine`.
 
-Install or update via Homebrew Cask or the one-line terminal script (both verify SHA-256 strictly before clearing quarantine):
+The smoothest way to install and update is Homebrew Cask or the one-line terminal installer (both verify SHA-256 and handle quarantine automatically):
 
 ```bash
 brew install --cask isitlive/tap/retty
@@ -14,69 +14,77 @@ brew install --cask isitlive/tap/retty
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-If you already downloaded and dragged `/Applications/Retty.app` manually, verify its `.sha256` file and clear quarantine:
+If you manually copied `/Applications/Retty.app` from a `.dmg`, verify `.sha256` and run:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Retty.app
 ```
 
-### How does the Windows build differ from macOS and Linux?
+### How does Windows differ from macOS / Linux?
 
-Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH sessions, pages, split panes, custom shortcuts, modern terminal protocols, and auto-updates. Because `retty-daemon`, Unix domain sockets, and OpenSSH ControlMaster rely on Unix primitives, **managed daemons, bidirectional Files transfers, and reverse network sharing are currently Unix desktop only**.
+Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH, BSP splits, custom shortcuts, modern terminal protocols, Debug Logs, and auto-updates. Because `retty-daemon`, Unix domain sockets, and OpenSSH ControlMaster require Unix semantics, **hosted daemons, bidirectional file transfers, and reverse network sharing are currently Unix desktop only**.
 
-### Does updating Retty terminate my background shells?
+### Will updating Retty kill my running background shells?
 
-No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves `retty --daemon` and remote `~/.retty/remote/daemon` running. When the new version reconnects to a Protocol 7–16 daemon with active terminals, Retty retires and upgrades the control core while existing `pty-holder` processes keep your shells intact.
+No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves local `retty --daemon` and remote `~/.retty/remote/daemon` processes running. On reconnect, Protocol `7–21` daemons with active terminals swap the public control core cleanly while keeping existing shells alive inside their `pty-holder` processes.
 
 ---
 
-## Remote SSH & Managed Daemon
+## Remote SSH & Hosted Daemon
 
-### Does my remote server need Rust, root, or systemd?
+### Do remote servers need Rust, root, or systemd?
 
-No. macOS and Linux desktop packages embed static musl Linux `retty-daemon` binaries (`x86_64` and `aarch64`). On first SSH connect, Retty detects the remote architecture, verifies SHA-256, and installs atomically under `~/.retty/remote/` without touching system directories or shell rc files.
+No. macOS and Linux desktop builds embed static musl `retty-daemon` binaries for Linux `x86_64` and `aarch64`. On first SSH connect, Retty detects the architecture, verifies SHA-256, and installs atomically under `~/.retty/remote/` without touching system directories or shell rc files.
 
-### Why did a server stop reconnecting automatically?
+### How do I manually reinstall or uninstall remote `retty-daemon` / `retty-net-helper`?
 
-`RecoveryCore` retries transport drops with `1 / 2 / 5 / 10 / 30 / 60s` backoff, but intentionally stops retrying when:
-1. You explicitly disconnected the host;
-2. SSH authentication failed (missing key, passphrase, or 2FA prompt);
+Open Control Mode **Overview** (`⌘ K` / `Ctrl Shift K`) and select the remote machine card to open the right-side inspector (or press `⌘ Shift B` / `Ctrl Alt B` directly from Work Mode). The **Remote components** card shows live status and protocol capabilities:
+- **Reinstall daemon** verifies and overwrites the binary, then runs `--ensure --restart` to replace the public daemon core in place without killing live terminals;
+- **Install / Upgrade / Uninstall helper** stages the binary over SSH and opens a visible terminal with the exact `sudo` command for your review.
+
+### Why did automatic reconnect stop for a server?
+
+`RecoveryCore` retries transient drops with `1 / 2 / 5 / 10 / 30 / 60s` backoff, but intentionally stops retrying when:
+1. You explicitly clicked Disconnect;
+2. SSH authentication failed (missing key, interactive password, or 2FA);
 3. Host key verification failed.
 
-Reconnect manually after resolving authentication or confirming `ssh <host>` works cleanly.
+Reconnect manually from the terminal/inspector or run `ssh <host>` in a shell to resolve auth or host-key issues.
 
-### Can I disable SSH compression on fast links or pre-compressed data?
+### Can I disable SSH compression on fast networks?
 
-Yes. New SSH sessions enable lossless OpenSSH compression by default; launch Retty with `RETTY_SSH_COMPRESSION=0` to disable it.
+Yes. New SSH connections enable lossless compression by default; set `RETTY_SSH_COMPRESSION=0` before launching Retty to disable it.
 
 ---
 
 ## Port Forwarding & Network Sharing
 
-### Clicking `localhost:8080` did not open a tunnel
+### Clicking `localhost:8080` didn't trigger port forwarding?
 
-Check two requirements:
-1. Include a URL scheme (`http://localhost:8080` or `https://127.0.0.1:8443`); bare `localhost:8080` text is not matched as a URL.
-2. Ensure the remote service is actually listening; refused connections report their diagnostic error in the forwarding drawer.
+Check two things:
+1. The link must include a scheme (e.g. `http://localhost:8080` or `https://127.0.0.1:8443`); bare `localhost:8080` text is not parsed as a URL.
+2. A remote service must actually listen on that port; if refused, the error surfaces in the machine inspector and the top-center error strip.
 
-### Why do some remote tools ignore "Share Local Network"?
+### Why do some tools ignore "Share local network"?
 
-The default unprivileged `Env` driver works via `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...` (requiring `AllowTcpForwarding` in remote `sshd_config`), so tools that ignore proxy env vars bypass it.
+Unprivileged `Env` mode sets `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...`, which only applies to proxy-aware tools (and requires `AllowTcpForwarding` in `sshd_config`).
 
-On Linux servers, you can opt in to session-scoped cgroup v2 eBPF transparent bridging:
+On Linux servers, install the isolated cgroup v2 eBPF helper from the machine inspector component card or manually via:
 
 ```bash
 sudo retty-net-helper install
 ```
 
-It never modifies global `iptables` or `/etc/resolv.conf`, and can be removed anytime with `sudo retty-net-helper uninstall` (or disabled via `sudo systemctl disable --now retty-net-helper`).
+- Scoped solely to Retty session cgroups—never modifies global `iptables` or `/etc/resolv.conf`;
+- Re-running `sudo retty-net-helper install` on an active service performs a **zero-downtime in-place hot reload** via the `Reload` RPC while preserving the listener socket and pinned BPF maps;
+- Remove anytime from the component card or via `sudo retty-net-helper uninstall`.
 
-### `sudo retty-net-helper install` fails with `missing prerequisites for eBPF helper: bpftool`
+### `sudo retty-net-helper install` fails with `missing prerequisites for eBPF helper: bpftool`?
 
-`retty-net-helper` never invokes system package managers automatically. Install the eBPF toolchain on the target Linux host and retry:
+`retty-net-helper` never invokes system package managers automatically. Install the prerequisites for your distro first:
 
 ```bash
-# Ubuntu (include linux-tools-$(uname -r) alongside linux-tools-common)
+# Ubuntu (install linux-tools-$(uname -r) too)
 sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
 
 # Debian 12+
@@ -89,28 +97,23 @@ sudo dnf install -y clang kernel-headers bpftool
 sudo pacman -S clang linux-api-headers bpf
 ```
 
-If `bpftool` is installed outside `/usr/{sbin,bin}` and `/usr/local/{sbin,bin}`, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for all 6 checks and custom Ubuntu kernel tips.
+If `bpftool` is outside standard system bin directories, symlink it: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for the full list.
 
 ---
 
-## Canvas and file transfers
+## File Transfers, Cache & Diagnostics
 
-### A report did not open
+### Where do files sent via `retty send` go?
 
-Run `retty context --json` in the target managed terminal. Check that `in_retty` and `daemon_connected` are true and confirm the `session_id`. If `retty` is missing from your path, try `"$RETTY_CLI" context --json`. A program needs to explicitly send a document with `retty view`. See [Canvas and file transfers](/en/agents/).
+Check pending outbound items with `retty outbox --json`, and press `⌘ Shift I` (`Ctrl Shift I` on Linux) to open Control Mode **Files** → **Transfer History** (or switch to **File Browser** to pull/upload files directly). Files pushed from the desktop to a remote host land in `~/.retty/inbox/` and can be listed via `retty inbox --json`.
 
-If you were editing, check the document menu. A new report can arrive in the background. If all 16 open documents have edits, finish one and close it to see a waiting report.
+### Why didn't a pasted screenshot or file insert its path immediately?
 
-### Why did my terminal receive a path?
+Remote clipboard uploads run in the background to `~/.retty/cache/`. If you kept typing, switched tabs, or opened IME composition during the upload, `PasteUploadCore` blocks late insertion to prevent cross-tab corruption and places a one-click deferred-insert pill on the tab bar instead.
 
-Canvas uses a file for long text, explicit file mode, or line breaks when the running program has bracketed paste off. **Fill only** lets you inspect the path before pressing Enter. After an upload starts, changing tabs cancels the pending delivery. Check the original terminal before retrying.
+### How do I collect logs and report an issue?
 
-### Where is the original file?
-
-Send the file with `retty send -- FILE`. Check `retty outbox --json` on the sender and **Files → Received** on the desktop (or click **Receive files** to browse remote folders directly). To find files sent in the other direction, use `retty inbox --json` on the receiving machine.
-
-### Where are caches and configs stored?
-
-- **Paste/file cache**: `~/.retty/cache/` (`8 GiB` cap, 24-hour auto-expiry), safe to clear manually.
-- **Desktop config**: `~/.config/retty` (macOS/Linux) or `%LOCALAPPDATA%\Retty` (Windows); set `RETTY_CONFIG_DIR` for an isolated test profile.
-- File bugs with `retty --version`, OS version, and reproduction steps at [GitHub Issues](https://github.com/isitlive/retty/issues).
+1. The floating top-center error strip offers one-click **Copy** and **Logs** actions;
+2. Open **Settings → Logs** to review active errors and recent redacted logs, then click **Copy diagnostic report** (automatically scrubs tokens, passwords, `Authorization`, `Cookie`, and URL credentials);
+3. For deeper traces, enable file logging in **Settings → Logs** (`<config_dir>/logs/retty.log`) or launch with `retty --debug` / `RETTY_LOG=debug`;
+4. Cache & isolated config: `~/.retty/cache/` (8 GiB cap, pruned after 24h) can be cleared safely; desktop config lives in `~/.config/retty` (macOS/Linux) or `%LOCALAPPDATA%\Retty` (Windows) and can be isolated with `RETTY_CONFIG_DIR`. Include `retty --version`, OS details, and the redacted report in [GitHub Issues](https://github.com/isitlive/retty/issues).
