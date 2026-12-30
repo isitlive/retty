@@ -262,11 +262,16 @@ impl DaemonLink {
         self.info.as_ref().is_some_and(|info| info.protocol >= 9)
     }
 
-    pub fn create(
+    pub fn supports_scrollback(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.protocol >= 21)
+    }
+
+    pub fn create_with_scrollback(
         &self,
         launch: &LaunchCommand,
         size: (u16, u16),
         colors: crate::queries::Colors,
+        scrollback: Option<usize>,
     ) -> Result<SessionInfo, String> {
         let mut env = vec![("TERM_PROGRAM".into(), "Retty".into())];
         env.extend(launch.env.iter().cloned());
@@ -279,6 +284,7 @@ impl DaemonLink {
             shell: Some(PathBuf::from(&launch.program)),
             args: launch.args.clone(),
             env,
+            scrollback: self.supports_scrollback().then_some(scrollback).flatten(),
         };
         self.client()?
             .create_with_colors(spec, self.modern().then_some(colors))
@@ -767,6 +773,11 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
         .stderr(stderr)
         // Its own process group: Ctrl+C in the launching terminal must not reach it.
         .process_group(0);
+    if std::env::var_os("RETTY_LOG").is_none()
+        && (crate::debug_log::is_file_logging_enabled() || crate::debug_log::env_debug_active())
+    {
+        cmd.env("RETTY_LOG", "debug");
+    }
     let preferred = rune_i18n::system_languages();
     retty_daemon::locale::apply_to_std_command(&mut cmd, &preferred);
     let mut child = cmd

@@ -43,7 +43,8 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
         .iter()
         .filter(|s| {
             let match_status = match target {
-                crate::manage::DeleteTarget::KillHost(_) => {
+                crate::manage::DeleteTarget::KillHost(_)
+                | crate::manage::DeleteTarget::UninstallRemoteDaemon(_) => {
                     s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Dormant)
                 }
                 _ => s.alive(),
@@ -52,10 +53,12 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                 && match target {
                     crate::manage::DeleteTarget::Page(page_id) => s.page_id == *page_id,
                     crate::manage::DeleteTarget::Machine(machine_id)
-                    | crate::manage::DeleteTarget::KillHost(machine_id) => state
+                    | crate::manage::DeleteTarget::KillHost(machine_id)
+                    | crate::manage::DeleteTarget::UninstallRemoteDaemon(machine_id) => state
                         .config
                         .page(&s.page_id)
                         .is_some_and(|p| p.machine_id == *machine_id),
+                    crate::manage::DeleteTarget::UninstallNetHelper(_) => false,
                 }
         })
         .count();
@@ -86,6 +89,30 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                 title: tr!(ui, "host.killTitle", name = host.display_name(ui.messages)),
                 message: tr!(ui, "host.killPrompt", count = count),
                 action: tr!(ui, "host.killConfirm"),
+            })
+        }
+        crate::manage::DeleteTarget::UninstallRemoteDaemon(id) => {
+            let host = state.config.machine(id)?;
+            Some(Prompt {
+                title: tr!(
+                    ui,
+                    "components.daemonUninstallTitle",
+                    name = host.display_name(ui.messages)
+                ),
+                message: tr!(ui, "components.daemonUninstallPrompt", count = count),
+                action: tr!(ui, "components.uninstallConfirm"),
+            })
+        }
+        crate::manage::DeleteTarget::UninstallNetHelper(id) => {
+            let host = state.config.machine(id)?;
+            Some(Prompt {
+                title: tr!(
+                    ui,
+                    "components.helperUninstallTitle",
+                    name = host.display_name(ui.messages)
+                ),
+                message: tr!(ui, "components.helperUninstallPrompt").into(),
+                action: tr!(ui, "components.uninstallConfirm"),
             })
         }
     }

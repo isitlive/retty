@@ -40,6 +40,135 @@ fn remote_state_with_two_terminals() -> (AppState, String, String, usize, usize)
     (state, host, page_id, id1, id2)
 }
 
+#[cfg(unix)]
+#[test]
+fn network_labels_follow_the_focused_driver_not_the_machine_preference() {
+    use crate::network_state::{TerminalNetDriver as Driver, TerminalNetHealth as Health};
+
+    let (mut state, host, _, id, sibling) = remote_state_with_two_terminals();
+    state.config.reduce_motion = true;
+    state.hosts.preview_connected(&host);
+    state.hosts.set_shared_port_for_test(&host, 21000, true);
+    let meta = |actual_driver, health, upstream_port| CachedTerminalNet {
+        info: TerminalNetworkInfo {
+            requested: TerminalNetRequested::Auto,
+            actual_driver,
+            health,
+            upstream_port,
+            ..Default::default()
+        },
+        helper_generation: 0,
+    };
+    state
+        .net_ui
+        .session_meta
+        .insert(sibling, meta(Driver::Env, Health::Working, Some(21000)));
+    let mut rt = runtime(state);
+    let msgs = rt.state.appearance().language.messages();
+    let direct = tr!(@get msgs, "control.netModeDirect");
+    let env = tr!(@get msgs, "control.netModeEnv");
+    let transparent = tr!(@get msgs, "control.netModeTransparent");
+    let stale = tr!(@get msgs, "tabs.staleProxy");
+    let failed = tr!(@get msgs, "netState.failed");
+    let unknown = tr!(@get msgs, "netState.unknown");
+    for (driver, health, port, expected) in [
+        (Driver::Unknown, Health::Unknown, None, unknown),
+        (Driver::None, Health::NotShared, None, direct),
+        (Driver::Env, Health::Degraded, Some(21000), env),
+        (Driver::None, Health::Degraded, Some(21000), failed),
+        (Driver::Ebpf, Health::Working, Some(21001), stale),
+        (Driver::Ebpf, Health::Working, Some(21000), transparent),
+    ] {
+        rt.update(|s, _| {
+            s.net_ui.session_meta.insert(id, meta(driver, health, port));
+        });
+        rt.frame(0.1);
+        let elements = rt.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap()
+        };
+        let chip = find("work-status-net-chip");
+        assert_eq!(chip.label.as_deref(), Some(expected));
+        assert_eq!(
+            find("work-status-net-label").text.as_deref(),
+            Some(expected)
+        );
+        let tip = chip.help.as_deref().unwrap();
+        assert!(tip.starts_with(expected), "{tip}");
+        if let Some(port) = port.filter(|_| driver != Driver::None) {
+            assert!(tip.contains(&port.to_string()), "{tip}");
+        } else {
+            assert!(!tip.contains("21000"), "{tip}");
+        }
+    }
+    // The second terminal still uses Env. The machine has no single active driver.
+    rt.update(|s, _| s.open_switcher());
+    rt.frame(0.2);
+    let key = format!("overview-network-{host}");
+    let summary = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&key))
+        .unwrap();
+    assert_eq!(
+        summary.label.as_deref(),
+        Some(tr!(@get msgs, "netState.mixed"))
+    );
+}
+
+#[test]
+fn network_legend_keeps_full_size_glyphs_in_both_column_layouts() {
+    use crate::i18n::Language;
+    for (lang, width, scale) in [
+        (Language::Chinese, 520., 1.),
+        (Language::English, 1220., 2.),
+    ] {
+        let mut cfg = local_config();
+        cfg.appearance.language = lang;
+        cfg.reduce_motion = true;
+        let mut state = AppState::with_config(cfg);
+        state.open_help_settings();
+        let mut rt = runtime(state);
+        rt.set_viewport((width, 2200.), scale);
+        rt.frame(0.);
+        rt.frame(0.3);
+        let elements = rt.elements();
+        let rect = |suffix: &str| {
+            let key = format!("help-legend-{suffix}");
+            let icon = elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(&key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(&icon.visible[2..], &[20., 20.], "{lang:?} {key}");
+            icon.rect
+        };
+        let [
+            direct,
+            env,
+            transparent,
+            stale,
+            forward,
+            relay,
+            disconnected,
+        ] = [
+            "direct",
+            "env",
+            "transparent",
+            "stale",
+            "forward",
+            "relay",
+            "disconnected",
+        ]
+        .map(rect);
+        assert_eq!(direct[0] == env[0], width < 600.);
+        assert!(transparent[1] < stale[1] && stale[1] < forward[1]);
+        assert!(forward[1] <= relay[1] && relay[1] < disconnected[1]);
+    }
+}
+
 #[test]
 fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() {
     let (mut state, host, _page_id, id1, id2) = remote_state_with_two_terminals();
@@ -439,4 +568,157 @@ fn switching_auto_to_env_hides_helper_hint_and_persists_through_config_repair() 
         repaired.machine(&host).unwrap().network_share_mode,
         NetworkShareMode::Env
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn machine_card_renders_remote_components_report_actions_and_confirmations() {
+    use crate::i18n::Language;
+    use crate::network_state::{
+        HelperCapabilityRelation, RemoteComponentsReport, RemoteHelperReport, RemoteRelayReport,
+    };
+
+    for lang in [Language::Chinese, Language::English] {
+        let (mut state, host, _page_id, _id1, _id2) = remote_state_with_two_terminals();
+        state.config.appearance.language = lang;
+        state.config.reduce_motion = true;
+        state.hosts.preview_connected_daemon(&host);
+        state.net_ui.component_reports.insert(
+            host.clone(),
+            RemoteComponentsReport {
+                probed: true,
+                probing: false,
+                operation_id: 1,
+                connection_revision: 0,
+                daemon_busy: false,
+                uninstalling_daemon: false,
+                installing_helper: false,
+                uninstalling_helper: false,
+                platform_os: Some("linux".into()),
+                cli_ready: true,
+                skill_ready: true,
+                sessions_count: Some(2),
+                helper: Some(RemoteHelperReport {
+                    installed: true,
+                    helper_running: true,
+                    ebpf_ready: true,
+                    ipv6_ready: true,
+                    binary_lookup: true,
+                    hot_reload: true,
+                    staged_exists: false,
+                    protocol: Some(2),
+                    relation: Some(HelperCapabilityRelation::Match),
+                    reason: None,
+                }),
+                relay: Some(RemoteRelayReport {
+                    server_listen: Some("0.0.0.0:7443".into()),
+                    agents_connected: 1,
+                    agents_total: 1,
+                    online_peers: 3,
+                }),
+                error: None,
+            },
+        );
+
+        let mut rt = runtime(state);
+        rt.set_viewport((960.0, 720.0), 1.0);
+        rt.update(|s, _| s.inspect_machine_in_overview(&host));
+        rt.frame(0.1);
+        rt.frame(0.1);
+
+        assert!(rt.find("tools-remote-components").is_some(), "{lang:?}");
+        assert!(rt.find("tools-component-daemon").is_some(), "{lang:?}");
+        assert!(rt.find("tools-component-helper").is_some(), "{lang:?}");
+        assert!(
+            rt.find("tools-component-daemon-reinstall").is_some(),
+            "{lang:?}"
+        );
+        assert!(
+            rt.find("tools-component-daemon-delete").is_some(),
+            "{lang:?}"
+        );
+        assert!(
+            rt.find("tools-component-helper-install").is_some(),
+            "{lang:?}"
+        );
+        assert!(
+            rt.find("tools-component-helper-delete").is_some(),
+            "{lang:?}"
+        );
+
+        let elements = rt.elements();
+        let text_for = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text.as_deref())
+                .unwrap_or("")
+        };
+        let daemon_line0 = text_for("tools-component-daemon-line-0");
+        let daemon_line1 = text_for("tools-component-daemon-line-1");
+        let helper_line0 = text_for("tools-component-helper-line-0");
+        let expected_proto = format!("p{}", retty_daemon::PROTOCOL_VERSION);
+        assert!(
+            daemon_line0.contains(&expected_proto),
+            "daemon line should report protocol {expected_proto}: {daemon_line0}"
+        );
+        assert!(
+            !daemon_line0.contains(env!("CARGO_PKG_VERSION")),
+            "daemon report must describe capabilities/protocol rather than release version: {daemon_line0}"
+        );
+        assert!(
+            daemon_line1.contains("PTY"),
+            "daemon extras should report capabilities: {daemon_line1}"
+        );
+        assert!(
+            helper_line0.contains("p2") && !helper_line0.contains("2.4.0"),
+            "helper report must describe protocol and capabilities rather than software version: {helper_line0}"
+        );
+
+        let issues = super::layout_audit::layout_violations(&elements, (960.0, 720.0));
+        assert!(
+            issues.is_empty(),
+            "components layout audit failed for {lang:?}:\n{}",
+            issues.join("\n")
+        );
+
+        // Clicking delete on either component opens explicit confirmation (and Escape cancels cleanly).
+        press_button(&mut rt, "tools-component-daemon-delete");
+        rt.frame(0.05);
+        assert!(rt.find("remove-prompt").is_some(), "{lang:?}");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.05);
+        assert!(rt.find("remove-prompt").is_none(), "{lang:?}");
+
+        press_button(&mut rt, "tools-component-helper-delete");
+        rt.frame(0.05);
+        assert!(rt.find("remove-prompt").is_some(), "{lang:?}");
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        rt.frame(0.05);
+        assert!(rt.find("remove-prompt").is_none(), "{lang:?}");
+
+        // Newer incompatible helper must never expose an Install/Reinstall downgrade button,
+        // even if ebpf_ready is false.
+        rt.update(|s, _| {
+            if let Some(h) = s
+                .net_ui
+                .component_reports
+                .get_mut(&host)
+                .and_then(|r| r.helper.as_mut())
+            {
+                h.ebpf_ready = false;
+                h.protocol = Some(9);
+                h.relation = Some(HelperCapabilityRelation::NewerIncompatible);
+            }
+        });
+        rt.frame(0.05);
+        assert!(
+            rt.find("tools-component-helper-install").is_none(),
+            "newer helper must never offer a downgrade/reinstall button ({lang:?})"
+        );
+        assert!(
+            rt.find("tools-component-helper-delete").is_some(),
+            "{lang:?}"
+        );
+    }
 }

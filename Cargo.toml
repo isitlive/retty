@@ -44,7 +44,6 @@ nix = "0.28"
 
 [build-dependencies]
 rune-i18n = { workspace = true, features = ["codegen"] }
-sha2 = { workspace = true }
 
 [dev-dependencies]
 retty-core = { path = "core" }

@@ -19,6 +19,7 @@ pub enum SettingsTab {
     Servers,
     Shortcuts,
     Help,
+    Logs,
     About,
 }
 
@@ -30,11 +31,21 @@ pub struct SettingsForm {
     return_to_inbox: bool,
     return_to_overview: Option<Option<String>>,
     pub fields: [TextEdit; 1],
+    pub scroll_lines: TextEdit,
+    pub line_height: TextEdit,
+    pub scrollback_lines: TextEdit,
+    pub word_chars: TextEdit,
     pub appearance: crate::appearance::Appearance,
+    pub cursor_shape: crate::config::TerminalCursorShape,
+    pub cursor_blink: bool,
+    pub scroll_on_input: bool,
+    pub option_as_meta: bool,
+    pub link_open_with_modifier: bool,
     pub reduce_motion: bool,
     pub show_tray: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
+    pub notify_focused_sound: bool,
     pub notify_scope: crate::core::notify::NotifyScope,
     pub notify_push: crate::notify::push::PushFormState,
     pub allow_clipboard: bool,
@@ -43,11 +54,12 @@ pub struct SettingsForm {
     pub auto_receive: bool,
     pub download_dir: Option<PathBuf>,
     pub auto_check_updates: bool,
+    pub debug_log: bool,
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
     pub shortcut_error: Option<String>,
     pub error: Option<String>,
-    pub(crate) last_text_fields: [String; 3],
+    pub(crate) last_text_fields: [String; 7],
 }
 use crate::terminal::is_env_name;
 
@@ -60,6 +72,10 @@ pub enum DeleteTarget {
     Page(String),
     #[cfg_attr(not(unix), allow(dead_code))]
     KillHost(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    UninstallRemoteDaemon(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    UninstallNetHelper(String),
 }
 
 impl DeleteTarget {
@@ -92,6 +108,36 @@ impl DeleteTarget {
                         .machine(id)
                         .is_some_and(|m| !m.is_local() && m.remote_daemon)
                         && state.host_phase(id) != crate::core::host_lifecycle::HostPhase::Idle
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = id;
+                    false
+                }
+            }
+            Self::UninstallRemoteDaemon(id) => {
+                #[cfg(unix)]
+                {
+                    state
+                        .config
+                        .machine(id)
+                        .is_some_and(|m| !m.is_local() && m.remote_daemon)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = id;
+                    false
+                }
+            }
+            Self::UninstallNetHelper(id) => {
+                #[cfg(unix)]
+                {
+                    state
+                        .config
+                        .machine(id)
+                        .is_some_and(|m| !m.is_local() && m.remote_daemon)
+                        && state.machine_active(id)
+                        && state.hosts.platform_os(id) == Some("linux")
                 }
                 #[cfg(not(unix))]
                 {
@@ -318,17 +364,16 @@ impl AppState {
                 1 => local_shell,
                 _ => &mut self.scratch,
             },
-            Panel::Settings(form) => {
-                if index < form.fields.len() {
-                    &mut form.fields[index]
-                } else if index == form.fields.len() {
-                    &mut form.notify_push.target
-                } else if index == form.fields.len() + 1 {
-                    &mut form.notify_push.keywords
-                } else {
-                    &mut self.scratch
-                }
-            }
+            Panel::Settings(form) => match index {
+                0 => &mut form.fields[0],
+                1 => &mut form.notify_push.target,
+                2 => &mut form.notify_push.keywords,
+                3 => &mut form.scroll_lines,
+                4 => &mut form.line_height,
+                5 => &mut form.scrollback_lines,
+                6 => &mut form.word_chars,
+                _ => &mut self.scratch,
+            },
             _ => &mut self.scratch,
         }
     }
@@ -546,6 +591,18 @@ impl AppState {
             DeleteTarget::KillHost(id) => {
                 #[cfg(unix)]
                 self.kill_host_tasks(&id);
+                #[cfg(not(unix))]
+                let _ = id;
+            }
+            DeleteTarget::UninstallRemoteDaemon(id) => {
+                #[cfg(unix)]
+                self.uninstall_remote_daemon(&id);
+                #[cfg(not(unix))]
+                let _ = id;
+            }
+            DeleteTarget::UninstallNetHelper(id) => {
+                #[cfg(unix)]
+                self.uninstall_component_net_helper(&id);
                 #[cfg(not(unix))]
                 let _ = id;
             }
@@ -796,16 +853,8 @@ impl AppState {
             return;
         }
         #[cfg(unix)]
-        if machine.remote_daemon
-            && machine.share_network
-            && machine.network_share_mode == NetworkShareMode::Auto
-            && self
-                .net_ui
-                .helper
-                .get(id)
-                .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
-        {
-            self.probe_net_helper(id);
+        if machine.remote_daemon && self.machine_active(id) {
+            self.probe_remote_components(id);
         }
     }
 
@@ -1127,10 +1176,20 @@ impl AppState {
             servers: ServerBrowser::new(&self.config),
             appearance: self.config.appearance.clone(),
             fields: [edit(self.config.font_size.to_string())],
+            scroll_lines: edit(self.config.scroll_lines.to_string()),
+            line_height: edit(format!("{:.2}", self.config.line_height)),
+            scrollback_lines: edit(self.config.scrollback_lines.to_string()),
+            word_chars: edit(self.config.word_chars.clone()),
+            cursor_shape: self.config.cursor_shape,
+            cursor_blink: self.config.cursor_blink,
+            scroll_on_input: self.config.scroll_on_input,
+            option_as_meta: self.config.option_as_meta,
+            link_open_with_modifier: self.config.link_open_with_modifier,
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
             notify_hud: self.config.notify_hud,
             notify_sound: self.config.notify_sound,
+            notify_focused_sound: self.config.notify_focused_sound,
             notify_scope: self.config.notify_scope,
             notify_push: crate::notify::push::PushFormState::from_config(&self.config.notify_push),
             allow_clipboard: self.config.allow_clipboard,
@@ -1139,6 +1198,7 @@ impl AppState {
             auto_receive: self.config.auto_receive,
             download_dir: self.config.download_dir.clone(),
             auto_check_updates: self.config.auto_check_updates,
+            debug_log: self.config.debug_log,
             shortcuts: self.config.shortcuts.clone(),
             recording_shortcut: None,
             shortcut_error: None,
@@ -1147,6 +1207,10 @@ impl AppState {
                 self.config.font_size.to_string(),
                 self.config.notify_push.target.clone(),
                 self.config.notify_push.keywords.join(", "),
+                self.config.scroll_lines.to_string(),
+                format!("{:.2}", self.config.line_height),
+                self.config.scrollback_lines.to_string(),
+                self.config.word_chars.clone(),
             ],
         }));
     }
@@ -1262,6 +1326,15 @@ impl AppState {
         self.settings_tab(SettingsTab::Help);
     }
 
+    pub fn open_debug_logs(&mut self) {
+        if matches!(self.panel, Panel::Settings(_)) {
+            self.settings_tab(SettingsTab::Logs);
+            return;
+        }
+        self.open_settings();
+        self.settings_tab(SettingsTab::Logs);
+    }
+
     pub fn settings_tab(&mut self, tab: SettingsTab) {
         self.control_tab_dir = 0;
         if self.control_modal.is_some() {
@@ -1270,6 +1343,7 @@ impl AppState {
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         if let Panel::Settings(f) = &mut self.panel {
             f.tab = tab;
+            f.error = None;
             f.recording_shortcut = None;
             f.shortcut_error = None;
         }
@@ -1304,6 +1378,7 @@ impl AppState {
             return false;
         };
         let mut changed = false;
+        let mut metrics_changed = false;
         let mut valid = true;
         form.error = None;
 
@@ -1325,6 +1400,7 @@ impl AppState {
                 if self.config.font_size != size {
                     self.config.font_size = size;
                     changed = true;
+                    metrics_changed = true;
                 }
             }
             None => {
@@ -1333,6 +1409,125 @@ impl AppState {
                 );
                 valid = false;
             }
+        }
+        match form
+            .scroll_lines
+            .text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| {
+                (crate::config::MIN_SCROLL_LINES..=crate::config::MAX_SCROLL_LINES).contains(v)
+            }) {
+            Some(lines) => {
+                if self.config.scroll_lines != lines {
+                    self.config.scroll_lines = lines;
+                    changed = true;
+                }
+            }
+            None => {
+                if form.error.is_none() {
+                    form.error = Some(tr!(
+                        @get form.appearance.language.messages(),
+                        "settings.invalidScrollLines",
+                        min = crate::config::MIN_SCROLL_LINES,
+                        max = crate::config::MAX_SCROLL_LINES
+                    ));
+                }
+                valid = false;
+            }
+        }
+        match form
+            .line_height
+            .text
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| {
+                v.is_finite()
+                    && (crate::config::MIN_LINE_HEIGHT..=crate::config::MAX_LINE_HEIGHT).contains(v)
+            }) {
+            Some(raw) => {
+                let rounded = (raw * 100.0).round() / 100.0;
+                if (self.config.line_height - rounded).abs() >= 1e-4 {
+                    self.config.line_height = rounded;
+                    changed = true;
+                    metrics_changed = true;
+                }
+            }
+            None => {
+                if form.error.is_none() {
+                    form.error = Some(tr!(
+                        @get form.appearance.language.messages(),
+                        "settings.invalidLineHeight",
+                        min = format!("{:.2}", crate::config::MIN_LINE_HEIGHT),
+                        max = format!("{:.2}", crate::config::MAX_LINE_HEIGHT)
+                    ));
+                }
+                valid = false;
+            }
+        }
+        match form
+            .scrollback_lines
+            .text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| {
+                (crate::config::MIN_SCROLLBACK_LINES..=crate::config::MAX_SCROLLBACK_LINES)
+                    .contains(v)
+            }) {
+            Some(lines) => {
+                if self.config.scrollback_lines != lines {
+                    self.config.scrollback_lines = lines;
+                    changed = true;
+                }
+            }
+            None => {
+                if form.error.is_none() {
+                    form.error = Some(tr!(
+                        @get form.appearance.language.messages(),
+                        "settings.invalidScrollback",
+                        min = crate::config::MIN_SCROLLBACK_LINES,
+                        max = crate::config::MAX_SCROLLBACK_LINES
+                    ));
+                }
+                valid = false;
+            }
+        }
+        if form.word_chars.text.chars().any(char::is_control) {
+            if form.error.is_none() {
+                form.error = Some(
+                    tr!(@get form.appearance.language.messages(), "settings.invalidWordChars")
+                        .into(),
+                );
+            }
+            valid = false;
+        } else if self.config.word_chars != form.word_chars.text {
+            self.config.word_chars = form.word_chars.text.clone();
+            changed = true;
+        }
+        if self.config.cursor_shape != form.cursor_shape {
+            self.config.cursor_shape = form.cursor_shape;
+            changed = true;
+        }
+        if self.config.cursor_blink != form.cursor_blink {
+            self.config.cursor_blink = form.cursor_blink;
+            changed = true;
+        }
+        if self.config.scroll_on_input != form.scroll_on_input {
+            self.config.scroll_on_input = form.scroll_on_input;
+            changed = true;
+        }
+        if self.config.option_as_meta != form.option_as_meta {
+            self.config.option_as_meta = form.option_as_meta;
+            changed = true;
+        }
+        if self.config.link_open_with_modifier != form.link_open_with_modifier {
+            self.config.link_open_with_modifier = form.link_open_with_modifier;
+            self.link_hover = None;
+            self.link_miss = None;
+            changed = true;
         }
         if self.config.reduce_motion != form.reduce_motion {
             self.config.reduce_motion = form.reduce_motion;
@@ -1350,6 +1545,11 @@ impl AppState {
         }
         if self.config.notify_sound != form.notify_sound {
             self.config.notify_sound = form.notify_sound;
+            changed = true;
+            notify_changed = true;
+        }
+        if self.config.notify_focused_sound != form.notify_focused_sound {
+            self.config.notify_focused_sound = form.notify_focused_sound;
             changed = true;
             notify_changed = true;
         }
@@ -1394,9 +1594,23 @@ impl AppState {
             self.config.auto_check_updates = form.auto_check_updates;
             changed = true;
         }
+        if self.config.debug_log != form.debug_log {
+            self.config.debug_log = form.debug_log;
+            let enabled = form.debug_log || crate::debug_log::env_debug_active();
+            crate::debug_log::set_file_logging(&crate::debug_log::active_logs_dir(), enabled);
+            crate::debug_log::log(
+                retty_net::diag::LogLevel::Info,
+                "settings",
+                format!("debug file logging set to {enabled}"),
+            );
+            changed = true;
+        }
         if self.config.shortcuts != form.shortcuts {
             self.config.shortcuts = form.shortcuts.clone();
             changed = true;
+        }
+        if metrics_changed {
+            self.reapply_terminal_metrics();
         }
         if notify_changed {
             self.sync_notify_policy();
@@ -1421,6 +1635,10 @@ impl AppState {
                 form.fields[0].text.clone(),
                 form.notify_push.target.text.clone(),
                 form.notify_push.keywords.text.clone(),
+                form.scroll_lines.text.clone(),
+                form.line_height.text.clone(),
+                form.scrollback_lines.text.clone(),
+                form.word_chars.text.clone(),
             ];
             if cur != form.last_text_fields {
                 form.last_text_fields = cur;
@@ -2477,6 +2695,7 @@ impl AppState {
         }
         self.selections.remove(&id);
         self.bells_seen.remove(&id);
+        self.bell_flash.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
         self.notify_session_removed(id);

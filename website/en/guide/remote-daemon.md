@@ -1,6 +1,6 @@
 # Remote sessions and updates
 
-Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 20**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
+Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 21**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
 
 ---
 
@@ -23,7 +23,7 @@ Because `retty-daemon` splits the **control core** from **`pty-holder` child pro
 | Missing or stale socket | Upload matching static musl daemon, verify SHA-256, install atomically, and start |
 | Current build running | Reuse directly with zero upload |
 | Older build idle (no active terminals/transfers) | Atomically replace and switch cleanly |
-| Protocol 7–20 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new PTY holder while existing tabs stay alive on their original `pty-holder`** |
+| Protocol 7–21 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new PTY holder while existing tabs stay alive on their original `pty-holder`** |
 | Incompatible protocol with active tasks | Keep the running daemon and warn rather than killing user tasks |
 
 After every upgrade or route switch, `HostLifecycleCore` advances `HostGeneration` and forces a clean subscription restart for Inbox and Canvas watchers.
@@ -66,7 +66,7 @@ Observation uses credit-paced frame streaming (at most 2 frames in flight), ensu
 
 ---
 
-## Protocol 20 features
+## Protocol 21 features
 
 Control frames use a `1-byte version + 4-byte big-endian length + payload` envelope (version `1` for UTF-8 JSON with a 300 KiB max request; version `0x82` for binary `Input` frames carrying a 16-byte `SessionId` plus up to 64 KiB of raw bytes; 16 MiB max response):
 

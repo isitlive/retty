@@ -8,31 +8,9 @@
 use super::*;
 use crate::config::Machine;
 use crate::network_state::{
-    HelperDeployStatus, NetBadgeKind, ResolvedTerminalNetwork, StaleReason, TerminalNetCapability,
+    HelperCapabilityRelation, HelperDeployStatus, NetBadgeKind, StaleReason, TerminalNetCapability,
     TerminalNetEntry, format_bytes, format_rate,
 };
-
-fn terminal_badge_visuals(
-    ui: &Ui,
-    resolved: &ResolvedTerminalNetwork,
-) -> (&'static str, &'static str, rune::Color, bool) {
-    match resolved.badge_kind() {
-        NetBadgeKind::EbpfWorking => {
-            let label = if resolved.capability == TerminalNetCapability::Ipv4Only {
-                tr!(ui, "netState.ebpfWorkingV4")
-            } else {
-                tr!(ui, "netState.ebpfWorking")
-            };
-            ("●", label, ui.online, false)
-        }
-        NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded => {
-            ("●", tr!(ui, "netState.envWorking"), ui.online, false)
-        }
-        NetBadgeKind::NotShared => ("○", tr!(ui, "netState.notShared"), ui.muted, false),
-        NetBadgeKind::StaleUpstream => ("■", tr!(ui, "netState.staleUpstream"), ui.danger, true),
-        NetBadgeKind::Unknown => ("?", tr!(ui, "netState.unknown"), ui.faint, false),
-    }
-}
 
 /// Optional enhancement card shown ONLY when the remote host has an actionable
 /// or in-progress transparent-proxy helper state (hidden when healthy or unsupported).
@@ -46,6 +24,14 @@ pub(super) fn helper_status_card(
         return None;
     }
     let host = machine.id.clone();
+    if state
+        .net_ui
+        .helper
+        .get(&host)
+        .is_some_and(|h| h.op_kind == crate::network_state::HelperOpKind::Uninstall)
+    {
+        return None;
+    }
     let status = state.helper_status(&host);
     match &status {
         HelperDeployStatus::Idle
@@ -71,16 +57,20 @@ pub(super) fn helper_status_card(
             false,
             Some("install"),
         ),
-        HelperDeployStatus::Outdated { running } => {
+        HelperDeployStatus::Outdated { running_protocol } => {
             let mut msg = tr!(ui, "netHelper.outdated").to_owned();
-            if let Some(r) = running {
-                msg.push_str(&format!(" ({r})"));
+            if let Some(p) = running_protocol {
+                msg.push_str(&format!(" (p{p})"));
             }
             (ui.warning, msg, false, Some("install"))
         }
-        HelperDeployStatus::NewerIncompatible { running } => (
+        HelperDeployStatus::NewerIncompatible { running_protocol } => (
             ui.warning,
-            format!("{} ({running})", tr!(ui, "netHelper.newer")),
+            tr!(
+                ui,
+                "netHelper.newer",
+                protocol = format!("p{running_protocol}")
+            ),
             false,
             Some("recheck"),
         ),
@@ -109,6 +99,8 @@ pub(super) fn helper_status_card(
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut head = row()
         .w_full()
+        .min_w(0.)
+        .flex_wrap()
         .center_y()
         .gap(6.)
         .child(if show_spinner {
@@ -120,7 +112,10 @@ pub(super) fn helper_status_card(
             text(tr!(ui, "netHelper.title"))
                 .font(label_font(12.5, 600.))
                 .color(ui.foreground)
-                .grow(1.),
+                .min_w(0.)
+                .shrink()
+                .grow(1.)
+                .wrap_anywhere(),
         );
 
     #[cfg(unix)]
@@ -184,12 +179,27 @@ pub(super) fn helper_status_card(
 }
 
 fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: bool) -> El {
-    let (glyph, label, color, is_error) = terminal_badge_visuals(ui, &entry.resolved);
+    let proxy = ProxyIcon::from_badge(entry.resolved.badge_kind());
+    let is_error = proxy.is_error();
+    let color = proxy.color(ui);
+    let label = if proxy == ProxyIcon::Transparent
+        && entry.resolved.capability == TerminalNetCapability::Ipv4Only
+    {
+        tr!(ui, "netState.ebpfWorkingV4")
+    } else {
+        proxy.label(ui)
+    };
     let mut help_lines = vec![format!("{} · {}", entry.page_name, entry.title)];
     if !entry.detail.is_empty() {
         help_lines.push(entry.detail.clone());
     }
-    let mut meta = vec![format!("{glyph} {label}")];
+    let detail = match proxy {
+        ProxyIcon::Transparent => tr!(ui, "netState.ebpfWorking"),
+        ProxyIcon::Env => tr!(ui, "netState.envWorking"),
+        ProxyIcon::Direct => tr!(ui, "netState.notShared"),
+        _ => label,
+    };
+    let mut meta = vec![detail.to_owned()];
     if entry.resolved.capability == TerminalNetCapability::DualStack {
         meta.push(tr!(ui, "netState.capDualStack").to_owned());
     } else if entry.resolved.capability == TerminalNetCapability::Ipv4Only {
@@ -233,10 +243,17 @@ fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: b
                         .truncate_fade(),
                 )
                 .child(
-                    text(format!("{glyph} {label}"))
-                        .font(label_font(12., 600.))
-                        .color(color)
-                        .nowrap(),
+                    row()
+                        .center_y()
+                        .gap(5.)
+                        .shrink_by(0.)
+                        .child(proxy.render(ui, icon_size::INLINE))
+                        .child(
+                            text(label)
+                                .font(label_font(12., 600.))
+                                .color(color)
+                                .nowrap(),
+                        ),
                 ),
         );
     if show_inline_reason
@@ -577,4 +594,544 @@ pub(super) fn traffic_section(ui: &Ui, state: &AppState, machine_id: &str) -> El
         );
     }
     card
+}
+
+fn component_delete_button(
+    ui: &Ui,
+    key: &'static str,
+    label: &str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    button(ui, row())
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .h(26.)
+        .px(8.)
+        .gap(4.)
+        .center_y()
+        .radius(6.)
+        .fill(ui.danger.alpha(0.08))
+        .hover(ui.danger.alpha(0.16))
+        .border(1., ui.danger.alpha(0.28))
+        .on_press(move |s: &mut AppState| on_press(s))
+        .child(symbol(&TRASH, 12., ui.danger))
+        .child(
+            text(label.to_owned())
+                .font(label_font(11.5, 560.))
+                .color(ui.danger)
+                .nowrap(),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn component_card(
+    ui: &Ui,
+    key: &'static str,
+    title: &str,
+    status_label: &str,
+    status_color: rune::Color,
+    busy: bool,
+    report_lines: Vec<String>,
+    buttons: Vec<El>,
+) -> El {
+    let mut head = row()
+        .key(format!("{key}-head"))
+        .w_full()
+        .min_w(0.)
+        .flex_wrap()
+        .center_y()
+        .gap(6.)
+        .child(
+            row()
+                .key(format!("{key}-title"))
+                .min_w(0.)
+                .grow(1.)
+                .center_y()
+                .gap(6.)
+                .child(if busy {
+                    spinner(ui, 12., status_color)
+                } else {
+                    dot(status_color)
+                })
+                .child(
+                    text(title.to_owned())
+                        .font(label_font(12.5, 610.))
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(status_label.to_owned())
+                        .key(format!("{key}-status"))
+                        .font(label_font(11.5, 580.))
+                        .color(status_color)
+                        .nowrap(),
+                ),
+        );
+    for btn in buttons {
+        head = head.child(btn);
+    }
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .px(11.)
+        .py(9.)
+        .gap(5.)
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.border)
+        .child(head);
+    for (idx, line) in report_lines.into_iter().enumerate() {
+        card = card.child(
+            text(line)
+                .key(format!("{key}-line-{idx}"))
+                .font(label_font(11.5, 450.))
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    card
+}
+
+/// Live cloud components report and lifecycle controls inside the Machine Card:
+/// shows `retty-daemon` (with CLI/Skill/Relay) and Linux `retty-net-helper`, supporting
+/// status reporting, reinstall/update, and confirmed uninstall/removal.
+pub(super) fn remote_components_section(
+    ui: &Ui,
+    state: &AppState,
+    machine: &Machine,
+    online: bool,
+) -> El {
+    let host = machine.id.clone();
+    let report = state.remote_components_report(&host);
+
+    let mut head = row()
+        .key("tools-remote-components-head")
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(symbol(&SERVER, icon_size::CONTROL, ui.muted))
+        .child(
+            text(tr!(ui, "components.title"))
+                .font(label_font(13., 610.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .grow(1.),
+        );
+    if online && machine.remote_daemon {
+        if report.probing {
+            head = head.child(spinner(ui, 13., ui.accent));
+        } else {
+            let refresh_host = host.clone();
+            head = head.child(
+                glyph_button(
+                    ui,
+                    "tools-components-refresh",
+                    tr!(ui, "components.refresh"),
+                    &REFRESH,
+                    move |s, _| s.refresh_remote_components(&refresh_host),
+                )
+                .size(26., 26.),
+            );
+        }
+    }
+
+    let daemon_card = {
+        let mut buttons = Vec::new();
+        let (status_label, status_color, busy, lines) = if !machine.remote_daemon {
+            (
+                tr!(ui, "components.statusPlainSsh"),
+                ui.muted,
+                false,
+                vec![tr!(ui, "components.plainSshHint").to_owned()],
+            )
+        } else if report.uninstalling_daemon {
+            (
+                tr!(ui, "components.statusRemoving"),
+                ui.accent,
+                true,
+                Vec::new(),
+            )
+        } else if let Some(summary) = state.daemon_summary(&host) {
+            let sessions = report.sessions_count.unwrap_or(summary.sessions);
+            let pty_cap = if summary.protocol >= 20 {
+                tr!(ui, "components.capMuxHolder")
+            } else if summary.protocol >= 7 {
+                tr!(ui, "components.capHolder")
+            } else {
+                tr!(ui, "components.capBasicPty")
+            };
+            let mut lines = vec![tr!(
+                ui,
+                "components.daemonReport",
+                protocol = summary.protocol,
+                pid = summary.pid,
+                platform = summary.platform,
+                sessions = sessions
+            )];
+            if report.probed {
+                let cli = if report.cli_ready {
+                    tr!(ui, "components.readyYes")
+                } else {
+                    tr!(ui, "components.readyNo")
+                };
+                let skill = if report.skill_ready {
+                    tr!(ui, "components.readyYes")
+                } else {
+                    tr!(ui, "components.readyNo")
+                };
+                let relay = match &report.relay {
+                    Some(r) if r.server_listen.is_some() => tr!(
+                        ui,
+                        "components.relayActive",
+                        listen = r.server_listen.as_deref().unwrap_or(""),
+                        peers = r.online_peers
+                    ),
+                    Some(r) if r.agents_total > 0 => tr!(
+                        ui,
+                        "components.relayAgentOnly",
+                        connected = r.agents_connected,
+                        total = r.agents_total
+                    ),
+                    _ => tr!(ui, "components.relayOff").to_owned(),
+                };
+                lines.push(tr!(
+                    ui,
+                    "components.daemonExtras",
+                    pty = pty_cap,
+                    cli = cli,
+                    skill = skill,
+                    relay = relay
+                ));
+            } else {
+                lines.push(tr!(ui, "components.daemonCapabilitiesOnly", pty = pty_cap));
+            }
+            if !summary.up_to_date && !summary.has_payload {
+                lines.push(tr!(ui, "daemon.noPayload", platform = summary.platform));
+            }
+            let daemon_busy = summary.upgrading || report.daemon_busy;
+            #[cfg(unix)]
+            {
+                if summary.has_payload && !daemon_busy {
+                    let h = host.clone();
+                    let up_to_date = summary.up_to_date;
+                    let label = if up_to_date {
+                        tr!(ui, "components.reinstall")
+                    } else {
+                        tr!(ui, "daemon.upgradeNow")
+                    };
+                    buttons.push(
+                        text_button(
+                            ui,
+                            "tools-component-daemon-reinstall",
+                            label,
+                            !up_to_date,
+                            move |s, _| {
+                                if up_to_date {
+                                    s.reinstall_daemon(&h);
+                                } else {
+                                    s.upgrade_daemon(&h);
+                                }
+                            },
+                        )
+                        .h(26.)
+                        .px(9.),
+                    );
+                }
+                if !daemon_busy {
+                    let h = host.clone();
+                    buttons.push(component_delete_button(
+                        ui,
+                        "tools-component-daemon-delete",
+                        tr!(ui, "components.delete"),
+                        move |s| s.request_uninstall_remote_daemon(&h),
+                    ));
+                }
+            }
+            if daemon_busy {
+                (
+                    tr!(ui, "components.statusReinstalling"),
+                    ui.accent,
+                    true,
+                    lines,
+                )
+            } else if summary.up_to_date {
+                (tr!(ui, "components.statusRunning"), ui.online, false, lines)
+            } else {
+                (
+                    tr!(ui, "components.statusOutdated"),
+                    ui.warning,
+                    false,
+                    lines,
+                )
+            }
+        } else {
+            #[cfg(unix)]
+            let detached =
+                state.host_phase(&host) == crate::core::host_lifecycle::HostPhase::Detached;
+            #[cfg(not(unix))]
+            let detached = false;
+            #[cfg(unix)]
+            {
+                let h = host.clone();
+                buttons.push(component_delete_button(
+                    ui,
+                    "tools-component-daemon-delete",
+                    tr!(ui, "components.delete"),
+                    move |s| s.request_uninstall_remote_daemon(&h),
+                ));
+            }
+            if detached {
+                (
+                    tr!(ui, "components.statusDetached"),
+                    ui.accent,
+                    false,
+                    vec![tr!(ui, "components.detachedHint").to_owned()],
+                )
+            } else {
+                (
+                    tr!(ui, "components.statusDisconnected"),
+                    ui.faint,
+                    false,
+                    vec![tr!(ui, "components.offlineHint").to_owned()],
+                )
+            }
+        };
+        component_card(
+            ui,
+            "tools-component-daemon",
+            tr!(ui, "components.daemonName"),
+            status_label,
+            status_color,
+            busy,
+            lines,
+            buttons,
+        )
+    };
+
+    let helper_card = {
+        let mut buttons = Vec::new();
+        let live_helper_status = state.helper_status(&host);
+        #[cfg(unix)]
+        let known_os = report
+            .platform_os
+            .as_deref()
+            .or_else(|| state.hosts.platform_os(&host));
+        #[cfg(not(unix))]
+        let known_os = report.platform_os.as_deref();
+
+        let (status_label, status_color, busy, lines) = if !machine.remote_daemon {
+            (
+                tr!(ui, "components.statusDisabled"),
+                ui.muted,
+                false,
+                vec![tr!(ui, "components.helperNeedsDaemon").to_owned()],
+            )
+        } else if !online {
+            (
+                tr!(ui, "components.statusDisconnected"),
+                ui.faint,
+                false,
+                vec![tr!(ui, "components.offlineHint").to_owned()],
+            )
+        } else if let Some(os) = known_os.filter(|os| *os != "linux") {
+            (
+                tr!(ui, "components.statusUnsupported"),
+                ui.muted,
+                false,
+                vec![tr!(ui, "components.helperLinuxOnly", os = os)],
+            )
+        } else if report.uninstalling_helper {
+            (
+                tr!(ui, "components.statusRemoving"),
+                ui.accent,
+                true,
+                Vec::new(),
+            )
+        } else if report.installing_helper
+            || matches!(
+                live_helper_status,
+                HelperDeployStatus::Staging
+                    | HelperDeployStatus::AwaitingSudo { .. }
+                    | HelperDeployStatus::Verifying
+            )
+        {
+            let label = match live_helper_status {
+                HelperDeployStatus::AwaitingSudo { .. } => tr!(ui, "netHelper.awaitingSudo"),
+                HelperDeployStatus::Verifying => tr!(ui, "netHelper.verifying"),
+                _ => tr!(ui, "netHelper.staging"),
+            };
+            (label, ui.accent, true, Vec::new())
+        } else if let Some(h) = &report.helper {
+            #[cfg(unix)]
+            let push_install = |buttons: &mut Vec<El>, label: &'static str, primary: bool| {
+                let host_id = host.clone();
+                buttons.push(
+                    text_button(
+                        ui,
+                        "tools-component-helper-install",
+                        label,
+                        primary,
+                        move |s, _| s.install_or_reinstall_component_helper(&host_id),
+                    )
+                    .h(26.)
+                    .px(9.),
+                );
+            };
+            #[cfg(unix)]
+            let push_delete = |buttons: &mut Vec<El>| {
+                let host_id = host.clone();
+                buttons.push(component_delete_button(
+                    ui,
+                    "tools-component-helper-delete",
+                    tr!(ui, "components.delete"),
+                    move |s| s.request_uninstall_net_helper(&host_id),
+                ));
+            };
+
+            if h.helper_running && h.relation == Some(HelperCapabilityRelation::NewerIncompatible) {
+                let proto = h
+                    .protocol
+                    .map(|p| format!("p{p}"))
+                    .unwrap_or_else(|| "unknown".into());
+                let lines = vec![tr!(ui, "netHelper.newer", protocol = proto)];
+                #[cfg(unix)]
+                push_delete(&mut buttons);
+                (tr!(ui, "components.statusNewer"), ui.warning, false, lines)
+            } else if h.helper_running && h.relation == Some(HelperCapabilityRelation::Outdated) {
+                let mut msg = tr!(ui, "netHelper.outdated").to_owned();
+                if let Some(p) = h.protocol {
+                    msg.push_str(&format!(" (p{p})"));
+                }
+                let lines = vec![msg];
+                #[cfg(unix)]
+                {
+                    push_install(&mut buttons, tr!(ui, "daemon.upgradeNow"), true);
+                    push_delete(&mut buttons);
+                }
+                (
+                    tr!(ui, "components.statusOutdated"),
+                    ui.warning,
+                    false,
+                    lines,
+                )
+            } else if h.helper_running && h.ebpf_ready {
+                let proto = h
+                    .protocol
+                    .map(|p| format!("p{p}"))
+                    .unwrap_or_else(|| "unknown".into());
+                let mut caps = vec![
+                    tr!(ui, "components.capEbpfProxy"),
+                    if h.ipv6_ready {
+                        tr!(ui, "components.helperStackDual")
+                    } else {
+                        tr!(ui, "components.helperStackV4")
+                    },
+                ];
+                if h.binary_lookup {
+                    caps.push(tr!(ui, "components.capBinaryLookup"));
+                }
+                if h.hot_reload {
+                    caps.push(tr!(ui, "components.capHotReload"));
+                }
+                let lines = vec![tr!(
+                    ui,
+                    "components.helperReportReady",
+                    protocol = proto,
+                    caps = caps.join(" · ")
+                )];
+                #[cfg(unix)]
+                {
+                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
+                    push_delete(&mut buttons);
+                }
+                (tr!(ui, "components.statusRunning"), ui.online, false, lines)
+            } else if h.helper_running {
+                let lines = h.reason.clone().into_iter().collect();
+                #[cfg(unix)]
+                {
+                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
+                    push_delete(&mut buttons);
+                }
+                (
+                    tr!(ui, "components.statusNotReady"),
+                    ui.danger,
+                    false,
+                    lines,
+                )
+            } else if h.installed {
+                #[cfg(unix)]
+                {
+                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
+                    push_delete(&mut buttons);
+                }
+                (
+                    tr!(ui, "components.statusStopped"),
+                    ui.warning,
+                    false,
+                    vec![tr!(ui, "components.helperStoppedHint").to_owned()],
+                )
+            } else {
+                #[cfg(unix)]
+                {
+                    push_install(&mut buttons, tr!(ui, "components.install"), false);
+                    if h.staged_exists {
+                        push_delete(&mut buttons);
+                    }
+                }
+                (
+                    tr!(ui, "components.statusMissing"),
+                    ui.muted,
+                    false,
+                    vec![tr!(ui, "components.helperMissingHint").to_owned()],
+                )
+            }
+        } else if report.probing || !report.probed {
+            (
+                tr!(ui, "components.statusProbing"),
+                if report.probing { ui.accent } else { ui.muted },
+                report.probing,
+                Vec::new(),
+            )
+        } else {
+            let lines = report.error.clone().into_iter().collect();
+            (
+                tr!(ui, "components.statusNotReady"),
+                ui.danger,
+                false,
+                lines,
+            )
+        };
+        component_card(
+            ui,
+            "tools-component-helper",
+            tr!(ui, "components.helperName"),
+            status_label,
+            status_color,
+            busy,
+            lines,
+            buttons,
+        )
+    };
+
+    let mut section = col()
+        .key("tools-remote-components")
+        .w_full()
+        .gap(8.)
+        .child(head)
+        .child(daemon_card)
+        .child(helper_card);
+
+    if let Some(error) = &report.error {
+        section = section.child(super::error_strip::inline(
+            ui,
+            "tools-components-error",
+            error,
+            Some("tools-components-error-copy".to_owned()),
+        ));
+    }
+    section
 }

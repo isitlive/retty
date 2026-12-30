@@ -3,7 +3,7 @@
 //! (`src/ui/icons.rs`, `src/ui/tabs.rs`) with zero nested box clutter.
 
 use super::*;
-use crate::ui::tabs::{SignalBadge, idle_icon_sized, signal_icon_sized};
+use crate::ui::tabs::{SignalBadge, bell_icon, idle_icon_sized, signal_icon_sized};
 
 fn section(
     ui: &Ui,
@@ -130,8 +130,8 @@ fn legend_subgroup(
         .py(if divider { 10. } else { 4. })
         .child(
             text(title)
-                .font(label_font(11.5, 620.))
-                .color(ui.faint)
+                .font(label_font(12., 620.))
+                .color(ui.muted)
                 .w_full(),
         )
         .child(open_grid(key, items, two_col));
@@ -212,40 +212,53 @@ pub(super) fn view(ui: &Ui) -> El {
     );
 
     // 2. Icons & states (live primitives from icons.rs & tabs.rs).
+    let size = icon_size::LEAD;
+    let proxy_entry = |key: &'static str, proxy: ProxyIcon, desc| {
+        clean_entry(ui, proxy.render(ui, size).key(key), proxy.label(ui), desc)
+    };
     let net_items = vec![
-        clean_entry(
-            ui,
-            symbol(&NET_DIRECT, 16., ui.muted),
-            tr!(ui, "help.legendNetDirectTitle"),
+        proxy_entry(
+            "help-legend-direct",
+            ProxyIcon::Direct,
             tr!(ui, "help.legendNetDirectDesc"),
         ),
-        clean_entry(
-            ui,
-            symbol(&NET_PROXY_ENV, 16., ui.online),
-            tr!(ui, "help.legendNetEnvTitle"),
+        proxy_entry(
+            "help-legend-env",
+            ProxyIcon::Env,
             tr!(ui, "help.legendNetEnvDesc"),
         ),
-        clean_entry(
-            ui,
-            symbol(&NET_PROXY_TRANSPARENT, 16., ui.accent),
-            tr!(ui, "help.legendNetTransparentTitle"),
+        proxy_entry(
+            "help-legend-transparent",
+            ProxyIcon::Transparent,
             tr!(ui, "help.legendNetTransparentDesc"),
         ),
-        clean_entry(
-            ui,
-            symbol(&NET_PROXY_STALE, 16., ui.danger),
-            tr!(ui, "help.legendNetStaleTitle"),
+        proxy_entry(
+            "help-legend-mixed",
+            ProxyIcon::Mixed,
+            tr!(ui, "tooltip.netMixedDetail"),
+        ),
+        proxy_entry(
+            "help-legend-stale",
+            ProxyIcon::Stale,
             tr!(ui, "help.legendNetStaleDesc"),
         ),
+        proxy_entry(
+            "help-legend-failed",
+            ProxyIcon::Failed,
+            tr!(ui, "tooltip.netFailedDetail"),
+        ),
+    ];
+
+    let route_items = vec![
         clean_entry(
             ui,
-            symbol(&PORT_FORWARD, 15.5, ui.accent),
+            symbol(&PORT_FORWARD, size, ui.accent).key("help-legend-forward"),
             tr!(ui, "help.legendPortForwardTitle"),
             tr!(ui, "help.legendPortForwardDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&GLOBE, 15.5, ui.accent),
+            symbol(&BLIND_RELAY, size, ui.accent).key("help-legend-relay"),
             tr!(ui, "help.legendRelayHubTitle"),
             tr!(ui, "help.legendRelayHubDesc"),
         ),
@@ -254,43 +267,43 @@ pub(super) fn view(ui: &Ui) -> El {
     let status_items = vec![
         clean_entry(
             ui,
-            signal_icon_sized(ui, SignalBadge::Working, "help-legend-working".into(), 16.),
+            signal_icon_sized(ui, SignalBadge::Working, "help-legend-working".into(), size),
             tr!(ui, "help.legendWorkingTitle"),
             tr!(ui, "help.legendWorkingDesc"),
         ),
         clean_entry(
             ui,
-            signal_icon_sized(ui, SignalBadge::Blocked, "help-legend-blocked".into(), 16.),
+            signal_icon_sized(ui, SignalBadge::Blocked, "help-legend-blocked".into(), size),
             tr!(ui, "help.legendBlockedTitle"),
             tr!(ui, "help.legendBlockedDesc"),
         ),
         clean_entry(
             ui,
-            signal_icon_sized(ui, SignalBadge::Error, "help-legend-error".into(), 16.),
+            signal_icon_sized(ui, SignalBadge::Error, "help-legend-error".into(), size),
             tr!(ui, "help.legendErrorTitle"),
             tr!(ui, "help.legendErrorDesc"),
         ),
         clean_entry(
             ui,
-            signal_icon_sized(ui, SignalBadge::Done, "help-legend-done".into(), 16.),
+            signal_icon_sized(ui, SignalBadge::Done, "help-legend-done".into(), size),
             tr!(ui, "help.legendDoneTitle"),
             tr!(ui, "help.legendDoneDesc"),
         ),
         clean_entry(
             ui,
-            idle_icon_sized(ui, "help-legend-idle".into(), 16.),
+            idle_icon_sized(ui, "help-legend-idle".into(), size),
             tr!(ui, "help.legendIdleTitle"),
             tr!(ui, "help.legendIdleDesc"),
         ),
         clean_entry(
             ui,
-            dot(ui.accent),
+            bell_icon(ui, size).key("help-legend-bell"),
             tr!(ui, "help.legendBellTitle"),
             tr!(ui, "help.legendBellDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&UNPLUG, 15.5, ui.faint),
+            symbol(&UNPLUG, size, ui.muted).key("help-legend-disconnected"),
             tr!(ui, "help.legendDisconnectedTitle"),
             tr!(ui, "help.legendDisconnectedDesc"),
         ),
@@ -330,43 +343,43 @@ pub(super) fn view(ui: &Ui) -> El {
     let object_items = vec![
         clean_entry(
             ui,
-            symbol(&LAPTOP, 15.5, ui.body),
+            symbol(&LAPTOP, size, ui.body),
             tr!(ui, "help.legendLocalTitle"),
             tr!(ui, "help.legendLocalDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&SERVER, 15.5, ui.body),
+            symbol(&SERVER, size, ui.body),
             tr!(ui, "help.legendServerTitle"),
             tr!(ui, "help.legendServerDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&FOLDER_OPEN, 15.5, ui.accent),
+            symbol(&FOLDER_OPEN, size, ui.accent),
             tr!(ui, "help.legendWorkspaceTitle"),
             tr!(ui, "help.legendWorkspaceDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&PROMPT, 15.5, ui.body),
+            symbol(&PROMPT, size, ui.body),
             tr!(ui, "help.legendTerminalTitle"),
             tr!(ui, "help.legendTerminalDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&SPLIT, 15.5, ui.accent),
+            symbol(&SPLIT, size, ui.accent),
             tr!(ui, "help.legendSplitTitle"),
             tr!(ui, "help.legendSplitDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&INBOX, 15.5, ui.body),
+            symbol(&INBOX, size, ui.body),
             tr!(ui, "help.legendFilesTitle"),
             tr!(ui, "help.legendFilesDesc"),
         ),
         clean_entry(
             ui,
-            symbol(&PLUS, 15.5, ui.accent),
+            symbol(&PLUS, size, ui.accent),
             tr!(ui, "help.legendAddTitle"),
             tr!(ui, "help.legendAddDesc"),
         ),
@@ -386,6 +399,14 @@ pub(super) fn view(ui: &Ui) -> El {
                 net_items,
                 two_col,
                 false,
+            ))
+            .child(legend_subgroup(
+                ui,
+                "help-legend-routes",
+                tr!(ui, "help.legendRoutesGroup"),
+                route_items,
+                two_col,
+                true,
             ))
             .child(legend_subgroup(
                 ui,

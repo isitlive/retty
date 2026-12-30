@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-const SCROLLBACK: usize = 4000;
+pub const DEFAULT_SCROLLBACK: usize = 4000;
+pub const MIN_SCROLLBACK: usize = 500;
+pub const MAX_SCROLLBACK: usize = 100_000;
 /// Output is parsed in pieces of at most this size, each its own revision.
 const PARSE_CHUNK: usize = 8 * 1024;
 
@@ -23,6 +25,7 @@ pub struct CreateSpec {
     pub shell: Option<PathBuf>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub scrollback: Option<usize>,
 }
 
 /// Linux can expose the holder's executable briefly while the child is
@@ -414,10 +417,14 @@ impl Session {
             capabilities: crate::protocol::SessionCapabilities::CURRENT,
             network: Some(network_info),
         };
+        let scrollback = spec
+            .scrollback
+            .unwrap_or(DEFAULT_SCROLLBACK)
+            .clamp(MIN_SCROLLBACK, MAX_SCROLLBACK);
         let session = Arc::new(Self {
             pid,
             term: Mutex::new(Term {
-                parser: retty_vt::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events),
+                parser: retty_vt::Parser::new_with_callbacks(rows, cols, scrollback, events),
                 info,
                 process_cwd: Some(cwd),
             }),
@@ -1340,6 +1347,29 @@ sleep 30"#,
             Some(23),
             "shell integration must not replace the child exit status"
         );
+    }
+
+    #[test]
+    fn create_spec_supports_configured_scrollback_above_legacy_4000() {
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "i=1; while [ $i -le 4500 ]; do echo \"row-$i\"; i=$((i+1)); done".into(),
+            ],
+            scrollback: Some(6000),
+            ..CreateSpec::default()
+        })
+        .unwrap();
+        let exited = wait(&session, "process exit", |f| {
+            matches!(f.session.status, Status::Exited { .. })
+        });
+        assert!(
+            exited.history_rows > 4000,
+            "expected >4000 scrollback rows when configured for 6000, got {}",
+            exited.history_rows
+        );
+        session.close();
     }
 
     #[test]

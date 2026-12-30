@@ -22,6 +22,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.frame(0.4);
     rt.key(KeyEvent::from(Key::Command(',')));
     rt.frame(0.4);
+    rt.update(|_, tx| tx.scroll_into_view("setting-receive"));
     rt.frame(0.4);
     press_button(&mut rt, "setting-receive");
     rt.frame(0.4);

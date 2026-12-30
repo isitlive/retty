@@ -571,6 +571,13 @@ impl MapState {
     }
 
     fn record_error(&self, error: String) {
+        crate::diag::warn(
+            "net.forward",
+            format!(
+                "forward {} -> {}:{} error: {error}",
+                self.machine_id, self.remote_host, self.remote_port
+            ),
+        );
         lock(&self.stats).last_error = Some(error);
     }
 
@@ -650,16 +657,31 @@ fn handle_client(mapping: &Arc<MapState>, client: TcpStream) {
 
 /// Unregisters a connection and updates the mapping's statistics.
 fn finish_connection(mapping: &MapState, conn_id: u64, error: Option<String>, got_data: bool) {
-    let mut stats = lock(&mapping.stats);
-    if let Some(entry) = stats.conns.remove(&conn_id) {
-        let _ = entry.client.shutdown(Shutdown::Both);
-    }
-    stats.active = stats.active.saturating_sub(1);
-    stats.last_used = Instant::now();
-    if let Some(error) = error {
-        stats.last_error = Some(error);
-    } else if got_data {
-        stats.last_error = None;
+    let log_err = {
+        let mut stats = lock(&mapping.stats);
+        if let Some(entry) = stats.conns.remove(&conn_id) {
+            let _ = entry.client.shutdown(Shutdown::Both);
+        }
+        stats.active = stats.active.saturating_sub(1);
+        stats.last_used = Instant::now();
+        if let Some(error) = error {
+            stats.last_error = Some(error.clone());
+            Some(error)
+        } else {
+            if got_data {
+                stats.last_error = None;
+            }
+            None
+        }
+    };
+    if let Some(error) = log_err {
+        crate::diag::warn(
+            "net.forward",
+            format!(
+                "forward {} (127.0.0.1:{}) -> {}:{} error: {error}",
+                mapping.machine_id, mapping.local_port, mapping.remote_host, mapping.remote_port
+            ),
+        );
     }
 }
 
@@ -1089,6 +1111,12 @@ impl ForwardManager {
             None => bind_local(port, !connector.is_local())?,
         };
         let local_port = listener.local_addr()?.port();
+        crate::diag::info(
+            "net.forward",
+            format!(
+                "opened forward {machine_id} 127.0.0.1:{local_port} -> {host}:{port} (pinned={pinned})"
+            ),
+        );
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let mapping = Arc::new(MapState {
             id,

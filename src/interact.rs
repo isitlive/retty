@@ -11,25 +11,26 @@ use crate::terminal::{
 
 pub const SEARCH_FIELD: &str = "search-field";
 
-fn is_word_char(text: &str) -> bool {
+fn is_word_char(text: &str, extra: &str) -> bool {
     text.chars()
-        .all(|ch| ch.is_alphanumeric() || "_-./~:@%+#?=&".contains(ch))
+        .all(|ch| ch.is_alphanumeric() || extra.contains(ch))
 }
 
 /// Column range of the word around `col` in a row's cells.
-fn word_bounds(cells: &[CellText], col: u16) -> (u16, u16) {
+fn word_bounds(cells: &[CellText], col: u16, extra: &str) -> (u16, u16) {
     let Some(index) = cells.iter().rposition(|(c, _)| *c <= col) else {
         return (col, col);
     };
-    if !is_word_char(&cells[index].1) || cells[index].1 == " " {
+    if !is_word_char(&cells[index].1, extra) || cells[index].1 == " " {
         return (cells[index].0, cells[index].0);
     }
     let mut start = index;
-    while start > 0 && is_word_char(&cells[start - 1].1) && cells[start - 1].1 != " " {
+    while start > 0 && is_word_char(&cells[start - 1].1, extra) && cells[start - 1].1 != " " {
         start -= 1;
     }
     let mut end = index;
-    while end + 1 < cells.len() && is_word_char(&cells[end + 1].1) && cells[end + 1].1 != " " {
+    while end + 1 < cells.len() && is_word_char(&cells[end + 1].1, extra) && cells[end + 1].1 != " "
+    {
         end += 1;
     }
     (cells[start].0, cells[end].0)
@@ -140,6 +141,25 @@ fn http_host_preview(url: &str) -> Option<String> {
 
 fn shortcut(mods: rune::Mods) -> bool {
     mods.cmd || (!cfg!(target_os = "macos") && mods.ctrl)
+}
+
+fn wheel_line_delta(event: &WheelEvent, line_height: f32, scroll_lines: u32) -> f32 {
+    let lines_per_notch = scroll_lines.clamp(
+        crate::config::MIN_SCROLL_LINES,
+        crate::config::MAX_SCROLL_LINES,
+    ) as f32;
+    if !event.page
+        && let Some(ticks) = event.ticks
+    {
+        ticks * lines_per_notch
+    } else {
+        let scale = if event.page {
+            1.0
+        } else {
+            lines_per_notch / crate::config::DEFAULT_SCROLL_LINES as f32
+        };
+        (event.dy / line_height.max(1.0)) * scale
+    }
 }
 
 /// Holding either `Shift` or plain `Alt`/`Option` bypasses TUI mouse reporting so users can
@@ -273,6 +293,7 @@ fn link_hit(
     session: &crate::terminal::TerminalSession,
     row: u16,
     col: u16,
+    allow_urls: bool,
     allow_files: bool,
 ) -> Option<LinkHit> {
     if let Some((url, cols)) = session.hyperlink(row, col) {
@@ -289,20 +310,26 @@ fn link_hit(
                 cols,
             });
         }
+        if !allow_urls {
+            return None;
+        }
         return Some(LinkHit {
             target: LinkTarget::Url(url.to_owned()),
             cols,
         });
     }
-    link_at_cell(session.screen(), row, col).or_else(|| {
-        allow_files
-            .then(|| crate::file_links::styled_file_at_cell(session.screen(), row, col))
-            .flatten()
-            .map(|(file, cols)| LinkHit {
-                target: LinkTarget::File(file),
-                cols,
-            })
-    })
+    allow_urls
+        .then(|| link_at_cell(session.screen(), row, col))
+        .flatten()
+        .or_else(|| {
+            allow_files
+                .then(|| crate::file_links::styled_file_at_cell(session.screen(), row, col))
+                .flatten()
+                .map(|(file, cols)| LinkHit {
+                    target: LinkTarget::File(file),
+                    cols,
+                })
+        })
 }
 
 impl AppState {
@@ -372,8 +399,10 @@ impl AppState {
             return;
         };
         let allow_files = shortcut(mods);
+        let allow_urls = !self.config.link_open_with_modifier || allow_files;
         let active = allow_files
-            || (mods == rune::Mods::NONE
+            || (!self.config.link_open_with_modifier
+                && mods == rune::Mods::NONE
                 && session.screen().mouse_protocol_mode() == retty_vt::MouseProtocolMode::None);
         let key = (id, row, col, allow_files);
         if !active {
@@ -386,7 +415,7 @@ impl AppState {
         });
         if !keep_existing && self.link_miss != Some(key) {
             self.link_hover = self
-                .link_hover_at(id, row, col, allow_files)
+                .link_hover_at(id, row, col, allow_urls, allow_files)
                 .map(|(hover, _)| hover);
             self.link_miss = self.link_hover.is_none().then_some(key);
         }
@@ -397,7 +426,12 @@ impl AppState {
     pub fn pane_modifiers(&mut self, mods: rune::Mods) {
         if let Some((id, row, col)) = self.pointer_cell {
             self.update_link_hover(id, row, col, mods);
-        } else if !shortcut(mods) && self.link_hover.as_ref().is_some_and(|h| h.is_file) {
+        } else if !shortcut(mods)
+            && self
+                .link_hover
+                .as_ref()
+                .is_some_and(|h| h.is_file || self.config.link_open_with_modifier)
+        {
             self.link_hover = None;
             self.link_miss = None;
         }
@@ -503,10 +537,18 @@ impl AppState {
                     return;
                 }
                 let allow_files = shortcut && !mouse_bypass(mods);
+                let allow_urls =
+                    (!self.config.link_open_with_modifier || shortcut) && !mouse_bypass(mods);
+                let click_matches = if self.config.link_open_with_modifier {
+                    shortcut
+                } else {
+                    mods == rune::Mods::NONE || shortcut
+                };
                 if drag.clicks == 1
                     && !mouse_bypass(mods)
-                    && (mods == rune::Mods::NONE || shortcut)
-                    && let Some((hover, target)) = self.link_hover_at(id, row, col, allow_files)
+                    && click_matches
+                    && let Some((hover, target)) =
+                        self.link_hover_at(id, row, col, allow_urls, allow_files)
                 {
                     self.pressed_link = Some((id, target));
                     self.link_hover = Some(hover);
@@ -558,8 +600,13 @@ impl AppState {
                 // Output can scroll or change between press and release.
                 if let Some((pressed_id, target)) = self.pressed_link.take()
                     && pressed_id == id
-                    && let Some((mut hover, current)) =
-                        self.link_hover_at(id, row, col, matches!(target, LinkTarget::File(_)))
+                    && let Some((mut hover, current)) = self.link_hover_at(
+                        id,
+                        row,
+                        col,
+                        matches!(target, LinkTarget::Url(_)),
+                        matches!(target, LinkTarget::File(_)),
+                    )
                     && current == target
                 {
                     hover.flash_until = Some(tx.clock() + 0.32);
@@ -590,7 +637,11 @@ impl AppState {
         let (start, end) = match unit {
             SelectUnit::Cell => grapheme_bounds(session.screen(), row, col),
             SelectUnit::Word => {
-                let (start, end) = word_bounds(&row_cells(session.screen(), row), col);
+                let (start, end) = word_bounds(
+                    &row_cells(session.screen(), row),
+                    col,
+                    &self.config.word_chars,
+                );
                 (
                     grapheme_bounds(session.screen(), row, start).0,
                     grapheme_bounds(session.screen(), row, end).1,
@@ -700,7 +751,7 @@ impl AppState {
         let cols = session.size().1;
         let cells = row_cells(session.screen(), row);
         let cell_bounds = grapheme_bounds(session.screen(), row, col);
-        let (word_start, word_end) = word_bounds(&cells, col);
+        let (word_start, word_end) = word_bounds(&cells, col, &self.config.word_chars);
         let word_bounds = (
             grapheme_bounds(session.screen(), row, word_start).0,
             grapheme_bounds(session.screen(), row, word_end).1,
@@ -798,17 +849,20 @@ impl AppState {
         let Some(id) = self.pane_terminal(slot) else {
             return false;
         };
-        let line_height = self.line_height();
-        if self.wheel_slot != Some(slot) || self.wheel_accum * event.dy < 0.0 {
+        let line_delta = wheel_line_delta(event, self.line_height(), self.config.scroll_lines);
+        if !line_delta.is_finite() || line_delta == 0.0 {
+            return true;
+        }
+        if self.wheel_slot != Some(slot) || self.wheel_accum * line_delta < 0.0 {
             self.wheel_accum = 0.0;
             self.wheel_slot = Some(slot);
         }
-        self.wheel_accum += event.dy / line_height;
-        let lines = self.wheel_accum.trunc() as i32;
+        self.wheel_accum += line_delta;
+        let lines = self.wheel_accum.trunc().clamp(-1_000_000.0, 1_000_000.0) as i32;
         if lines == 0 {
             return true;
         }
-        self.wheel_accum -= lines as f32;
+        self.wheel_accum = (self.wheel_accum - lines as f32).clamp(-1.0, 1.0);
         let (row, col) = self.cell_at(slot, event.x, event.y);
         let Some(session) = self.session_mut(id) else {
             return false;
@@ -819,13 +873,14 @@ impl AppState {
         } else {
             MouseKind::WheelDown
         };
+        // Cap synthetic PTY key/mouse emissions per wheel event so extreme deltas cannot flood TUIs,
+        // while normal O(1) scrollback still honors large wheel jumps (e.g. jump to bottom).
+        let pty_steps = lines.unsigned_abs().min(200);
         if !mouse_bypass(event.mods)
-            && encode_mouse(session.screen(), kind, row, col, event.mods).is_some()
+            && let Some(bytes) = encode_mouse(session.screen(), kind, row, col, event.mods)
         {
-            for _ in 0..lines.unsigned_abs() {
-                if let Some(bytes) = encode_mouse(session.screen(), kind, row, col, event.mods) {
-                    session.send(bytes);
-                }
+            for _ in 0..pty_steps {
+                session.send(bytes.clone());
             }
         } else if session.screen().alternate_screen() {
             if !session.screen().alternate_scroll() {
@@ -833,7 +888,7 @@ impl AppState {
             }
             let key = rune::KeyEvent::from(if up { rune::Key::Up } else { rune::Key::Down });
             if let Some(bytes) = encode_key(&key, KeyModes::of(session.screen())) {
-                for _ in 0..lines.unsigned_abs() {
+                for _ in 0..pty_steps {
                     session.send(bytes.clone());
                 }
             }
@@ -850,10 +905,11 @@ impl AppState {
         id: usize,
         row: u16,
         col: u16,
+        allow_urls: bool,
         allow_files: bool,
     ) -> Option<(LinkHover, LinkTarget)> {
         let session = self.session(id)?;
-        let hit = link_hit(session, row, col, allow_files)?;
+        let hit = link_hit(session, row, col, allow_urls, allow_files)?;
         let file_preview = match &hit.target {
             LinkTarget::Url(_) => None,
             LinkTarget::File(file) => {
@@ -1414,9 +1470,18 @@ mod tests {
             .enumerate()
             .map(|(i, c)| (i as u16, c.to_string()))
             .collect();
-        assert_eq!(word_bounds(&cells, 5), (3, 12));
-        assert_eq!(word_bounds(&cells, 0), (0, 1));
-        assert_eq!(word_bounds(&cells, 2), (2, 2));
+        assert_eq!(
+            word_bounds(&cells, 5, crate::config::DEFAULT_WORD_CHARS),
+            (3, 12)
+        );
+        assert_eq!(
+            word_bounds(&cells, 0, crate::config::DEFAULT_WORD_CHARS),
+            (0, 1)
+        );
+        assert_eq!(
+            word_bounds(&cells, 2, crate::config::DEFAULT_WORD_CHARS),
+            (2, 2)
+        );
     }
 
     #[test]

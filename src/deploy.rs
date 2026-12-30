@@ -27,13 +27,9 @@ mod embedded_helpers {
     include!(concat!(env!("OUT_DIR"), "/helper_payloads.rs"));
 }
 
-/// Exact `retty-net-helper` build ID expected by this desktop build.
+/// Expected `retty-net-helper` protocol-tagged build identity.
 pub(crate) fn expected_helper_build_id() -> &'static str {
-    concat!(
-        env!("CARGO_PKG_VERSION"),
-        "+helper.2+",
-        env!("RETTY_HELPER_BUILD_FINGERPRINT")
-    )
+    concat!(env!("CARGO_PKG_VERSION"), "+helper.2")
 }
 
 /// Exact `retty-net-helper --version` output expected from the bundled Linux helper binary.
@@ -45,18 +41,31 @@ pub(crate) fn expected_helper_version_line() -> String {
     )
 }
 
+pub(crate) const EXPECTED_HELPER_PROTOCOL: u32 = 2;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemoteHelperProbe {
     pub helper_running: bool,
     pub ebpf_ready: bool,
     pub ipv6_ready: bool,
+    pub binary_lookup: bool,
+    pub hot_reload: bool,
     pub installed: bool,
-    pub installed_mode: Option<String>,
-    pub running_version: Option<String>,
+    pub running_protocol: Option<u32>,
     pub running_build: Option<String>,
-    pub is_root: bool,
     pub staged_exists: bool,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteComponentsProbe {
+    pub platform_os: String,
+    pub cli_ready: bool,
+    pub skill_ready: bool,
+    pub sessions_count: Option<usize>,
+    pub relay: Option<retty_daemon::RelayStatus>,
+    pub helper: Option<RemoteHelperProbe>,
+    pub helper_error: Option<String>,
 }
 
 /// A payload either stays on disk or is streamed from bytes linked into the
@@ -458,7 +467,12 @@ fn run_inner(
             Err(tr!("deploy.timeout").into())
         }
         Some(status) if !status.success() => {
-            Err(format!("SSH {status} · {}", log_text(&mut errors)))
+            let detail = log_text(&mut errors);
+            if detail.is_empty() {
+                Err(format!("SSH {status}"))
+            } else {
+                Err(format!("SSH {status} · {detail}"))
+            }
         }
         _ => Ok(log_text(&mut output)),
     }
@@ -688,6 +702,7 @@ exec cat >/dev/null"#;
         base: &Path,
         platform: &Platform,
         state: DaemonState,
+        force_upload: bool,
         progress: &impl Fn(&str),
     ) -> Result<()> {
         let setup = format!(
@@ -716,11 +731,16 @@ digest() {{
             io::copy(&mut file, &mut sha).map_err(err)?;
             file.rewind().map_err(err)?;
             let digest = format!("{:x}", sha.finalize());
-            let current = self.script(
-                &format!("{setup}if test -x ./daemon; then digest ./daemon; fi"),
-                None,
-            )?;
-            if current.split_whitespace().next() != Some(&digest) {
+            let matches_digest = if force_upload {
+                false
+            } else {
+                let current = self.script(
+                    &format!("{setup}if test -x ./daemon; then digest ./daemon; fi"),
+                    None,
+                )?;
+                current.split_whitespace().next() == Some(&digest)
+            };
+            if !matches_digest {
                 progress(tr!("deploy.upload"));
                 let install = format!(
                     r#"{setup}
@@ -761,10 +781,31 @@ mv -f "$tmp" ./daemon
         if ensure {
             progress(tr!("deploy.start"));
         }
-        let start = if ensure {
-            r#"exec ./daemon --ensure "$d/daemon.sock""#
+        let ensure_flag = if force_upload {
+            "--ensure --restart"
         } else {
-            ":"
+            "--ensure"
+        };
+        let start = if !ensure {
+            ":".to_owned()
+        } else if crate::debug_log::is_file_logging_enabled()
+            || crate::debug_log::env_debug_active()
+        {
+            format!(r#"RETTY_LOG=debug exec ./daemon {ensure_flag} "$d/daemon.sock""#)
+        } else {
+            format!(r#"exec ./daemon {ensure_flag} "$d/daemon.sock""#)
+        };
+        let refresh_links = if force_upload {
+            r#"for name in retty retty-daemon; do
+    ln -sf ../daemon "bin/$name"
+done
+./daemon skill --output "$d/SKILL.md" >/dev/null 2>&1 || true"#
+        } else {
+            r#"for name in retty retty-daemon; do
+    if test ! -e "bin/$name" && test ! -L "bin/$name"; then
+        ln -s ../daemon "bin/$name"
+    fi
+done"#
         };
         self.script(
             &format!(
@@ -772,11 +813,7 @@ mv -f "$tmp" ./daemon
 mkdir -p bin
 test ! -L bin
 chmod 700 bin
-for name in retty retty-daemon; do
-    if test ! -e "bin/$name" && test ! -L "bin/$name"; then
-        ln -s ../daemon "bin/$name"
-    fi
-done
+{refresh_links}
 {start}"#
             ),
             None,
@@ -807,6 +844,7 @@ pub struct Connection {
     pub route_label: String,
     shared: Option<NetworkShare>,
     share_proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
+    last_share_error: Option<String>,
 }
 
 impl Connection {
@@ -824,7 +862,6 @@ impl Connection {
 
     /// Connects explicitly through one chosen route (no fallback), used by
     /// manual route switching and route-pinned connects.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn connect_route(
         machine: &Machine,
         route: &ResolvedRoute,
@@ -906,6 +943,7 @@ impl Connection {
             route_label: route.display_label(&crate::i18n::APP),
             shared: None,
             share_proxy: None,
+            last_share_error: None,
         })
     }
 
@@ -949,12 +987,14 @@ impl Connection {
             progress(tr!("deploy.tunnel"));
             link
         } else {
-            master.install(&base, &platform, state, progress)?;
+            master.install(&base, &platform, state, false, progress)?;
             progress(tr!("deploy.tunnel"));
             DaemonLink::connect(local.clone())?
         };
         let mut connection = Self::from_parts(master, link, home, base, local, &platform, route)?;
-        connection.share_with_proxy(routed.network_share(), shared_proxy)?;
+        if let Err(error) = connection.share_with_proxy(routed.network_share(), shared_proxy) {
+            connection.last_share_error = Some(error);
+        }
         Ok(connection)
     }
 
@@ -1008,7 +1048,7 @@ impl Connection {
         if daemon_state(link.info.as_ref()) == DaemonState::Upgrade
             && platform.binary().ok().flatten().is_some()
             && master
-                .install(&base, &platform, DaemonState::Upgrade, &|_| {})
+                .install(&base, &platform, DaemonState::Upgrade, false, &|_| {})
                 .is_ok()
             && let Ok(upgraded) = DaemonLink::connect(local.clone())
             && upgraded.info.as_ref().is_some_and(|i| i.compatible())
@@ -1021,6 +1061,16 @@ impl Connection {
     /// Non-destructively upgrades the remote daemon over the active SSH master.
     /// Live PTYs remain running in their holder while the public daemon restarts on the new build.
     pub fn upgrade_daemon(&mut self) -> Result<DaemonInfo> {
+        self.deploy_daemon(false)
+    }
+
+    /// Force-reinstalls the remote daemon binary over the active SSH master and refreshes
+    /// the public daemon without terminating live PTYs in their holder.
+    pub fn reinstall_daemon(&mut self) -> Result<DaemonInfo> {
+        self.deploy_daemon(true)
+    }
+
+    fn deploy_daemon(&mut self, force_upload: bool) -> Result<DaemonInfo> {
         let platform = Platform {
             os: self.platform_os,
             arch: self.platform_arch,
@@ -1032,8 +1082,13 @@ impl Connection {
                 arch = platform.arch
             ));
         }
-        self.master
-            .install(&self.base, &platform, DaemonState::Upgrade, &|_| {})?;
+        self.master.install(
+            &self.base,
+            &platform,
+            DaemonState::Upgrade,
+            force_upload,
+            &|_| {},
+        )?;
         let link = DaemonLink::connect(self.local_socket.clone())?;
         let info = link
             .info
@@ -1073,6 +1128,7 @@ impl Connection {
             self.network = None;
             self.shared = None;
             self.share_proxy = None;
+            self.last_share_error = None;
         }
     }
 
@@ -1164,7 +1220,9 @@ impl Connection {
 uid=$(id -u 2>/dev/null || echo 1000)
 staged_exists=0
 if test -x {staged_q}; then staged_exists=1; fi
-printf 'RETTY_HELPER_META=%s,%s ' "$uid" "$staged_exists"
+installed_bin=0
+if test -x /usr/local/bin/retty-net-helper; then installed_bin=1; fi
+printf 'RETTY_HELPER_META=%s,%s,%s ' "$uid" "$staged_exists" "$installed_bin"
 if test -x {staged_q}; then
     if out=$({staged_q} status --json 2>/dev/null); then
         printf 'RETTY_HELPER_STATUS_BEGIN %s RETTY_HELPER_STATUS_END\n' "$out"
@@ -1197,8 +1255,9 @@ printf 'RETTY_HELPER_ABSENT\n'"#
             && let Some(meta) = meta_tail.split_whitespace().next()
         {
             let mut parts = meta.split(',');
-            probe.is_root = parts.next() == Some("0");
+            let _uid = parts.next();
             probe.staged_exists = parts.next() == Some("1");
+            probe.installed = parts.next() == Some("1");
         }
         if let Some((_, rest)) = output.split_once("RETTY_HELPER_STATUS_BEGIN ")
             && let Some((json_str, _)) = rest.split_once(" RETTY_HELPER_STATUS_END")
@@ -1216,22 +1275,27 @@ printf 'RETTY_HELPER_ABSENT\n'"#
                 .get("ipv6_ready")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
-            probe.installed = v
-                .get("installed")
+            probe.binary_lookup = v
+                .get("binary_lookup")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
-            probe.installed_mode = v
-                .get("installed_mode")
-                .and_then(|x| x.as_str())
-                .map(str::to_owned);
-            probe.running_version = v
-                .get("running_version")
-                .and_then(|x| x.as_str())
-                .map(str::to_owned);
+            probe.hot_reload = v
+                .get("hot_reload")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if let Some(installed) = v.get("installed").and_then(|x| x.as_bool()) {
+                probe.installed = installed;
+            }
             probe.running_build = v
                 .get("running_build")
                 .and_then(|x| x.as_str())
                 .map(str::to_owned);
+            probe.running_protocol = crate::network_state::resolve_helper_protocol(
+                v.get("running_protocol")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok()),
+                probe.running_build.as_deref(),
+            );
             probe.reason = v.get("reason").and_then(|x| x.as_str()).map(str::to_owned);
         } else if let Some((_, rest)) = output.split_once("RETTY_DAEMON_CONTEXT_BEGIN ")
             && let Some((json_str, _)) = rest.split_once(" RETTY_DAEMON_CONTEXT_END")
@@ -1242,22 +1306,40 @@ printf 'RETTY_HELPER_ABSENT\n'"#
                 .get("helper_ready")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
+            let ebpf_ready = net
+                .get("helper_ebpf_ready")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(ready);
             let running_build = net
                 .get("helper_running_build")
                 .and_then(|x| x.as_str())
                 .map(str::to_owned);
-            probe.helper_running = ready || running_build.is_some();
-            probe.ebpf_ready = ready;
+            let explicit_protocol = net
+                .get("helper_protocol")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let running_protocol = crate::network_state::resolve_helper_protocol(
+                explicit_protocol,
+                running_build.as_deref(),
+            );
+            let has_cap = |name: &str| {
+                net.get("helper_capabilities")
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(name)))
+            };
+            probe.helper_running = net
+                .get("helper_running")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(ready || running_protocol.is_some() || running_build.is_some());
+            probe.ebpf_ready = ebpf_ready;
             probe.ipv6_ready = net
                 .get("helper_ipv6_ready")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
+            probe.binary_lookup = has_cap("binary_lookup");
+            probe.hot_reload = has_cap("hot_reload");
+            probe.running_protocol = running_protocol;
             probe.running_build = running_build;
-            probe.running_version = probe
-                .running_build
-                .as_deref()
-                .and_then(|b| b.split('+').next())
-                .map(str::to_owned);
             probe.reason = net
                 .get("helper_reason")
                 .and_then(|x| x.as_str())
@@ -1345,9 +1427,147 @@ mv -f "$tmp" ./net-helper
         }
         Ok((self.remote_helper_path(), is_root))
     }
+
+    /// Probes all Retty cloud components on the connected remote host (daemon binary,
+    /// `retty` CLI/SKILL companion files, live session/relay counts, and Linux eBPF helper).
+    pub(crate) fn probe_remote_components(&self) -> Result<RemoteComponentsProbe> {
+        let mut sessions_count = self.link.info.as_ref().map(|i| i.sessions);
+        let mut relay = None;
+        let mut helper = None;
+        let mut helper_error = None;
+        if let Ok(mut client) = self.link.client() {
+            if let Ok(list) = client.list() {
+                sessions_count = Some(list.len());
+            }
+            if let Ok(status) = client.relay_status() {
+                relay = Some(status);
+            }
+            if self.platform_os == "linux" {
+                match client.probe_helper(Some(self.remote_helper_path())) {
+                    Ok(info) => {
+                        let running_protocol = crate::network_state::resolve_helper_protocol(
+                            info.running_protocol,
+                            info.running_build.as_deref(),
+                        );
+                        helper = Some(RemoteHelperProbe {
+                            helper_running: info.helper_running,
+                            ebpf_ready: info.ebpf_ready,
+                            ipv6_ready: info.ipv6_ready,
+                            binary_lookup: info.binary_lookup,
+                            hot_reload: info.hot_reload,
+                            installed: info.installed,
+                            running_protocol,
+                            running_build: info.running_build,
+                            staged_exists: info.staged_exists,
+                            reason: info.reason,
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
+                    Err(err) => helper_error = Some(err.to_string()),
+                }
+            }
+        }
+        let base_q = shell_quote(&self.base.to_string_lossy());
+        let files_out = self.master.script(
+            &format!(
+                r#"set -u
+d={base_q}
+cli=0; skill=0
+if test -x "$d/bin/retty"; then cli=1; fi
+if test -s "$d/SKILL.md"; then skill=1; fi
+printf 'RETTY_FILES=%s,%s\n' "$cli" "$skill""#
+            ),
+            None,
+        )?;
+        let mut cli_ready = false;
+        let mut skill_ready = false;
+        if let Some((_, tail)) = files_out.split_once("RETTY_FILES=")
+            && let Some(line) = tail.split_whitespace().next()
+        {
+            let mut parts = line.split(',');
+            cli_ready = parts.next() == Some("1");
+            skill_ready = parts.next() == Some("1");
+        }
+        if self.platform_os == "linux" && helper.is_none() && helper_error.is_none() {
+            match self.probe_remote_helper(None) {
+                Ok(p) => helper = Some(p),
+                Err(err) => helper_error = Some(err),
+            }
+        }
+        Ok(RemoteComponentsProbe {
+            platform_os: self.platform_os.to_owned(),
+            cli_ready,
+            skill_ready,
+            sessions_count,
+            relay,
+            helper,
+            helper_error,
+        })
+    }
+
+    /// Picks the executable path on the Linux remote for running `uninstall`, preferring a
+    /// freshly staged helper binary (so older helpers still unlink `/usr/local/bin/...`)
+    /// or falling back to an already-installed binary. Returns `(exec_path, is_root)`.
+    pub(crate) fn prepare_helper_uninstall(&self) -> Result<(PathBuf, bool)> {
+        if self.platform_os != "linux" {
+            return Err("eBPF transparent helper is only supported on Linux remotes".into());
+        }
+        if let Ok(staged) = self.stage_remote_helper() {
+            return Ok(staged);
+        }
+        let staged = self.remote_helper_path();
+        let staged_q = shell_quote(&staged.to_string_lossy());
+        let out = self.master.script(
+            &format!(
+                r#"set -eu
+uid=$(id -u 2>/dev/null || echo 1000)
+if test -x {staged_q}; then
+    printf 'RETTY_UNINSTALL_PATH=%s,%s\n' "$uid" {staged_q}
+elif test -x /usr/local/bin/retty-net-helper; then
+    printf 'RETTY_UNINSTALL_PATH=%s,/usr/local/bin/retty-net-helper\n' "$uid"
+elif p=$(command -v retty-net-helper 2>/dev/null); then
+    printf 'RETTY_UNINSTALL_PATH=%s,%s\n' "$uid" "$p"
+else
+    echo 'retty-net-helper binary not found on remote' >&2
+    exit 1
+fi"#
+            ),
+            None,
+        )?;
+        let Some((_, tail)) = out.split_once("RETTY_UNINSTALL_PATH=") else {
+            return Err("retty-net-helper binary not found on remote".into());
+        };
+        let line = tail.lines().next().unwrap_or("").trim();
+        let (uid_str, path) = line
+            .split_once(',')
+            .ok_or_else(|| "retty-net-helper binary not found on remote".to_owned())?;
+        Ok((PathBuf::from(path.trim()), uid_str.trim() == "0"))
+    }
+
+    pub(crate) fn cleanup_staged_helper(&self) -> Result<()> {
+        let staged_q = shell_quote(&self.remote_helper_path().to_string_lossy());
+        self.master.script(&format!("rm -f {staged_q}"), None)?;
+        Ok(())
+    }
+
+    /// Shuts down the active daemon (if running) and removes Retty daemon files under `self.base`.
+    pub(crate) fn uninstall_remote_daemon(&mut self) -> Result<()> {
+        if let Ok(mut client) = self.link.client() {
+            if let Ok(list) = client.list() {
+                for info in list {
+                    let _ = client.close(info.id);
+                }
+            }
+            let _ = client.shutdown(true);
+        }
+        remove_remote_daemon_dir(&self.master, &self.base)
+    }
     /// A setting is only a request. Report a port once OpenSSH has acknowledged the forward.
     pub fn shared_port(&self) -> Option<u16> {
         self.shared.map(|s| s.remote_port)
+    }
+    pub fn take_share_error(&mut self) -> Option<String> {
+        self.last_share_error.take()
     }
     pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
         self.share_with_proxy(next, None)
@@ -1359,8 +1579,15 @@ mv -f "$tmp" ./net-helper
         proxy: Option<std::sync::Arc<retty_net::MixedProxy>>,
     ) -> Result<()> {
         self.check_network();
-        if next.map(|s| s.remote_port) == self.shared.map(|s| s.remote_port) {
-            return Ok(());
+        match (next, self.shared) {
+            (None, None) => return Ok(()),
+            (Some(req), Some(cur))
+                if cur.remote_port == req.remote_port
+                    || share_port_candidates(req.remote_port).contains(&cur.remote_port) =>
+            {
+                return Ok(());
+            }
+            _ => {}
         }
         if let Some(previous) = self.shared {
             self.network()?.forward(&previous.control_args(false))?;
@@ -1379,13 +1606,165 @@ mv -f "$tmp" ./net-helper
                 }
                 share.local_proxy_port = self.share_proxy.as_ref().map(|p| p.port());
             }
-            if let Err(e) = self.network()?.forward(&share.control_args(true)) {
-                return Err(tr!("deploy.share", error = e));
+            let preferred = share.remote_port;
+            let mut first_error = None;
+            let mut bound = None;
+            for candidate in share_port_candidates(preferred) {
+                share.remote_port = candidate;
+                match self.network()?.forward(&share.control_args(true)) {
+                    Ok(()) => {
+                        bound = Some(share);
+                        break;
+                    }
+                    Err(e) => {
+                        let retryable = is_port_forward_retryable(&e);
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
             }
-            self.shared = Some(share);
+            let Some(bound_share) = bound else {
+                let err = first_error.unwrap_or_else(|| "port forwarding failed".into());
+                crate::debug_log::log(
+                    retty_net::diag::LogLevel::Warn,
+                    "deploy.share",
+                    format!(
+                        "ssh reverse forward failed for {} (preferred_port={}): {err}",
+                        self.description, preferred
+                    ),
+                );
+                return Err(tr!("deploy.share", error = err));
+            };
+            if bound_share.remote_port != preferred {
+                crate::debug_log::log(
+                    retty_net::diag::LogLevel::Info,
+                    "deploy.share",
+                    format!(
+                        "ssh reverse forward for {} fell back from busy port {} to {}",
+                        self.description, preferred, bound_share.remote_port
+                    ),
+                );
+            } else {
+                crate::debug_log::log(
+                    retty_net::diag::LogLevel::Info,
+                    "deploy.share",
+                    format!(
+                        "ssh reverse forward active for {} (remote_port={}, local_proxy_port={:?})",
+                        self.description, bound_share.remote_port, bound_share.local_proxy_port
+                    ),
+                );
+            }
+            self.last_share_error = None;
+            self.shared = Some(bound_share);
         }
         Ok(())
     }
+}
+
+fn share_port_candidates(preferred: u16) -> Vec<u16> {
+    use retty_net::share::SHARE_PORT_RANGE;
+    let mut out = vec![preferred];
+    if preferred != 0 && SHARE_PORT_RANGE.contains(&preferred) {
+        let span = u64::from(SHARE_PORT_RANGE.end - SHARE_PORT_RANGE.start);
+        let base = u64::from(preferred - SHARE_PORT_RANGE.start);
+        for offset in 1..=5u64 {
+            out.push(SHARE_PORT_RANGE.start + ((base + offset) % span) as u16);
+        }
+    }
+    out
+}
+
+fn is_port_forward_retryable(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let non_retryable = [
+        "administratively prohibited",
+        "forwarding disabled",
+        "allowtcpforwarding",
+        "permission denied",
+        "timed out",
+        "timeout",
+        "connection closed",
+        "connection reset",
+        "broken pipe",
+        "control socket",
+        "master running",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    !non_retryable
+}
+
+fn remove_remote_daemon_dir(master: &Master, base: &Path) -> Result<()> {
+    let base_q = shell_quote(&base.to_string_lossy());
+    master.script(
+        &format!(
+            r#"set -eu
+d={base_q}
+if test -d "$d" && test ! -L "$d"; then
+    cd "$d"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        test ! -e daemon.sock && break
+        sleep 0.1
+    done
+    rm -rf daemon daemon.sock daemon.sock.* daemon.log daemon.log.* bin SKILL.md net-helper net-helper.* logs cache outbox received notes relay.json upload.* .upload*
+    cd /
+    rmdir "$d" 2>/dev/null || true
+fi"#
+        ),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Uninstalls the remote `retty-daemon` installation cleanly even when the host is
+/// currently detached/disconnected, gracefully shutting down any live daemon on
+/// `daemon.sock` before removing files under `~/.retty/remote`.
+pub(crate) fn uninstall_remote_daemon_standalone(machine: &Machine) -> Result<()> {
+    let routes = machine.all_routes();
+    let targets: Vec<ResolvedRoute> = if routes.is_empty() {
+        vec![ResolvedRoute {
+            independent: machine.ssh_alias.is_some(),
+            id: PRIMARY_ROUTE_ID.to_owned(),
+            label: String::new(),
+            host: machine.host.clone().unwrap_or_default(),
+            user: machine.user.clone(),
+            port: machine.port,
+            identity_file: machine.identity_file.clone(),
+            proxy_jump: machine.proxy_jump.clone(),
+            relay: machine.relay.clone(),
+        }]
+    } else {
+        routes
+    };
+    let mut last_error = None;
+    for route in targets {
+        let routed = machine.with_route(&route);
+        match Master::start(&routed) {
+            Ok((master, _platform, base)) => {
+                #[cfg(test)]
+                let base = test_install_dir(&routed).unwrap_or(base);
+                if let Ok(local) = master.open_forwarded_socket(&base)
+                    && let Ok(link) = DaemonLink::connect(local)
+                    && let Ok(mut client) = link.client()
+                {
+                    if let Ok(list) = client.list() {
+                        for info in list {
+                            let _ = client.close(info.id);
+                        }
+                    }
+                    let _ = client.shutdown(true);
+                }
+                return remove_remote_daemon_dir(&master, &base);
+            }
+            Err(error) if needs_login(&error) => return Err(error),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| tr!("deploy.destination").into()))
 }
 
 #[cfg(test)]
@@ -1650,5 +2029,18 @@ mod ssh_tests {
         assert!(!valid_proxy_jump("bastion example.com"));
         assert!(!valid_proxy_jump("bastion:0"));
         assert!(!valid_proxy_jump("jump1,"));
+    }
+
+    #[test]
+    fn share_port_candidates_and_permission_detection() {
+        let ports = share_port_candidates(29998);
+        assert_eq!(ports, vec![29998, 29999, 20000, 20001, 20002, 20003]);
+        assert!(!is_port_forward_retryable(
+            "SSH exit status: 255 · administratively prohibited"
+        ));
+        assert!(!is_port_forward_retryable("SSH operation timed out"));
+        assert!(is_port_forward_retryable(
+            "SSH exit status: 255 · Error: remote port forwarding failed for listen port 24567"
+        ));
     }
 }

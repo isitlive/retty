@@ -25,56 +25,6 @@ fn forward_remote_addr(mapping: &retty_net::forward::Mapping) -> String {
     }
 }
 
-/// Recessed diagnostic strip for inline error details across Port Forwarding and File Transfers.
-pub(in crate::ui) fn inline_error_strip(
-    ui: &Ui,
-    key: impl Into<String>,
-    message: &str,
-    copy_key: Option<String>,
-) -> El {
-    let key = key.into();
-    let mut strip = row()
-        .key(key)
-        .w_full()
-        .px(10.)
-        .py(7.)
-        .gap(8.)
-        .radius(7.)
-        .fill(ui.danger.alpha(if ui.dark { 0.11 } else { 0.075 }))
-        .border(1., ui.danger.alpha(if ui.dark { 0.26 } else { 0.22 }))
-        .child(
-            el().pt(1.5)
-                .shrink_by(0.)
-                .child(symbol(&ALERT, 13.5, ui.danger)),
-        )
-        .child(
-            text(message.to_owned())
-                .font(label_font(12., 480.))
-                .color(ui.foreground.alpha(if ui.dark { 0.90 } else { 0.88 }))
-                .min_w(0.)
-                .grow(1.)
-                .wrap_anywhere(),
-        );
-    if let Some(ckey) = copy_key {
-        let copy_text = message.to_owned();
-        strip = strip.child(
-            glyph_button(
-                ui,
-                ckey,
-                tr!(ui, "tools.forwardErrorCopy"),
-                &COPY,
-                move |s, tx| {
-                    tx.copy(copy_text.clone());
-                    s.acknowledge(tr!("tools.copied"));
-                },
-            )
-            .size(22., 22.)
-            .shrink_by(0.),
-        );
-    }
-    strip
-}
-
 fn forward_card(ui: &Ui, state: &AppState, mapping: &retty_net::forward::Mapping) -> El {
     let (id, port) = (mapping.id, mapping.local_port);
     let has_error = mapping.last_error.is_some();
@@ -301,7 +251,7 @@ fn forward_card(ui: &Ui, state: &AppState, mapping: &retty_net::forward::Mapping
         .child(meta_row);
 
     if let Some(error) = &mapping.last_error {
-        card = card.child(inline_error_strip(
+        card = card.child(super::error_strip::inline(
             ui,
             format!("forward-error-{id}"),
             error,
@@ -320,13 +270,7 @@ pub(super) fn network_mode_segmented(
 ) -> El {
     use crate::config::NetworkShareMode;
     let id = machine.id.clone();
-    let active_idx = if !machine.share_network {
-        0usize
-    } else if machine.network_share_mode == NetworkShareMode::Env {
-        1
-    } else {
-        2
-    };
+    let active = ProxyIcon::preference(machine);
     let h = if compact { 28. } else { 32. };
     let btn_h = if compact { 24. } else { 26. };
     let font_size = if compact { 11.5 } else { 12. };
@@ -342,52 +286,28 @@ pub(super) fn network_mode_segmented(
         .radius(7.)
         .fill(ui.field_bg)
         .border(1., ui.hairline);
-    for (idx, suffix, icon, label, kind, share, mode) in [
-        (
-            0usize,
-            "off",
-            &NET_DIRECT,
-            tr!(ui, "control.netModeOff"),
-            tooltip::ProxyTooltipKind::Direct,
-            false,
-            NetworkShareMode::Auto,
-        ),
-        (
-            1,
-            "env",
-            &NET_PROXY_ENV,
-            tr!(ui, "control.netModeEnv"),
-            tooltip::ProxyTooltipKind::Env,
-            true,
-            NetworkShareMode::Env,
-        ),
-        (
-            2,
-            "auto",
-            &NET_PROXY_TRANSPARENT,
-            tr!(ui, "control.netModeAuto"),
-            tooltip::ProxyTooltipKind::Transparent,
-            true,
-            NetworkShareMode::Auto,
-        ),
+    for (suffix, proxy, mode) in [
+        ("off", ProxyIcon::Direct, NetworkShareMode::Auto),
+        ("env", ProxyIcon::Env, NetworkShareMode::Env),
+        ("auto", ProxyIcon::Auto, NetworkShareMode::Auto),
     ] {
-        let selected = active_idx == idx;
+        let selected = active == proxy;
+        let share = proxy != ProxyIcon::Direct;
         let host = id.clone();
-        let tone = if selected {
-            match idx {
-                1 => ui.online,
-                2 => ui.accent,
-                _ => ui.foreground,
-            }
-        } else {
+        let label = proxy.label(ui);
+        let tone = if !selected {
             ui.muted
+        } else if proxy == ProxyIcon::Direct {
+            ui.foreground
+        } else {
+            proxy.color(ui)
         };
         let mut radio = button(ui, row())
             .key(format!("{key_prefix}-{suffix}"))
             .role("radio")
             .checked(selected)
             .label(label)
-            .help(tooltip::proxy_shield(ui, kind, None, None))
+            .help(tooltip::proxy(ui, proxy, None, None))
             .h(btn_h)
             .px(5.)
             .gap(5.)
@@ -408,7 +328,7 @@ pub(super) fn network_mode_segmented(
                 .w_full()
                 .h_full()
                 .radius(5.)
-                .fill(if idx == 0 {
+                .fill(if !share {
                     ui.raised
                 } else {
                     ui.accent.alpha(if ui.dark { 0.20 } else { 0.14 })
@@ -423,7 +343,7 @@ pub(super) fn network_mode_segmented(
         }
         bar = bar.child(
             radio
-                .child(symbol(icon, if compact { 12.5 } else { 13.5 }, tone).shrink_by(0.))
+                .child(symbol(proxy.glyph(), icon_size::INLINE, tone).shrink_by(0.))
                 .child(
                     text(label)
                         .font(label_font(font_size, if selected { 620. } else { 500. }))
@@ -1104,63 +1024,6 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                     ),
             );
         }
-        if let Some(summary) = state.daemon_summary(&machine.id)
-            && (!summary.up_to_date || summary.upgrading)
-        {
-            let mut tip = format!(
-                "{}\nDaemon: {}\nPID: {}",
-                summary.platform, summary.build, summary.pid
-            );
-            if !summary.up_to_date {
-                tip.push_str(&format!("\nRetty: {}", summary.expected_short_build));
-                if !summary.has_payload {
-                    tip.push('\n');
-                    tip.push_str(&tr!(ui, "daemon.noPayload", platform = summary.platform));
-                }
-            }
-            let mut daemon_row = row()
-                .key("tools-daemon-version")
-                .w_full()
-                .center_y()
-                .gap(6.)
-                .help(tip)
-                .child(text("Daemon").font(label_font(12., 550.)).color(ui.muted))
-                .child(
-                    text(summary.short_build)
-                        .font(label_font(12., 500.).mono())
-                        .color(ui.warning)
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate_fade(),
-                );
-            if summary.upgrading {
-                daemon_row = daemon_row.child(spinner(ui, 12., ui.accent)).child(
-                    text(tr!(ui, "daemon.upgrading"))
-                        .font(label_font(12., 550.))
-                        .color(ui.accent),
-                );
-            } else if summary.can_upgrade {
-                let upgrade_host = machine.id.clone();
-                daemon_row = daemon_row.child(
-                    text_button(
-                        ui,
-                        "tools-daemon-upgrade",
-                        tr!(ui, "daemon.upgradeNow"),
-                        true,
-                        move |s, _| s.upgrade_daemon(&upgrade_host),
-                    )
-                    .h(28.)
-                    .px(10.),
-                );
-            } else {
-                daemon_row = daemon_row.child(
-                    text(tr!(ui, "daemon.outdated"))
-                        .font(label_font(12., 600.))
-                        .color(ui.warning),
-                );
-            }
-            connection = connection.child(daemon_row);
-        }
         if expanded
             && let Some(snap) = snapshot.as_ref()
             && let Some((history, _)) = latency_history(ui, snap)
@@ -1241,12 +1104,31 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                 ),
         );
     }
+    #[cfg(unix)]
+    if let Some(m) = machine
+        && let Some(err) = state.hosts.last_host_error_for(&m.id)
+    {
+        let machine_id = m.id.clone();
+        connection = connection.child(super::error_strip::inline_dismissible(
+            ui,
+            format!("host-error-{}", m.id),
+            tr!(ui, "errors.hostTitle").to_owned(),
+            err,
+            Some(format!("host-error-copy-{}", m.id)),
+            format!("host-error-dismiss-{}", m.id),
+            std::sync::Arc::new(move |s: &mut AppState, _: &mut rune::Tx| {
+                s.hosts.clear_host_error(&machine_id);
+                s.clear_host_errors(&machine_id, Some("host"));
+                s.clear_host_errors(&machine_id, Some("daemon"));
+            }),
+        ));
+    }
     let mut forwards = col().w_full().gap(8.).child(
         row()
             .w_full()
             .center_y()
             .gap(9.)
-            .child(symbol(&PORT_FORWARD, 16., ui.muted))
+            .child(symbol(&PORT_FORWARD, icon_size::CONTROL, ui.muted))
             .child(
                 text(tr!(ui, "tools.forwards"))
                     .font(label_font(13., 610.))
@@ -1372,7 +1254,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                     ),
             );
         if let Some(error) = &state.net_ui.forward_error {
-            form_card = form_card.child(inline_error_strip(
+            form_card = form_card.child(super::error_strip::inline(
                 ui,
                 "tools-forward-error",
                 error,
@@ -1422,7 +1304,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                     .gap(8.)
                     .child(symbol(
                         &GLOBE,
-                        16.,
+                        icon_size::CONTROL,
                         if machine.share_network {
                             ui.online
                         } else {
@@ -1452,6 +1334,21 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
             && let Some(card) = super::tools_network::helper_status_card(ui, state, machine, online)
         {
             block = block.child(card);
+        }
+        #[cfg(unix)]
+        if let Some(err) = state.hosts.last_share_error_for(&machine.id) {
+            let machine_id = machine.id.clone();
+            block = block.child(super::error_strip::inline_dismissible(
+                ui,
+                format!("share-error-{}", machine.id),
+                tr!(ui, "errors.shareTitle").to_owned(),
+                err,
+                Some(format!("share-error-copy-{}", machine.id)),
+                format!("share-error-dismiss-{}", machine.id),
+                std::sync::Arc::new(move |s: &mut AppState, _: &mut rune::Tx| {
+                    s.retry_share(&machine_id);
+                }),
+            ));
         }
         #[cfg(not(unix))]
         let block = {
@@ -1487,7 +1384,18 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         .py(if ui.panel.short { 6. } else { 12. })
         .gap(if ui.panel.short { 6. } else { 13. });
     let divider = || el().w_full().h(1.).fill(ui.hairline);
+    let has_host_error = {
+        #[cfg(unix)]
+        {
+            machine.is_some_and(|m| state.hosts.last_host_error_for(&m.id).is_some())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
     if endpoint.is_some()
+        || has_host_error
         || machine.is_some_and(|m| m.has_multiple_routes())
         || state.net_ui.details_open
     {
@@ -1501,8 +1409,15 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
     let _ = sharing;
     scroll = scroll.child(forwards);
     if let Some(m) = machine.filter(|m| !m.is_local()) {
+        scroll = scroll
+            .child(divider())
+            .child(super::tools_network::remote_components_section(
+                ui, state, m, online,
+            ));
         let actions = row()
             .w_full()
+            .min_w(0.)
+            .flex_wrap()
             .center_y()
             .gap(5.)
             .child(
@@ -1555,7 +1470,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                             s.clear_inspected_machine();
                             s.detach_host(&id);
                         })
-                        .child(symbol(&UNPLUG, 14., ui.warning))
+                        .child(symbol(&UNPLUG, icon_size::INLINE, ui.warning))
                         .child(
                             text(tr!(ui, "host.detach"))
                                 .font(label_font(12., 530.))
@@ -1575,7 +1490,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                         .center_y()
                         .radius(6.)
                         .on_press(move |s: &mut AppState| s.connect_machine(&id))
-                        .child(symbol(&PLUG, 14., ui.accent))
+                        .child(symbol(&PLUG, icon_size::INLINE, ui.accent))
                         .child(
                             text(tr!(ui, "host.reattach"))
                                 .font(label_font(12., 530.))
@@ -1729,14 +1644,12 @@ fn local_machine_body(
         ));
 
     if let Some(err) = local_error {
-        scroll = scroll.child(
-            text(err.clone())
-                .key("field-error")
-                .font(label_font(12., 520.))
-                .color(ui.warning)
-                .w_full()
-                .wrap_anywhere(),
-        );
+        scroll = scroll.child(super::error_strip::inline(
+            ui,
+            "field-error",
+            err,
+            Some("field-error-copy".into()),
+        ));
     }
 
     scroll = scroll.child(
@@ -1760,7 +1673,7 @@ fn local_machine_body(
                 .w_full()
                 .center_y()
                 .gap(7.)
-                .child(symbol(&PORT_FORWARD, 15., ui.body))
+                .child(symbol(&PORT_FORWARD, icon_size::CONTROL, ui.body))
                 .child(
                     text(tr!(ui, "tools.forwards"))
                         .font(label_font(13., 620.))
@@ -1968,14 +1881,12 @@ fn page_inspector_content(
         ));
 
     if let Some(err) = &form.error {
-        scroll = scroll.child(
-            text(err.clone())
-                .key("field-error")
-                .font(label_font(12., 520.))
-                .color(ui.warning)
-                .w_full()
-                .wrap_anywhere(),
-        );
+        scroll = scroll.child(super::error_strip::inline(
+            ui,
+            "field-error",
+            err,
+            Some("field-error-copy".into()),
+        ));
     }
 
     let mut footer = row().key("form-actions").w_full().center_y().gap(8.);

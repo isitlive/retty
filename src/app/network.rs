@@ -16,14 +16,11 @@ use crate::network_state::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaemonSummary {
-    pub build: String,
-    pub short_build: String,
-    pub expected_short_build: String,
     pub protocol: u32,
     pub pid: u32,
+    pub sessions: usize,
     pub platform: String,
     pub up_to_date: bool,
-    pub can_upgrade: bool,
     pub upgrading: bool,
     pub has_payload: bool,
 }
@@ -246,6 +243,11 @@ impl AppState {
         let was_shared = machine.share_network;
         machine.share_network = share;
         machine.network_share_mode = target_mode;
+        crate::debug_log::log(
+            retty_net::diag::LogLevel::Info,
+            "network",
+            format!("[host={host}] set_machine_network_mode share={share} mode={target_mode:?}"),
+        );
         #[cfg(unix)]
         {
             if was_shared != share {
@@ -296,6 +298,26 @@ impl AppState {
             .map_or(HelperDeployStatus::Idle, |h| h.status.clone())
     }
 
+    /// Snapshot of all remote component statuses for `host` inside the Machine Card.
+    pub fn remote_components_report(
+        &self,
+        host: &str,
+    ) -> crate::network_state::RemoteComponentsReport {
+        self.net_ui
+            .component_reports
+            .get(host)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Refreshes remote component probe state from the Machine Card.
+    pub fn refresh_remote_components(&mut self, host: &str) {
+        #[cfg(unix)]
+        self.probe_remote_components(host);
+        #[cfg(not(unix))]
+        let _ = host;
+    }
+
     /// Called whenever `share_network` or `network_share_mode` changes on `host` (#39/#35).
     pub(crate) fn on_network_setting_changed(&mut self, host: &str) {
         let Some(machine) = self.config.machine(host).cloned() else {
@@ -311,10 +333,27 @@ impl AppState {
                 .is_none_or(|p| p.machine_id != host)
         });
         if !machine.share_network {
-            self.net_ui.invalidate_host(host);
-        } else if machine.network_share_mode != NetworkShareMode::Auto {
-            if let Some(entry) = self.net_ui.helper.get_mut(host) {
+            if let Some(entry) = self.net_ui.helper.get_mut(host)
+                && entry.op_source == crate::network_state::HelperOpSource::AutoPrompt
+            {
                 entry.invalidate();
+                if let Some(report) = self.net_ui.component_reports.get_mut(host) {
+                    report.installing_helper = false;
+                    report.uninstalling_helper = false;
+                }
+            }
+            if let Some(sampler) = self.net_ui.traffic.get_mut(host) {
+                sampler.clear();
+            }
+        } else if machine.network_share_mode != NetworkShareMode::Auto {
+            if let Some(entry) = self.net_ui.helper.get_mut(host)
+                && entry.op_source == crate::network_state::HelperOpSource::AutoPrompt
+            {
+                entry.invalidate();
+                if let Some(report) = self.net_ui.component_reports.get_mut(host) {
+                    report.installing_helper = false;
+                    report.uninstalling_helper = false;
+                }
             }
         } else {
             #[cfg(unix)]
@@ -540,6 +579,14 @@ impl AppState {
                 true
             }
             Err(error) => {
+                crate::debug_log::log(
+                    retty_net::diag::LogLevel::Warn,
+                    "forward",
+                    format!(
+                        "[host={}] manual forward {remote_host}:{remote_port} failed: {error}",
+                        machine.id
+                    ),
+                );
                 self.net_ui.forward_error = Some(tr!("links.forwardError", error = error));
                 false
             }

@@ -15,8 +15,11 @@
 
 use super::*;
 use crate::config::NetworkShareMode;
-use crate::deploy::{RemoteHelperProbe, expected_helper_build_id};
-use crate::network_state::{HelperDeployStatus, HelperVersionRelation, compare_helper_builds};
+use crate::deploy::{EXPECTED_HELPER_PROTOCOL, RemoteComponentsProbe, RemoteHelperProbe};
+use crate::network_state::{
+    HelperCapabilityRelation, HelperDeployStatus, HelperOpKind, HelperOpSource, RemoteHelperReport,
+    RemoteRelayReport, compare_helper_protocols, resolve_helper_protocol,
+};
 
 pub(super) struct Network(pub(super) Weak<Host>);
 
@@ -144,15 +147,19 @@ fn probe_via_daemon_or_ssh(
         if let Ok(mut client) = retty_daemon::Client::connect(&socket) {
             match client.probe_helper(Some(staged)) {
                 Ok(info) => {
+                    let running_protocol = crate::network_state::resolve_helper_protocol(
+                        info.running_protocol,
+                        info.running_build.as_deref(),
+                    );
                     return Ok(RemoteHelperProbe {
                         helper_running: info.helper_running,
                         ebpf_ready: info.ebpf_ready,
                         ipv6_ready: info.ipv6_ready,
+                        binary_lookup: info.binary_lookup,
+                        hot_reload: info.hot_reload,
                         installed: info.installed,
-                        installed_mode: None,
-                        is_root: info.is_root,
+                        running_protocol,
                         staged_exists: info.staged_exists,
-                        running_version: info.running_version,
                         running_build: info.running_build,
                         reason: info.reason,
                     });
@@ -181,14 +188,23 @@ pub(super) enum HelperEvent {
     Staged {
         operation_id: u64,
         connection_revision: u64,
+        op_kind: HelperOpKind,
+        op_source: HelperOpSource,
         result: Result<(PathBuf, bool), String>,
     },
     Verified {
         operation_id: u64,
         connection_revision: u64,
+        op_kind: HelperOpKind,
+        op_source: HelperOpSource,
         was_installed: bool,
         sudo_exit_code: Option<u32>,
         result: Result<RemoteHelperProbe, String>,
+    },
+    ComponentsProbed {
+        operation_id: u64,
+        connection_revision: u64,
+        result: Result<RemoteComponentsProbe, String>,
     },
     Reconfigured {
         connection_revision: u64,
@@ -196,50 +212,63 @@ pub(super) enum HelperEvent {
     },
 }
 
-fn classify_probe(probe: &RemoteHelperProbe) -> HelperDeployStatus {
-    let expected_ver = env!("CARGO_PKG_VERSION");
-    let expected_build = expected_helper_build_id();
-    if probe.helper_running {
-        let relation = compare_helper_builds(
-            probe.running_version.as_deref(),
+fn remote_helper_report_from_probe(probe: &RemoteHelperProbe) -> RemoteHelperReport {
+    let protocol = resolve_helper_protocol(probe.running_protocol, probe.running_build.as_deref());
+    let relation = if probe.helper_running {
+        Some(compare_helper_protocols(
+            protocol,
             probe.running_build.as_deref(),
-            expected_ver,
-            expected_build,
+            EXPECTED_HELPER_PROTOCOL,
+        ))
+    } else {
+        None
+    };
+    RemoteHelperReport {
+        installed: probe.installed,
+        helper_running: probe.helper_running,
+        ebpf_ready: probe.ebpf_ready,
+        ipv6_ready: probe.ipv6_ready,
+        binary_lookup: probe.binary_lookup,
+        hot_reload: probe.hot_reload,
+        staged_exists: probe.staged_exists,
+        protocol,
+        relation,
+        reason: probe.reason.clone(),
+    }
+}
+
+fn classify_probe(probe: &RemoteHelperProbe) -> HelperDeployStatus {
+    let running_protocol =
+        resolve_helper_protocol(probe.running_protocol, probe.running_build.as_deref());
+    if probe.helper_running {
+        let relation = compare_helper_protocols(
+            running_protocol,
+            probe.running_build.as_deref(),
+            EXPECTED_HELPER_PROTOCOL,
         );
-        if !probe.ebpf_ready {
-            return HelperDeployStatus::Failed {
-                reason: probe.reason.clone().unwrap_or_else(|| {
-                    "retty-net-helper is running but eBPF hooks are not ready".into()
-                }),
-            };
-        }
         return match relation {
-            HelperVersionRelation::Match => HelperDeployStatus::Healthy {
-                ipv6_ready: probe.ipv6_ready,
-                build: probe
-                    .running_build
-                    .clone()
-                    .unwrap_or_else(|| expected_build.to_owned()),
+            HelperCapabilityRelation::NewerIncompatible => HelperDeployStatus::NewerIncompatible {
+                running_protocol: running_protocol.unwrap_or(EXPECTED_HELPER_PROTOCOL + 1),
             },
-            HelperVersionRelation::Outdated => HelperDeployStatus::Outdated {
-                running: probe
-                    .running_build
-                    .clone()
-                    .or_else(|| probe.running_version.clone()),
-            },
-            HelperVersionRelation::NewerIncompatible => HelperDeployStatus::NewerIncompatible {
-                running: probe
-                    .running_build
-                    .clone()
-                    .or_else(|| probe.running_version.clone())
-                    .unwrap_or_else(|| "newer".into()),
-            },
+            HelperCapabilityRelation::Outdated => HelperDeployStatus::Outdated { running_protocol },
+            HelperCapabilityRelation::Match => {
+                if !probe.ebpf_ready {
+                    HelperDeployStatus::Failed {
+                        reason: probe.reason.clone().unwrap_or_else(|| {
+                            "retty-net-helper is running but eBPF hooks are not ready".into()
+                        }),
+                    }
+                } else {
+                    HelperDeployStatus::Healthy {
+                        ipv6_ready: probe.ipv6_ready,
+                        protocol: running_protocol.unwrap_or(EXPECTED_HELPER_PROTOCOL),
+                    }
+                }
+            }
         };
     }
     if probe.installed {
-        return HelperDeployStatus::Outdated {
-            running: probe.running_build.clone(),
-        };
+        return HelperDeployStatus::Outdated { running_protocol };
     }
     HelperDeployStatus::Missing
 }
@@ -248,14 +277,19 @@ fn classify_post_install_probe(
     probe: &RemoteHelperProbe,
     sudo_exit_code: Option<u32>,
 ) -> HelperDeployStatus {
-    let expected_build = expected_helper_build_id();
+    let running_protocol =
+        resolve_helper_protocol(probe.running_protocol, probe.running_build.as_deref());
     if probe.helper_running
         && probe.ebpf_ready
-        && probe.running_build.as_deref() == Some(expected_build)
+        && compare_helper_protocols(
+            running_protocol,
+            probe.running_build.as_deref(),
+            EXPECTED_HELPER_PROTOCOL,
+        ) == HelperCapabilityRelation::Match
     {
         return HelperDeployStatus::Healthy {
             ipv6_ready: probe.ipv6_ready,
-            build: expected_build.to_owned(),
+            protocol: running_protocol.unwrap_or(EXPECTED_HELPER_PROTOCOL),
         };
     }
     let detail = if !probe.helper_running {
@@ -274,13 +308,11 @@ fn classify_post_install_probe(
             "retty-net-helper started but eBPF hooks are not ready (Env fallback active)".into()
         })
     } else {
-        let running = probe
-            .running_build
-            .as_deref()
-            .or(probe.running_version.as_deref())
-            .unwrap_or("unknown");
+        let running = running_protocol
+            .map(|p| format!("p{p}"))
+            .unwrap_or_else(|| "unknown".into());
         format!(
-            "Running helper build ({running}) does not match expected build after install; check `systemctl status retty-net-helper`"
+            "Running helper protocol ({running}) does not match expected p{EXPECTED_HELPER_PROTOCOL} after install; check `systemctl status retty-net-helper`"
         )
     };
     HelperDeployStatus::Failed { reason: detail }
@@ -348,6 +380,59 @@ impl AppState {
             });
     }
 
+    /// Probes all remote cloud components (daemon binaries, CLI/Skill, sessions, relay,
+    /// and Linux eBPF helper) in the background for the Machine Card report.
+    pub fn probe_remote_components(&mut self, host: &str) {
+        let Some(machine) = self.config.connection_machine(host) else {
+            return;
+        };
+        if machine.is_local() {
+            return;
+        }
+        let Some(source) = self.hosts.entries.get(host).cloned() else {
+            return;
+        };
+        let conn_rev = source.connection_revision.load(Ordering::Acquire);
+        let report = self
+            .net_ui
+            .component_reports
+            .entry(host.to_owned())
+            .or_default();
+        if report.probing && report.connection_revision == conn_rev {
+            return;
+        }
+        let op_id = report.next_probe(conn_rev);
+        let host_id = host.to_owned();
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("retty-components-probe-{host_id}"))
+            .spawn(move || {
+                let result = (|| {
+                    let slot = source
+                        .connection
+                        .lock()
+                        .map_err(|_| tr!("host.interrupted").to_owned())?;
+                    let conn = slot
+                        .as_ref()
+                        .ok_or_else(|| tr!("session.disconnected").to_owned())?;
+                    conn.probe_remote_components()
+                })();
+                let _ = tx.send(Update {
+                    host: host_id,
+                    source,
+                    id: 0,
+                    request: Weak::new(),
+                    event: Event::Helper(HelperEvent::ComponentsProbed {
+                        operation_id: op_id,
+                        connection_revision: conn_rev,
+                        result,
+                    }),
+                });
+                wake(&waker);
+            });
+    }
+
     /// Starts the single-flight on-demand upload + visible `sudo <staged> install`
     /// workflow for a connected Linux hosted remote in Auto mode (#35).
     pub fn install_or_update_net_helper(&mut self, host: &str) {
@@ -358,13 +443,30 @@ impl AppState {
             m.network_share_mode = NetworkShareMode::Auto;
             self.save();
         }
+        self.deploy_net_helper(host, HelperOpKind::Install, HelperOpSource::AutoPrompt);
+    }
+
+    /// Installs or reinstalls `retty-net-helper` from the Machine Card without altering
+    /// the host's configured network sharing mode.
+    pub fn install_or_reinstall_component_helper(&mut self, host: &str) {
+        self.deploy_net_helper(host, HelperOpKind::Install, HelperOpSource::ComponentCard);
+    }
+
+    /// Runs visible `sudo` uninstall of `retty-net-helper` from the Machine Card and
+    /// verifies removal afterward.
+    pub(crate) fn uninstall_component_net_helper(&mut self, host: &str) {
+        self.deploy_net_helper(host, HelperOpKind::Uninstall, HelperOpSource::ComponentCard);
+    }
+
+    fn deploy_net_helper(&mut self, host: &str, op_kind: HelperOpKind, op_source: HelperOpSource) {
         let Some(machine) = self.config.connection_machine(host) else {
             return;
         };
-        if machine.is_local()
-            || !machine.remote_daemon
-            || !machine.share_network
-            || machine.network_share_mode != NetworkShareMode::Auto
+        if machine.is_local() || !machine.remote_daemon {
+            return;
+        }
+        if op_source == HelperOpSource::AutoPrompt
+            && (!machine.share_network || machine.network_share_mode != NetworkShareMode::Auto)
         {
             return;
         }
@@ -380,8 +482,17 @@ impl AppState {
             return;
         }
         let conn_rev = source.connection_revision.load(Ordering::Acquire);
+        let newer_in_report = self
+            .net_ui
+            .component_reports
+            .get(host)
+            .and_then(|r| r.helper.as_ref())
+            .is_some_and(|h| h.relation == Some(HelperCapabilityRelation::NewerIncompatible));
         let entry = self.net_ui.helper.entry(host.to_owned()).or_default();
-        if matches!(entry.status, HelperDeployStatus::NewerIncompatible { .. }) {
+        if op_kind == HelperOpKind::Install
+            && (newer_in_report
+                || matches!(entry.status, HelperDeployStatus::NewerIncompatible { .. }))
+        {
             // Never auto-downgrade a newer helper (#35).
             return;
         }
@@ -398,9 +509,28 @@ impl AppState {
         entry.was_installed_before_install = matches!(
             entry.status,
             HelperDeployStatus::Outdated { .. } | HelperDeployStatus::Healthy { .. }
-        );
+        ) || self
+            .net_ui
+            .component_reports
+            .get(host)
+            .and_then(|r| r.helper.as_ref())
+            .is_some_and(|h| h.installed || h.helper_running);
+        entry.op_kind = op_kind;
+        entry.op_source = op_source;
         let op_id = entry.next_operation(conn_rev);
         entry.status = HelperDeployStatus::Staging;
+
+        let report = self
+            .net_ui
+            .component_reports
+            .entry(host.to_owned())
+            .or_default();
+        report.error = None;
+        if op_kind == HelperOpKind::Install {
+            report.installing_helper = true;
+        } else {
+            report.uninstalling_helper = true;
+        }
 
         let host_id = host.to_owned();
         let tx = self.hosts.tx.clone();
@@ -416,7 +546,10 @@ impl AppState {
                     let conn = slot
                         .as_ref()
                         .ok_or_else(|| tr!("session.disconnected").to_owned())?;
-                    conn.stage_remote_helper()
+                    match op_kind {
+                        HelperOpKind::Install => conn.stage_remote_helper(),
+                        HelperOpKind::Uninstall => conn.prepare_helper_uninstall(),
+                    }
                 })();
                 let _ = tx.send(Update {
                     host: host_id,
@@ -426,6 +559,8 @@ impl AppState {
                     event: Event::Helper(HelperEvent::Staged {
                         operation_id: op_id,
                         connection_revision: conn_rev,
+                        op_kind,
+                        op_source,
                         result,
                     }),
                 });
@@ -510,21 +645,79 @@ impl AppState {
             }
             return;
         }
-        let valid_mode = self.config.machine(host).is_some_and(|m| {
+        if let HelperEvent::ComponentsProbed {
+            operation_id,
+            connection_revision,
+            result,
+        } = event
+        {
+            let valid_auto_mode = self.config.machine(host).is_some_and(|m| {
+                !m.is_local()
+                    && m.remote_daemon
+                    && m.share_network
+                    && m.network_share_mode == NetworkShareMode::Auto
+            });
+            let Some(report) = self.net_ui.component_reports.get_mut(host) else {
+                return;
+            };
+            if report.operation_id != operation_id
+                || report.connection_revision != connection_revision
+            {
+                return;
+            }
+            report.probing = false;
+            if live_rev != connection_revision {
+                return;
+            }
+            match result {
+                Ok(probe) => {
+                    report.probed = true;
+                    report.error = probe.helper_error.clone();
+                    report.platform_os = Some(probe.platform_os);
+                    report.cli_ready = probe.cli_ready;
+                    report.skill_ready = probe.skill_ready;
+                    report.sessions_count = probe.sessions_count;
+                    report.relay = probe.relay.map(|r| RemoteRelayReport {
+                        server_listen: r.server_listen,
+                        agents_connected: r.agents.iter().filter(|a| a.connected).count(),
+                        agents_total: r.agents.len(),
+                        online_peers: r.online_peers.len(),
+                    });
+                    report.helper = probe.helper.as_ref().map(remote_helper_report_from_probe);
+                    if valid_auto_mode && let Some(helper_probe) = probe.helper.as_ref() {
+                        let entry = self.net_ui.helper.entry(host.to_owned()).or_default();
+                        if !matches!(
+                            entry.status,
+                            HelperDeployStatus::Staging
+                                | HelperDeployStatus::AwaitingSudo { .. }
+                                | HelperDeployStatus::Verifying
+                        ) {
+                            entry.connection_revision = connection_revision;
+                            entry.status = classify_probe(helper_probe);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    report.error = Some(reason);
+                }
+            }
+            return;
+        }
+        let valid_auto_mode = self.config.machine(host).is_some_and(|m| {
             !m.is_local()
                 && m.remote_daemon
                 && m.share_network
                 && m.network_share_mode == NetworkShareMode::Auto
         });
-        if !valid_mode {
-            return;
-        }
         match event {
             HelperEvent::Probed {
                 operation_id,
                 connection_revision,
                 result,
             } => {
+                if !valid_auto_mode {
+                    return;
+                }
                 let Some(entry) = self.net_ui.helper.get_mut(host) else {
                     return;
                 };
@@ -535,15 +728,40 @@ impl AppState {
                     return;
                 }
                 entry.status = match result {
-                    Ok(probe) => classify_probe(&probe),
-                    Err(reason) => HelperDeployStatus::Failed { reason },
+                    Ok(probe) => {
+                        let status = classify_probe(&probe);
+                        crate::debug_log::log(
+                            retty_net::diag::LogLevel::Info,
+                            "net_helper",
+                            format!("[host={host}] probe result: {status:?}"),
+                        );
+                        self.net_ui
+                            .component_reports
+                            .entry(host.to_owned())
+                            .or_default()
+                            .helper = Some(remote_helper_report_from_probe(&probe));
+                        status
+                    }
+                    Err(reason) => {
+                        crate::debug_log::log(
+                            retty_net::diag::LogLevel::Warn,
+                            "net_helper",
+                            format!("[host={host}] probe error: {reason}"),
+                        );
+                        HelperDeployStatus::Failed { reason }
+                    }
                 };
             }
             HelperEvent::Staged {
                 operation_id,
                 connection_revision,
+                op_kind,
+                op_source,
                 result,
             } => {
+                if op_source == HelperOpSource::AutoPrompt && !valid_auto_mode {
+                    return;
+                }
                 let Some(entry) = self.net_ui.helper.get_mut(host) else {
                     return;
                 };
@@ -554,37 +772,67 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok((staged_path, is_root)) => {
+                    Ok((exec_path, is_root)) => {
+                        let subcommand = match op_kind {
+                            HelperOpKind::Install => "install",
+                            HelperOpKind::Uninstall => "uninstall",
+                        };
                         let Some(terminal_id) =
-                            self.open_helper_install_terminal(host, &staged_path, is_root)
+                            self.open_helper_sudo_terminal(host, &exec_path, subcommand, is_root)
                         else {
+                            let reason =
+                                format!("Unable to open hosted terminal for sudo {subcommand}");
                             if let Some(entry) = self.net_ui.helper.get_mut(host) {
                                 entry.status = HelperDeployStatus::Failed {
-                                    reason: "Unable to open hosted terminal for sudo install"
-                                        .into(),
+                                    reason: reason.clone(),
                                 };
+                            }
+                            if let Some(report) = self.net_ui.component_reports.get_mut(host) {
+                                report.installing_helper = false;
+                                report.uninstalling_helper = false;
+                                report.error = Some(reason);
                             }
                             return;
                         };
                         if let Some(entry) = self.net_ui.helper.get_mut(host) {
                             entry.status = HelperDeployStatus::AwaitingSudo {
                                 terminal_id,
-                                staged_path,
+                                staged_path: exec_path,
                             };
                         }
                     }
                     Err(reason) => {
-                        entry.status = HelperDeployStatus::Failed { reason };
+                        crate::debug_log::log(
+                            retty_net::diag::LogLevel::Warn,
+                            "net_helper",
+                            format!("[host={host}] staging failed: {reason}"),
+                        );
+                        entry.status = HelperDeployStatus::Failed {
+                            reason: reason.clone(),
+                        };
+                        let report = self
+                            .net_ui
+                            .component_reports
+                            .entry(host.to_owned())
+                            .or_default();
+                        report.installing_helper = false;
+                        report.uninstalling_helper = false;
+                        report.error = Some(reason);
                     }
                 }
             }
             HelperEvent::Verified {
                 operation_id,
                 connection_revision,
+                op_kind,
+                op_source,
                 was_installed,
                 sudo_exit_code,
                 result,
             } => {
+                if op_source == HelperOpSource::AutoPrompt && !valid_auto_mode {
+                    return;
+                }
                 let Some(entry) = self.net_ui.helper.get_mut(host) else {
                     return;
                 };
@@ -594,36 +842,97 @@ impl AppState {
                 {
                     return;
                 }
-                match result {
-                    Ok(probe) => {
+                let report = self
+                    .net_ui
+                    .component_reports
+                    .entry(host.to_owned())
+                    .or_default();
+                report.installing_helper = false;
+                report.uninstalling_helper = false;
+
+                match (op_kind, result) {
+                    (HelperOpKind::Install, Ok(probe)) => {
+                        report.helper = Some(remote_helper_report_from_probe(&probe));
                         let status = classify_post_install_probe(&probe, sudo_exit_code);
                         if matches!(status, HelperDeployStatus::Healthy { .. }) {
+                            report.error = None;
                             if was_installed {
                                 entry.helper_restart_generation =
                                     entry.helper_restart_generation.saturating_add(1);
                             }
-                            entry.status = status;
+                            entry.status = if valid_auto_mode {
+                                status
+                            } else {
+                                HelperDeployStatus::Idle
+                            };
                             self.acknowledge(tr!("netHelper.installedReady"));
                             self.reconfigure_host_network(host);
+                            self.probe_remote_components(host);
                         } else {
-                            entry.status = status;
+                            crate::debug_log::log(
+                                retty_net::diag::LogLevel::Warn,
+                                "net_helper",
+                                format!("[host={host}] post-install verify incomplete: {status:?}"),
+                            );
+                            if let HelperDeployStatus::Failed { reason } = &status {
+                                report.error = Some(reason.clone());
+                            }
+                            entry.status = if valid_auto_mode {
+                                status
+                            } else {
+                                HelperDeployStatus::Idle
+                            };
                         }
                     }
-                    Err(reason) => {
-                        entry.status = HelperDeployStatus::Failed { reason };
+                    (HelperOpKind::Uninstall, Ok(probe)) => {
+                        report.helper = Some(remote_helper_report_from_probe(&probe));
+                        if !probe.helper_running && !probe.installed {
+                            report.error = None;
+                            entry.status = if valid_auto_mode {
+                                HelperDeployStatus::Missing
+                            } else {
+                                HelperDeployStatus::Idle
+                            };
+                            self.reconfigure_host_network(host);
+                            self.probe_remote_components(host);
+                            self.acknowledge(tr!("components.helperRemoved"));
+                        } else {
+                            let reason = tr!("components.helperRemoveIncomplete").to_owned();
+                            report.error = Some(reason.clone());
+                            entry.status = if valid_auto_mode {
+                                classify_probe(&probe)
+                            } else {
+                                HelperDeployStatus::Idle
+                            };
+                            self.warn_for(Some(host), "net_helper", reason);
+                        }
+                    }
+                    (_, Err(reason)) => {
+                        crate::debug_log::log(
+                            retty_net::diag::LogLevel::Warn,
+                            "net_helper",
+                            format!("[host={host}] verify error: {reason}"),
+                        );
+                        report.error = Some(reason.clone());
+                        entry.status = if valid_auto_mode {
+                            HelperDeployStatus::Failed { reason }
+                        } else {
+                            HelperDeployStatus::Idle
+                        };
                     }
                 }
             }
-            HelperEvent::Reconfigured { .. } => {}
+            HelperEvent::ComponentsProbed { .. } | HelperEvent::Reconfigured { .. } => {}
         }
     }
 
-    /// Opens a visible hosted terminal on `host`'s page running `sudo <staged> install`
-    /// (or `<staged> install` when already root) strictly as process argv (#35).
-    fn open_helper_install_terminal(
+    /// Opens a visible hosted terminal on `host`'s page running `sudo <exec_path> <subcommand>`
+    /// (or `<exec_path> <subcommand>` when already root) strictly as process argv (#35).
+    fn open_helper_sudo_terminal(
         &mut self,
         host: &str,
-        staged_path: &Path,
+        exec_path: &Path,
+        subcommand: &str,
         is_root: bool,
     ) -> Option<usize> {
         let machine = self.config.connection_machine(host)?;
@@ -646,7 +955,7 @@ impl AppState {
             id,
             page_id.clone(),
             page.cwd.clone(),
-            "sudo retty-net-helper".into(),
+            format!("sudo retty-net-helper {subcommand}"),
             None,
         );
         self.sessions.push(session);
@@ -656,13 +965,13 @@ impl AppState {
         self.focus_requested = true;
 
         let custom_cmd = if is_root {
-            (staged_path.to_path_buf(), vec!["install".to_owned()])
+            (exec_path.to_path_buf(), vec![subcommand.to_owned()])
         } else {
             (
                 PathBuf::from("sudo"),
                 vec![
-                    staged_path.to_string_lossy().into_owned(),
-                    "install".to_owned(),
+                    exec_path.to_string_lossy().into_owned(),
+                    subcommand.to_owned(),
                 ],
             )
         };
@@ -671,7 +980,7 @@ impl AppState {
     }
 
     /// Polled on every frame tick to detect when an active `AwaitingSudo` hosted
-    /// install terminal finishes and trigger post-exit staged `status --json` verification (#35).
+    /// install/uninstall terminal finishes and trigger post-exit verification (#35).
     pub(crate) fn poll_net_helper_exits(&mut self) -> bool {
         if self.net_ui.helper.is_empty() {
             return false;
@@ -719,8 +1028,14 @@ impl AppState {
             };
             if entry.connection_revision != conn_rev {
                 entry.invalidate();
+                if let Some(report) = self.net_ui.component_reports.get_mut(&host) {
+                    report.installing_helper = false;
+                    report.uninstalling_helper = false;
+                }
                 continue;
             }
+            let op_kind = entry.op_kind;
+            let op_source = entry.op_source;
             let was_installed = entry.was_installed_before_install;
             let op_id = entry.next_operation(conn_rev);
             entry.status = HelperDeployStatus::Verifying;
@@ -731,7 +1046,16 @@ impl AppState {
             let _ = std::thread::Builder::new()
                 .name(format!("retty-helper-verify-{host_id}"))
                 .spawn(move || {
-                    let result = probe_via_daemon_or_ssh(&source, Some(&staged_path));
+                    if op_kind == HelperOpKind::Uninstall
+                        && sudo_exit_code == Some(0)
+                        && let Ok(slot) = source.connection.lock()
+                        && let Some(conn) = slot.as_ref()
+                    {
+                        let _ = conn.cleanup_staged_helper();
+                    }
+                    let probe_override =
+                        (op_kind == HelperOpKind::Install).then_some(staged_path.as_path());
+                    let result = probe_via_daemon_or_ssh(&source, probe_override);
                     let _ = tx.send(Update {
                         host: host_id,
                         source,
@@ -740,6 +1064,8 @@ impl AppState {
                         event: Event::Helper(HelperEvent::Verified {
                             operation_id: op_id,
                             connection_revision: conn_rev,
+                            op_kind,
+                            op_source,
                             was_installed,
                             sudo_exit_code,
                             result,
@@ -759,57 +1085,77 @@ mod tests {
 
     #[test]
     fn classify_probe_covers_missing_outdated_newer_healthy_and_unready() {
-        let expected = expected_helper_build_id();
-
         // Missing
         assert_eq!(
             classify_probe(&RemoteHelperProbe::default()),
             HelperDeployStatus::Missing
         );
 
-        // Healthy matching build + IPv6
+        // Healthy matching protocol + IPv6
         let healthy = RemoteHelperProbe {
             helper_running: true,
             ebpf_ready: true,
             ipv6_ready: true,
+            binary_lookup: true,
+            hot_reload: true,
             installed: true,
-            running_version: Some(env!("CARGO_PKG_VERSION").into()),
-            running_build: Some(expected.into()),
+            running_protocol: Some(EXPECTED_HELPER_PROTOCOL),
             ..Default::default()
         };
         assert_eq!(
             classify_probe(&healthy),
             HelperDeployStatus::Healthy {
                 ipv6_ready: true,
-                build: expected.into()
+                protocol: EXPECTED_HELPER_PROTOCOL,
             }
         );
 
-        // Same semver but different build fingerprint -> Outdated!
-        let same_ver_old_build = RemoteHelperProbe {
+        // Legacy hashed build on matching protocol `+helper.2` stays Healthy!
+        let legacy_matching_proto = RemoteHelperProbe {
             helper_running: true,
             ebpf_ready: true,
-            running_version: Some(env!("CARGO_PKG_VERSION").into()),
-            running_build: Some(format!("{}+helper.2+deadbeef", env!("CARGO_PKG_VERSION"))),
+            ipv6_ready: true,
+            installed: true,
+            running_build: Some("2.4.0+helper.2+f45eaed7".into()),
             ..Default::default()
         };
-        assert!(matches!(
-            classify_probe(&same_ver_old_build),
-            HelperDeployStatus::Outdated { .. }
-        ));
+        assert_eq!(
+            classify_probe(&legacy_matching_proto),
+            HelperDeployStatus::Healthy {
+                ipv6_ready: true,
+                protocol: EXPECTED_HELPER_PROTOCOL,
+            }
+        );
 
-        // Newer incompatible -> NEVER auto-downgrade!
-        let newer = RemoteHelperProbe {
+        // Older protocol generation -> Outdated!
+        let old_protocol = RemoteHelperProbe {
             helper_running: true,
             ebpf_ready: true,
-            running_version: Some("99.0.0".into()),
+            running_protocol: Some(1),
+            running_build: Some(format!("{}+helper.1+deadbeef", env!("CARGO_PKG_VERSION"))),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_probe(&old_protocol),
+            HelperDeployStatus::Outdated {
+                running_protocol: Some(1)
+            }
+        );
+
+        // Newer incompatible -> NEVER auto-downgrade, even if daemon reported ebpf_ready=false!
+        let newer = RemoteHelperProbe {
+            helper_running: true,
+            ebpf_ready: false,
+            running_protocol: Some(9),
             running_build: Some("99.0.0+helper.9+ffffffff".into()),
             ..Default::default()
         };
-        assert!(matches!(
+        assert_eq!(
             classify_probe(&newer),
-            HelperDeployStatus::NewerIncompatible { .. }
-        ));
+            HelperDeployStatus::NewerIncompatible {
+                running_protocol: 9
+            }
+        );
 
         // Post-install verification MUST reject sudo exit 0 when helper isn't healthy/matching!
         let dead = RemoteHelperProbe {
@@ -822,7 +1168,7 @@ mod tests {
             HelperDeployStatus::Failed { .. }
         ));
         assert!(matches!(
-            classify_post_install_probe(&same_ver_old_build, Some(0)),
+            classify_post_install_probe(&old_protocol, Some(0)),
             HelperDeployStatus::Failed { .. }
         ));
         assert!(matches!(
@@ -900,6 +1246,98 @@ mod tests {
             state.net_ui.helper[&host].status,
             HelperDeployStatus::Probing
         );
+
+        // ComponentCard uninstall event still runs in Env mode and updates component report!
+        let op3 = state
+            .net_ui
+            .helper
+            .get_mut(&host)
+            .unwrap()
+            .next_operation(3);
+        state.handle_helper_event(
+            &host,
+            &source,
+            HelperEvent::Verified {
+                operation_id: op3,
+                connection_revision: 3,
+                op_kind: HelperOpKind::Uninstall,
+                op_source: HelperOpSource::ComponentCard,
+                was_installed: true,
+                sudo_exit_code: Some(0),
+                result: Ok(RemoteHelperProbe {
+                    helper_running: false,
+                    installed: false,
+                    ..Default::default()
+                }),
+            },
+        );
+        let helper_report = state
+            .remote_components_report(&host)
+            .helper
+            .expect("component report updated");
+        assert!(!helper_report.installed);
+        assert!(!helper_report.helper_running);
+        assert_eq!(state.helper_status(&host), HelperDeployStatus::Idle);
+
+        // ComponentsProbed enforces operation_id/connection_revision fencing and records full report.
+        let bad_op = 999;
+        state.handle_helper_event(
+            &host,
+            &source,
+            HelperEvent::ComponentsProbed {
+                operation_id: bad_op,
+                connection_revision: 3,
+                result: Err("stale".into()),
+            },
+        );
+        assert!(!state.remote_components_report(&host).probed);
+
+        let good_op = state
+            .net_ui
+            .component_reports
+            .entry(host.clone())
+            .or_default()
+            .next_probe(3);
+        state.handle_helper_event(
+            &host,
+            &source,
+            HelperEvent::ComponentsProbed {
+                operation_id: good_op,
+                connection_revision: 3,
+                result: Ok(crate::deploy::RemoteComponentsProbe {
+                    platform_os: "linux".into(),
+                    cli_ready: true,
+                    skill_ready: true,
+                    sessions_count: Some(4),
+                    relay: Some(retty_daemon::RelayStatus {
+                        server_listen: Some("0.0.0.0:7443".into()),
+                        ..Default::default()
+                    }),
+                    helper: Some(RemoteHelperProbe {
+                        helper_running: true,
+                        ebpf_ready: true,
+                        ipv6_ready: true,
+                        installed: true,
+                        running_build: Some("2.4.0+helper.2+f45eaed7".into()),
+                        ..Default::default()
+                    }),
+                    helper_error: None,
+                }),
+            },
+        );
+        let full = state.remote_components_report(&host);
+        assert!(full.probed);
+        assert!(!full.probing);
+        assert!(full.cli_ready && full.skill_ready);
+        assert_eq!(full.sessions_count, Some(4));
+        assert_eq!(
+            full.relay.as_ref().and_then(|r| r.server_listen.as_deref()),
+            Some("0.0.0.0:7443")
+        );
+        let h = full.helper.expect("helper report present");
+        assert_eq!(h.relation, Some(HelperCapabilityRelation::Match));
+        assert_eq!(h.protocol, Some(2));
+        assert!(h.ebpf_ready && h.ipv6_ready);
     }
 
     #[test]

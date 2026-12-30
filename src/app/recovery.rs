@@ -88,6 +88,11 @@ impl AppState {
         });
         for effect in effects {
             if let RecoveryEffect::DisconnectHostSessions { host, error } = effect {
+                crate::debug_log::log(
+                    retty_net::diag::LogLevel::Warn,
+                    "recovery",
+                    format!("[host={host}] probe failed, disconnecting sessions: {error}"),
+                );
                 for session in &mut self.sessions {
                     if session.hosted_remote
                         && session.alive()

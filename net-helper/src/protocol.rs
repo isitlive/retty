@@ -9,13 +9,62 @@ pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup/retty.slice";
 pub const DEFAULT_BPF_PIN_DIR: &str = "/sys/fs/bpf/retty_net";
 pub const DEFAULT_BPF_OBJ_PATH: &str = "/usr/lib/retty-net-helper/retty_cgroup_redirect.o";
 
-/// Stable source-hashed build identity (`<semver>+helper.<proto>+<sha256>`).
+/// Helper wire protocol & eBPF ABI generation.
+/// Bumped only when RPC or kernel BPF contracts break backwards compatibility.
+macro_rules! helper_protocol_version {
+    () => {
+        2
+    };
+}
+
+pub const HELPER_PROTOCOL_VERSION: u32 = helper_protocol_version!();
+
+/// Protocol-tagged build identity (`<semver>+helper.<proto>`).
+///
+/// Decoupled from unrelated source changes so Retty desktop and `retty-daemon`
+/// upgrades reuse installed helpers seamlessly without reinstalling or restarting.
 pub fn build_id() -> &'static str {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+helper.2+",
-        env!("RETTY_HELPER_BUILD_FINGERPRINT")
+        "+helper.",
+        helper_protocol_version!()
     )
+}
+
+/// Parses numeric protocol generation `N` from `<semver>+helper.<N>[+<legacy_hash>]`.
+pub fn helper_protocol_version(build: &str) -> Option<u32> {
+    let tail = build.split_once("+helper.")?.1;
+    let num = tail.split(['+', '.', '-']).next()?;
+    (!num.is_empty()).then(|| num.parse::<u32>().ok()).flatten()
+}
+
+/// Resolves the active helper protocol generation from an explicit `protocol`
+/// field first, falling back to `+helper.<N>` in the legacy `build` tag.
+pub fn effective_helper_protocol(protocol: Option<u32>, build: &str) -> Option<u32> {
+    protocol.or_else(|| helper_protocol_version(build))
+}
+
+/// Formats a compact comma-separated capability summary from booleans.
+pub fn helper_capability_tags(
+    ebpf_ready: bool,
+    ipv6_ready: bool,
+    binary_lookup: bool,
+    hot_reload: bool,
+) -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    if ebpf_ready {
+        caps.push("ebpf");
+    }
+    if ipv6_ready {
+        caps.push("ipv6");
+    }
+    if binary_lookup {
+        caps.push("binary_lookup");
+    }
+    if hot_reload {
+        caps.push("hot_reload");
+    }
+    caps
 }
 
 /// Maximum accepted JSON-line request length (bytes) to defend against memory exhaustion.
@@ -45,12 +94,18 @@ pub enum HelperRequest {
         #[serde(default)]
         family: Option<u8>,
     },
+    /// Privileged (`uid == 0`) in-place `execve` reload keeping active eBPF maps,
+    /// session cgroups, and the bound Unix listener FD across upgrades.
+    Reload,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HelperResponse {
     Pong {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
+        #[serde(default)]
         version: String,
         #[serde(default)]
         build: String,
@@ -59,6 +114,8 @@ pub enum HelperResponse {
         ipv6_ready: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_lookup: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hot_reload: bool,
         cgroup_root: String,
     },
     Attached {
@@ -73,6 +130,7 @@ pub enum HelperResponse {
         #[serde(default)]
         cgroup_id: u64,
     },
+    Reloading,
     Error {
         message: String,
     },
@@ -236,6 +294,13 @@ mod tests {
             serde_json::from_str::<HelperResponse>(&rwire).unwrap(),
             resp
         );
-        assert!(build_id().contains("+helper.2+"));
+        assert!(build_id().ends_with("+helper.2"));
+        assert_eq!(helper_protocol_version(build_id()), Some(2));
+        assert_eq!(
+            helper_protocol_version("2.4.0+helper.2+f45eaed74663ca34"),
+            Some(2)
+        );
+        assert_eq!(helper_protocol_version("1.0.0+helper.1+old"), Some(1));
+        assert_eq!(helper_protocol_version("1.0.0"), None);
     }
 }

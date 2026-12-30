@@ -500,7 +500,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     }
 
     if let FilePhase::Failed(error) = &entry.phase {
-        content = content.child(super::tools::inline_error_strip(
+        content = content.child(crate::ui::error_strip::inline(
             ui,
             format!("file-error-{id}"),
             error,
@@ -790,7 +790,7 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
         );
     }
     if let Delivery::Failed(error) = &item.status {
-        content = content.child(super::tools::inline_error_strip(
+        content = content.child(crate::ui::error_strip::inline(
             ui,
             format!("sent-error-{id}"),
             error,
@@ -1652,17 +1652,15 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
         history_item = history_item.child(active_pill);
     }
     let history_tone = if in_history { ui.accent } else { ui.muted };
+    history_item = history_item.child(
+        symbol(&INBOX, icon_size::CONTROL, history_tone)
+            .key("inbox-mode-history-icon")
+            .shrink_by(0.),
+    );
     if compact_rail {
-        history_item = history_item
-            .center()
-            .child(symbol(&INBOX, 16., history_tone).key("inbox-mode-history-icon"));
+        history_item = history_item.center();
     } else {
         history_item = history_item
-            .child(
-                symbol(&INBOX, 15., history_tone)
-                    .key("inbox-mode-history-icon")
-                    .shrink_by(0.),
-            )
             .child(
                 text(tr!(ui, "inbox.history"))
                     .key("inbox-mode-history-label")
@@ -1705,7 +1703,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
             })
             .child(symbol(
                 &FOLDER_OPEN,
-                16.,
+                icon_size::CONTROL,
                 if in_browser { ui.accent } else { ui.muted },
             ));
         if in_browser {
@@ -1795,17 +1793,15 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
             }
             item = item.child(active_pill);
         }
+        item = item.child(
+            symbol(icon, icon_size::CONTROL, tone)
+                .key(format!("inbox-browse-{}-icon", machine.id))
+                .shrink_by(0.),
+        );
         if compact_rail {
-            item = item
-                .center()
-                .child(symbol(icon, 16., tone).key(format!("inbox-browse-{}-icon", machine.id)));
+            item = item.center();
         } else {
             item = item
-                .child(
-                    symbol(icon, 15., tone)
-                        .key(format!("inbox-browse-{}-icon", machine.id))
-                        .shrink_by(0.),
-                )
                 .child(
                     text(name)
                         .key(format!("inbox-browse-{}-label", machine.id))

@@ -121,7 +121,7 @@ pub(in crate::ui) fn control_header(
                 item = item.child(active_pill);
             }
             item = item.child(
-                symbol(icon, 14.5, tone)
+                symbol(icon, icon_size::CONTROL, tone)
                     .key(format!("{key}-icon"))
                     .shrink_by(0.),
             );

@@ -575,7 +575,10 @@ fn spawn_dns_worker(
                         err.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
-                Err(_) => break,
+                Err(err) => {
+                    crate::diag::warn("net.fakedns", format!("fake dns recv failed: {err}"));
+                    break;
+                }
             }
         }
     })

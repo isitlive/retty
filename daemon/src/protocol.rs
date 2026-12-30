@@ -20,7 +20,7 @@ pub(crate) const MUX_ENDED_FRAME: u8 = 0x85;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        20
+        21
     };
 }
 
@@ -369,6 +369,8 @@ pub(crate) enum Request {
         args: Vec<String>,
         #[serde(default)]
         env: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scrollback: Option<usize>,
     },
     /// Turns the connection into a frame stream: `Frame` responses until the session ends.
     Attach {
@@ -538,9 +540,17 @@ pub struct HelperProbeInfo {
     pub helper_running: bool,
     pub ebpf_ready: bool,
     pub ipv6_ready: bool,
+    #[serde(default)]
+    pub binary_lookup: bool,
+    #[serde(default)]
+    pub hot_reload: bool,
     pub installed: bool,
     pub is_root: bool,
     pub staged_exists: bool,
+    #[serde(default)]
+    pub expected_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

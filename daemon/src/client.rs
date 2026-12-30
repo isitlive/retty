@@ -120,6 +120,7 @@ impl Client {
             shell,
             args,
             env,
+            scrollback,
         } = spec;
         match self.call(&Request::Create {
             colors,
@@ -128,6 +129,7 @@ impl Client {
             shell,
             args,
             env,
+            scrollback,
         })? {
             Response::Created(info) => {
                 info.size.validate()?;
@@ -404,7 +406,9 @@ fn checked_frame(response: Response, id: SessionId) -> io::Result<Frame> {
                     "wrong session in frame",
                 ));
             }
-            if frame.history_rows > 4000 || frame.offset > frame.history_rows {
+            if frame.history_rows > crate::session::MAX_SCROLLBACK
+                || frame.offset > frame.history_rows
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid history offset",
@@ -957,7 +961,9 @@ impl MuxReader {
             BINARY_VIEWPORT_FRAME => {
                 let mut frame = decode_binary_viewport_frame(&body)?;
                 frame.session.size.validate()?;
-                if frame.history_rows > 4000 || frame.offset > frame.history_rows {
+                if frame.history_rows > crate::session::MAX_SCROLLBACK
+                    || frame.offset > frame.history_rows
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid history offset",

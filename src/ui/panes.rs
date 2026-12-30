@@ -97,9 +97,10 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         return el().key(key).grow(1.0);
     };
     let focused = state.focused_id() == Some(id) && state.terminal_active();
-    let cursor_style = session.screen().cursor_style();
+    let raw_cursor_style = session.screen().cursor_style();
+    let cursor_style = state.resolve_cursor_style(raw_cursor_style);
     let steady_inline = session.steady_inline_cursor();
-    let cursor_on = steady_inline || state.cursor_visible(cursor_style);
+    let cursor_on = steady_inline || state.cursor_visible(raw_cursor_style);
     let animate_cursor = !ui.reduce_motion && !steady_inline;
     let command_flash = state.command_flash_in_view(id);
     let active_preedit = if focused { state.preedit.as_str() } else { "" };
@@ -126,7 +127,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         } else {
             ""
         },
-        cursor_style: session.screen().cursor_style(),
+        cursor_style,
         ..overlay
     };
     let rendered = {
@@ -620,6 +621,37 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .size(24., 24.),
                 );
             }
+            let show_error_actions = matches!(
+                session.status(),
+                SessionStatus::Lost(_) | SessionStatus::Exited(None)
+            ) || matches!(session.status(), SessionStatus::Exited(Some(code)) if *code != 0);
+            if show_error_actions && w >= 260. {
+                let copy_label = label.clone();
+                status = status
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("status-copy-{slot}"),
+                            tr!(ui, "errors.copy"),
+                            &COPY,
+                            move |s, tx| {
+                                tx.copy(copy_label.clone());
+                                s.acknowledge(tr!("errors.copied"));
+                            },
+                        )
+                        .size(24., 24.),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("status-logs-{slot}"),
+                            tr!(ui, "errors.viewLogs"),
+                            &FILE_CODE,
+                            |s, _| s.open_debug_logs(),
+                        )
+                        .size(24., 24.),
+                    );
+            }
         }
         body = body.child(present(state, status, 0., 3.));
     } else if session.scroll_offset() > 0 && state.search.is_none() {
@@ -741,8 +773,8 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .center_y()
             .radius(8.)
             .fill(ui.raised)
-            .border(1., ui.warning.alpha(0.35))
-            .child(symbol(&UNPLUG, 14., ui.warning))
+            .border(1., ui.danger.alpha(0.35))
+            .child(ProxyIcon::Stale.render(ui, icon_size::INLINE))
             .child(
                 text(label)
                     .font(label_font(12., 550.))

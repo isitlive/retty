@@ -9,6 +9,7 @@ pub mod cache;
 mod cli;
 mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
+mod diag;
 mod events;
 mod fd_pass;
 mod flow_control;

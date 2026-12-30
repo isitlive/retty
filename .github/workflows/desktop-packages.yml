@@ -12,14 +12,15 @@ on:
         type: string
         default: ''
       macos_runner:
-        description: 'macOS runner for arm64 and x86_64 builds (default: macos-15-intel)'
+        description: 'macOS runner override (auto = arm64 on macos-latest + x86_64 on macos-15-intel)'
         type: choice
         options:
+          - auto
           - macos-15-intel
           - macos-26-intel
           - macos-15
           - macos-latest
-        default: macos-15-intel
+        default: auto
   push:
     tags: ['v*']
   pull_request:
@@ -108,16 +109,18 @@ jobs:
   macos:
     name: ${{ matrix.name }}
     needs: linux-payloads
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner != '' && inputs.macos_runner != 'auto' && inputs.macos_runner || matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macos-arm64
+            runner: macos-latest
             target: aarch64-apple-darwin
             out_dir: target/installers-arm64
           - name: macos-x86_64
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             out_dir: target/installers-x86_64
     steps:
@@ -132,7 +135,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: installers-${{ matrix.name }}-${{ inputs.macos_runner || 'macos-15-intel' }}
+          key: installers-${{ matrix.name }}-${{ inputs.macos_runner != '' && inputs.macos_runner != 'auto' && inputs.macos_runner || matrix.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           cache-on-failure: "true"
 

@@ -2,85 +2,133 @@ name: macOS fallback rescue
 
 on:
   workflow_run:
-    workflows: ['Desktop installers']
+    workflows:
+      - 'Desktop installers'
+      - 'Upstream Rune canary & auto-sync'
     types: [completed]
 
 permissions:
   actions: write
+  checks: read
   contents: read
 
 concurrency:
-  group: macos-fallback-rescue-${{ github.event.workflow_run.head_branch }}
+  group: macos-fallback-rescue-${{ github.event.workflow_run.name }}-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
   rescue:
-    name: Dispatch alternate macOS pool when runner acquisition aborts
-    if: >-
-      github.event.workflow_run.conclusion != 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      startsWith(github.event.workflow_run.head_branch, 'v')
+    name: Rerun or fall back when hosted macOS runner acquisition aborts
+    if: github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      - name: Verify macOS runner-acquisition failure and dispatch rescue release build
+      - name: Inspect macOS runner-acquisition aborts and recover
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT_NAME: ${{ github.event.workflow_run.event }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          case "$TAG" in
-            v[0-9]*) ;;
-            *)
-              echo "Ignoring non-semver ref: $TAG"
-              exit 0
-              ;;
-          esac
+          jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=50")"
 
-          # Confirm the ref is an actual git tag pointing to this run's SHA.
-          tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq 'if .object.type == "commit" then .object.sha else "" end' 2>/dev/null || true)"
-          if [[ -z "$tag_sha" ]]; then
-            # Dereference annotated tags.
-            obj_url="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.url // ""' 2>/dev/null || true)"
-            if [[ -n "$obj_url" ]]; then
-              tag_sha="$(gh api "$obj_url" --jq '.object.sha // ""' 2>/dev/null || true)"
+          is_macos_job() {
+            case "$1" in
+              "macos-arm64"|"macos-x86_64"|"Verify macOS (retty clippy + tests)") return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          unacquired_job_ids=()
+          real_fail=0
+          while IFS=$'\x1f' read -r job_id job_name conclusion runner_name step_count; do
+            if [[ "$conclusion" == "success" || "$conclusion" == "skipped" ]]; then
+              continue
             fi
-          fi
-          if [[ "$tag_sha" != "$HEAD_SHA" ]]; then
-            echo "Tag $TAG points to '${tag_sha:-none}', not '$HEAD_SHA'; skipping."
+            if ! is_macos_job "$job_name"; then
+              real_fail=$((real_fail + 1))
+              continue
+            fi
+            ann_not_acquired="$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${job_id}/annotations" \
+              --jq '[.[] | select((.message // "") | ascii_downcase | contains("not acquired by runner of type hosted"))] | length' 2>/dev/null || echo 0)"
+            if [[ "${ann_not_acquired:-0}" -gt 0 ]] || [[ -z "$runner_name" ]] || [[ "${step_count:-0}" -eq 0 ]]; then
+              unacquired_job_ids+=("$job_id")
+            else
+              real_fail=$((real_fail + 1))
+            fi
+          done < <(jq -r '.jobs[] | [(.id | tostring), .name, (.conclusion // ""), (.runner_name // ""), (((.steps // []) | length) | tostring)] | join("\u001f")' <<< "$jobs_json")
+
+          unacquired_macos="${#unacquired_job_ids[@]}"
+          echo "Workflow '${WORKFLOW_NAME}' run ${RUN_ID} (attempt ${RUN_ATTEMPT}): unacquired_macos=${unacquired_macos}, real_fail=${real_fail}"
+          if [[ "$real_fail" -gt 0 || "$unacquired_macos" -eq 0 ]]; then
+            echo "Failure was not a pure hosted macOS runner-acquisition abort; skipping rescue."
             exit 0
           fi
 
-          jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=50")"
-          musl_res="$(jq -r '.jobs[] | select(.name == "Build static Linux musl payloads (once)") | .conclusion' <<< "$jobs_json" | head -n 1)"
-          release_res="$(jq -r '.jobs[] | select(.name == "Publish GitHub Release") | .conclusion' <<< "$jobs_json" | head -n 1)"
-          non_macos_ok="$(jq '[.jobs[] | select(.name == "linux-x86_64" or .name == "linux-arm64" or .name == "windows-x86_64") | select(.conclusion == "success")] | length' <<< "$jobs_json")"
-          macos_unacquired="$(jq '[.jobs[] | select(.name == "macos-arm64" or .name == "macos-x86_64") | select((.conclusion == "cancelled" or .conclusion == "failure") and (((.runner_name // "") == "") or (((.steps // []) | length) == 0)))] | length' <<< "$jobs_json")"
-          macos_real_fail="$(jq '[.jobs[] | select(.name == "macos-arm64" or .name == "macos-x86_64") | select(.conclusion != "success" and (((.runner_name // "") != "") and (((.steps // []) | length) > 0)))] | length' <<< "$jobs_json")"
-          echo "Jobs in run ${RUN_ID}: musl=${musl_res}, release=${release_res}, non_macos_ok=${non_macos_ok}/3, macos_unacquired=${macos_unacquired}, macos_real_fail=${macos_real_fail}"
-
-          # Only rescue when Linux/Windows builds all succeeded, the release was not published,
-          # no macOS job failed after acquiring a runner, and at least one macOS job aborted
-          # during hosted runner acquisition.
-          if [[ "$musl_res" != "success" || "$release_res" == "success" || "$non_macos_ok" -ne 3 || "$macos_real_fail" -gt 0 || "$macos_unacquired" -eq 0 ]]; then
-            echo "Failure was not a pure macOS runner-acquisition abort; skipping rescue."
+          # First 2 failures: rerun ONLY the unacquired macOS job(s) in-place so Linux,
+          # Windows, musl payloads, and any already-built macOS arch are preserved.
+          # Note: `gh run rerun --failed` can reject `cancelled` runs, so target the
+          # unacquired job directly when a single macOS job aborted, falling back to
+          # `--failed` / full rerun when needed.
+          if [[ "${RUN_ATTEMPT:-1}" -lt 3 ]]; then
+            if [[ "$unacquired_macos" -eq 1 ]]; then
+              echo "Rerunning unacquired macOS job ${unacquired_job_ids[0]} in-place for run ${RUN_ID}..."
+              gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" --job "${unacquired_job_ids[0]}" \
+                || gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" --failed \
+                || gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY"
+            else
+              echo "Rerunning failed/cancelled macOS jobs in-place for run ${RUN_ID}..."
+              gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" --failed \
+                || gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY"
+            fi
             exit 0
           fi
 
-          # Avoid duplicate dispatches for the same commit SHA.
-          existing="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/desktop-packages.yml/runs?event=workflow_dispatch&per_page=10" \
-            --jq "[.workflow_runs[] | select(.head_sha == \"${HEAD_SHA}\" and (.status != \"completed\" or .conclusion == \"success\"))] | length")"
-          if [[ "${existing:-0}" -gt 0 ]]; then
-            echo "A workflow_dispatch Desktop installers run already exists for ${HEAD_SHA}; skipping."
-            exit 0
+          # After 2 in-place reruns, fall back to macos-15-intel so queued macos-latest capacity
+          # cannot stall releases or canary auto-sync indefinitely.
+          if [[ "$WORKFLOW_NAME" == "Desktop installers" ]]; then
+            if [[ "$EVENT_NAME" != "push" ]] || [[ "$HEAD_BRANCH" != v[0-9]* ]]; then
+              echo "Non-release Desktop installers run exhausted reruns; skipping Intel fallback dispatch."
+              exit 0
+            fi
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${HEAD_BRANCH}" --jq 'if .object.type == "commit" then .object.sha else "" end' 2>/dev/null || true)"
+            if [[ -z "$tag_sha" ]]; then
+              obj_url="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${HEAD_BRANCH}" --jq '.object.url // ""' 2>/dev/null || true)"
+              if [[ -n "$obj_url" ]]; then
+                tag_sha="$(gh api "$obj_url" --jq '.object.sha // ""' 2>/dev/null || true)"
+              fi
+            fi
+            if [[ "$tag_sha" != "$HEAD_SHA" ]]; then
+              echo "Tag ${HEAD_BRANCH} points to '${tag_sha:-none}', not '${HEAD_SHA}'; skipping."
+              exit 0
+            fi
+            existing="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/desktop-packages.yml/runs?event=workflow_dispatch&per_page=10" \
+              --jq "[.workflow_runs[] | select(.head_sha == \"${HEAD_SHA}\" and (.status != \"completed\" or .conclusion == \"success\"))] | length")"
+            if [[ "${existing:-0}" -gt 0 ]]; then
+              echo "A fallback Desktop installers dispatch already exists for ${HEAD_SHA}; skipping."
+              exit 0
+            fi
+            echo "Dispatching macos-15-intel fallback release build for ${HEAD_BRANCH}..."
+            gh workflow run desktop-packages.yml \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "$HEAD_BRANCH" \
+              -f macos_runner=macos-15-intel \
+              -f publish_release=true \
+              -f release_tag="$HEAD_BRANCH"
+          elif [[ "$WORKFLOW_NAME" == "Upstream Rune canary & auto-sync" ]]; then
+            existing="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/rune-canary.yml/runs?event=workflow_dispatch&per_page=10" \
+              --jq "[.workflow_runs[] | select(.head_sha == \"${HEAD_SHA}\" and (.status != \"completed\" or .conclusion == \"success\"))] | length")"
+            if [[ "${existing:-0}" -gt 0 ]]; then
+              echo "A fallback Rune canary dispatch already exists for ${HEAD_SHA}; skipping."
+              exit 0
+            fi
+            echo "Dispatching macos-15-intel fallback Rune canary run..."
+            gh workflow run rune-canary.yml \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref main \
+              -f macos_runner=macos-15-intel
           fi
-
-          echo "Dispatching macos-26-intel rescue build for release ${TAG}..."
-          gh workflow run desktop-packages.yml \
-            --repo "$GITHUB_REPOSITORY" \
-            --ref "$TAG" \
-            -f macos_runner=macos-26-intel \
-            -f publish_release=true \
-            -f release_tag="$TAG"

@@ -508,20 +508,28 @@ impl Machine {
             .then(|| NetworkShare::for_machine(&self.id))
     }
 
-    /// Environment passed to hosted remote daemon sessions when network sharing is on,
-    /// including `RETTY_NET_MODE`, `RETTY_NET_UPSTREAM`, and optional `RETTY_NET_GENERATION`
-    /// so `retty-daemon` can transparently upgrade to Linux cgroup v2 eBPF or fall back to
-    /// env proxy vars while recording exact per-session upstream binding.
     #[cfg(test)]
     pub fn network_share_env(&self) -> Vec<(String, String)> {
-        self.network_share_env_with_generation(0)
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn network_share_env_with_generation(&self, generation: u64) -> Vec<(String, String)> {
         let Some(share) = self.network_share() else {
             return Vec::new();
         };
+        self.network_share_env_for_port(share.remote_port, 0)
+    }
+
+    /// Environment passed to hosted remote daemon sessions when network sharing is on,
+    /// targeting the actual negotiated reverse-forward port `remote_port` (e.g., after
+    /// port-busy fallback). Includes `RETTY_NET_MODE`, `RETTY_NET_UPSTREAM`, and optional
+    /// `RETTY_NET_GENERATION`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn network_share_env_for_port(
+        &self,
+        remote_port: u16,
+        generation: u64,
+    ) -> Vec<(String, String)> {
+        if !(cfg!(unix) && self.share_network && !self.is_local()) || remote_port == 0 {
+            return Vec::new();
+        }
+        let share = NetworkShare::new(remote_port);
         let mut env = share.env();
         let mode = match self.network_share_mode {
             NetworkShareMode::Auto => "auto",
@@ -621,6 +629,22 @@ impl WorkPage {
     }
 }
 
+/// Default terminal cursor geometry used whenever the running program leaves DECSCUSR at `Default`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalCursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl TerminalCursorShape {
+    fn is_default(&self) -> bool {
+        *self == Self::Block
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -635,12 +659,53 @@ pub struct AppConfig {
     pub appearance: crate::appearance::Appearance,
     /// Terminal font size in points.
     pub font_size: f32,
+    /// Line-height multiplier applied to terminal grid cells (1.00–2.00).
+    #[serde(
+        default = "default_line_height",
+        skip_serializing_if = "is_default_line_height"
+    )]
+    pub line_height: f32,
+    /// Default cursor shape when no program overrides DECSCUSR.
+    #[serde(default, skip_serializing_if = "TerminalCursorShape::is_default")]
+    pub cursor_shape: TerminalCursorShape,
+    /// Whether the default terminal cursor blinks.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub cursor_blink: bool,
+    /// Number of terminal lines scrolled per wheel notch (scaled proportionally for trackpads).
+    #[serde(
+        default = "default_scroll_lines",
+        skip_serializing_if = "is_default_scroll_lines"
+    )]
+    pub scroll_lines: u32,
+    /// Maximum scrollback history retained per new terminal session.
+    #[serde(
+        default = "default_scrollback_lines",
+        skip_serializing_if = "is_default_scrollback_lines"
+    )]
+    pub scrollback_lines: usize,
+    /// Jump scrolled-up viewports back to the live prompt on keyboard input.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub scroll_on_input: bool,
+    /// Treat Option/Alt as terminal Meta (`Esc+`) instead of typing layout special characters.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub option_as_meta: bool,
+    /// Require `Cmd`/`Ctrl` modifier to click-open URLs as well as file links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_open_with_modifier: bool,
+    /// Extra non-alphanumeric characters kept inside double-click word selections.
+    #[serde(
+        default = "default_word_chars",
+        skip_serializing_if = "is_default_word_chars"
+    )]
+    pub word_chars: String,
     /// Minutes an unused port forward is kept before it is closed.
     pub forward_idle_minutes: u64,
     pub reduce_motion: bool,
     pub show_tray: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_focused_sound: bool,
     pub notify_delay_secs: u64,
     #[serde(
         default,
@@ -663,6 +728,9 @@ pub struct AppConfig {
     pub auto_rebuild_missing_remote: bool,
     /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
     pub auto_resume_sessions: bool,
+    /// Write redacted debug logs to rolling files in `<config_dir>/logs/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub debug_log: bool,
     /// Last app version for which the user completed or deferred the OS permissions check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions_checked_version: Option<String>,
@@ -676,6 +744,56 @@ pub struct AppConfig {
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.56;
+pub const MIN_LINE_HEIGHT: f32 = 1.0;
+pub const MAX_LINE_HEIGHT: f32 = 2.0;
+pub const DEFAULT_SCROLL_LINES: u32 = 3;
+pub const MIN_SCROLL_LINES: u32 = 1;
+pub const MAX_SCROLL_LINES: u32 = 20;
+pub const DEFAULT_SCROLLBACK_LINES: usize = 4_000;
+pub const MIN_SCROLLBACK_LINES: usize = 500;
+pub const MAX_SCROLLBACK_LINES: usize = 100_000;
+pub const DEFAULT_WORD_CHARS: &str = "_-./~:@%+#?=&";
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_line_height() -> f32 {
+    DEFAULT_LINE_HEIGHT
+}
+
+fn is_default_line_height(value: &f32) -> bool {
+    (*value - DEFAULT_LINE_HEIGHT).abs() < 1e-4
+}
+
+fn default_scroll_lines() -> u32 {
+    DEFAULT_SCROLL_LINES
+}
+
+fn is_default_scroll_lines(value: &u32) -> bool {
+    *value == DEFAULT_SCROLL_LINES
+}
+
+fn default_scrollback_lines() -> usize {
+    DEFAULT_SCROLLBACK_LINES
+}
+
+fn is_default_scrollback_lines(value: &usize) -> bool {
+    *value == DEFAULT_SCROLLBACK_LINES
+}
+
+fn default_word_chars() -> String {
+    DEFAULT_WORD_CHARS.to_owned()
+}
+
+fn is_default_word_chars(value: &str) -> bool {
+    value == DEFAULT_WORD_CHARS
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -690,11 +808,21 @@ impl Default for AppConfig {
             persist_sessions: cfg!(unix),
             appearance: Default::default(),
             font_size: DEFAULT_FONT_SIZE,
+            line_height: DEFAULT_LINE_HEIGHT,
+            cursor_shape: TerminalCursorShape::default(),
+            cursor_blink: true,
+            scroll_lines: DEFAULT_SCROLL_LINES,
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+            scroll_on_input: true,
+            option_as_meta: true,
+            link_open_with_modifier: false,
+            word_chars: default_word_chars(),
             forward_idle_minutes: 15,
             reduce_motion: false,
             show_tray: cfg!(target_os = "macos"),
             notify_hud: true,
             notify_sound: true,
+            notify_focused_sound: false,
             notify_delay_secs: crate::core::notify::DEFAULT_SETTLE_DELAY_SECS,
             notify_scope: crate::core::notify::NotifyScope::All,
             notify_push: Default::default(),
@@ -706,6 +834,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,
+            debug_log: false,
             permissions_checked_version: None,
             shortcuts: BTreeMap::new(),
         }
@@ -786,6 +915,27 @@ impl AppConfig {
         self.appearance.fonts.repair();
         if !(8.0..=32.0).contains(&self.font_size) {
             self.font_size = DEFAULT_FONT_SIZE;
+        }
+        if !self.line_height.is_finite()
+            || !(MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT).contains(&self.line_height)
+        {
+            self.line_height = DEFAULT_LINE_HEIGHT;
+        } else {
+            self.line_height = (self.line_height * 100.0).round() / 100.0;
+        }
+        self.scroll_lines = if self.scroll_lines == 0 {
+            DEFAULT_SCROLL_LINES
+        } else {
+            self.scroll_lines.min(MAX_SCROLL_LINES)
+        };
+        self.scrollback_lines = if self.scrollback_lines == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            self.scrollback_lines
+                .clamp(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES)
+        };
+        if self.word_chars.chars().any(char::is_control) {
+            self.word_chars = default_word_chars();
         }
         self.forward_idle_minutes = self.forward_idle_minutes.clamp(1, 24 * 60);
         self.notify_delay_secs = self.notify_delay_secs.min(60);
@@ -1171,6 +1321,10 @@ mod tests {
             active_page_id: "missing".into(),
             persist_sessions: false,
             font_size: 100.0,
+            line_height: 9.0,
+            scroll_lines: 99,
+            scrollback_lines: 999_999,
+            word_chars: "abc\n".into(),
             forward_idle_minutes: 0,
             ..AppConfig::default()
         };
@@ -1179,6 +1333,10 @@ mod tests {
         assert_eq!(config.pages.len(), 1);
         assert_eq!(config.active_page_id, config.pages[0].id);
         assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(config.line_height, DEFAULT_LINE_HEIGHT);
+        assert_eq!(config.scroll_lines, MAX_SCROLL_LINES);
+        assert_eq!(config.scrollback_lines, MAX_SCROLLBACK_LINES);
+        assert_eq!(config.word_chars, DEFAULT_WORD_CHARS);
         assert_eq!(config.forward_idle_minutes, 1);
     }
 
@@ -1541,5 +1699,23 @@ mod tests {
         assert!(!remote_page.has_custom_cwd(&remote));
         remote_page.cwd = PathBuf::from("~/work/exp");
         assert!(remote_page.has_custom_cwd(&remote));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn network_share_env_for_port_uses_negotiated_fallback_port() {
+        let mut machine = Machine::ssh("lager", "lager.example");
+        machine.share_network = true;
+        machine.network_share_mode = NetworkShareMode::Auto;
+        let env = machine.network_share_env_for_port(25432, 3);
+        let lookup = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(lookup("HTTP_PROXY"), Some("http://127.0.0.1:25432"));
+        assert_eq!(lookup("ALL_PROXY"), Some("socks5h://127.0.0.1:25432"));
+        assert_eq!(lookup("RETTY_NET_UPSTREAM"), Some("127.0.0.1:25432"));
+        assert_eq!(lookup("RETTY_NET_GENERATION"), Some("3"));
     }
 }

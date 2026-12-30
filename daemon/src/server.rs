@@ -68,17 +68,25 @@ pub(crate) async fn native(path: &Path, private: Option<usize>) -> io::Result<()
 }
 
 async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Result<()> {
+    crate::diag::init(public, if private { "holder" } else { "daemon" });
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut child_sig = signal(SignalKind::child())?;
     crate::session::mark_sigchld_wired();
-    let listener = bind(path).await?;
+    let listener = match bind(path).await {
+        Ok(l) => l,
+        Err(err) => {
+            crate::diag::error("server", format!("bind {} failed: {err}", path.display()));
+            return Err(err);
+        }
+    };
     let holder = if split {
         let socket = path.to_owned();
         match blocking(move || crate::holder::ensure(&socket)).await {
             Ok(p) => Some(Arc::new(p)),
             Err(e) => {
+                crate::diag::error("server", format!("holder ensure failed: {e}"));
                 let _ = std::fs::remove_file(path);
                 return Err(e);
             }
@@ -163,6 +171,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
                     continue;
                 }
                 if path == pool.current.path {
+                    crate::diag::warn("server", "current pty-holder exited unexpectedly; stopping public daemon");
                     // Preserve every surviving generation for the next core.
                     state.stopping.store(true,std::sync::atomic::Ordering::Release);
                     break;
@@ -1007,12 +1016,16 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 let installed = is_exec(Path::new("/usr/local/bin/retty-net-helper"));
                 Ok(crate::protocol::HelperProbeInfo {
                     socket_path: probe.socket_path,
-                    helper_running: probe.running_version.is_some() || probe.helper_ready,
-                    ebpf_ready: probe.helper_ready,
+                    helper_running: probe.helper_running,
+                    ebpf_ready: probe.ebpf_ready,
                     ipv6_ready: probe.ipv6_ready,
+                    binary_lookup: probe.binary_lookup,
+                    hot_reload: probe.hot_reload,
                     installed,
                     is_root: nix::unistd::Uid::effective().is_root(),
                     staged_exists,
+                    expected_protocol: probe.expected_protocol,
+                    running_protocol: probe.running_protocol,
                     running_version: probe.running_version,
                     running_build: probe.running_build,
                     expected_build: probe.expected_build,
@@ -1139,6 +1152,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             shell,
             args,
             mut env,
+            scrollback,
         } => {
             // Processes inside this PTY can always use "$RETTY_CLI" send / inbox / peers / exec.
             env.push((
@@ -1175,6 +1189,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                         shell,
                         args,
                         env,
+                        scrollback,
                     },
                     colors,
                     net_runtime,

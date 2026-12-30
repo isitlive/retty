@@ -45,13 +45,14 @@ impl AppState {
             hud_enabled: self.config.notify_hud,
             sound_enabled: self.config.notify_sound,
             only_when_unfocused: true,
+            focused_bell_sound: self.config.notify_focused_sound,
             settle_delay_secs: self.config.notify_delay_secs,
             scope: self.config.notify_scope,
         };
         let effects = self
             .notify_core
             .step(NotifyEvent::PolicyUpdated(policy), self.last_clock);
-        self.apply_notify_effects(effects, None);
+        let _ = self.apply_notify_effects(effects, None);
     }
 
     pub(crate) fn notify_session_removed(&mut self, id: usize) {
@@ -67,7 +68,7 @@ impl AppState {
         let effects = self
             .notify_core
             .step(NotifyEvent::SessionRemoved(id), self.last_clock);
-        self.apply_notify_effects(effects, None);
+        let _ = self.apply_notify_effects(effects, None);
     }
 
     pub fn test_notify_push(&mut self) {
@@ -88,6 +89,7 @@ impl AppState {
     pub(crate) fn clear_session_notifications(&mut self, id: usize) {
         self.reattaching_notify_seed.remove(&id);
         self.bells_seen.remove(&id);
+        self.bell_flash.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
         self.notify_center.remove_session(id);
@@ -100,7 +102,7 @@ impl AppState {
         let effects = self
             .notify_core
             .step(NotifyEvent::Dismiss(alert_id), self.last_clock);
-        self.apply_notify_effects(effects, None);
+        let _ = self.apply_notify_effects(effects, None);
     }
 
     pub fn activate_notification(&mut self, alert_id: u64) {
@@ -511,7 +513,7 @@ impl AppState {
             .unwrap_or_else(|| session.shell_name.clone())
     }
 
-    pub(crate) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
+    pub(crate) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) -> bool {
         self.prune_zombie_notifications();
         if self.window_focused
             && let Some(sid) = self.focused_id()
@@ -565,8 +567,9 @@ impl AppState {
         if !self.notify_core.active_alerts().is_empty() || self.notify_core.has_pending() {
             effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
         }
-        self.apply_notify_effects(effects, Some(tx));
+        let changed = self.apply_notify_effects(effects, Some(tx));
         self.poll_notify_push(clock, tx);
+        changed
     }
 
     fn poll_notify_push(&mut self, clock: f64, tx: &mut Tx) {
@@ -663,14 +666,19 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn apply_notify_effects_for_test(&mut self, effects: Vec<NotifyEffect>) {
-        self.apply_notify_effects(effects, None);
+        let _ = self.apply_notify_effects(effects, None);
     }
 
-    pub(super) fn apply_notify_effects(&mut self, effects: Vec<NotifyEffect>, tx: Option<&mut Tx>) {
+    pub(super) fn apply_notify_effects(
+        &mut self,
+        effects: Vec<NotifyEffect>,
+        tx: Option<&mut Tx>,
+    ) -> bool {
         let appearance = self.appearance().clone();
         let dark = crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
         let now = Instant::now();
         let mut min_wake: Option<std::time::Duration> = None;
+        let mut changed = false;
         for effect in effects {
             match effect {
                 NotifyEffect::SyncHud(alerts) => {
@@ -683,6 +691,14 @@ impl AppState {
                 NotifyEffect::PlayChime(kind) => {
                     self.last_aux_chime_at = Some(self.last_clock);
                     self.chime_player.play(kind);
+                }
+                NotifyEffect::FlashBell {
+                    session_id,
+                    bell_count,
+                } => {
+                    self.bell_flash
+                        .insert(session_id, (bell_count, self.last_clock + 0.48));
+                    changed = true;
                 }
                 NotifyEffect::FocusSession {
                     session_id,
@@ -702,5 +718,6 @@ impl AppState {
                 tx.cancel_wake(super::wake::NOTIFY_CORE);
             }
         }
+        changed
     }
 }

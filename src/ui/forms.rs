@@ -366,7 +366,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                 .fill(ui.accent.alpha(0.12))
                 .border(1., ui.accent.alpha(0.28))
                 .on_press(|s: &mut AppState| s.add_machine_relay_route())
-                .child(symbol(&GLOBE, 13., ui.accent))
+                .child(symbol(&BLIND_RELAY, icon_size::INLINE, ui.accent))
                 .child(
                     text(tr!(ui, "machine.addRelayRoute"))
                         .font(label_font(12., 550.))
@@ -531,7 +531,7 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .fill(ui.raised)
                                 .border(1., ui.border)
                                 .on_press(move |s: &mut AppState| s.cycle_relay_jump_machine(i))
-                                .child(symbol(&GLOBE, 14., ui.accent))
+                                .child(symbol(&BLIND_RELAY, icon_size::INLINE, ui.accent))
                                 .child(
                                     text(selector_label)
                                         .font(label_font(12., 600.))
@@ -809,7 +809,12 @@ fn add_server_surface(
                 .child(content.pb(18.)),
         );
     if let Some(error) = error {
-        page = page.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
+        page = page.child(super::error_strip::inline_validation(
+            ui,
+            "field-error",
+            error,
+            Some("field-error-copy".into()),
+        ));
     }
     full_modal_overlay(
         ui,
@@ -1016,7 +1021,12 @@ pub(super) fn control_modal(ui: &Ui, state: &AppState) -> Option<El> {
             .child(content),
     );
     if let Some(error) = error {
-        wrap = wrap.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
+        wrap = wrap.child(super::error_strip::inline_validation(
+            ui,
+            "field-error",
+            error,
+            Some("field-error-copy".into()),
+        ));
     }
     let body = col()
         .key(format!("section-{title}"))

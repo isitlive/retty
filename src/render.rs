@@ -196,6 +196,26 @@ pub enum CursorShape {
     Bar,
 }
 
+pub fn resolve_cursor_style(
+    vt_style: retty_vt::CursorStyle,
+    default_shape: crate::config::TerminalCursorShape,
+    default_blink: bool,
+) -> retty_vt::CursorStyle {
+    use crate::config::TerminalCursorShape;
+    use retty_vt::CursorStyle as Style;
+    if vt_style != Style::Default {
+        return vt_style;
+    }
+    match (default_shape, default_blink) {
+        (TerminalCursorShape::Block, true) => Style::BlinkBlock,
+        (TerminalCursorShape::Block, false) => Style::SteadyBlock,
+        (TerminalCursorShape::Underline, true) => Style::BlinkUnderline,
+        (TerminalCursorShape::Underline, false) => Style::SteadyUnderline,
+        (TerminalCursorShape::Bar, true) => Style::BlinkVerticalBar,
+        (TerminalCursorShape::Bar, false) => Style::SteadyVerticalBar,
+    }
+}
+
 pub fn cursor_shape(style: retty_vt::CursorStyle) -> CursorShape {
     use retty_vt::CursorStyle as Style;
     match style {
@@ -1416,6 +1436,34 @@ mod tests {
         eprintln!(
             "perf_render_grid_incremental (120x40, 1 row dirty): p50={:?} p95={:?} max={:?}",
             samples[250], samples[475], samples[499]
+        );
+    }
+
+    #[test]
+    fn resolve_cursor_style_uses_config_defaults_unless_program_overrides() {
+        use crate::config::TerminalCursorShape;
+        use retty_vt::CursorStyle as Style;
+
+        assert_eq!(
+            resolve_cursor_style(Style::Default, TerminalCursorShape::Bar, true),
+            Style::BlinkVerticalBar
+        );
+        assert_eq!(
+            resolve_cursor_style(Style::Default, TerminalCursorShape::Bar, false),
+            Style::SteadyVerticalBar
+        );
+        assert_eq!(
+            resolve_cursor_style(Style::Default, TerminalCursorShape::Underline, true),
+            Style::BlinkUnderline
+        );
+        assert_eq!(
+            resolve_cursor_style(Style::Default, TerminalCursorShape::Block, false),
+            Style::SteadyBlock
+        );
+        // Program-explicit DECSCUSR stays preserved.
+        assert_eq!(
+            resolve_cursor_style(Style::SteadyUnderline, TerminalCursorShape::Bar, true),
+            Style::SteadyUnderline
         );
     }
 }

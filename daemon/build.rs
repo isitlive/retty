@@ -27,6 +27,10 @@ fn main() -> io::Result<()> {
     files.push(workspace.join("vt/Cargo.toml"));
     sources(&workspace.join("net/src"), &mut files)?;
     files.push(workspace.join("net/Cargo.toml"));
+    let helper_protocol = workspace.join("net-helper/src/protocol.rs");
+    if helper_protocol.is_file() {
+        files.push(helper_protocol);
+    }
     let lock = workspace.join("Cargo.lock");
     if lock.is_file() {
         files.push(lock);
@@ -45,48 +49,6 @@ fn main() -> io::Result<()> {
     println!(
         "cargo:rustc-env=RETTY_BUILD_FINGERPRINT={:x}",
         hash.finalize()
-    );
-
-    // Also compute the deterministic cross-platform source fingerprint for `retty-net-helper`
-    // so `retty-daemon` verifies the exact running helper build (not just semver).
-    let helper_dir = workspace.join("net-helper");
-    let mut helper_files = vec![helper_dir.join("Cargo.toml"), helper_dir.join("build.rs")];
-    sources(&helper_dir.join("src"), &mut helper_files)?;
-    sources(&helper_dir.join("bpf"), &mut helper_files)?;
-    let mut helper_entries: Vec<(String, PathBuf)> = helper_files
-        .into_iter()
-        .map(|path| {
-            let rel = path
-                .strip_prefix(&helper_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (rel, path)
-        })
-        .collect();
-    helper_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut helper_hash = Sha256::new();
-    for (rel, path) in helper_entries {
-        println!("cargo:rerun-if-changed={}", path.display());
-        helper_hash.update(rel.as_bytes());
-        helper_hash.update([0]);
-        let raw = fs::read(&path)?;
-        let mut normalized = Vec::with_capacity(raw.len());
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
-                i += 1;
-                continue;
-            }
-            normalized.push(raw[i]);
-            i += 1;
-        }
-        helper_hash.update(&normalized);
-        helper_hash.update([0]);
-    }
-    println!(
-        "cargo:rustc-env=RETTY_HELPER_BUILD_FINGERPRINT={:x}",
-        helper_hash.finalize()
     );
     Ok(())
 }

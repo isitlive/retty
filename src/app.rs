@@ -27,7 +27,6 @@ use crate::config::{AppConfig, PageRuntime, RuntimeState, TabMetadata, config_di
 use crate::remote::DaemonLink;
 use crate::terminal::{
     DrainBudget, INITIAL_COLS, INITIAL_ROWS, KeyModes, SessionStatus, SharedWaker, TerminalSession,
-    encode_key,
 };
 
 pub const PRIMARY_PANE: &str = "pane-primary";
@@ -165,6 +164,9 @@ pub struct AppState {
     #[cfg(unix)]
     pub(crate) upload_cancels: HashMap<usize, crate::upload::Cancellation>,
     pub notice: Option<Toast>,
+    pub(crate) error_seq: u64,
+    pub active_errors: Vec<crate::debug_log::ActiveError>,
+    pub(crate) debug_log_errors_only: bool,
     /// Geometry belongs to the visible slots, never to an individual session.
     pub grid: Vec<(u16, u16)>,
     pane_rects: Vec<Option<[f32; 4]>>,
@@ -247,7 +249,7 @@ pub struct AppState {
     pub(crate) ssh_picker_rx: Option<std::sync::mpsc::Receiver<Vec<crate::config::Machine>>>,
     pub(crate) ssh_loading: bool,
     /// Dirty-gate key for `fit_visible()` in `poll()`.
-    last_fit_key: Option<(String, Vec<usize>, u32, u32, u32)>,
+    last_fit_key: Option<(String, Vec<usize>, u32, u32, u32, u32)>,
     /// Transient layer above the workspace.
     pub panel: Panel,
     /// Nested management/configuration modal rendered strictly above Control Mode.
@@ -518,12 +520,14 @@ impl AppState {
             Ok(loaded) => loaded,
             Err(error) => {
                 // Do not overwrite malformed or inaccessible files with an empty workspace.
+                crate::debug_log::init_desktop(Some(&dir.join("logs")), false);
                 let mut state = Self::with_config(AppConfig::default());
                 state.ensure_terminal();
-                state.warn(tr!("app.fallback", error = error));
+                state.warn_for(None, "storage", tr!("app.fallback", error = error));
                 return state;
             }
         };
+        crate::debug_log::init_desktop(Some(&dir.join("logs")), config.debug_log);
         config.appearance.language.apply();
         let mut state = Self::with_config(config);
         #[cfg(unix)]
@@ -605,11 +609,13 @@ impl AppState {
 
     /// A state that neither touches files nor the daemon, for tests.
     pub fn with_config(config: AppConfig) -> Self {
+        crate::debug_log::ensure_ring_sink();
         let mut config = config;
         config.repair();
         let forward_idle = config.forward_idle_minutes;
         let notify_hud_enabled = config.notify_hud;
         let notify_sound_enabled = config.notify_sound;
+        let notify_focused_sound = config.notify_focused_sound;
         let notify_delay_secs = config.notify_delay_secs;
         let notify_scope = config.notify_scope;
         let permissions_checked_version = config.permissions_checked_version.clone();
@@ -660,6 +666,9 @@ impl AppState {
             #[cfg(unix)]
             upload_cancels: HashMap::new(),
             notice: None,
+            error_seq: 0,
+            active_errors: Vec::new(),
+            debug_log_errors_only: false,
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
             cell_width: 7.8,
@@ -741,6 +750,7 @@ impl AppState {
                 hud_enabled: notify_hud_enabled,
                 sound_enabled: notify_sound_enabled,
                 only_when_unfocused: true,
+                focused_bell_sound: notify_focused_sound,
                 settle_delay_secs: notify_delay_secs,
                 scope: notify_scope,
             }),
@@ -792,11 +802,18 @@ impl AppState {
 
     /// Height of one terminal row in points.
     pub fn line_height(&self) -> f32 {
-        Self::line_height_for(self.config.font_size)
+        Self::line_height_for_ratio(self.config.font_size, self.config.line_height)
     }
 
-    pub fn line_height_for(size: f32) -> f32 {
-        size * 1.56
+    pub fn line_height_for_ratio(size: f32, ratio: f32) -> f32 {
+        size * ratio
+    }
+
+    pub(crate) fn reapply_terminal_metrics(&mut self) {
+        for slot in 0..self.grid.len() {
+            self.update_grid(slot);
+        }
+        self.fit_visible();
     }
 
     /// Changes the font size by `delta` points (0 resets it) and keeps it in the config.
@@ -808,10 +825,7 @@ impl AppState {
         };
         if size != self.config.font_size {
             self.config.font_size = size;
-            for slot in 0..self.grid.len() {
-                self.update_grid(slot);
-            }
-            self.fit_visible();
+            self.reapply_terminal_metrics();
             self.save();
         }
     }
@@ -890,43 +904,35 @@ impl AppState {
         }
     }
 
-    /// Structured daemon version and upgrade state for the local machine or a connected remote host.
+    /// Structured daemon protocol and upgrade state for the local machine or a connected remote host.
     pub fn daemon_summary(&self, machine_id: &str) -> Option<DaemonSummary> {
         #[cfg(unix)]
         {
             let machine = self.config.machine(machine_id)?;
-            let expected = retty_daemon::build_id();
-            let expected_short = retty_daemon::short_build_id(expected);
+            let expected_protocol = retty_daemon::PROTOCOL_VERSION;
             if machine.is_local() {
                 let info = self.daemon.as_ref()?.info.as_ref()?;
-                let up_to_date =
-                    info.build == expected && info.protocol == retty_daemon::PROTOCOL_VERSION;
+                let up_to_date = info.protocol == expected_protocol;
                 return Some(DaemonSummary {
-                    short_build: retty_daemon::short_build_id(&info.build),
-                    build: info.build.clone(),
-                    expected_short_build: expected_short,
                     protocol: info.protocol,
                     pid: info.pid,
+                    sessions: info.sessions,
                     platform: format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH),
                     up_to_date,
-                    can_upgrade: !up_to_date,
                     upgrading: false,
                     has_payload: true,
                 });
             }
-            let (build, protocol, pid, os, arch) = self.hosts.daemon_info(machine_id)?;
-            let up_to_date = build == expected && protocol == retty_daemon::PROTOCOL_VERSION;
+            let (protocol, pid, sessions, os, arch) = self.hosts.daemon_summary_raw(machine_id)?;
+            let up_to_date = protocol == expected_protocol;
             let has_payload = crate::deploy::has_payload_for(os, arch);
             let upgrading = self.hosts.is_upgrading(machine_id);
             Some(DaemonSummary {
-                short_build: retty_daemon::short_build_id(&build),
-                build,
-                expected_short_build: expected_short,
                 protocol,
                 pid,
+                sessions,
                 platform: format!("{os} · {arch}"),
                 up_to_date,
-                can_upgrade: !up_to_date && has_payload && !upgrading,
                 upgrading,
                 has_payload,
             })
@@ -941,6 +947,16 @@ impl AppState {
     /// Triggers a non-destructive daemon upgrade (`retire()` + restart) for the local machine
     /// or a connected remote host, keeping existing PTYs alive.
     pub fn upgrade_daemon(&mut self, machine_id: &str) {
+        self.deploy_daemon_action(machine_id, false);
+    }
+
+    /// Reinstalls the daemon (re-uploading even when the remote file matches) and refreshes
+    /// the public daemon without terminating active PTYs.
+    pub fn reinstall_daemon(&mut self, machine_id: &str) {
+        self.deploy_daemon_action(machine_id, true);
+    }
+
+    fn deploy_daemon_action(&mut self, machine_id: &str, force_upload: bool) {
         #[cfg(unix)]
         {
             let Some(machine) = self.config.machine(machine_id) else {
@@ -949,13 +965,13 @@ impl AppState {
             if machine.is_local() {
                 match DaemonLink::connect_or_start() {
                     Ok(link) => {
-                        let version = link
-                            .info
-                            .as_ref()
-                            .map(|i| retty_daemon::short_build_id(&i.build))
-                            .unwrap_or_else(|| {
-                                retty_daemon::short_build_id(retty_daemon::build_id())
-                            });
+                        let protocol = format!(
+                            "p{}",
+                            link.info
+                                .as_ref()
+                                .map(|i| i.protocol)
+                                .unwrap_or(retty_daemon::PROTOCOL_VERSION)
+                        );
                         let identity = crate::core::host_lifecycle::HostIdentity {
                             socket: link.socket.clone(),
                             daemon_pid: link.info.as_ref().map(|i| i.pid),
@@ -974,17 +990,21 @@ impl AppState {
                                 },
                             );
                         }
-                        self.acknowledge(tr!("daemon.upgraded", version = version));
+                        self.acknowledge(tr!("daemon.upgraded", protocol = protocol));
                     }
                     Err(error) => self.warn(error),
                 }
                 return;
             }
-            self.upgrade_remote_daemon(machine_id);
+            if force_upload {
+                self.reinstall_remote_daemon(machine_id);
+            } else {
+                self.upgrade_remote_daemon(machine_id);
+            }
         }
         #[cfg(not(unix))]
         {
-            let _ = machine_id;
+            let _ = (machine_id, force_upload);
         }
     }
 
@@ -1256,10 +1276,7 @@ impl AppState {
     pub fn set_cell_width(&mut self, width: f32) {
         if width > 2.0 && (width - self.cell_width).abs() > 0.01 {
             self.cell_width = width;
-            for slot in 0..self.grid.len() {
-                self.update_grid(slot);
-            }
-            self.fit_visible();
+            self.reapply_terminal_metrics();
         }
     }
 
@@ -1283,17 +1300,164 @@ impl AppState {
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn acknowledge(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        crate::debug_log::log(retty_net::diag::LogLevel::Info, "app.notice", &message);
         self.notice = Some(Toast {
-            message: message.into(),
+            message,
             warning: false,
             until: None,
         });
     }
 
     pub fn warn(&mut self, message: impl Into<String>) {
+        self.warn_for(None, "app.warn", message);
+    }
+
+    pub(crate) fn warn_for(
+        &mut self,
+        host: Option<&str>,
+        source: &'static str,
+        message: impl Into<String>,
+    ) {
+        let raw = message.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let message = trimmed.to_owned();
+        crate::debug_log::log(
+            retty_net::diag::LogLevel::Warn,
+            source,
+            match host {
+                Some(h) => format!("[host={h}] {message}"),
+                None => message.clone(),
+            },
+        );
+        crate::debug_log::push_active_error(
+            &mut self.error_seq,
+            &mut self.active_errors,
+            host.map(str::to_owned),
+            source,
+            &message,
+        );
         self.notice = Some(Toast {
-            message: message.into(),
+            message,
             warning: true,
+            until: None,
+        });
+    }
+
+    pub fn dismiss_active_error(&mut self, id: u64) {
+        if let Some(pos) = self.active_errors.iter().position(|e| e.id == id) {
+            let removed = self.active_errors.remove(pos);
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|t| t.warning && t.message == removed.message)
+            {
+                self.notice = None;
+            }
+            #[cfg(unix)]
+            if let Some(host) = removed.host.as_deref() {
+                if removed.source == "share" {
+                    self.hosts.clear_share_error(host);
+                } else if !self
+                    .active_errors
+                    .iter()
+                    .any(|e| e.host.as_deref() == Some(host) && e.source != "share")
+                {
+                    self.hosts.clear_host_error(host);
+                }
+            }
+        }
+    }
+
+    pub fn dismiss_all_errors(&mut self) {
+        #[cfg(unix)]
+        for err in &self.active_errors {
+            if let Some(host) = err.host.as_deref() {
+                if err.source == "share" {
+                    self.hosts.clear_share_error(host);
+                } else {
+                    self.hosts.clear_host_error(host);
+                }
+            }
+        }
+        self.active_errors.clear();
+        if self.notice.as_ref().is_some_and(|t| t.warning) {
+            self.notice = None;
+        }
+    }
+
+    pub(crate) fn clear_host_errors(&mut self, host: &str, source: Option<&str>) {
+        let mut removed_msgs = Vec::new();
+        self.active_errors.retain(|err| {
+            let host_match = err.host.as_deref() == Some(host);
+            let source_match = source.is_none_or(|s| err.source == s);
+            let remove = host_match && source_match;
+            if remove {
+                removed_msgs.push(err.message.clone());
+            }
+            !remove
+        });
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|t| t.warning && removed_msgs.iter().any(|m| m == &t.message))
+        {
+            self.notice = None;
+        }
+    }
+
+    pub fn copy_diagnostic_report(&mut self, tx: &mut rune::Tx) {
+        let report = crate::debug_log::format_diagnostic_report(self);
+        tx.copy(report);
+        self.acknowledge(tr!("logs.copiedReport"));
+    }
+
+    pub fn copy_debug_logs(&mut self, errors_only: bool, tx: &mut rune::Tx) {
+        let lines: Vec<String> = crate::debug_log::snapshot()
+            .into_iter()
+            .filter(|e| {
+                !errors_only
+                    || matches!(
+                        e.level,
+                        retty_net::diag::LogLevel::Error | retty_net::diag::LogLevel::Warn
+                    )
+            })
+            .map(|e| e.format_line())
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        tx.copy(lines.join("\n"));
+        self.acknowledge(tr!("logs.copied"));
+    }
+
+    pub fn open_logs_dir(&mut self, tx: &mut rune::Tx) {
+        let dir = crate::debug_log::active_logs_dir();
+        if let Err(err) = retty_net::diag::ensure_private_log_dir(&dir) {
+            self.warn_for(
+                None,
+                "logs",
+                tr!("file.openError", error = format_args!("{err:?}")),
+            );
+            return;
+        }
+        if let Err(err) = tx.open_path(dir) {
+            self.warn_for(
+                None,
+                "logs",
+                tr!("file.openError", error = format_args!("{err:?}")),
+            );
+        }
+    }
+
+    pub fn clear_debug_logs(&mut self) {
+        crate::debug_log::clear_ring();
+        self.notice = Some(Toast {
+            message: tr!("logs.cleared").into(),
+            warning: false,
             until: None,
         });
     }
@@ -1423,8 +1587,20 @@ impl AppState {
         self.reduce_motion() || self.system_reduced_motion.get()
     }
 
+    pub(crate) fn resolve_cursor_style(
+        &self,
+        vt_style: retty_vt::CursorStyle,
+    ) -> retty_vt::CursorStyle {
+        crate::render::resolve_cursor_style(
+            vt_style,
+            self.config.cursor_shape,
+            self.config.cursor_blink,
+        )
+    }
+
     pub(crate) fn cursor_visible(&self, style: retty_vt::CursorStyle) -> bool {
-        !crate::render::cursor_blinks(style)
+        let resolved = self.resolve_cursor_style(style);
+        !crate::render::cursor_blinks(resolved)
             || self.cursor_reduce_motion()
             || self.cursor_blink.visible
     }
@@ -1692,7 +1868,9 @@ impl AppState {
                     && session.scroll_offset() == 0
                     && !session.screen().hide_cursor()
                     && !session.steady_inline_cursor()
-                    && crate::render::cursor_blinks(session.screen().cursor_style())
+                    && crate::render::cursor_blinks(
+                        self.resolve_cursor_style(session.screen().cursor_style()),
+                    )
             });
         let (blink_changed, blink_delay) = self.cursor_blink.advance(clock, blink_active);
         changed |= blink_changed;
@@ -1759,14 +1937,11 @@ impl AppState {
             wake::DRAIN_MORE,
             more.then_some(Duration::from_millis(1)),
         );
-        if let Some(id) = self.focused_id()
+        if self.window_focused
+            && let Some(id) = self.focused_id()
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)
         {
-            let prev = self.bells_seen.insert(id, bells).unwrap_or(0);
-            if bells > prev {
-                self.bell_flash.insert(id, (bells, clock + 0.48));
-                changed = true;
-            }
+            self.bells_seen.insert(id, bells);
             #[cfg(unix)]
             if matches!(self.panel, Panel::None)
                 && let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal)
@@ -1774,20 +1949,6 @@ impl AppState {
                 self.signals_seen.insert(id, seq);
             }
         }
-        let mut bell_wake: Option<f64> = None;
-        if !self.bell_flash.is_empty() {
-            let before = self.bell_flash.len();
-            self.bell_flash.retain(|_, &mut (_, until)| {
-                if clock >= until {
-                    false
-                } else {
-                    bell_wake = Some(bell_wake.map_or(until, |cur| cur.min(until)));
-                    true
-                }
-            });
-            changed |= self.bell_flash.len() != before;
-        }
-        wake::set_deadline(tx, wake::BELL_FLASH, bell_wake);
         changed |= self.poll_tools_and_network(clock, tx);
         {
             let flow_visible = self.overview_graph_open()
@@ -1810,7 +1971,21 @@ impl AppState {
         }
         changed |= self.update_tray(clock, tx);
         self.last_clock = clock;
-        self.poll_notifications(clock, tx);
+        changed |= self.poll_notifications(clock, tx);
+        let mut bell_wake: Option<f64> = None;
+        if !self.bell_flash.is_empty() {
+            let before = self.bell_flash.len();
+            self.bell_flash.retain(|_, &mut (_, until)| {
+                if clock >= until {
+                    false
+                } else {
+                    bell_wake = Some(bell_wake.map_or(until, |cur| cur.min(until)));
+                    true
+                }
+            });
+            changed |= self.bell_flash.len() != before;
+        }
+        wake::set_deadline(tx, wake::BELL_FLASH, bell_wake);
         let mut resize_wake = None;
         if let Some((id, deadline)) = self.resize_hint {
             let until = deadline.unwrap_or(clock + 0.7);
@@ -1843,9 +2018,10 @@ impl AppState {
             self.main_width.to_bits(),
             self.main_height.to_bits(),
             self.config.font_size.to_bits(),
+            self.config.line_height.to_bits(),
         );
         if self.last_fit_key.as_ref() != Some(&fit_key) {
-            self.fit_visible();
+            self.reapply_terminal_metrics();
             self.last_fit_key = Some(fit_key);
         }
         if let Panel::Settings(form) = &mut self.panel

@@ -111,6 +111,12 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
             &BOOK_OPEN,
         ),
         (
+            "logs-tab",
+            tr!(ui, "settings.logs"),
+            SettingsTab::Logs,
+            &FILE_CODE,
+        ),
+        (
             "about-tab",
             tr!(ui, "settings.about"),
             SettingsTab::About,
@@ -155,26 +161,23 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
             }
             item = item.child(active_pill);
         }
+        item = item.child(
+            symbol(icon, icon_size::CONTROL, tone)
+                .key(format!("{key}-icon"))
+                .shrink_by(0.),
+        );
         if compact_rail {
-            item = item
-                .center()
-                .child(symbol(icon, 16., tone).key(format!("{key}-icon")));
+            item = item.center();
         } else {
-            item = item
-                .child(
-                    symbol(icon, 15., tone)
-                        .key(format!("{key}-icon"))
-                        .shrink_by(0.),
-                )
-                .child(
-                    text(label)
-                        .key(format!("{key}-label"))
-                        .font(label_font(13., if active { 620. } else { 510. }))
-                        .color(if active { ui.foreground } else { ui.muted })
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade(),
-                );
+            item = item.child(
+                text(label)
+                    .key(format!("{key}-label"))
+                    .font(label_font(13., if active { 620. } else { 510. }))
+                    .color(if active { ui.foreground } else { ui.muted })
+                    .min_w(0.)
+                    .grow(1.)
+                    .truncate_fade(),
+            );
         }
         nav = nav.child(item);
     }
@@ -267,11 +270,12 @@ pub(in crate::ui::forms) fn surface(
                     .child(lead(tr!(cui, "settings.shortcuts"), reset_shortcuts(cui)))
                     .child(shortcuts(cui, form)),
                 SettingsTab::Help => help::view(cui),
+                SettingsTab::Logs => logs::view(cui, state, form),
                 SettingsTab::About | SettingsTab::Servers => unreachable!(),
             };
             let max_width = match form.tab {
                 SettingsTab::Appearance => 940.,
-                SettingsTab::Help => 860.,
+                SettingsTab::Help | SettingsTab::Logs => 860.,
                 _ => 780.,
             };
             let margin = ((cui.panel.width - max_width) * 0.5).max(if cui.panel.width < 600. {
@@ -323,13 +327,14 @@ pub(in crate::ui::forms) fn surface(
         .min_h(0.)
         .grow(1.);
     if let Some(err) = form.error.as_ref() {
-        settings_body = settings_body.child(
-            hint(cui, err.clone())
-                .key("field-error")
-                .color(cui.warning)
-                .px(24.)
-                .pt(8.),
-        );
+        settings_body = settings_body.child(row().w_full().px(24.).pt(8.).child(
+            super::super::error_strip::inline_validation(
+                cui,
+                "field-error",
+                err,
+                Some("field-error-copy".into()),
+            ),
+        ));
     }
     settings_body = settings_body.child(pane_wrap);
 

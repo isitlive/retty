@@ -1,63 +1,6 @@
-use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_files(&path, files)?;
-        } else if path.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn emit_helper_fingerprint(manifest_dir: &Path) -> io::Result<()> {
-    let helper_dir = manifest_dir.join("net-helper");
-    let mut files = vec![helper_dir.join("Cargo.toml"), helper_dir.join("build.rs")];
-    collect_files(&helper_dir.join("src"), &mut files)?;
-    collect_files(&helper_dir.join("bpf"), &mut files)?;
-    let mut entries: Vec<(String, PathBuf)> = files
-        .into_iter()
-        .map(|path| {
-            let rel = path
-                .strip_prefix(&helper_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (rel, path)
-        })
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut hash = Sha256::new();
-    for (rel, path) in entries {
-        println!("cargo:rerun-if-changed={}", path.display());
-        hash.update(rel.as_bytes());
-        hash.update([0]);
-        let raw = fs::read(&path)?;
-        let mut normalized = Vec::with_capacity(raw.len());
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
-                i += 1;
-                continue;
-            }
-            normalized.push(raw[i]);
-            i += 1;
-        }
-        hash.update(&normalized);
-        hash.update([0]);
-    }
-    println!(
-        "cargo:rustc-env=RETTY_HELPER_BUILD_FINGERPRINT={:x}",
-        hash.finalize()
-    );
-    Ok(())
-}
 
 fn write_payload_table(
     out_file: &Path,
@@ -82,10 +25,8 @@ fn write_payload_table(
 }
 
 fn main() -> io::Result<()> {
-    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     rune_i18n::codegen::generate(Path::new("i18n"), &out)?;
-    emit_helper_fingerprint(&manifest_dir)?;
 
     // Build server binaries before the desktop, then carry the Linux payloads
     // inside the desktop itself. A copied release executable must not lose the

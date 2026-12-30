@@ -1100,6 +1100,13 @@ fn agent_loop(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                crate::diag::warn(
+                    "net.relay",
+                    format!(
+                        "relay agent '{}' session to {} failed: {err}",
+                        config.node, config.server
+                    ),
+                );
                 if err.kind() == io::ErrorKind::PermissionDenied {
                     // Authentication error: back off longer so we don't spam the relay.
                     backoff = Duration::from_secs(15);

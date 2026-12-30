@@ -10,23 +10,15 @@
 //!    - Status + badge:     `"Build 01 · 在线"`
 //! 3. **Bounded Detail Lines**: Optional lines below the header explain side effects,
 //!    live telemetry, or failure causes. Blank lines are stripped automatically.
-//! 4. **Shared Semantic Builders**: Proxy shields and shortcut-backed buttons route
+//! 4. **Shared Semantic Builders**: Network icons and shortcut-backed buttons route
 //!    through this module so identical icons never show conflicting terminology.
 
 use rune::El;
 
+use super::icons::ProxyIcon;
 use super::theme::Ui;
 use crate::app::AppState;
 use crate::shortcuts::{ShortcutAction, effective_binding};
-
-/// Semantic category for a proxy-sharing shield indicator or mode selector.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ProxyTooltipKind {
-    Direct,
-    Env,
-    Transparent,
-    Stale,
-}
 
 /// Normalizes a concise action title (trims outer whitespace and strips stray input
 /// placeholder ellipses so search/filter placeholders never leak into button tooltips).
@@ -111,42 +103,31 @@ pub(super) fn attach_when(node: El, condition: bool, tip: impl Into<String>) -> 
     }
 }
 
-/// Canonical tooltip for all proxy mode shields and mode selectors across Work Mode,
-/// Overview machine cards, Machine Tools, and Server Topology.
-pub(super) fn proxy_shield(
-    ui: &Ui,
-    kind: ProxyTooltipKind,
-    port: Option<u16>,
-    reason: Option<&str>,
-) -> String {
-    let (title, summary) = match kind {
-        ProxyTooltipKind::Direct => (
-            tr!(ui, "control.netModeDirect"),
-            tr!(ui, "tooltip.netDirectDetail"),
-        ),
-        ProxyTooltipKind::Env => (
-            tr!(ui, "control.netModeEnv"),
-            tr!(ui, "tooltip.netEnvDetail"),
-        ),
-        ProxyTooltipKind::Transparent => (
-            tr!(ui, "control.netModeAuto"),
-            tr!(ui, "tooltip.netTransparentDetail"),
-        ),
-        ProxyTooltipKind::Stale => (
-            tr!(ui, "tabs.staleProxy"),
-            tr!(ui, "tooltip.netStaleDetail"),
-        ),
+/// Separate a preference for new terminals from their reported network state.
+pub(super) fn proxy(ui: &Ui, kind: ProxyIcon, port: Option<u16>, reason: Option<&str>) -> String {
+    let title = kind.label(ui);
+    let summary = match kind {
+        ProxyIcon::Direct => tr!(ui, "tooltip.netDirectDetail"),
+        ProxyIcon::Env => tr!(ui, "tooltip.netEnvDetail"),
+        ProxyIcon::Auto => tr!(ui, "tooltip.netAutoDetail"),
+        ProxyIcon::Transparent => tr!(ui, "tooltip.netTransparentDetail"),
+        ProxyIcon::Stale => tr!(ui, "tooltip.netStaleDetail"),
+        ProxyIcon::Failed => tr!(ui, "tooltip.netFailedDetail"),
+        ProxyIcon::Unknown => tr!(ui, "tooltip.netUnknownDetail"),
+        ProxyIcon::Mixed => tr!(ui, "tooltip.netMixedDetail"),
     };
     let header = match port {
-        Some(port) if !matches!(kind, ProxyTooltipKind::Direct) => {
+        Some(port)
+            if matches!(
+                kind,
+                ProxyIcon::Env | ProxyIcon::Transparent | ProxyIcon::Stale
+            ) =>
+        {
             format!("{title} · {}", tr!(ui, "sidebar.reverse", port = port))
         }
         _ => title.to_owned(),
     };
-    match reason.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(reason) => lines([header.as_str(), reason]),
-        None => lines([header.as_str(), summary]),
-    }
+    lines([header.as_str(), summary, reason.unwrap_or_default()])
 }
 
 #[cfg(test)]

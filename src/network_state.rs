@@ -308,10 +308,10 @@ pub struct CachedTerminalNet {
     pub helper_generation: u64,
 }
 
-/// Version relationship between a remote running helper and this desktop's expected build (#35).
+/// Protocol compatibility between a remote running helper and this desktop's expected capability set (#35).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
-pub enum HelperVersionRelation {
+pub enum HelperCapabilityRelation {
     Match,
     Outdated,
     NewerIncompatible,
@@ -328,33 +328,44 @@ pub fn parse_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Compares a remote helper's `(version, build)` against this desktop's expected build (#35).
+/// Parses numeric helper protocol generation `N` from `<semver>+helper.<N>[+<hash>]`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn helper_protocol_version(build: &str) -> Option<u32> {
+    let tail = build.split_once("+helper.")?.1;
+    let num = tail.split(['+', '.', '-']).next()?;
+    (!num.is_empty()).then(|| num.parse::<u32>().ok()).flatten()
+}
+
+/// Resolves the remote helper's protocol generation from an explicit `protocol`
+/// field first, falling back to `+helper.<N>` in a legacy `build` tag.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn resolve_helper_protocol(explicit: Option<u32>, build: Option<&str>) -> Option<u32> {
+    explicit.or_else(|| build.and_then(helper_protocol_version))
+}
+
+/// Compares a remote helper's protocol generation against this desktop's expected
+/// protocol generation (`p<N>`), ignoring software release versions and hashes (#35).
 ///
-/// - Exact build fingerprint match -> [`HelperVersionRelation::Match`]
-/// - Older semver OR same semver with different build -> [`HelperVersionRelation::Outdated`]
+/// - Matching protocol generation -> [`HelperCapabilityRelation::Match`]
+///   (no reinstall or helper restart needed)
+/// - Older or unversioned protocol generation -> [`HelperCapabilityRelation::Outdated`]
 ///   (direct upgrade, never stepping through intermediate releases!)
-/// - Strictly newer semver with mismatched build -> [`HelperVersionRelation::NewerIncompatible`]
+/// - Strictly newer protocol generation -> [`HelperCapabilityRelation::NewerIncompatible`]
 ///   (never auto-downgrade; prompt user to update desktop!)
 #[cfg_attr(not(unix), allow(dead_code))]
-pub fn compare_helper_builds(
-    running_version: Option<&str>,
+pub fn compare_helper_protocols(
+    running_protocol: Option<u32>,
     running_build: Option<&str>,
-    expected_version: &str,
-    expected_build: &str,
-) -> HelperVersionRelation {
-    if running_build == Some(expected_build) {
-        return HelperVersionRelation::Match;
+    expected_protocol: u32,
+) -> HelperCapabilityRelation {
+    match resolve_helper_protocol(running_protocol, running_build) {
+        Some(running_proto) => match running_proto.cmp(&expected_protocol) {
+            std::cmp::Ordering::Equal => HelperCapabilityRelation::Match,
+            std::cmp::Ordering::Less => HelperCapabilityRelation::Outdated,
+            std::cmp::Ordering::Greater => HelperCapabilityRelation::NewerIncompatible,
+        },
+        None => HelperCapabilityRelation::Outdated,
     }
-    let remote_ver = running_version
-        .or_else(|| running_build.and_then(|b| b.split('+').next()))
-        .and_then(parse_semver_triple);
-    let local_ver = parse_semver_triple(expected_version);
-    if let (Some(remote), Some(local)) = (remote_ver, local_ver)
-        && remote > local
-    {
-        return HelperVersionRelation::NewerIncompatible;
-    }
-    HelperVersionRelation::Outdated
 }
 
 /// UI-visible lifecycle of `retty-net-helper` for one hosted Linux machine (#35).
@@ -367,10 +378,10 @@ pub enum HelperDeployStatus {
     Probing,
     Missing,
     Outdated {
-        running: Option<String>,
+        running_protocol: Option<u32>,
     },
     NewerIncompatible {
-        running: String,
+        running_protocol: u32,
     },
     Staging,
     AwaitingSudo {
@@ -380,11 +391,30 @@ pub enum HelperDeployStatus {
     Verifying,
     Healthy {
         ipv6_ready: bool,
-        build: String,
+        protocol: u32,
     },
     Failed {
         reason: String,
     },
+}
+
+/// Whether the current helper terminal runs `install` or `uninstall`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum HelperOpKind {
+    #[default]
+    Install,
+    Uninstall,
+}
+
+/// Origin of a helper lifecycle operation so Auto-mode prompt gating remains isolated
+/// from explicit Machine Card component management.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum HelperOpSource {
+    #[default]
+    AutoPrompt,
+    ComponentCard,
 }
 
 /// Per-host helper deployment state fenced by monotonic `operation_id` and
@@ -395,6 +425,8 @@ pub struct HelperHostState {
     pub operation_id: u64,
     pub connection_revision: u64,
     pub status: HelperDeployStatus,
+    pub op_kind: HelperOpKind,
+    pub op_source: HelperOpSource,
     pub helper_restart_generation: u64,
     pub was_installed_before_install: bool,
 }
@@ -410,6 +442,66 @@ impl HelperHostState {
     pub fn invalidate(&mut self) {
         self.operation_id = self.operation_id.wrapping_add(1).max(1);
         self.status = HelperDeployStatus::Idle;
+        self.op_kind = HelperOpKind::Install;
+        self.op_source = HelperOpSource::AutoPrompt;
+    }
+}
+
+/// Live probe report for `retty-net-helper` on a remote host (capability & protocol only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteHelperReport {
+    pub installed: bool,
+    pub helper_running: bool,
+    pub ebpf_ready: bool,
+    pub ipv6_ready: bool,
+    pub binary_lookup: bool,
+    pub hot_reload: bool,
+    pub staged_exists: bool,
+    pub protocol: Option<u32>,
+    pub relation: Option<HelperCapabilityRelation>,
+    pub reason: Option<String>,
+}
+
+/// Live probe report for Mesh / Relay hosting inside a remote daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteRelayReport {
+    pub server_listen: Option<String>,
+    pub agents_connected: usize,
+    pub agents_total: usize,
+    pub online_peers: usize,
+}
+
+/// Aggregated cloud components status report for the Machine Card.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct RemoteComponentsReport {
+    pub probed: bool,
+    pub probing: bool,
+    pub operation_id: u64,
+    pub connection_revision: u64,
+    pub daemon_busy: bool,
+    pub uninstalling_daemon: bool,
+    pub installing_helper: bool,
+    pub uninstalling_helper: bool,
+    pub platform_os: Option<String>,
+    pub cli_ready: bool,
+    pub skill_ready: bool,
+    pub sessions_count: Option<usize>,
+    pub helper: Option<RemoteHelperReport>,
+    pub relay: Option<RemoteRelayReport>,
+    pub error: Option<String>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl RemoteComponentsReport {
+    pub fn next_probe(&mut self, connection_revision: u64) -> u64 {
+        self.operation_id = self.operation_id.wrapping_add(1).max(1);
+        self.connection_revision = connection_revision;
+        self.probing = true;
+        self.error = None;
+        self.operation_id
     }
 }
 
@@ -484,6 +576,7 @@ impl HostTrafficSampler {
 pub struct AppNetworkState {
     pub session_meta: HashMap<usize, CachedTerminalNet>,
     pub helper: HashMap<String, HelperHostState>,
+    pub component_reports: HashMap<String, RemoteComponentsReport>,
     pub traffic: HashMap<String, HostTrafficSampler>,
     pub dismissed_stale_net: HashMap<usize, StaleReason>,
     pub terminals_expanded: HashSet<String>,
@@ -513,6 +606,16 @@ impl AppNetworkState {
     pub fn invalidate_host(&mut self, host: &str) {
         if let Some(entry) = self.helper.get_mut(host) {
             entry.invalidate();
+        }
+        if let Some(report) = self.component_reports.get_mut(host) {
+            report.operation_id = report.operation_id.wrapping_add(1);
+            report.probing = false;
+            report.probed = false;
+            report.daemon_busy = false;
+            report.uninstalling_daemon = false;
+            report.installing_helper = false;
+            report.uninstalling_helper = false;
+            report.helper = None;
         }
         if let Some(sampler) = self.traffic.get_mut(host) {
             sampler.clear();
@@ -656,44 +759,37 @@ mod tests {
     }
 
     #[test]
-    fn issue_35_helper_version_comparison_handles_direct_jump_same_semver_and_newer() {
-        let expected_v = "1.2.0";
-        let expected_b = "1.2.0+helper.2+aaaa";
+    fn issue_35_helper_protocol_comparison_handles_legacy_and_newer() {
+        let expected_proto = 2;
 
-        // Exact match.
+        // Explicit matching protocol stays compatible regardless of build string.
         assert_eq!(
-            compare_helper_builds(Some("1.2.0"), Some(expected_b), expected_v, expected_b),
-            HelperVersionRelation::Match
+            compare_helper_protocols(Some(2), Some("1.0.0+helper.2+aaaa"), expected_proto),
+            HelperCapabilityRelation::Match
         );
-        // Direct jump from much older version (1.0.1 -> 1.2.0).
+        // Legacy helper without explicit `protocol` field resolves `+helper.<N>` from build tag.
         assert_eq!(
-            compare_helper_builds(
-                Some("1.0.1"),
-                Some("1.0.1+helper.1+0000"),
-                expected_v,
-                expected_b
-            ),
-            HelperVersionRelation::Outdated
+            compare_helper_protocols(None, Some("2.4.0+helper.2+bbbb"), expected_proto),
+            HelperCapabilityRelation::Match
         );
-        // Same semver with different source build fingerprint triggers update!
         assert_eq!(
-            compare_helper_builds(
-                Some("1.2.0"),
-                Some("1.2.0+helper.2+bbbb"),
-                expected_v,
-                expected_b
-            ),
-            HelperVersionRelation::Outdated
+            compare_helper_protocols(None, Some("1.4.0+helper.2+99191cc3"), expected_proto),
+            HelperCapabilityRelation::Match
         );
-        // Remote helper newer than desktop -> NewerIncompatible (do NOT auto-downgrade!).
+        // Direct jump from older protocol generation -> Outdated.
         assert_eq!(
-            compare_helper_builds(
-                Some("1.3.0"),
-                Some("1.3.0+helper.2+cccc"),
-                expected_v,
-                expected_b
-            ),
-            HelperVersionRelation::NewerIncompatible
+            compare_helper_protocols(None, Some("1.0.1+helper.1+0000"), expected_proto),
+            HelperCapabilityRelation::Outdated
+        );
+        // Unversioned/unknown protocol -> Outdated.
+        assert_eq!(
+            compare_helper_protocols(None, None, expected_proto),
+            HelperCapabilityRelation::Outdated
+        );
+        // Newer helper protocol than desktop -> NewerIncompatible (do NOT auto-downgrade!).
+        assert_eq!(
+            compare_helper_protocols(Some(9), Some("99.0.0+helper.9"), expected_proto),
+            HelperCapabilityRelation::NewerIncompatible
         );
     }
 

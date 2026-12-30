@@ -170,7 +170,13 @@ jobs:
     needs: [detect, prepare]
     runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 50
+    outputs:
+      acquired: ${{ steps.mark-acquired.outputs.acquired }}
     steps:
+      - name: Mark runner acquired
+        id: mark-acquired
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -305,7 +311,7 @@ jobs:
       (
         needs.prepare.result == 'failure' ||
         needs.verify-linux.result == 'failure' ||
-        needs.verify-macos.result == 'failure' ||
+        (needs.verify-macos.result == 'failure' && needs.verify-macos.outputs.acquired == 'true') ||
         needs.verify-windows.result == 'failure'
       )
     runs-on: ubuntu-22.04

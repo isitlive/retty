@@ -433,7 +433,7 @@ fn relay_hub_node(ui: &Ui, server: &str) -> El {
                 .center()
                 .radius(7.)
                 .fill(ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 }))
-                .child(symbol(&GLOBE, 14.5, ui.accent)),
+                .child(symbol(&BLIND_RELAY, icon_size::CONTROL, ui.accent)),
         )
         .child(
             col()
@@ -589,18 +589,11 @@ fn server_topology_node(
                 .color(ui.muted),
         )
         .children((online && machine.share_network).then(|| {
-            let (icon, tone, kind) = match machine.network_share_mode {
-                crate::config::NetworkShareMode::Auto | crate::config::NetworkShareMode::Tun => (
-                    &NET_PROXY_TRANSPARENT,
-                    ui.accent,
-                    tooltip::ProxyTooltipKind::Transparent,
-                ),
-                crate::config::NetworkShareMode::Env => {
-                    (&NET_PROXY_ENV, ui.online, tooltip::ProxyTooltipKind::Env)
-                }
-            };
-            symbol(icon, 14., tone)
-                .help(tooltip::proxy_shield(ui, kind, None, None))
+            let proxy = ProxyIcon::preference(machine);
+            proxy
+                .render(ui, icon_size::INLINE)
+                .label(proxy.label(ui))
+                .help(tooltip::proxy(ui, proxy, None, None))
                 .shrink_by(0.)
         }));
 

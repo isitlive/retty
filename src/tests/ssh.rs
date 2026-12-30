@@ -318,7 +318,11 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     drag_divider(&mut rt, 110.0);
     let ratio = rt.state.active_group().unwrap().sizes.clone();
     assert_ne!(ratio, split::Sizes::default());
-    rt.state.focused_session().unwrap().send("export KEEP=41\r");
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("export KEEP=41 && echo KEEP_SET\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "KEEP_SET")));
     rt.state.detach_host(&host);
     assert!(wait(&mut rt, |_| !control.exists()));
     rt.state.resume_page();
@@ -383,15 +387,11 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OUTPUT_12")));
     // A request alone does not light the badge. Wait for the SSH master to
     // acknowledge both the reverse SOCKS listener and its cancellation.
-    let badge = format!("network-{host}");
-    assert!(rt.find(&badge).is_none());
+    assert!(rt.state.shared_port(&host).is_none());
     rt.state.toggle_share(&host);
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
     rt.frame(2.0);
-    assert!(rt.find(&badge).is_some());
-    assert!(rt.find(&format!("{badge}-share")).is_some());
-    assert!(rt.find(&format!("status-{badge}")).is_none());
-    assert!(rt.find(&format!("{badge}-forwards")).is_none());
+    assert!(rt.find("work-status-net-mode").is_some());
     assert_eq!(
         rt.state.shared_port(&host),
         Some(retty_net::share::default_share_port(&host))
@@ -399,6 +399,7 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(2.2);
     rt.frame(2.7);
+    assert!(rt.find(&format!("overview-network-{host}")).is_some());
     assert!(rt.find("tools").is_some());
     press_button(&mut rt, "detail-net-off");
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
@@ -546,6 +547,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
                     size: retty_daemon::Size { rows: 24, cols: 80 },
                     args: Vec::new(),
                     env: Vec::new(),
+                    ..Default::default()
                 })
                 .unwrap();
             (child, session.id, hello.protocol, session.pid)
@@ -891,7 +893,11 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
         screen(&rt.state)
     );
     assert!(rt.state.shared_port(&id).is_none());
-    assert!(rt.find("work-status-net-mode").is_none());
+    assert!(rt.find("work-status-net-mode").is_some());
+    assert_eq!(
+        rt.state.terminal_network_state(1).badge_kind(),
+        crate::network_state::NetBadgeKind::Unknown
+    );
     assert!(rt.state.focused_session().unwrap().alive());
     assert!(rt.state.notice.is_some());
     // The master can accept forwarding requests before sshd has handed the PTY to
@@ -964,22 +970,33 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     cfg.save(&dir.path().join("config.json")).unwrap();
     let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
     rt.frame(0.0);
+    let local_page_id = rt.state.active_page_id();
     let local_id = rt.state.focused_id().unwrap();
-    press_button(&mut rt, "connect-machine");
+    press_button(&mut rt, "quick-switch");
     rt.frame(0.45);
+    press_button(&mut rt, "overview-connect-machine");
     rt.frame(0.85);
     press_button(&mut rt, "switch-item-0");
     assert!(wait(&mut rt, |s| s.hosts.connected(&host)));
     rt.frame(0.3);
-    assert_eq!(rt.state.machine_home.as_deref(), Some(host.as_str()));
-    assert!(rt.state.focused_id().is_none());
-    press_button(&mut rt, "home-new-terminal");
+    assert!(rt.state.overview_graph_open());
+    assert_eq!(rt.state.focused_id(), Some(local_id));
+    let remote_page_id = rt
+        .state
+        .config
+        .pages_of(&host)
+        .next()
+        .expect("connect_machine ensures a default workspace")
+        .id
+        .clone();
+    rt.state.select_page(&remote_page_id);
+    rt.state.add_terminal();
     assert!(wait(&mut rt, |s| s
         .focused_session()
         .is_some_and(|t| t.hosted_remote && t.alive())));
     let id = rt.state.focused_id().unwrap();
     rt.frame(2.);
-    assert!(rt.find(&format!("machine-{host}")).is_some());
+    assert_eq!(rt.state.config.active_page().machine_id, host);
     assert!(rt.state.config.active_page().is_root());
     assert!(
         rt.find(&format!("page-{}", rt.state.active_page_id()))
@@ -1012,9 +1029,8 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.paste_content(rune::ClipboardContent::new("").with_files([source.clone()]));
     rt.frame(2.3); // Dispatch the queued Rune clipboard event before switching.
     assert!(rt.state.is_uploading(id));
-    rt.state.connect_machine("local");
-    assert!(rt.state.focused_id().is_none());
-    rt.state.open_home_terminal(local_id);
+    rt.state.show_page(&local_page_id);
+    rt.state.activate_terminal(local_id);
     assert_eq!(rt.state.focused_id(), Some(local_id));
     assert!(wait(&mut rt, |s| !s.paste_core.is_uploading_any()));
     assert!(!screen(&rt.state).contains(".retty/cache"));
@@ -1037,6 +1053,16 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.resolve_file_dialog_files(Some(vec![source.clone()]))
         .unwrap();
     rt.frame(5.4);
+    if rt
+        .state
+        .inbox
+        .send_draft
+        .as_ref()
+        .is_some_and(|d| d.targets.contains("local"))
+    {
+        press_button(&mut rt, "send-target-local");
+        rt.frame(5.45);
+    }
     press_button(&mut rt, &format!("send-target-{host}"));
     rt.frame(5.5);
     press_button(&mut rt, "send-draft-submit");
@@ -1050,6 +1076,7 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
         rt.state.notice
     );
     let receipt = &rt.state.inbox.sent[0];
+    assert_eq!(receipt.host, host);
     let Delivery::Sent(remote) = &receipt.status else {
         panic!()
     };
@@ -1318,7 +1345,7 @@ check() {
     fi
 }
 check '\033[?1u'
-check '\033]11;rgb:fefe/fefe/fefe\033\\'
+check '\033]11;rgb:fafa/fafa/fcfc\033\\'
 printf '\r\nTUI_READY\r\n'
 check '\033[13;2u'
 check '\r'
@@ -1888,4 +1915,139 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     rt.state.close_focused();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
     client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_daemon_share_falls_back_when_preferred_port_is_busy() {
+    use retty_net::share::SHARE_PORT_RANGE;
+    use std::net::TcpListener;
+
+    // Case 1: Only the deterministic preferred share port is occupied -> automatically
+    // negotiate a nearby fallback port and wire it into the remote terminal environment.
+    let mut cfg = local_config();
+    let mut machine = config::Machine::ssh("busy-port", "retty-test");
+    machine.share_network = true;
+    machine.network_share_mode = crate::config::NetworkShareMode::Env;
+    let host = machine.id.clone();
+    let preferred = retty_net::share::default_share_port(&host);
+    let _occupied_preferred = TcpListener::bind(("127.0.0.1", preferred)).unwrap();
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let mut page = config::WorkPage::new("busy", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?} {:?}",
+        rt.state.focused_session().unwrap().status(),
+        rt.state.active_errors
+    );
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
+    let live_port = rt.state.shared_port(&host).unwrap();
+    assert_ne!(live_port, preferred);
+    assert!(SHARE_PORT_RANGE.contains(&live_port));
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("printf 'PROXY=%s\\n' \"$HTTP_PROXY\"\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(
+            &screen(s),
+            &format!("PROXY=http://127.0.0.1:{live_port}")
+        )),
+        "{}",
+        screen(&rt.state)
+    );
+    let socket = base.join("daemon.sock");
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    client.shutdown(true).unwrap();
+    drop(_occupied_preferred);
+
+    // Case 2: Every candidate fallback port is occupied -> remote daemon session STILL
+    // opens cleanly without aborting SSH, turns share off, and surfaces the full error.
+    let mut cfg2 = local_config();
+    let mut machine2 = config::Machine::ssh("all-busy", "retty-test");
+    machine2.share_network = true;
+    let host2 = machine2.id.clone();
+    let preferred2 = retty_net::share::default_share_port(&host2);
+    let span = u64::from(SHARE_PORT_RANGE.end - SHARE_PORT_RANGE.start);
+    let base2_off = u64::from(preferred2 - SHARE_PORT_RANGE.start);
+    let _listeners: Vec<TcpListener> = (0..=5u64)
+        .filter_map(|off| {
+            let p = SHARE_PORT_RANGE.start + ((base2_off + off) % span) as u16;
+            TcpListener::bind(("127.0.0.1", p)).ok()
+        })
+        .collect();
+    let base2 = crate::deploy::test_install_dir(&machine2).unwrap();
+    let _guard2 = TestServer(base2.clone());
+    let mut page2 = config::WorkPage::new("all-busy", &machine2);
+    page2.cwd = base2.clone();
+    cfg2.active_page_id = page2.id.clone();
+    cfg2.upsert_machine(machine2);
+    cfg2.pages.push(page2);
+    let mut state2 = AppState::with_config(cfg2);
+    state2.add_terminal();
+    let mut rt2 = runtime(state2);
+    rt2.frame(0.0);
+    assert!(
+        wait(&mut rt2, |s| s.focused_session().unwrap().alive()),
+        "{:?} {:?}",
+        rt2.state.focused_session().unwrap().status(),
+        rt2.state.active_errors
+    );
+    rt2.state
+        .focused_session()
+        .unwrap()
+        .send("echo SHELL_OPEN_DESPITE_SHARE_FAIL\r");
+    assert!(wait(&mut rt2, |s| has_result_line(
+        &screen(s),
+        "SHELL_OPEN_DESPITE_SHARE_FAIL"
+    )));
+    assert!(!rt2.state.config.machine(&host2).unwrap().share_network);
+    assert!(rt2.state.hosts.last_share_error_for(&host2).is_some());
+    assert!(
+        rt2.state
+            .active_errors
+            .iter()
+            .any(|e| e.host.as_deref() == Some(host2.as_str()) && e.source == "share")
+    );
+    let mut client2 = retty_daemon::Client::connect(&base2.join("daemon.sock")).unwrap();
+    client2.shutdown(true).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_remote_components_probe_reinstall_and_uninstall() {
+    let machine = config::Machine::ssh("components-box", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+
+    let mut conn = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
+    let probe = conn.probe_remote_components().unwrap();
+    assert!(probe.cli_ready);
+    assert!(probe.skill_ready);
+    assert_eq!(probe.platform_os, std::env::consts::OS);
+
+    let info_before = conn.link.info.clone().unwrap();
+    let info_after = conn.reinstall_daemon().unwrap();
+    assert_eq!(info_after.build, retty_daemon::build_id());
+    assert!(info_after.compatible());
+    assert_ne!(
+        info_after.pid, info_before.pid,
+        "reinstall_daemon must genuinely restart the public daemon process"
+    );
+
+    conn.uninstall_remote_daemon().unwrap();
+    assert!(
+        !base.join("daemon").exists() && !base.join("daemon.sock").exists(),
+        "remote daemon files and socket must be removed on uninstall: {}",
+        base.display()
+    );
 }

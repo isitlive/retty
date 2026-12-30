@@ -334,6 +334,7 @@ fn notify_core_boundaries_dedup_priority_and_wake_math() {
         hud_enabled: true,
         sound_enabled: true,
         only_when_unfocused: true,
+        focused_bell_sound: false,
         settle_delay_secs: 5,
         scope: NotifyScope::All,
     });
@@ -409,6 +410,7 @@ fn notify_core_boundaries_dedup_priority_and_wake_math() {
             hud_enabled: true,
             sound_enabled: true,
             only_when_unfocused: true,
+            focused_bell_sound: false,
             settle_delay_secs: 0,
             scope: NotifyScope::All,
         }),
@@ -450,6 +452,7 @@ fn notify_core_boundaries_dedup_priority_and_wake_math() {
             hud_enabled: true,
             sound_enabled: false,
             only_when_unfocused: true,
+            focused_bell_sound: false,
             settle_delay_secs: 0,
             scope: NotifyScope::ImportantOnly,
         }),
@@ -486,6 +489,161 @@ fn notify_core_boundaries_dedup_priority_and_wake_math() {
         page_id: "p1".into(),
     }));
     assert!(core.active_alerts().is_empty());
+}
+
+#[test]
+fn notify_core_unifies_focused_bell_under_policy() {
+    let mut core = NotifyCore::new(NotifyPolicy {
+        hud_enabled: true,
+        sound_enabled: true,
+        only_when_unfocused: true,
+        focused_bell_sound: false,
+        settle_delay_secs: 5,
+        scope: NotifyScope::All,
+    });
+    core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: true,
+            focused_session: Some(1),
+        },
+        0.0,
+    );
+    // Baseline seed produces no flash, card, or chime.
+    assert!(
+        core.step(
+            NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 0)),
+            1.0,
+        )
+        .is_empty()
+    );
+
+    // Focused BEL suppresses HUD cards and chime by default, emitting only FlashBell immediately.
+    let fx1 = core.step(
+        NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 1)),
+        2.0,
+    );
+    assert_eq!(
+        fx1,
+        vec![NotifyEffect::FlashBell {
+            session_id: 1,
+            bell_count: 1,
+        }]
+    );
+    assert!(core.active_alerts().is_empty());
+    assert!(!core.has_pending());
+
+    // Subsequent focused BEL in Idle still triggers FlashBell (not muted by notified_idle_cycle),
+    // and enabling focused_bell_sound shares CHIME_MIN_GAP_SECS throttling.
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            focused_bell_sound: true,
+            ..core.policy()
+        }),
+        3.0,
+    );
+    let fx2 = core.step(
+        NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 2)),
+        4.0,
+    );
+    assert_eq!(
+        fx2,
+        vec![
+            NotifyEffect::FlashBell {
+                session_id: 1,
+                bell_count: 2,
+            },
+            NotifyEffect::PlayChime(AlertKind::Bell),
+        ]
+    );
+    // Rapid repeat inside CHIME_MIN_GAP_SECS suppresses second chime while keeping visual flash.
+    let fx3 = core.step(
+        NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 3)),
+        4.0 + CHIME_MIN_GAP_SECS - 0.1,
+    );
+    assert_eq!(
+        fx3,
+        vec![NotifyEffect::FlashBell {
+            session_id: 1,
+            bell_count: 3,
+        }]
+    );
+
+    // Switching away does not replay the focused bell in background HUD.
+    core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: true,
+            focused_session: Some(2),
+        },
+        5.0,
+    );
+    core.step(
+        NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 3)),
+        6.0,
+    );
+    assert!(!core.has_pending());
+
+    // Refocus session 1 and verify ImportantOnly & Off delivery silence focused BEL uniformly.
+    core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: true,
+            focused_session: Some(1),
+        },
+        7.0,
+    );
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            scope: NotifyScope::ImportantOnly,
+            ..core.policy()
+        }),
+        7.0,
+    );
+    assert!(
+        core.step(
+            NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 4)),
+            8.0,
+        )
+        .is_empty()
+    );
+
+    // Off delivery (hud_enabled = false, sound_enabled = false) silences both flash and chime.
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            hud_enabled: false,
+            sound_enabled: false,
+            only_when_unfocused: true,
+            focused_bell_sound: true,
+            settle_delay_secs: 5,
+            scope: NotifyScope::All,
+        }),
+        8.5,
+    );
+    assert!(
+        core.step(
+            NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 5)),
+            8.6,
+        )
+        .is_empty()
+    );
+
+    // Sound-only (hud_enabled = false, sound_enabled = true) chimes without visual flash.
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            hud_enabled: false,
+            sound_enabled: true,
+            only_when_unfocused: true,
+            focused_bell_sound: true,
+            settle_delay_secs: 5,
+            scope: NotifyScope::All,
+        }),
+        9.0,
+    );
+    assert_eq!(
+        core.step(
+            NotifyEvent::SessionObserved(snap(1, "p1", SessionActivity::Idle, 6)),
+            10.0,
+        ),
+        vec![NotifyEffect::PlayChime(AlertKind::Bell)]
+    );
 }
 
 #[test]

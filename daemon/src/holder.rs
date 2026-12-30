@@ -317,12 +317,16 @@ fn start(socket: &Path, slot: usize) -> io::Result<Holder> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "PTY holder startup failed: {status}"
-            )));
+            let detail = crate::diag::startup_failure_context(socket);
+            crate::diag::error("holder", format!("PTY holder startup failed: {status}"));
+            return Err(io::Error::other(match detail {
+                Some(line) => format!("PTY holder startup failed ({status}): {line}"),
+                None => format!("PTY holder startup failed: {status}"),
+            }));
         }
         if let Ok(mut peer) = Client::connect(&private) {
             peer.hello()?;
+            crate::diag::info("holder", format!("PTY holder slot {slot} ready"));
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
@@ -334,6 +338,10 @@ fn start(socket: &Path, slot: usize) -> io::Result<Holder> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            crate::diag::error(
+                "holder",
+                format!("PTY holder slot {slot} startup timed out"),
+            );
             return Err(io::Error::other("PTY holder startup timed out"));
         }
         std::thread::sleep(Duration::from_millis(10));

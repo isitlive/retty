@@ -14,7 +14,6 @@ mod frame;
 
 pub const INITIAL_ROWS: u16 = 30;
 pub const INITIAL_COLS: u16 = 100;
-const SCROLLBACK: usize = 4_000;
 /// Total PTY bytes one UI pass may parse across every terminal. Keeping this
 /// shared prevents a bank of busy background tabs from multiplying frame time.
 const FRAME_DRAIN_BYTE_BUDGET: usize = 32 * 1024;
@@ -532,7 +531,8 @@ pub fn cells_text(cells: &[CellText], from: u16, to: u16) -> String {
 }
 
 impl TerminalSession {
-    /// Starts `target` in a PTY owned by this process.
+    /// Starts `target` in a PTY owned by this process with the default scrollback capacity.
+    #[cfg(test)]
     pub fn spawn(
         id: usize,
         page_id: String,
@@ -542,6 +542,34 @@ impl TerminalSession {
         init: &[String],
         wake_slot: SharedWaker,
     ) -> Result<Self, String> {
+        Self::spawn_with_scrollback(
+            id,
+            page_id,
+            cwd,
+            target,
+            env,
+            init,
+            wake_slot,
+            crate::config::DEFAULT_SCROLLBACK_LINES,
+        )
+    }
+
+    /// Starts `target` in a PTY owned by this process with an explicit `scrollback` capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_scrollback(
+        id: usize,
+        page_id: String,
+        cwd: PathBuf,
+        target: TerminalTarget,
+        env: &[(String, String)],
+        init: &[String],
+        wake_slot: SharedWaker,
+        scrollback: usize,
+    ) -> Result<Self, String> {
+        let scrollback = scrollback.clamp(
+            crate::config::MIN_SCROLLBACK_LINES,
+            crate::config::MAX_SCROLLBACK_LINES,
+        );
         target.prepare()?;
         let launch = target.launch(&cwd, env, init);
         let system = native_pty_system();
@@ -640,7 +668,7 @@ impl TerminalSession {
             page_id,
             cwd,
             shell_name: target.display_name(),
-            parser: parser(INITIAL_ROWS, INITIAL_COLS, SCROLLBACK),
+            parser: parser(INITIAL_ROWS, INITIAL_COLS, scrollback),
             backend: Backend::Direct(DirectPty {
                 master: pair.master,
                 child,
@@ -1702,6 +1730,45 @@ fn kitty_associated_text(key: &rune::Key, mods: rune::Mods) -> Option<&str> {
 }
 
 pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
+    encode_key_with(key, modes, None, true)
+}
+
+fn shifted_us_ascii(ch: char) -> char {
+    if ch.is_ascii_alphabetic() {
+        return ch.to_ascii_uppercase();
+    }
+    match ch {
+        '`' => '~',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        _ => ch,
+    }
+}
+
+pub fn encode_key_with(
+    key: &rune::KeyEvent,
+    modes: KeyModes,
+    key_base: Option<char>,
+    alt_as_meta: bool,
+) -> Option<Vec<u8>> {
     use rune::Key;
 
     let mods = key.mods;
@@ -1710,16 +1777,39 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         return None;
     }
 
+    // Disabling Option-as-Meta only stops plain Option+character text from turning into
+    // Esc+key so OS layouts can compose symbols (e.g. Option+3 -> '#'); navigation and
+    // control keys (Alt+Arrow, Alt+Enter, Alt+Backspace, F-keys) always preserve Alt.
+    let suppress_text_alt =
+        !alt_as_meta && mods.alt && !mods.ctrl && !mods.logo && matches!(key.key, Key::Text(_));
+    let effective_alt = mods.alt && !suppress_text_alt;
+    let normalized_alt_text = if alt_as_meta
+        && mods.alt
+        && !mods.ctrl
+        && let Key::Text(text) = &key.key
+        && !text.is_ascii()
+        && let Some(base) = key_base
+    {
+        let mapped = if mods.shift {
+            shifted_us_ascii(base)
+        } else {
+            base
+        };
+        Some(mapped.to_string())
+    } else {
+        None
+    };
+
     let modifier = 1
         + u8::from(mods.shift)
-        + 2 * u8::from(mods.alt)
+        + 2 * u8::from(effective_alt)
         + 4 * u8::from(mods.ctrl)
         + 8 * u8::from(mods.logo);
 
     // Kitty takes precedence when both enhanced keyboard protocols are on.
     // Flag 16 only adds a field to sequences enabled by flags 1 or 8.
     if modes.disambiguate || modes.report_all_keys {
-        let modified_text = mods.ctrl || mods.alt || mods.logo;
+        let modified_text = mods.ctrl || effective_alt || mods.logo;
         let code = match &key.key {
             Key::Enter if modes.report_all_keys || modifier > 1 => Some(13),
             Key::Backspace if modes.report_all_keys || modifier > 1 => Some(127),
@@ -1730,7 +1820,11 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
             {
                 let ch = match &key.key {
                     Key::Command(ch) => Some(*ch),
-                    Key::Text(text) => text.chars().next(),
+                    Key::Text(text) => normalized_alt_text
+                        .as_deref()
+                        .unwrap_or(text)
+                        .chars()
+                        .next(),
                     _ => None,
                 };
                 ch.map(|ch| kitty_key_code(ch, mods.ctrl))
@@ -1740,7 +1834,13 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         if let Some(code) = code {
             let text = modes
                 .report_associated_text
-                .then(|| kitty_associated_text(&key.key, mods))
+                .then(|| {
+                    if let Some(mapped) = normalized_alt_text.as_deref() {
+                        Some(mapped)
+                    } else {
+                        kitty_associated_text(&key.key, mods)
+                    }
+                })
                 .flatten();
             return Some(encode_kitty_unicode(code, modifier, text));
         }
@@ -1755,11 +1855,14 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
             Key::Tab if modifier > 1 => Some(9),
             Key::Escape if modifier > 1 => Some(27),
             Key::Command(_) | Key::Text(_)
-                if (mods.ctrl || mods.alt) && modes.modify_other_keys == 2 =>
+                if (mods.ctrl || effective_alt) && modes.modify_other_keys == 2 =>
             {
                 let ch = match &key.key {
                     Key::Command(ch) => Some(*ch),
-                    Key::Text(text) if text.len() == 1 => text.chars().next(),
+                    Key::Text(text) => {
+                        let source = normalized_alt_text.as_deref().unwrap_or(text);
+                        (source.len() == 1).then(|| source.chars().next()).flatten()
+                    }
                     _ => None,
                 };
                 ch.filter(char::is_ascii).map(|c| match c {
@@ -1820,9 +1923,21 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
     };
 
     let bytes = match &key.key {
-        Key::Text(text) if !mods.ctrl => return Some(with_alt(mods.alt, text.as_bytes().to_vec())),
-        Key::Enter => with_alt(mods.alt, b"\r".to_vec()),
-        Key::Backspace => with_alt(mods.alt, vec![0x7f]),
+        Key::Text(text) if !mods.ctrl => {
+            if alt_as_meta {
+                return Some(with_alt(
+                    mods.alt,
+                    normalized_alt_text
+                        .as_deref()
+                        .unwrap_or(text)
+                        .as_bytes()
+                        .to_vec(),
+                ));
+            }
+            return Some(text.as_bytes().to_vec());
+        }
+        Key::Enter => with_alt(effective_alt, b"\r".to_vec()),
+        Key::Backspace => with_alt(effective_alt, vec![0x7f]),
         Key::Tab if mods.shift => b"\x1b[Z".to_vec(),
         Key::Tab => b"\t".to_vec(),
         Key::Escape => vec![0x1b],
@@ -2853,6 +2968,71 @@ mod tests {
         assert_eq!(
             encode(Key::Text("b".into()), Mods::ALT),
             Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Text("∫".into()), Mods::ALT),
+                KeyModes::default(),
+                Some('b'),
+                true
+            ),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Text("∫".into()), Mods::ALT | Mods::SHIFT),
+                KeyModes::default(),
+                Some('b'),
+                true
+            ),
+            Some(b"\x1bB".to_vec())
+        );
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Text("∫".into()), Mods::ALT),
+                KeyModes::default(),
+                Some('b'),
+                false
+            ),
+            Some("∫".as_bytes().to_vec())
+        );
+        // Shifted macOS Option+punctuation (e.g. Option+Shift+. -> Alt+'>') preserves shifted ASCII.
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Text("˘".into()), Mods::ALT | Mods::SHIFT),
+                KeyModes::default(),
+                Some('.'),
+                true
+            ),
+            Some(b"\x1b>".to_vec())
+        );
+        // Disabling Option-as-Meta must still preserve Alt on non-text keys (Enter/Arrows/Backspace).
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Enter, Mods::ALT),
+                KeyModes::default(),
+                None,
+                false
+            ),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Left, Mods::ALT),
+                KeyModes::default(),
+                None,
+                false
+            ),
+            Some(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            encode_key_with(
+                &event(Key::Backspace, Mods::ALT),
+                KeyModes::default(),
+                None,
+                false
+            ),
+            Some(vec![0x1b, 0x7f])
         );
     }
 

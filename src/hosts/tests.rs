@@ -230,3 +230,106 @@ fn startup_discovery_reattaches_saved_and_adopts_unclaimed_without_stealing_focu
     client.shutdown(true).unwrap();
     let _ = handle.join();
 }
+
+#[test]
+fn non_fatal_share_failure_on_ready_preserves_session_and_records_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("remote-daemon.sock");
+    let path = socket.clone();
+    let handle = std::thread::spawn(move || retty_daemon::run_blocking(&path));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let link = loop {
+        if let Ok(link) = crate::remote::DaemonLink::connect(socket.clone()) {
+            break link;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for test daemon"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    let mut cfg = AppConfig {
+        persist_sessions: false,
+        ..AppConfig::default()
+    };
+    let mut machine = Machine::ssh("share-fallback", "example.invalid");
+    machine.share_network = true;
+    let host = machine.id.clone();
+    let page = crate::config::WorkPage::new("work", &machine);
+    let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    let source = Host::new(true);
+    state.hosts.entries.insert(host.clone(), source.clone());
+    let pending = Arc::new(());
+    state.hosts.pending.insert(1, pending.clone());
+    state.sessions.push(TerminalSession::pending(
+        1,
+        page_id.clone(),
+        dir.path().to_path_buf(),
+        "ssh".into(),
+        None,
+    ));
+
+    let mut client = link.client().unwrap();
+    let info = client
+        .create(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            cwd: Some(dir.path().to_path_buf()),
+            size: Size { rows: 24, cols: 80 },
+            ..Default::default()
+        })
+        .unwrap();
+    let mut session = TerminalSession::from_daemon(
+        1,
+        page_id,
+        info.initial_cwd.clone(),
+        "share-fallback".into(),
+        (24, 80),
+        info.pid,
+        true,
+        |waker| link.open_guarded(&info, waker, Arc::clone(&source)),
+        state.wake.clone(),
+    )
+    .unwrap();
+    session.hosted_remote = true;
+
+    let requested = *source.share.lock().unwrap();
+    let share_err = "Cannot share network. SSH exit status: 255 · administratively prohibited";
+    state
+        .hosts
+        .tx
+        .send(Update {
+            host: host.clone(),
+            source: source.clone(),
+            id: 1,
+            request: Arc::downgrade(&pending),
+            event: Event::Ready(Opened {
+                session: Some(Box::new(session)),
+                created: true,
+                run_init: false,
+                share_error: Some((requested, share_err.into())),
+            }),
+        })
+        .unwrap();
+
+    assert!(state.poll_hosts());
+    assert!(state.session(1).unwrap().alive());
+    assert!(!state.config.machine(&host).unwrap().share_network);
+    assert_eq!(state.hosts.last_share_error_for(&host), Some(share_err));
+    assert!(
+        state
+            .active_errors
+            .iter()
+            .any(|e| e.host.as_deref() == Some(host.as_str())
+                && e.source == "share"
+                && e.message == share_err)
+    );
+
+    client.shutdown(true).unwrap();
+    let _ = handle.join();
+}

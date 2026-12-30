@@ -277,36 +277,90 @@ impl BpfBackend for MockBpfBackend {
     }
 }
 
+const MAP_NAMES: [&str; 4] = [
+    "cgroup_cfg",
+    "sport_orig_dst",
+    "cookie_orig_dst",
+    "dns_orig_dst",
+];
+
 /// Real Linux kernel eBPF backend using `bpftool` for one-time program load/attach
 /// and direct `bpf(2)` syscalls for microsecond map reads/writes.
 pub struct KernelBpfBackend {
     pin_dir: PathBuf,
     cgroup_root: PathBuf,
+    stamp_path: Option<PathBuf>,
     cgroup_cfg_fd: RawFd,
     sport_orig_dst_fd: RawFd,
     ipv6_ready: bool,
 }
 
 impl KernelBpfBackend {
-    /// Loads `obj_path`, pins maps under `pin_dir`, attaches cgroup hooks strictly to
-    /// `cgroup_root`, and opens pinned map FDs via `bpf(BPF_OBJ_GET)`.
-    pub fn load_and_attach(
+    /// Loads or reuses pinned kernel eBPF state across in-place helper upgrades.
+    ///
+    /// Returns `(backend, maps_preserved)`. When `reuse_existing` is true and the compiled
+    /// `.o` bytes match `stamp_path`, re-opens the existing pinned maps directly without
+    /// detaching hooks or disturbing active sessions (`maps_preserved = true`). If `.o`
+    /// changed, attempts to reload programs while preserving the existing pinned maps
+    /// (`maps_preserved = true`) before falling back to a clean reload (`maps_preserved = false`).
+    pub fn load_or_reuse(
         obj_path: &Path,
         pin_dir: &Path,
         cgroup_root: &Path,
-    ) -> io::Result<Self> {
+        stamp_path: Option<&Path>,
+        reuse_existing: bool,
+    ) -> io::Result<(Self, bool)> {
         if !obj_path.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("eBPF object missing at {}", obj_path.display()),
             ));
         }
+        let obj_bytes = std::fs::read(obj_path)?;
         std::fs::create_dir_all(cgroup_root)?;
+
+        if reuse_existing
+            && let Some(stamp) = stamp_path
+            && std::fs::read(stamp).ok().as_deref() == Some(obj_bytes.as_slice())
+            && let Ok(reused) =
+                Self::reopen_pinned(pin_dir, cgroup_root, stamp_path.map(Path::to_path_buf))
+        {
+            crate::diag::info(
+                "bpf",
+                "reusing unchanged pinned eBPF hooks and maps in-place",
+            );
+            return Ok((reused, true));
+        }
+
+        let bpftool = find_bpftool()?;
+        if reuse_existing && MAP_NAMES.iter().all(|name| pin_dir.join(name).exists()) {
+            if let Ok(swapped) = Self::swap_progs_preserving_maps(
+                &bpftool,
+                obj_path,
+                pin_dir,
+                cgroup_root,
+                stamp_path,
+                &obj_bytes,
+            ) {
+                crate::diag::info(
+                    "bpf",
+                    "hot-swapped eBPF hooks while preserving pinned session maps",
+                );
+                return Ok((swapped, true));
+            }
+            crate::diag::warn(
+                "bpf",
+                "map-preserving eBPF swap unsupported for updated object; falling back to clean load",
+            );
+        }
+
+        if pin_dir.exists() {
+            let _ = detach_all(&bpftool, cgroup_root, pin_dir);
+        }
         // Clean stale pin dir from any prior unclean crash before fresh loadall.
         let _ = std::fs::remove_dir_all(pin_dir);
         std::fs::create_dir_all(pin_dir)?;
 
-        let bpftool = find_bpftool()?;
         run_checked(
             Command::new(&bpftool)
                 .arg("prog")
@@ -318,9 +372,77 @@ impl KernelBpfBackend {
             "bpftool prog loadall",
         )?;
 
+        let loaded = Self::attach_and_open(&bpftool, pin_dir, cgroup_root, stamp_path, &obj_bytes)?;
+        Ok((loaded, false))
+    }
+
+    fn reopen_pinned(
+        pin_dir: &Path,
+        cgroup_root: &Path,
+        stamp_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        for spec in &REQUIRED_IPV4_HOOKS {
+            if resolve_pinned_prog(pin_dir, spec).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing pinned hook {}", spec.prog_name),
+                ));
+            }
+        }
+        let ipv6_ready = IPV6_HOOKS
+            .iter()
+            .all(|spec| resolve_pinned_prog(pin_dir, spec).is_some());
+        let cgroup_cfg_fd = bpf_obj_get(&pin_dir.join("cgroup_cfg"))?;
+        let sport_orig_dst_fd = match bpf_obj_get(&pin_dir.join("sport_orig_dst")) {
+            Ok(fd) => fd,
+            Err(err) => {
+                unsafe { libc::close(cgroup_cfg_fd) };
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            pin_dir: pin_dir.to_path_buf(),
+            cgroup_root: cgroup_root.to_path_buf(),
+            stamp_path,
+            cgroup_cfg_fd,
+            sport_orig_dst_fd,
+            ipv6_ready,
+        })
+    }
+
+    fn swap_progs_preserving_maps(
+        bpftool: &Path,
+        obj_path: &Path,
+        pin_dir: &Path,
+        cgroup_root: &Path,
+        stamp_path: Option<&Path>,
+        obj_bytes: &[u8],
+    ) -> io::Result<Self> {
+        let _ = detach_all(bpftool, cgroup_root, pin_dir);
+        remove_pinned_progs(pin_dir);
+        let mut cmd = Command::new(bpftool);
+        cmd.arg("prog").arg("loadall").arg(obj_path).arg(pin_dir);
+        for map_name in MAP_NAMES {
+            cmd.arg("map")
+                .arg("name")
+                .arg(map_name)
+                .arg("pinned")
+                .arg(pin_dir.join(map_name));
+        }
+        run_checked(&mut cmd, "bpftool prog loadall (reuse maps)")?;
+        Self::attach_and_open(bpftool, pin_dir, cgroup_root, stamp_path, obj_bytes)
+    }
+
+    fn attach_and_open(
+        bpftool: &Path,
+        pin_dir: &Path,
+        cgroup_root: &Path,
+        stamp_path: Option<&Path>,
+        obj_bytes: &[u8],
+    ) -> io::Result<Self> {
         for spec in REQUIRED_IPV4_HOOKS {
             let Some(pinned_prog) = resolve_pinned_prog(pin_dir, &spec) else {
-                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
+                let _ = detach_hooks(bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!(
@@ -333,23 +455,26 @@ impl KernelBpfBackend {
                     ),
                 ));
             };
-            if let Err(err) = attach_one(&bpftool, cgroup_root, spec.attach_type, &pinned_prog) {
-                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
+            if let Err(err) = attach_one(bpftool, cgroup_root, spec.attach_type, &pinned_prog) {
+                let _ = detach_hooks(bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
                 return Err(err);
             }
         }
 
         // Attach IPv6 hooks; if the host kernel disables IPv6 cgroup hooks, cleanly detach
-        // any partial IPv6 hooks and report `ipv6_ready = false` rather than faking dual-stack.
+        // any partial IPv6 hooks and delete pinned IPv6 program files so a subsequent
+        // `reopen_pinned` reload never mistakes unattached pins for dual-stack readiness.
         let mut ipv6_ready = true;
         for spec in IPV6_HOOKS {
             let Some(pinned_prog) = resolve_pinned_prog(pin_dir, &spec) else {
-                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+                let _ = detach_hooks(bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+                remove_pinned_prog_set(pin_dir, &IPV6_HOOKS);
                 ipv6_ready = false;
                 break;
             };
-            if attach_one(&bpftool, cgroup_root, spec.attach_type, &pinned_prog).is_err() {
-                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+            if attach_one(bpftool, cgroup_root, spec.attach_type, &pinned_prog).is_err() {
+                let _ = detach_hooks(bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+                remove_pinned_prog_set(pin_dir, &IPV6_HOOKS);
                 ipv6_ready = false;
                 break;
             }
@@ -358,7 +483,7 @@ impl KernelBpfBackend {
         let cgroup_cfg_fd = match bpf_obj_get(&pin_dir.join("cgroup_cfg")) {
             Ok(fd) => fd,
             Err(err) => {
-                let _ = detach_all(&bpftool, cgroup_root, pin_dir);
+                let _ = detach_all(bpftool, cgroup_root, pin_dir);
                 return Err(err);
             }
         };
@@ -366,14 +491,19 @@ impl KernelBpfBackend {
             Ok(fd) => fd,
             Err(err) => {
                 unsafe { libc::close(cgroup_cfg_fd) };
-                let _ = detach_all(&bpftool, cgroup_root, pin_dir);
+                let _ = detach_all(bpftool, cgroup_root, pin_dir);
                 return Err(err);
             }
         };
 
+        if let Some(stamp) = stamp_path {
+            let _ = std::fs::write(stamp, obj_bytes);
+        }
+
         Ok(Self {
             pin_dir: pin_dir.to_path_buf(),
             cgroup_root: cgroup_root.to_path_buf(),
+            stamp_path: stamp_path.map(Path::to_path_buf),
             cgroup_cfg_fd,
             sport_orig_dst_fd,
             ipv6_ready,
@@ -461,6 +591,29 @@ impl Drop for KernelBpfBackend {
             let _ = detach_all(&bpftool, &self.cgroup_root, &self.pin_dir);
         }
         let _ = std::fs::remove_dir_all(&self.pin_dir);
+        if let Some(stamp) = &self.stamp_path {
+            let _ = std::fs::remove_file(stamp);
+        }
+    }
+}
+
+fn remove_pinned_progs(pin_dir: &Path) {
+    remove_pinned_prog_set(pin_dir, &REQUIRED_IPV4_HOOKS);
+    remove_pinned_prog_set(pin_dir, &IPV6_HOOKS);
+}
+
+fn remove_pinned_prog_set(pin_dir: &Path, specs: &[HookSpec]) {
+    for spec in specs {
+        for name in [
+            Some(spec.prog_name),
+            Some(spec.section_pin_flat),
+            spec.section_pin_nested,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = std::fs::remove_file(pin_dir.join(name));
+        }
     }
 }
 

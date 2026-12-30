@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use crate::bpf_maps::{find_bpftool, verify_bpftool};
 use crate::protocol::{
-    DEFAULT_BPF_OBJ_PATH, DEFAULT_CGROUP_ROOT, DEFAULT_HELPER_SOCKET, HelperRequest,
-    HelperResponse, build_id,
+    DEFAULT_BPF_OBJ_PATH, DEFAULT_BPF_PIN_DIR, DEFAULT_CGROUP_ROOT, DEFAULT_HELPER_SOCKET,
+    HELPER_PROTOCOL_VERSION, HelperRequest, HelperResponse, build_id,
 };
 use crate::server::rpc_call;
 
@@ -35,12 +35,18 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HelperStatus {
+    pub expected_protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_protocol: Option<u32>,
     pub version: String,
     pub build: String,
     pub running_version: Option<String>,
     pub running_build: Option<String>,
+    pub installed: bool,
     pub ebpf_ready: bool,
     pub ipv6_ready: bool,
+    pub binary_lookup: bool,
+    pub hot_reload: bool,
     pub cgroup_v2: bool,
     pub bpf_fs: bool,
     pub socket_path: String,
@@ -51,29 +57,38 @@ pub struct HelperStatus {
 pub fn probe_status(socket_path: &Path) -> HelperStatus {
     let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
     let bpf_fs = Path::new("/sys/fs/bpf").is_dir();
-    probe_status_with(socket_path, cgroup_v2, bpf_fs, |sock| {
+    let installed = fs::metadata(INSTALLED_BIN_PATH)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    probe_status_with(socket_path, installed, cgroup_v2, bpf_fs, |sock| {
         rpc_call(sock, &HelperRequest::Ping)
     })
 }
 
 fn probe_status_with(
     socket_path: &Path,
+    installed: bool,
     cgroup_v2: bool,
     bpf_fs: bool,
     ping: impl FnOnce(&Path) -> io::Result<HelperResponse>,
 ) -> HelperStatus {
+    let expected_protocol = HELPER_PROTOCOL_VERSION;
     let version = env!("CARGO_PKG_VERSION").to_owned();
     let build = build_id().to_owned();
     let socket_str = socket_path.display().to_string();
 
     if !cgroup_v2 {
         return HelperStatus {
+            expected_protocol,
+            running_protocol: None,
             version,
             build,
             running_version: None,
             running_build: None,
+            installed,
             ebpf_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
+            hot_reload: false,
             cgroup_v2: false,
             bpf_fs,
             socket_path: socket_str,
@@ -83,12 +98,17 @@ fn probe_status_with(
     }
     if !bpf_fs {
         return HelperStatus {
+            expected_protocol,
+            running_protocol: None,
             version,
             build,
             running_version: None,
             running_build: None,
+            installed,
             ebpf_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
+            hot_reload: false,
             cgroup_v2,
             bpf_fs: false,
             socket_path: socket_str,
@@ -99,12 +119,18 @@ fn probe_status_with(
 
     match ping(socket_path) {
         Ok(HelperResponse::Pong {
+            protocol,
             version: running_version,
             build: running_build,
             ebpf_ready,
             ipv6_ready,
+            binary_lookup,
+            hot_reload,
             ..
         }) => {
+            let running_protocol =
+                crate::protocol::effective_helper_protocol(protocol, &running_build);
+            let running_version_opt = (!running_version.is_empty()).then_some(running_version);
             let running_build_opt = (!running_build.is_empty()).then_some(running_build);
             let reason = if !ebpf_ready {
                 Some("helper running but BPF backend not ready".into())
@@ -112,12 +138,17 @@ fn probe_status_with(
                 None
             };
             HelperStatus {
+                expected_protocol,
+                running_protocol,
                 version,
                 build,
-                running_version: Some(running_version),
+                running_version: running_version_opt,
                 running_build: running_build_opt,
+                installed,
                 ebpf_ready,
                 ipv6_ready,
+                binary_lookup,
+                hot_reload,
                 cgroup_v2,
                 bpf_fs,
                 socket_path: socket_str,
@@ -126,12 +157,17 @@ fn probe_status_with(
             }
         }
         Ok(HelperResponse::Error { message }) => HelperStatus {
+            expected_protocol,
+            running_protocol: None,
             version,
             build,
             running_version: None,
             running_build: None,
+            installed,
             ebpf_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
+            hot_reload: false,
             cgroup_v2,
             bpf_fs,
             socket_path: socket_str,
@@ -139,12 +175,17 @@ fn probe_status_with(
             reason: Some(message),
         },
         Ok(_) => HelperStatus {
+            expected_protocol,
+            running_protocol: None,
             version,
             build,
             running_version: None,
             running_build: None,
+            installed,
             ebpf_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
+            hot_reload: false,
             cgroup_v2,
             bpf_fs,
             socket_path: socket_str,
@@ -152,12 +193,17 @@ fn probe_status_with(
             reason: Some("unexpected response from helper".into()),
         },
         Err(err) => HelperStatus {
+            expected_protocol,
+            running_protocol: None,
             version,
             build,
             running_version: None,
             running_build: None,
+            installed,
             ebpf_ready: false,
             ipv6_ready: false,
+            binary_lookup: false,
+            hot_reload: false,
             cgroup_v2,
             bpf_fs,
             socket_path: socket_str,
@@ -287,8 +333,29 @@ pub(crate) fn compile_embedded_bpf(out_obj: &Path) -> io::Result<()> {
     let tmp_obj = tmp_dir.join("retty_cgroup_redirect.o");
     fs::write(&src_path, BPF_SOURCE)?;
 
+    let canonical_tmp = fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
     let mut cmd = Command::new(&clang);
-    cmd.args(["-O2", "-g", "-target", "bpf", "-Wall", "-Werror"]);
+    // Compile from the temp dir with deterministic prefix/compilation-dir mapping so
+    // DWARF/BTF never embeds PID-specific temp paths and unchanged installs reuse pinned eBPF.
+    cmd.current_dir(&canonical_tmp).args([
+        "-O2",
+        "-g",
+        "-target",
+        "bpf",
+        "-Wall",
+        "-Werror",
+        "-fdebug-compilation-dir=/retty-bpf",
+    ]);
+    cmd.arg(format!(
+        "-ffile-prefix-map={}=/retty-bpf",
+        canonical_tmp.display()
+    ));
+    if canonical_tmp != tmp_dir {
+        cmd.arg(format!(
+            "-ffile-prefix-map={}=/retty-bpf",
+            tmp_dir.display()
+        ));
+    }
     for arch_inc in [
         "/usr/include/x86_64-linux-gnu",
         "/usr/include/aarch64-linux-gnu",
@@ -297,7 +364,12 @@ pub(crate) fn compile_embedded_bpf(out_obj: &Path) -> io::Result<()> {
             cmd.arg(format!("-I{arch_inc}"));
         }
     }
-    cmd.arg("-c").arg(&src_path).arg("-o").arg(&tmp_obj);
+    cmd.args([
+        "-c",
+        "retty_cgroup_redirect.c",
+        "-o",
+        "retty_cgroup_redirect.o",
+    ]);
     let out = cmd.output();
     let result = match out {
         Ok(o) if o.status.success() => {
@@ -386,9 +458,14 @@ fn preflight_prerequisites() -> io::Result<()> {
     Ok(())
 }
 
-/// Abstract service lifecycle controller so unit tests verify enable/restart/failure paths
-/// without root or real systemd.
+/// Abstract service lifecycle controller so unit tests verify reload/enable/restart/failure
+/// paths without root or real systemd.
 trait ServiceControl {
+    /// Attempts a zero-downtime in-place reload when the systemd unit is unchanged and the
+    /// service is already running; returns `false` to fall back to `systemctl restart`.
+    fn try_in_place_reload(&mut self) -> bool {
+        false
+    }
     fn daemon_reload(&mut self) -> io::Result<()>;
     fn enable(&mut self) -> io::Result<()>;
     fn restart(&mut self) -> io::Result<()>;
@@ -398,9 +475,18 @@ trait ServiceControl {
 
 struct SystemdControl {
     systemctl: PathBuf,
+    socket_path: PathBuf,
+    unit_unchanged: bool,
 }
 
 impl SystemdControl {
+    fn is_quiet(&self, args: &[&str]) -> bool {
+        Command::new(&self.systemctl)
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
     fn run(&self, stage: &str, args: &[&str]) -> io::Result<()> {
         let out = Command::new(&self.systemctl).args(args).output()?;
         if out.status.success() {
@@ -419,6 +505,19 @@ impl SystemdControl {
 }
 
 impl ServiceControl for SystemdControl {
+    fn try_in_place_reload(&mut self) -> bool {
+        if !self.unit_unchanged
+            || !self.is_quiet(&["is-active", "--quiet", SERVICE_NAME])
+            || !self.is_quiet(&["is-enabled", "--quiet", SERVICE_NAME])
+        {
+            return false;
+        }
+        matches!(
+            rpc_call(&self.socket_path, &HelperRequest::Reload),
+            Ok(HelperResponse::Reloading)
+        )
+    }
+
     fn daemon_reload(&mut self) -> io::Result<()> {
         self.run("systemctl daemon-reload", &["daemon-reload"])
     }
@@ -451,9 +550,11 @@ fn activate_and_verify_service(
     poll_interval: Duration,
     mut probe: impl FnMut() -> HelperStatus,
 ) -> io::Result<HelperStatus> {
-    service.daemon_reload()?;
-    service.enable()?;
-    service.restart()?;
+    if !service.try_in_place_reload() {
+        service.daemon_reload()?;
+        service.enable()?;
+        service.restart()?;
+    }
 
     let deadline = Instant::now() + timeout;
     let last_status: HelperStatus;
@@ -538,11 +639,19 @@ pub fn install() -> io::Result<()> {
          [Install]\n\
          WantedBy=multi-user.target\n"
     );
-    write_file_atomic(Path::new(SYSTEMD_UNIT_PATH), unit.as_bytes(), 0o644)?;
+    let unit_unchanged =
+        fs::read_to_string(SYSTEMD_UNIT_PATH).ok().as_deref() == Some(unit.as_str());
+    if !unit_unchanged {
+        write_file_atomic(Path::new(SYSTEMD_UNIT_PATH), unit.as_bytes(), 0o644)?;
+    }
 
     let systemctl = find_systemctl()?;
-    let mut ctl = SystemdControl { systemctl };
     let sock = Path::new(DEFAULT_HELPER_SOCKET);
+    let mut ctl = SystemdControl {
+        systemctl,
+        socket_path: sock.to_path_buf(),
+        unit_unchanged,
+    };
     let verified = activate_and_verify_service(
         &mut ctl,
         build_id(),
@@ -575,8 +684,11 @@ pub fn uninstall() -> io::Result<()> {
         let _ = fs::remove_file(SYSTEMD_UNIT_PATH);
     }
     let _ = fs::remove_file(DEFAULT_BPF_OBJ_PATH);
+    let _ = fs::remove_dir_all(DEFAULT_BPF_PIN_DIR);
     let _ = fs::remove_file(DEFAULT_HELPER_SOCKET);
+    let _ = fs::remove_file(Path::new(DEFAULT_HELPER_SOCKET).with_file_name(".retty-loaded-bpf.o"));
     let _ = fs::remove_dir(DEFAULT_CGROUP_ROOT);
+    let _ = fs::remove_file(INSTALLED_BIN_PATH);
     println!("Uninstalled retty-net-helper cleanly.");
     Ok(())
 }
@@ -588,6 +700,7 @@ mod tests {
 
     struct FakeService {
         calls: Vec<&'static str>,
+        allow_in_place_reload: bool,
         fail_enable: bool,
         fail_restart: bool,
         failed_after_polls: Option<usize>,
@@ -598,6 +711,7 @@ mod tests {
         fn ok() -> Self {
             Self {
                 calls: Vec::new(),
+                allow_in_place_reload: false,
                 fail_enable: false,
                 fail_restart: false,
                 failed_after_polls: None,
@@ -607,6 +721,15 @@ mod tests {
     }
 
     impl ServiceControl for FakeService {
+        fn try_in_place_reload(&mut self) -> bool {
+            if self.allow_in_place_reload {
+                self.calls.push("in-place-reload");
+                true
+            } else {
+                false
+            }
+        }
+
         fn daemon_reload(&mut self) -> io::Result<()> {
             self.calls.push("daemon-reload");
             Ok(())
@@ -645,12 +768,17 @@ mod tests {
         reason: Option<&str>,
     ) -> HelperStatus {
         HelperStatus {
+            expected_protocol: HELPER_PROTOCOL_VERSION,
+            running_protocol: running_build.and_then(crate::protocol::helper_protocol_version),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             build: build_id().to_owned(),
             running_version: running.then(|| env!("CARGO_PKG_VERSION").to_owned()),
             running_build: running_build.map(str::to_owned),
+            installed: true,
             ebpf_ready,
             ipv6_ready: ebpf_ready,
+            binary_lookup: running,
+            hot_reload: running,
             cgroup_v2: true,
             bpf_fs: true,
             socket_path: "/run/retty-net-helper/helper.sock".into(),
@@ -787,6 +915,20 @@ mod tests {
             .is_err()
         );
         assert_eq!(fail_rs.calls, vec!["daemon-reload", "enable", "restart"]);
+
+        // 6. Supported in-place reload skips systemctl restart completely.
+        let mut reload_svc = FakeService::ok();
+        reload_svc.allow_in_place_reload = true;
+        let ok_reload = activate_and_verify_service(
+            &mut reload_svc,
+            expected,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            || status_stub(true, true, Some(expected), None),
+        )
+        .unwrap();
+        assert!(ok_reload.ebpf_ready);
+        assert_eq!(reload_svc.calls, vec!["in-place-reload"]);
     }
 
     #[test]
@@ -796,8 +938,15 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let obj = dir.path().join("retty_cgroup_redirect.o");
+        let obj2 = dir.path().join("retty_cgroup_redirect_second.o");
         compile_embedded_bpf(&obj).expect("embedded BPF C must compile cleanly with -Wall -Werror");
+        compile_embedded_bpf(&obj2).expect("second embedded BPF C compile must succeed");
         assert!(obj.is_file());
+        assert_eq!(
+            fs::read(&obj).unwrap(),
+            fs::read(&obj2).unwrap(),
+            "repeated compiles must produce identical ELF bytes so reopen_pinned matches"
+        );
 
         if let Ok(out) = Command::new("readelf").args(["-SW"]).arg(&obj).output()
             && out.status.success()

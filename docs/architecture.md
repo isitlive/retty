@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `2.6.0`，Daemon 协议 `20`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `2.6.0`，Daemon 协议 `21`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TB
   DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
   subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Mesh Relay)"]
-    Daemon["4. Retty Daemon (daemon/ · 协议 20 · pty-holder 进程池)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 21 · pty-holder 进程池)"]
     DaemonDB["Daemon 持久化目录 (outbox · cache · relay.json)"]
   end
 
@@ -72,7 +72,7 @@ flowchart TB
 
   DiskIO -- "唯一写者" --> DeskDB
   HostRT <-- "SSH ControlMaster / 独立 Forward & SOCKS 通道" --> Daemon
-  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 20)" --> Daemon
+  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 21)" --> Daemon
   TermRT <-- "PTY 帧流 / 输入字节" --> Daemon
 
   Daemon -- "唯一写者" --> DaemonDB
@@ -178,7 +178,7 @@ stateDiagram-v2
 
 ### 3.6 无状态 CLI 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
 
-Retty Daemon（协议 `20`）仅提供零绑定、无状态的伴生工具（`retty context`、`retty skill`、`retty sessions` / `observe`、`retty send` / `inbox` / `outbox` / `cancel`、`retty peers` / `exec` / `relay`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
+Retty Daemon（协议 `21`）仅提供零绑定、无状态的伴生工具（`retty context`、`retty skill`、`retty sessions` / `observe`、`retty send` / `inbox` / `outbox` / `cancel`、`retty peers` / `exec` / `relay`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
 
 ---
 
@@ -191,7 +191,7 @@ Retty Daemon（协议 `20`）仅提供零绑定、无状态的伴生工具（`re
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS/HTTP 混合代理、Fake-IP DNS 与透明桥接、Mesh Relay | 全平台 |
 | [`net-helper/`](../net-helper/src/main.rs) (`retty-net-helper`) | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（显式 `sudo retty-net-helper install` 启用、`SO_PEERCRED` 鉴权、零全局路由/DNS 污染） | Linux（其余平台编译为轻量存根） |
-| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `20` 会话守护进程、`pty-holder` 进程池、`outbox`/`cache`、Mesh 中继、无特权网络驱动客户端、CLI 与 Skill 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `21` 会话守护进程、`pty-holder` 进程池、`outbox`/`cache`、Mesh 中继、无特权网络驱动客户端、CLI 与 Skill 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
 ---
 
@@ -202,7 +202,7 @@ Retty Daemon（协议 `20`）仅提供零绑定、无状态的伴生工具（`re
 | **1. Core 边界契约（毫秒级）** | [`core/src/contracts.rs`](../core/src/contracts.rs) | 四个纯核的状态迁移、版本栅栏、虚拟时钟边界与兄弟零串扰 | `cargo test --locked -p retty-core` |
 | **2. Daemon 命令与存储契约** | [`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | 画布文档、待发文件的完整性与数据隔离 | `cargo test --locked -p retty-daemon --test contracts` |
 | **3. Shell、架构纯度与叠加模态（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 单写者与零厂商硬编码、损坏 `config.json` 保护、叠加模态零 PTY 泄漏、真实 daemon OSC/Canvas/升级代际、`ddmin` UI 操作缩减 | `cargo test --locked -p retty --bin retty tests::contracts::`、`tests::monkey::` |
-| **4. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 20/图形解析 `cargo-fuzz` + 真实尺度测试、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
+| **4. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 21/图形解析 `cargo-fuzz` + 真实尺度测试、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

@@ -6,6 +6,7 @@ mod app;
 mod appearance;
 mod command_blocks;
 mod config;
+mod debug_log;
 pub use retty_core as core;
 #[cfg(unix)]
 mod deploy;
@@ -228,7 +229,7 @@ fn main() {
             return;
         }
         if first == "--help" || first == "-h" {
-            println!("Usage: retty                            open the terminal window");
+            println!("Usage: retty [--debug]                  open the terminal window");
             println!("       retty --check-update             check GitHub Releases for updates");
             println!("       retty --update                   download, verify and apply updates");
             #[cfg(unix)]
@@ -236,9 +237,11 @@ fn main() {
             #[cfg(feature = "tooling")]
             println!("       retty --snap FILE --scene NAME   render a UI scene snapshot");
             #[cfg(unix)]
-            println!("Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_NO_DAEMON=1");
+            println!(
+                "Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_LOG, RETTY_NO_DAEMON=1"
+            );
             #[cfg(not(unix))]
-            println!("Environment: RETTY_CONFIG_DIR");
+            println!("Environment: RETTY_CONFIG_DIR, RETTY_LOG");
             #[cfg(unix)]
             {
                 println!();

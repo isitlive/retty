@@ -34,6 +34,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod diag;
 pub mod fake_dns;
 pub mod forward;
 pub mod links;

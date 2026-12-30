@@ -92,13 +92,19 @@ impl AppState {
             return Ok(id);
         }
 
+        let scrollback = self.config.scrollback_lines;
         #[allow(unused_labels)]
         let mut session = 'spawned: {
             #[cfg(unix)]
             if let Some(link) = self.daemon.clone() {
                 target.prepare()?;
                 let launch = target.launch(&cwd, &env, init);
-                let info = link.create(&launch, size, self.terminal_colors())?;
+                let info = link.create_with_scrollback(
+                    &launch,
+                    size,
+                    self.terminal_colors(),
+                    (scrollback != crate::config::DEFAULT_SCROLLBACK_LINES).then_some(scrollback),
+                )?;
                 break 'spawned TerminalSession::from_daemon(
                     id,
                     page.id.clone(),
@@ -111,7 +117,7 @@ impl AppState {
                     Arc::clone(&self.wake),
                 )?;
             }
-            TerminalSession::spawn(
+            TerminalSession::spawn_with_scrollback(
                 id,
                 page.id.clone(),
                 cwd.clone(),
@@ -119,6 +125,7 @@ impl AppState {
                 &env,
                 init,
                 Arc::clone(&self.wake),
+                scrollback,
             )?
         };
         session.resize(size.0, size.1);
@@ -148,7 +155,7 @@ impl AppState {
         machine.share_network = false;
         let id = self.next_id;
         self.next_id += 1;
-        match TerminalSession::spawn(
+        match TerminalSession::spawn_with_scrollback(
             id,
             page.id.clone(),
             "~".into(),
@@ -156,6 +163,7 @@ impl AppState {
             &[],
             &[],
             self.wake.clone(),
+            self.config.scrollback_lines,
         ) {
             Ok(session) => {
                 self.cancel_ime();

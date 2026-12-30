@@ -44,6 +44,7 @@ struct PublishedHost {
     daemon_build: Option<String>,
     daemon_protocol: Option<u32>,
     daemon_pid: Option<u32>,
+    daemon_sessions: Option<usize>,
     platform_os: &'static str,
     platform_arch: &'static str,
 }
@@ -62,6 +63,7 @@ impl PublishedHost {
             daemon_build: info.map(|i| i.build.clone()),
             daemon_protocol: info.map(|i| i.protocol),
             daemon_pid: info.map(|i| i.pid),
+            daemon_sessions: info.map(|i| i.sessions),
             platform_os: connection.platform_os,
             platform_arch: connection.platform_arch,
         }
@@ -84,6 +86,12 @@ struct Host {
 }
 
 type Shared = Arc<Host>;
+
+struct PreparedHost {
+    link: crate::remote::DaemonLink,
+    home: PathBuf,
+    share_error: Option<(ShareRequest, String)>,
+}
 
 impl Host {
     fn new(share: bool) -> Shared {
@@ -127,7 +135,7 @@ impl Host {
         share_proxy: &Mutex<Option<Arc<retty_net::MixedProxy>>>,
         progress: impl Fn(&str),
         check: impl Fn() -> Result<(), &'static str>,
-    ) -> Result<(crate::remote::DaemonLink, PathBuf), String> {
+    ) -> Result<PreparedHost, String> {
         let mut slot = self
             .connection
             .lock()
@@ -137,7 +145,9 @@ impl Host {
         // process and its Unix socket can survive after the network is gone.
         let ready = slot.as_mut().is_some_and(|c| c.probe().is_ok());
         let mut machine = machine.clone();
-        machine.share_network = terminal && self.share.lock().unwrap().enabled;
+        let share_req = *self.share.lock().unwrap();
+        machine.share_network = terminal && share_req.enabled;
+        let mut share_error: Option<(ShareRequest, String)> = None;
         if !ready {
             self.clear_share();
             *self.published.lock().unwrap() = None;
@@ -146,7 +156,8 @@ impl Host {
             let proxy = machine
                 .network_share()
                 .and_then(|_| Hosts::ensure_share_proxy(share_proxy).ok());
-            let connection = Connection::connect_with_proxy(&machine, proxy, &progress)?;
+            let mut connection = Connection::connect_with_proxy(&machine, proxy, &progress)?;
+            share_error = connection.take_share_error().map(|err| (share_req, err));
             let risk = connection.logout_risk();
             self.logout_risk.store(risk, Ordering::Release);
             self.warn_logout.store(risk, Ordering::Release);
@@ -156,15 +167,18 @@ impl Host {
         }
         let conn = slot.as_mut().unwrap();
         if terminal {
-            let proxy = machine
-                .network_share()
-                .and_then(|_| Hosts::ensure_share_proxy(share_proxy).ok());
-            let result = conn.share_with_proxy(machine.network_share(), proxy);
+            if !machine.share_network {
+                let _ = conn.share_with_proxy(None, None);
+            } else if conn.shared_port().is_none() && share_error.is_none() {
+                let proxy = Hosts::ensure_share_proxy(share_proxy).ok();
+                if let Err(err) = conn.share_with_proxy(machine.network_share(), proxy) {
+                    share_error = Some((share_req, err));
+                }
+            }
             self.publish_share(conn);
-            result?;
             net_helper::spawn_reconfigure_network(
                 conn.socket(),
-                machine.share_network,
+                machine.share_network && conn.shared_port().is_some(),
                 machine.network_share_mode,
                 conn.shared_port(),
                 self.share_generation.load(Ordering::Acquire),
@@ -174,7 +188,11 @@ impl Host {
         let home = conn.home.clone();
         drop(slot);
         check()?;
-        Ok((link, home))
+        Ok(PreparedHost {
+            link,
+            home,
+            share_error,
+        })
     }
 
     /// Run on a recovery worker. Return the connection generation alongside
@@ -207,6 +225,7 @@ struct Opened {
     session: Option<Box<TerminalSession>>,
     created: bool,
     run_init: bool,
+    share_error: Option<(ShareRequest, String)>,
 }
 
 impl Drop for Opened {
@@ -246,7 +265,11 @@ enum Event {
         ok: bool,
         message: String,
     },
-    DaemonUpgraded(Result<(String, crate::core::host_lifecycle::HostIdentity), String>),
+    DaemonUpgraded {
+        reinstalled: bool,
+        result: Result<(String, crate::core::host_lifecycle::HostIdentity), String>,
+    },
+    DaemonUninstalled(Result<(), String>),
     Health {
         probe: u64,
         connection: u64,
@@ -273,7 +296,8 @@ pub struct Hosts {
     /// Shared desktop-side mixed proxy reused across retries and hosts so OpenSSH's
     /// ControlMaster never retains a stale `permitted_opens` target after a refused `-O forward`.
     share_proxy: Arc<Mutex<Option<Arc<retty_net::MixedProxy>>>>,
-    last_share_error: Option<(String, String)>,
+    last_share_errors: HashMap<String, String>,
+    last_host_errors: HashMap<String, String>,
     entries: HashMap<String, Shared>,
     pending: HashMap<usize, Arc<()>>,
     discovery: HashMap<String, Arc<()>>,
@@ -290,7 +314,8 @@ impl Default for Hosts {
         Self {
             direct: HashMap::new(),
             share_proxy: Arc::new(Mutex::new(None)),
-            last_share_error: None,
+            last_share_errors: HashMap::new(),
+            last_host_errors: HashMap::new(),
             entries: HashMap::new(),
             pending: HashMap::new(),
             discovery: HashMap::new(),
@@ -348,6 +373,28 @@ impl Hosts {
             daemon_build: None,
             daemon_pid: None,
             daemon_protocol: None,
+            daemon_sessions: None,
+            platform_os: "linux",
+            platform_arch: "x86_64",
+        });
+        self.entries.insert(id.to_owned(), host);
+    }
+
+    #[cfg(test)]
+    pub fn preview_connected_daemon(&mut self, id: &str) {
+        let host = Host::new(true);
+        *host.published.lock().unwrap() = Some(PublishedHost {
+            control: PathBuf::new(),
+            socket: PathBuf::new(),
+            remote_helper_path: PathBuf::new(),
+            description: "linux · x86_64".into(),
+            home: "/home/alice".into(),
+            route_id: crate::config::PRIMARY_ROUTE_ID.into(),
+            route_label: String::new(),
+            daemon_build: Some(retty_daemon::build_id().into()),
+            daemon_pid: Some(4242),
+            daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
+            daemon_sessions: Some(2),
             platform_os: "linux",
             platform_arch: "x86_64",
         });
@@ -366,15 +413,15 @@ impl Hosts {
         self.published(host, |p| Some(p.description.clone()))
     }
 
-    pub fn daemon_info(
+    pub fn daemon_summary_raw(
         &self,
         host: &str,
-    ) -> Option<(String, u32, u32, &'static str, &'static str)> {
+    ) -> Option<(u32, u32, usize, &'static str, &'static str)> {
         self.published(host, |p| {
             Some((
-                p.daemon_build.clone()?,
                 p.daemon_protocol?,
                 p.daemon_pid?,
+                p.daemon_sessions.unwrap_or(0),
                 p.platform_os,
                 p.platform_arch,
             ))
@@ -395,6 +442,32 @@ impl Hosts {
 
     pub fn route_label(&self, host: &str) -> Option<String> {
         self.published(host, |p| Some(p.route_label.clone()))
+    }
+
+    pub fn last_share_error_for(&self, host: &str) -> Option<&str> {
+        self.last_share_errors.get(host).map(String::as_str)
+    }
+
+    pub fn clear_share_error(&mut self, host: &str) {
+        self.last_share_errors.remove(host);
+    }
+
+    pub fn last_host_error_for(&self, host: &str) -> Option<&str> {
+        self.last_host_errors.get(host).map(String::as_str)
+    }
+
+    pub fn clear_host_error(&mut self, host: &str) {
+        self.last_host_errors.remove(host);
+    }
+
+    #[cfg(test)]
+    pub fn set_share_error_for_test(&mut self, host: &str, error: impl Into<String>) {
+        self.last_share_errors.insert(host.to_owned(), error.into());
+    }
+
+    #[cfg(test)]
+    pub fn set_host_error_for_test(&mut self, host: &str, error: impl Into<String>) {
+        self.last_host_errors.insert(host.to_owned(), error.into());
     }
 
     pub fn switching_route(&self, host: &str) -> Option<&str> {
@@ -505,6 +578,7 @@ impl Hosts {
 
 struct Request {
     colors: crate::queries::Colors,
+    scrollback_lines: usize,
     id: usize,
     page: WorkPage,
     machine: Machine,
@@ -532,8 +606,11 @@ impl Request {
                 .map(|_| ())
                 .ok_or(tr!("host.cancelled"))
         };
-        let (link, home) =
-            source.prepare(&self.machine, true, share_proxy, &progress, check_pending)?;
+        let PreparedHost {
+            link,
+            home,
+            share_error,
+        } = source.prepare(&self.machine, true, share_proxy, &progress, check_pending)?;
         let mut machine = self.machine.clone();
         machine.share_network = source.share.lock().unwrap().enabled;
         let mut client = link.client()?;
@@ -575,7 +652,7 @@ impl Request {
                 let live_port = source.shared_port.load(Ordering::Acquire);
                 let share_gen = source.share_generation.load(Ordering::Acquire);
                 let mut env = if live_port != 0 {
-                    machine.network_share_env_with_generation(share_gen)
+                    machine.network_share_env_for_port(live_port, share_gen)
                 } else {
                     Vec::new()
                 };
@@ -594,6 +671,9 @@ impl Request {
                         shell,
                         args,
                         env,
+                        scrollback: (link.supports_scrollback()
+                            && self.scrollback_lines != crate::config::DEFAULT_SCROLLBACK_LINES)
+                            .then_some(self.scrollback_lines),
                     },
                     link.modern().then_some(self.colors),
                 )
@@ -624,6 +704,7 @@ impl Request {
             session: Some(Box::new(session)),
             created,
             run_init: created && self.initialize,
+            share_error,
         }))
     }
 }
@@ -686,6 +767,7 @@ impl AppState {
         let pending = Arc::new(());
         let request = Request {
             colors: self.terminal_colors(),
+            scrollback_lines: self.config.scrollback_lines,
             pending: Arc::downgrade(&pending),
             id,
             page,
@@ -770,7 +852,7 @@ impl AppState {
         std::thread::spawn(move || {
             let result = source
                 .prepare(&machine, false, &share_proxy, |_| {}, || Ok(()))
-                .map(|(link, _)| link.socket);
+                .map(|prepared| prepared.link.socket);
             let _ = tx.send(Update {
                 host: machine.id,
                 source,
@@ -1087,13 +1169,32 @@ impl AppState {
     }
 
     pub(crate) fn upgrade_remote_daemon(&mut self, host: &str) {
-        if self.hosts.upgrading.contains(host) {
+        self.deploy_remote_daemon(host, false);
+    }
+
+    pub(crate) fn reinstall_remote_daemon(&mut self, host: &str) {
+        self.deploy_remote_daemon(host, true);
+    }
+
+    fn deploy_remote_daemon(&mut self, host: &str, force_upload: bool) {
+        if self.hosts.upgrading.contains(host)
+            || self
+                .net_ui
+                .component_reports
+                .get(host)
+                .is_some_and(|r| r.uninstalling_daemon)
+        {
             return;
         }
         let Some(source) = self.hosts.entries.get(host).cloned() else {
             return;
         };
         self.hosts.upgrading.insert(host.to_owned());
+        self.net_ui
+            .component_reports
+            .entry(host.to_owned())
+            .or_default()
+            .daemon_busy = true;
         let host = host.to_owned();
         let tx = self.hosts.tx.clone();
         let waker = self.wake.clone();
@@ -1108,7 +1209,11 @@ impl AppState {
                     let conn = slot
                         .as_mut()
                         .ok_or_else(|| tr!("session.disconnected").to_owned())?;
-                    let info = conn.upgrade_daemon()?;
+                    let info = if force_upload {
+                        conn.reinstall_daemon()?
+                    } else {
+                        conn.upgrade_daemon()?
+                    };
                     let identity = crate::core::host_lifecycle::HostIdentity {
                         socket: conn.link.socket.clone(),
                         daemon_pid: Some(info.pid),
@@ -1116,14 +1221,72 @@ impl AppState {
                         daemon_build: Some(info.build.clone()),
                     };
                     *source.published.lock().unwrap() = Some(PublishedHost::from_connection(conn));
-                    Ok((retty_daemon::short_build_id(&info.build), identity))
+                    Ok((format!("p{}", info.protocol), identity))
                 })();
                 let _ = tx.send(Update {
                     host,
                     source,
                     id: 0,
                     request: Weak::new(),
-                    event: Event::DaemonUpgraded(result),
+                    event: Event::DaemonUpgraded {
+                        reinstalled: force_upload,
+                        result,
+                    },
+                });
+                wake(&waker);
+            });
+    }
+
+    pub(crate) fn uninstall_remote_daemon(&mut self, host: &str) {
+        let Some(machine) = self.config.connection_machine(host) else {
+            return;
+        };
+        if machine.is_local() || !machine.remote_daemon || self.hosts.upgrading.contains(host) {
+            return;
+        }
+        let report = self
+            .net_ui
+            .component_reports
+            .entry(host.to_owned())
+            .or_default();
+        if report.uninstalling_daemon {
+            return;
+        }
+        report.uninstalling_daemon = true;
+        report.error = None;
+        self.cancel_host_recovery(host);
+        let source = self
+            .hosts
+            .entries
+            .get(host)
+            .cloned()
+            .unwrap_or_else(|| Host::new(machine.share_network));
+        let host = host.to_owned();
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("retty-uninstall-daemon-{host}"))
+            .spawn(move || {
+                let result = if let Ok(mut slot) = source.connection.lock()
+                    && let Some(conn) = slot.as_mut()
+                    && conn.alive()
+                {
+                    let res = conn.uninstall_remote_daemon();
+                    if res.is_ok() {
+                        source.clear_share();
+                        *source.published.lock().unwrap() = None;
+                        *slot = None;
+                    }
+                    res
+                } else {
+                    crate::deploy::uninstall_remote_daemon_standalone(&machine)
+                };
+                let _ = tx.send(Update {
+                    host,
+                    source,
+                    id: 0,
+                    request: Weak::new(),
+                    event: Event::DaemonUninstalled(result),
                 });
                 wake(&waker);
             });
@@ -1424,14 +1587,12 @@ impl AppState {
     }
 
     pub(crate) fn retry_share(&mut self, host: &str) {
-        if let Some((id, previous)) = &self.hosts.last_share_error
-            && id == host
+        if let Some(previous) = self.hosts.last_share_errors.remove(host)
+            && self.notice.as_deref() == Some(previous.as_str())
         {
-            if self.notice.as_deref() == Some(previous.as_str()) {
-                self.notice = None;
-            }
-            self.hosts.last_share_error = None;
+            self.notice = None;
         }
+        self.clear_host_errors(host, Some("share"));
     }
 
     fn share_failed(&mut self, host: &str, requested: bool, error: String) {
@@ -1439,8 +1600,10 @@ impl AppState {
             && machine.share_network == requested
         {
             machine.share_network = !requested;
-            self.hosts.last_share_error = Some((host.to_owned(), error.clone()));
-            self.warn(error);
+            self.hosts
+                .last_share_errors
+                .insert(host.to_owned(), error.clone());
+            self.warn_for(Some(host), "share", error);
             self.save();
         }
     }
@@ -1461,12 +1624,14 @@ impl AppState {
             event,
         }) = self.hosts.rx.try_recv()
         {
-            if !self
+            let source_matches = self
                 .hosts
                 .entries
                 .get(&host)
-                .is_some_and(|entry| Arc::ptr_eq(entry, &source))
-            {
+                .is_some_and(|entry| Arc::ptr_eq(entry, &source));
+            let allow_detached_uninstall = matches!(event, Event::DaemonUninstalled(_))
+                && !self.hosts.entries.contains_key(&host);
+            if !source_matches && !allow_detached_uninstall {
                 continue;
             }
             changed = true;
@@ -1480,6 +1645,8 @@ impl AppState {
                                 let probe_helper = machine.share_network
                                     && machine.network_share_mode
                                         == crate::config::NetworkShareMode::Auto;
+                                self.hosts.last_host_errors.remove(&host);
+                                self.clear_host_errors(&host, Some("host"));
                                 let identity = self.remote_host_identity(&host, socket);
                                 self.apply_host_lifecycle(
                                     crate::core::host_lifecycle::HostEvent::Attach {
@@ -1488,15 +1655,20 @@ impl AppState {
                                         identity,
                                     },
                                 );
-                                if probe_helper {
+                                if self.inspected_machine() == Some(host.as_str()) {
+                                    self.probe_remote_components(&host);
+                                } else if probe_helper {
                                     self.probe_net_helper(&host);
                                 }
                             }
-                            Err(error) => self.warn(tr!(
-                                "host.connectError",
-                                name = machine_name,
-                                error = error
-                            )),
+                            Err(error) => {
+                                let msg =
+                                    tr!("host.connectError", name = machine_name, error = error);
+                                self.hosts
+                                    .last_host_errors
+                                    .insert(host.clone(), msg.clone());
+                                self.warn_for(Some(&host), "host", msg);
+                            }
                         }
                     }
                 }
@@ -1517,15 +1689,30 @@ impl AppState {
                             self.share_failed(&host, requested.enabled, error);
                         }
                         None if current == requested && requested.enabled => {
+                            self.hosts.clear_share_error(&host);
+                            self.clear_host_errors(&host, Some("share"));
+                            crate::debug_log::log(
+                                retty_net::diag::LogLevel::Info,
+                                "share",
+                                format!("[host={host}] network share enabled"),
+                            );
                             self.probe_net_helper(&host);
                         }
                         _ => {}
                     }
                 }
-                Event::DaemonUpgraded(result) => {
+                Event::DaemonUpgraded {
+                    reinstalled,
+                    result,
+                } => {
                     self.hosts.upgrading.remove(&host);
+                    if let Some(report) = self.net_ui.component_reports.get_mut(&host) {
+                        report.daemon_busy = false;
+                    }
                     match result {
-                        Ok((version, identity)) => {
+                        Ok((protocol, identity)) => {
+                            self.hosts.last_host_errors.remove(&host);
+                            self.clear_host_errors(&host, Some("daemon"));
                             if let Some(machine) = self.config.machine(&host) {
                                 let machine_name = machine.name.clone();
                                 self.apply_host_lifecycle(
@@ -1536,9 +1723,37 @@ impl AppState {
                                     },
                                 );
                             }
-                            self.acknowledge(tr!("daemon.upgraded", version = version));
+                            self.reconfigure_host_network(&host);
+                            self.probe_remote_components(&host);
+                            let msg = if reinstalled {
+                                tr!("components.daemonReinstalled", protocol = protocol)
+                            } else {
+                                tr!("daemon.upgraded", protocol = protocol)
+                            };
+                            self.acknowledge(msg);
                         }
-                        Err(error) => self.warn(error),
+                        Err(error) => {
+                            self.hosts
+                                .last_host_errors
+                                .insert(host.clone(), error.clone());
+                            self.warn_for(Some(&host), "daemon", error);
+                        }
+                    }
+                }
+                Event::DaemonUninstalled(result) => {
+                    if let Some(report) = self.net_ui.component_reports.get_mut(&host) {
+                        report.uninstalling_daemon = false;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.finish_remote_daemon_uninstall(&host);
+                        }
+                        Err(error) => {
+                            self.hosts
+                                .last_host_errors
+                                .insert(host.clone(), error.clone());
+                            self.warn_for(Some(&host), "daemon", error);
+                        }
                     }
                 }
                 Event::RouteSwitched(switched) => {
@@ -1603,7 +1818,13 @@ impl AppState {
                                 name = machine_name,
                                 route = switched.route_label
                             ));
+                            self.hosts.last_host_errors.remove(&host);
+                            self.clear_host_errors(&host, Some("route"));
+                            self.clear_host_errors(&host, Some("host"));
                             self.reconfigure_host_network(&host);
+                            if self.inspected_machine() == Some(host.as_str()) {
+                                self.probe_remote_components(&host);
+                            }
                         }
                     }
                     if let Some(previous) = switched.previous {
@@ -1622,18 +1843,23 @@ impl AppState {
                         .is_some_and(|(_, token)| Self::token_matches(&request, token));
                     if valid {
                         self.hosts.route_switches.remove(&host);
-                        self.warn(tr!(
-                            "route.switchFailed",
-                            route = route_label,
-                            error = error
-                        ));
+                        let msg = tr!("route.switchFailed", route = route_label, error = error);
+                        self.hosts
+                            .last_host_errors
+                            .insert(host.clone(), msg.clone());
+                        self.warn_for(Some(&host), "route", msg);
                     }
                 }
                 Event::RelayProvisioned { ok, message } => {
                     if ok {
+                        self.hosts.last_host_errors.remove(&host);
+                        self.clear_host_errors(&host, Some("relay"));
                         self.acknowledge(message);
                     } else {
-                        self.warn(message);
+                        self.hosts
+                            .last_host_errors
+                            .insert(host.clone(), message.clone());
+                        self.warn_for(Some(&host), "relay", message);
                     }
                 }
                 Event::Discovered(discovered) => {
@@ -1687,7 +1913,15 @@ impl AppState {
                                 self.auto_rebuilt_remote.insert(new_id);
                             }
                         }
-                        Event::Failed(e) => slot.disconnect(SessionStatus::Lost(e)),
+                        Event::Failed(e) => {
+                            crate::debug_log::log(
+                                retty_net::diag::LogLevel::Warn,
+                                "host.session",
+                                format!("[host={host}] [session={id}] failed: {e}"),
+                            );
+                            slot.disconnect(SessionStatus::Lost(e.clone()));
+                            self.hosts.last_host_errors.insert(host.clone(), e);
+                        }
                         Event::Ready(mut opened) => {
                             let rebuilt = opened.created && slot.daemon_id().is_some();
                             let created = opened.created;
@@ -1697,6 +1931,15 @@ impl AppState {
                                 .daemon()
                                 .and_then(|d| d.network())
                                 .map(crate::network_state::TerminalNetworkInfo::from);
+                            self.hosts.last_host_errors.remove(&host);
+                            self.clear_host_errors(&host, Some("host"));
+                            if let Some((requested, error)) = opened.share_error.take() {
+                                let current = *source.share.lock().unwrap();
+                                if current == requested && requested.enabled {
+                                    source.share.lock().unwrap().next(false);
+                                    self.share_failed(&host, true, error);
+                                }
+                            }
                             if let Some(net_info) = net_info {
                                 let helper_gen = self.net_ui.helper_restart_generation(&host);
                                 self.net_ui.session_meta.insert(
@@ -1727,6 +1970,9 @@ impl AppState {
                                         identity,
                                     },
                                 );
+                                if self.inspected_machine() == Some(host.as_str()) {
+                                    self.probe_remote_components(&host);
+                                }
                             }
                             if opened.run_init
                                 && let Some(session) = self.session(id)

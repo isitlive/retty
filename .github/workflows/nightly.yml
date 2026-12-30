@@ -81,13 +81,21 @@ jobs:
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # Keep `macos` out of required branch-protection checks: when GitHub fails to acquire a
+  # hosted macOS runner, `macos` concludes `cancelled` and `macos-x86-fallback` covers it.
   macos:
     name: macOS (clippy + tests)
     needs: gate
     if: needs.gate.outputs.should_run == 'true'
     runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 50
+    outputs:
+      acquired: ${{ steps.mark-acquired.outputs.acquired }}
     steps:
+      - name: Mark runner acquired
+        id: mark-acquired
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -111,6 +119,7 @@ jobs:
       always() &&
       needs.gate.outputs.should_run == 'true' &&
       needs.macos.result != 'success' &&
+      needs.macos.outputs.acquired != 'true' &&
       (inputs.macos_runner || 'macos-latest') != 'macos-15-intel'
     runs-on: macos-15-intel
     timeout-minutes: 45

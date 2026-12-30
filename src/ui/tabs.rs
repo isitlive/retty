@@ -224,7 +224,7 @@ pub(super) fn signal(
 }
 
 pub(super) fn idle_icon(ui: &Ui, key: String) -> El {
-    idle_icon_sized(ui, key, 14.)
+    idle_icon_sized(ui, key, icon_size::INLINE)
 }
 
 pub(super) fn idle_icon_sized(ui: &Ui, key: String, size: f32) -> El {
@@ -250,36 +250,32 @@ pub(super) fn idle_icon_sized(ui: &Ui, key: String, size: f32) -> El {
 }
 
 pub(super) fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
-    let (icon, color, label) = signal_visuals(ui, status);
-    let mark = match status {
-        SignalBadge::Blocked if !ui.reduce_motion => {
-            row()
-                .size(14., 14.)
-                .center()
-                .child(el().size(8., 8.).radius(4.).fill(color).cycle(rune::Cycle {
-                    period: 2.8,
-                    ..BREATHE_CYCLE
-                }))
-        }
-        SignalBadge::Working if !ui.reduce_motion => working_indicator(ui, 15.),
-        _ => symbol(icon, 13., color),
-    };
-    mark.key(key).label(label).help(label)
+    signal_icon_sized(ui, status, key, icon_size::INLINE)
+}
+
+// Motion reinforces the glyph. A paused cue must still identify the event.
+fn attention_mark(ui: &Ui, mark: El) -> El {
+    if ui.reduce_motion {
+        mark
+    } else {
+        mark.cycle(rune::Cycle {
+            period: 2.8,
+            stops: &[(0., 1.), (0.5, 0.7), (1., 1.)],
+            ..BREATHE_CYCLE
+        })
+    }
+}
+
+pub(super) fn bell_icon(ui: &Ui, size: f32) -> El {
+    attention_mark(ui, symbol(&BELL, size, ui.accent))
+        .label(tr!(ui, "notify.bell"))
+        .help(tr!(ui, "notify.bell"))
 }
 
 pub(super) fn signal_icon_sized(ui: &Ui, status: SignalBadge, key: String, size: f32) -> El {
     let (icon, color, label) = signal_visuals(ui, status);
     let inner = match status {
-        SignalBadge::Blocked if !ui.reduce_motion => {
-            let dot = (size * 0.54).round().max(8.);
-            el().size(dot, dot)
-                .radius(dot * 0.5)
-                .fill(color)
-                .cycle(rune::Cycle {
-                    period: 2.8,
-                    ..BREATHE_CYCLE
-                })
-        }
+        SignalBadge::Blocked => attention_mark(ui, symbol(icon, size, color)),
         SignalBadge::Working if !ui.reduce_motion => working_indicator(ui, size),
         _ => symbol(icon, size, color),
     };
@@ -360,14 +356,16 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let indicator = if let Some((status, member)) = signal {
         Some((signal_icon(ui, status, format!("tab-signal-{id}")), member))
     } else if let Some(member) = bell {
-        let mut dot = dot(ui.accent).key(format!("tab-bell-{id}"));
-        if !ui.reduce_motion {
-            dot = dot.cycle(BREATHE_CYCLE);
-        }
-        Some((dot, member))
+        Some((
+            bell_icon(ui, icon_size::INLINE).key(format!("tab-bell-{id}")),
+            member,
+        ))
     } else if ended {
         Some((
-            symbol(&UNPLUG, 14., ui.faint).key(format!("tab-status-{id}")),
+            symbol(&UNPLUG, icon_size::INLINE, ui.muted)
+                .key(format!("tab-status-{id}"))
+                .label(tr!(ui, "switch.treeExited"))
+                .help(tr!(ui, "switch.treeExited")),
             id,
         ))
     } else if matches!(
@@ -375,7 +373,10 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         crate::terminal::SessionStatus::Connecting(_)
     ) {
         Some((
-            spinner(ui, 14., ui.accent).key(format!("tab-status-{id}")),
+            spinner(ui, icon_size::INLINE, ui.accent)
+                .key(format!("tab-status-{id}"))
+                .label(tr!(ui, "switch.treeConnecting"))
+                .help(tr!(ui, "switch.treeConnecting")),
             id,
         ))
     } else {
@@ -393,7 +394,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         } else {
             ui.faint
         };
-        symbol(program_icon, 14.5, color)
+        symbol(program_icon, icon_size::INLINE, color)
     };
     let leading = row()
         .key(format!("tab-leading-{id}"))
@@ -636,13 +637,13 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 .border(1., ui.danger.alpha(if ui.dark { 0.36 } else { 0.30 }))
                 .label(tr!(ui, "tabs.staleProxy"))
                 .help(help_text)
-                .child(symbol(&NET_PROXY_STALE, 11.5, ui.danger)),
+                .child(ProxyIcon::Stale.render(ui, icon_size::BADGE)),
         );
     }
     if state.tab_group_pinned(id) {
         let pinned = tr!(ui, "tools.isPinned");
         tab = tab.child(
-            symbol(&PIN, 11.5, ui.accent)
+            symbol(&PIN, icon_size::BADGE, ui.accent)
                 .key(format!("tab-pin-{id}"))
                 .label(pinned)
                 .help(pinned),
@@ -1513,7 +1514,7 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         .fill(rune::Color::TRANSPARENT)
         .hover(ui.foreground.alpha(0.055))
         .on_press(|s: &mut AppState| s.open_switcher())
-        .child(symbol(&GRID, 14.5, ui.muted).shrink_by(0.));
+        .child(symbol(&GRID, icon_size::CONTROL, ui.muted).shrink_by(0.));
     if show_context {
         let mut ctx_el = text(context)
             .key("work-context-label")
@@ -1569,149 +1570,56 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     if machine.is_local() {
         return None;
     }
-    // Indicator 1 (remote only): pure icon-only semantic Shield glyph (zero text clutter).
-    // `\` direct (muted) | `>_` env proxy (emerald) | `⚡` eBPF transparent (accent) | `!` stale (danger).
-    let net_segment: Option<(&'static rune::Icon, &'static str, rune::Color, bool, String)> = {
-        #[cfg(unix)]
-        {
-            use crate::network_state::{HelperDeployStatus, NetBadgeKind};
-            use tooltip::ProxyTooltipKind;
-            let focused_net = state
-                .focused_id()
-                .map(|id| state.terminal_network_state(id))
-                .filter(|r| !r.is_local);
-            let shared_port = state.shared_port(host);
-            let resolved_badge = focused_net.as_ref().map(|r| r.badge_kind());
-            // (icon, accessible label, tooltip kind, tint color, is_stale)
-            let (icon, label, kind, color, is_stale) = match resolved_badge {
-                Some(NetBadgeKind::StaleUpstream) => (
-                    &NET_PROXY_STALE,
-                    tr!(ui, "tabs.staleProxy"),
-                    ProxyTooltipKind::Stale,
-                    ui.danger,
-                    true,
-                ),
-                Some(NetBadgeKind::EbpfWorking) => (
-                    &NET_PROXY_TRANSPARENT,
-                    tr!(ui, "control.netModeAuto"),
-                    ProxyTooltipKind::Transparent,
-                    ui.accent,
-                    false,
-                ),
-                Some(NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded) => (
-                    &NET_PROXY_ENV,
-                    tr!(ui, "control.netModeEnv"),
-                    ProxyTooltipKind::Env,
-                    ui.online,
-                    false,
-                ),
-                Some(NetBadgeKind::NotShared) => (
-                    &NET_DIRECT,
-                    tr!(ui, "control.netModeDirect"),
-                    ProxyTooltipKind::Direct,
-                    ui.muted,
-                    false,
-                ),
-                Some(NetBadgeKind::Unknown) | None => {
-                    if machine.share_network || shared_port.is_some() {
-                        let active = shared_port.is_some();
-                        match machine.network_share_mode {
-                            crate::config::NetworkShareMode::Env => (
-                                &NET_PROXY_ENV,
-                                tr!(ui, "control.netModeEnv"),
-                                ProxyTooltipKind::Env,
-                                if active { ui.online } else { ui.muted },
-                                false,
-                            ),
-                            crate::config::NetworkShareMode::Auto
-                            | crate::config::NetworkShareMode::Tun => {
-                                if matches!(
-                                    state.helper_status(host),
-                                    HelperDeployStatus::Healthy { .. }
-                                ) {
-                                    (
-                                        &NET_PROXY_TRANSPARENT,
-                                        tr!(ui, "control.netModeAuto"),
-                                        ProxyTooltipKind::Transparent,
-                                        if active { ui.accent } else { ui.muted },
-                                        false,
-                                    )
-                                } else {
-                                    (
-                                        &NET_PROXY_ENV,
-                                        tr!(ui, "control.netModeEnv"),
-                                        ProxyTooltipKind::Env,
-                                        if active { ui.online } else { ui.muted },
-                                        false,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        (
-                            &NET_DIRECT,
-                            tr!(ui, "control.netModeDirect"),
-                            ProxyTooltipKind::Direct,
-                            ui.muted,
-                            false,
-                        )
-                    }
-                }
-            };
-            let port = focused_net
-                .as_ref()
-                .and_then(|r| r.upstream_port)
-                .or(shared_port);
-            let reason = focused_net.as_ref().and_then(|r| r.reason.as_deref());
-            let tip = tooltip::proxy_shield(ui, kind, port, reason);
-            Some((icon, label, color, is_stale, tip))
-        }
-        #[cfg(not(unix))]
-        {
-            let label = tr!(ui, "control.netModeDirect");
-            let tip = tooltip::proxy_shield(ui, tooltip::ProxyTooltipKind::Direct, None, None);
-            Some((&NET_DIRECT, label, ui.muted, false, tip))
-        }
-    };
-
-    // Indicator 2 (remote only): pure colored numeric RTT.
-    let endpoint = state.connection_endpoint(machine);
-    let remote = endpoint.is_some() || state.machine_active(host) || net_segment.is_some();
-    if !remote {
-        return None;
+    // A preference for new shells cannot tell us how the focused one was started.
+    let focused = state
+        .focused_id()
+        .map(|id| state.terminal_network_state(id));
+    let proxy = focused.as_ref().map_or_else(
+        || ProxyIcon::preference(machine),
+        |r| ProxyIcon::from_badge(r.badge_kind()),
+    );
+    let port = focused.as_ref().and_then(|r| r.upstream_port);
+    let reason = focused.as_ref().and_then(|r| r.reason.as_deref());
+    let label = proxy.label(ui);
+    let mut badge = row()
+        .key("work-status-net-chip")
+        .shrink_by(0.)
+        .h(24.)
+        .px(5.)
+        .gap(5.)
+        .center_y()
+        .radius(6.)
+        .label(label)
+        .help(tooltip::proxy(ui, proxy, port, reason))
+        .hover(ui.foreground.alpha(0.055))
+        .child(
+            proxy
+                .render(ui, icon_size::CONTROL)
+                .key("work-status-net-mode")
+                .shrink_by(0.),
+        )
+        .child(
+            text(label)
+                .key("work-status-net-label")
+                .font(label_font(12., 560.))
+                .color(if proxy.is_error() { ui.danger } else { ui.body })
+                .nowrap(),
+        );
+    if proxy.is_error() {
+        badge = badge
+            .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+            .border(1., ui.danger.alpha(0.36));
     }
-
     let mut telemetry = row()
         .key("work-machine-status")
         .shrink_by(0.)
         .h(30.)
         .gap(4.)
-        .center_y();
+        .center_y()
+        .child(badge);
 
-    if let Some((icon, label, icon_color, is_stale, proxy_tip)) = net_segment {
-        let mut badge = row()
-            .key("work-status-net-chip")
-            .shrink_by(0.)
-            .size(26., 24.)
-            .center()
-            .radius(6.)
-            .label(label)
-            .help(proxy_tip)
-            .hover(ui.foreground.alpha(0.055))
-            .child(
-                symbol(icon, 15.5, icon_color)
-                    .key("work-status-net-mode")
-                    .shrink_by(0.),
-            );
-        if is_stale {
-            badge = badge
-                .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
-                .border(1., ui.danger.alpha(0.36));
-        }
-        telemetry = telemetry.child(badge);
-    }
-
-    if remote {
+    let endpoint = state.connection_endpoint(machine);
+    {
         use crate::latency::Reading;
         let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
         let (rtt, text_color, tier_desc) = match snapshot.as_ref().map(|s| s.reading) {

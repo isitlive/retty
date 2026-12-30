@@ -5,6 +5,7 @@ mod chrome;
 mod contracts;
 #[cfg(unix)]
 mod drop;
+mod errors_and_logs;
 #[cfg(unix)]
 mod files;
 mod groups;

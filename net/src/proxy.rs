@@ -281,6 +281,7 @@ impl MixedProxy {
     fn start_with_source(listen: &str, upstream: Arc<UpstreamSource>) -> io::Result<Self> {
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
+        crate::diag::info("net.proxy", format!("mixed proxy listening on {addr}"));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let counters = TrafficCounters::new(TrafficSource::ReverseShare);
@@ -471,6 +472,10 @@ fn handle_socks5(
         }
         Err(err) => {
             counters.record_io_failure(&err);
+            crate::diag::warn(
+                "net.proxy",
+                format!("socks5 dial {host}:{port} failed: {err}"),
+            );
             let _ = send_socks5_reply(&mut client, socks5_error_code(&err));
         }
     }
@@ -536,6 +541,10 @@ fn handle_socks4(
         }
         Err(err) => {
             counters.record_io_failure(&err);
+            crate::diag::warn(
+                "net.proxy",
+                format!("socks4 dial {host}:{port} failed: {err}"),
+            );
             let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]);
             let _ = client.flush();
         }
@@ -641,6 +650,10 @@ fn handle_http(
             }
             Err(err) => {
                 counters.record_io_failure(&err);
+                crate::diag::warn(
+                    "net.proxy",
+                    format!("connect dial {host}:{port} failed: {err}"),
+                );
                 let _ = write_http_error(&mut client, 502, "Bad Gateway");
             }
         }
@@ -687,6 +700,12 @@ fn handle_http(
             }
             Err(err) => {
                 counters.record_io_failure(&err);
+                crate::diag::warn(
+                    "net.proxy",
+                    format!(
+                        "upstream http proxy {phost}:{pport} dial failed for {host}:{port}: {err}"
+                    ),
+                );
                 let _ = write_http_error(&mut client, 502, "Bad Gateway");
             }
         }
@@ -716,6 +735,10 @@ fn handle_http(
         }
         Err(err) => {
             counters.record_io_failure(&err);
+            crate::diag::warn(
+                "net.proxy",
+                format!("http direct dial {host}:{port} failed: {err}"),
+            );
             let _ = write_http_error(&mut client, 502, "Bad Gateway");
         }
     }

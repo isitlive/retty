@@ -1,5 +1,14 @@
-//! Lucide paths used by the desktop reference. See assets/Lucide-LICENSE.txt.
+//! Retty desktop symbols on a common 24-point grid. See assets/Lucide-LICENSE.txt
+//! for the Lucide paths. The network family is drawn specifically for Retty.
 use rune::{Color, El, Icon, icon};
+
+/// Optical sizes. The containing control owns its hit area and alignment.
+pub(super) mod icon_size {
+    pub const BADGE: f32 = 12.;
+    pub const INLINE: f32 = 14.;
+    pub const CONTROL: f32 = 16.;
+    pub const LEAD: f32 = 20.;
+}
 
 macro_rules! line {
     ($name:ident, $path:literal) => {
@@ -14,6 +23,22 @@ macro_rules! line {
         };
     };
 }
+
+mod network;
+pub(super) use network::{BLIND_RELAY, PORT_FORWARD, ProxyIcon};
+
+// Keep small icons close to a 1.2 pt line. Cap compensation on tiny carets
+// so counters stay open. Larger symbols keep the native 1.65/24 stroke.
+fn stroke_scale(size: f32) -> f32 {
+    (17.5 / size).clamp(1., 1.4)
+}
+
+pub fn symbol(i: &'static Icon, size: f32, color: Color) -> El {
+    icon(i, size)
+        .icon_stroke_scale(stroke_scale(size))
+        .color(color)
+}
+
 line!(
     LAPTOP,
     r#"<rect x="4" y="3" width="16" height="13" rx="2"/><path d="m4 16-2 3a1 1 0 0 0 1 1h18a1 1 0 0 0 1-1l-2-3"/>"#
@@ -178,9 +203,6 @@ line!(
 );
 line!(OPEN, r#"<path d="M7 7h10v10"/><path d="M7 17 17 7"/>"#);
 
-pub fn symbol(i: &'static Icon, size: f32, color: Color) -> El {
-    icon(i, size).color(color)
-}
 line!(
     SHRINK,
     r#"<path d="M8 3v5H3m13-5v5h5M3 16h5v5m13-5h-5v5"/>"#
@@ -193,7 +215,6 @@ line!(
     GLOBE,
     r#"<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-5.5 5.5-5.5 14.5 0 20 5.5-5.5 5.5-14.5 0-20Z"/>"#
 );
-line!(PORT_FORWARD, r#"<path d="M3 8h17l-4-4m5 12H4l4 4"/>"#);
 line!(
     TRASH,
     r#"<path d="M3 6h18M9 6V3h6v3m-10 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>"#
@@ -234,27 +255,6 @@ line!(
 line!(
     HARD_DRIVE,
     r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>"#
-);
-// Network traffic-flow icon family (24x24, left-to-right routing physics, zero shields):
-// - Direct: straight outbound arrow (`o--->`) — traffic leaves directly, no proxy detour
-// - Env proxy: arched hop through a proxy waypoint dot (`o╭o╮↘`) — shell env-var proxy relay
-// - Transparent proxy (eBPF): 3D cylinder tunnel with arrow emerging (`⦇===→`) — full-session tunnel
-// - Proxy detached: broken line with central `x` gap (`-- x -->`) — proxy pipe dropped
-line!(
-    NET_DIRECT,
-    r#"<circle cx="5" cy="12" r="2"/><path d="M7 12h13"/><path d="m15 7 5 5-5 5"/>"#
-);
-line!(
-    NET_PROXY_ENV,
-    r#"<circle cx="4.5" cy="17" r="1.8"/><circle cx="12" cy="6.5" r="2.2"/><path d="M5.3 15.3C6.2 10.5 7.8 7.8 9.9 7"/><path d="M14.1 7C16.2 7.8 17.8 10.5 18.7 15.3"/><path d="M15.8 14.3 19 16.5 21 13.2"/>"#
-);
-line!(
-    NET_PROXY_TRANSPARENT,
-    r#"<ellipse cx="6.5" cy="12" rx="2.8" ry="6.2"/><path d="M6.5 5.8h9.2"/><path d="M6.5 18.2h9.2"/><path d="M15.7 5.8c1.1 0 2.1 1.4 2.5 3.3"/><path d="M15.7 18.2c1.1 0 2.1-1.4 2.5-3.3"/><path d="M9.3 12h11.7"/><path d="m17.5 8.5 3.5 3.5-3.5 3.5"/>"#
-);
-line!(
-    NET_PROXY_STALE,
-    r#"<path d="M2.5 12h5"/><path d="m9.5 9 5 6"/><path d="m14.5 9-5 6"/><path d="M16.5 12h5"/><path d="m18.5 9 3 3-3 3"/>"#
 );
 line!(
     BOOK_OPEN,

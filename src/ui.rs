@@ -3,6 +3,7 @@
 
 mod commands;
 mod confirm;
+mod error_strip;
 mod forms;
 mod graph_canvas;
 mod home;
@@ -134,14 +135,14 @@ fn c(value: u32) -> rune::Color {
 const PROBE_CELLS: usize = 20;
 
 fn terminal_font(state: &AppState) -> TextStyle {
-    grid_font(state.font_size())
+    grid_font_with_line_height(state.font_size(), state.config.line_height)
 }
 
-fn grid_font(size: f32) -> TextStyle {
+fn grid_font_with_line_height(size: f32, line_height: f32) -> TextStyle {
     TextStyle::new(size, 400.0)
         .mono()
         .features("'kern' 0, 'calt' 0, 'liga' 0, 'clig' 0")
-        .lh(AppState::line_height_for(size))
+        .lh(AppState::line_height_for_ratio(size, line_height))
 }
 
 /// Unified UI typography scale across all desktop pages:
@@ -557,61 +558,112 @@ fn resize_hint(ui: &Ui, state: &AppState) -> Option<El> {
     )
 }
 
-fn notice(ui: &Ui, state: &AppState, modal: bool) -> Option<El> {
+fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
     let dragging_without_zone = state.active_split_drop_target().is_none()
         && state
             .tab_drag
             .as_ref()
             .is_some_and(|d| !d.reordered && d.dy > TAB_DROP_DISTANCE);
-    let (value, icon, ink) = if dragging_without_zone {
-        (tr!(ui, "split.drop"), &SPLIT, ui.accent)
+    let viewing_logs_tab = matches!(
+        &state.panel,
+        Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Logs
+    );
+    let active_error = (!dragging_without_zone && !viewing_logs_tab)
+        .then(|| state.active_errors.first())
+        .flatten();
+    let pill_info: Option<(&str, &rune::Icon, rune::Color)> = if dragging_without_zone {
+        Some((tr!(ui, "split.drop"), &SPLIT, ui.accent))
+    } else if let Some(toast) = state.notice.as_ref().filter(|t| !t.warning) {
+        Some((toast.message.as_str(), &CHECK, ui.accent))
     } else {
-        let toast = state.notice.as_ref()?;
-        if toast.warning {
-            (toast.message.as_str(), &ALERT, ui.warning)
-        } else {
-            (toast.message.as_str(), &CHECK, ui.accent)
-        }
+        None
     };
-    let label = value.lines().next().unwrap_or_default();
-    let width = label
-        .chars()
-        .take(64)
-        .map(|c| if c.is_ascii() { 7. } else { 12.5 })
-        .sum::<f32>();
-    let w = (width + 40.)
-        .clamp(88., 348.)
-        .min((ui.panel.width - 32.).max(1.));
-    let bottom = ui.panel.height + ui.panel.chrome.top - if modal { 104. } else { 74. };
-    let body = row()
-        .key("notice")
-        .role("status")
-        .label(value.to_owned())
-        .inert()
-        .absolute(ui.panel.width - w - 18., bottom)
-        .size(w, 30.)
-        .px(10.)
-        .center_y()
-        .gap(6.)
-        .radius(9.)
-        .fill(ui.raised)
-        .border(1., ui.foreground.alpha(0.1))
-        .box_shadow(rune::Shadow {
-            y: 3.,
-            blur: 12.,
-            color: c(0x050615).alpha(0.18),
-            ..Default::default()
-        })
-        .child(symbol(icon, 14., ink))
-        .child(
-            text(label.to_owned())
-                .font(label_font(12., 550.))
-                .color(ui.foreground)
-                .min_w(0.)
-                .grow(1.)
-                .truncate_fade(),
-        );
-    Some(present(state, body, 0., 4.))
+
+    if active_error.is_none() && pill_info.is_none() {
+        return None;
+    }
+
+    let max_card_w = (ui.panel.width - 36.).clamp(1., 420.);
+    let top_anchor_y = ui.panel.chrome.top + TITLEBAR_HEIGHT + 8.;
+    let safe_bottom = ui.panel.height + ui.panel.chrome.top - 16.;
+    let available_h = (safe_bottom - top_anchor_y).max(48.);
+
+    let status_pill = pill_info.map(|(value, icon, ink)| {
+        row()
+            .max_w(max_card_w)
+            .min_h(30.)
+            .px(11.)
+            .py(6.)
+            .center_y()
+            .gap(6.)
+            .radius(9.)
+            .fill(ui.raised)
+            .border(1., ui.foreground.alpha(0.1))
+            .box_shadow(rune::Shadow {
+                y: 3.,
+                blur: 12.,
+                color: c(0x050615).alpha(0.18),
+                ..Default::default()
+            })
+            .inert()
+            .child(symbol(icon, 14., ink).shrink_by(0.))
+            .child(
+                text(value.trim().to_owned())
+                    .font(label_font(12., 550.))
+                    .color(ui.foreground)
+                    .min_w(0.)
+                    .shrink()
+                    .wrap_anywhere(),
+            )
+    });
+
+    let extra_errors = state.active_errors.len().saturating_sub(1);
+    let pill_reserve = if status_pill.is_some() { 42. } else { 0. };
+    let footer_reserve = if extra_errors > 0 { 32. } else { 0. };
+    let max_body_h = (available_h - pill_reserve - footer_reserve - 70.).clamp(28., 180.);
+
+    let alert_card = active_error.map(|err| {
+        (
+            err.message.clone(),
+            error_strip::banner(ui, state, err, extra_errors, max_card_w, max_body_h),
+        )
+    });
+
+    let root = match (alert_card, status_pill) {
+        (Some((label, card)), Some(pill)) => col()
+            .key("notice")
+            .role("alert")
+            .label(label)
+            .modal_exempt(true)
+            .gap(8.)
+            .child(card)
+            .child(
+                row()
+                    .w(max_card_w)
+                    .inert()
+                    .child(el().grow(1.).inert())
+                    .child(pill)
+                    .child(el().grow(1.).inert()),
+            ),
+        (Some((label, card)), None) => col()
+            .key("notice")
+            .role("alert")
+            .label(label)
+            .modal_exempt(true)
+            .child(card),
+        (None, Some(pill)) => {
+            let label = pill_info.map(|(v, _, _)| v.to_owned()).unwrap_or_default();
+            pill.key("notice").role("status").label(label)
+        }
+        (None, None) => return None,
+    };
+
+    let anchor_rect = [18., top_anchor_y, (ui.panel.width - 36.).max(1.), 0.];
+    let anchored = root
+        .anchored_rect_fit(anchor_rect, rune::Side::Bottom, rune::Align::Center, 0.)
+        .anchored_flip(false)
+        .anchored_margin(16.);
+    Some(present(state, anchored, 0., -4.))
 }
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {

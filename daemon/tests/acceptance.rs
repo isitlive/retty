@@ -165,6 +165,7 @@ fn spec(cwd: &Path) -> CreateSpec {
             ("PS1".into(), "$ ".into()),
             ("ENV".into(), "/dev/null".into()),
         ],
+        ..CreateSpec::default()
     }
 }
 
@@ -1341,6 +1342,7 @@ fn mode_spec(cwd: &Path, size: Size, script: &str) -> CreateSpec {
         shell: Some("/bin/sh".into()),
         args: vec!["-c".into(), script.into()],
         env: Vec::new(),
+        ..CreateSpec::default()
     }
 }
 

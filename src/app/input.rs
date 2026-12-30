@@ -195,8 +195,11 @@ impl AppState {
             return;
         }
         self.selections.remove(&id);
+        let scroll_on_input = self.config.scroll_on_input;
         if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
-            session.scroll_to(0);
+            if scroll_on_input {
+                session.scroll_to(0);
+            }
             session.send(text.as_bytes().to_vec());
         }
     }
@@ -379,12 +382,20 @@ impl AppState {
             }
             return true;
         }
-        let Some(bytes) = encode_key(event, KeyModes::of(session.screen())) else {
+        let Some(bytes) = crate::terminal::encode_key_with(
+            event,
+            KeyModes::of(session.screen()),
+            tx.key_base(),
+            self.config.option_as_meta,
+        ) else {
             return false;
         };
         let scrolled = session.scroll_offset() > 0;
         self.selections.remove(&id);
-        if scrolled && let Some(session) = self.session_mut(id) {
+        if self.config.scroll_on_input
+            && scrolled
+            && let Some(session) = self.session_mut(id)
+        {
             session.scroll_to(0);
         }
         if let Some(session) = self.session(id) {
@@ -427,8 +438,9 @@ impl AppState {
             return;
         }
         self.selections.remove(&id);
+        let scroll_on_input = self.config.scroll_on_input;
         if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
-            if session.scroll_offset() > 0 {
+            if scroll_on_input && session.scroll_offset() > 0 {
                 session.scroll_to(0);
             }
             session.paste(text);

@@ -7,8 +7,6 @@
 use super::OverviewTarget;
 use super::*;
 use crate::core::notify::SessionActivity;
-#[cfg(unix)]
-use crate::network_state::HelperDeployStatus;
 use crate::terminal::SessionStatus;
 use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use std::hash::{Hash as _, Hasher as _};
@@ -74,99 +72,43 @@ pub(super) enum StatusBucket {
     Blocked,
 }
 
+// Keyboard navigation groups related events. Keep their actual states for icons
+// and counts so a bell never reads as a request for input, or an exit as an error.
 #[derive(Default, Clone, Copy)]
-struct StatusCounts {
-    blocked: usize,
-    error: usize,
-    working: usize,
-    done: usize,
-    idle: usize,
-}
+struct StatusCounts([usize; TerminalState::PRIORITY.len()]);
 
 impl StatusCounts {
     fn record(&mut self, state: TerminalState) {
-        match state {
-            TerminalState::Blocked | TerminalState::Bell => self.blocked += 1,
-            TerminalState::Error | TerminalState::Stopped => self.error += 1,
-            TerminalState::Working | TerminalState::Connecting => self.working += 1,
-            TerminalState::Done => self.done += 1,
-            TerminalState::Idle => self.idle += 1,
-        }
+        self.0[state as usize] += 1;
     }
 
     fn merge(&mut self, other: Self) {
-        self.blocked += other.blocked;
-        self.error += other.error;
-        self.working += other.working;
-        self.done += other.done;
-        self.idle += other.idle;
-    }
-
-    fn attention(&self) -> usize {
-        self.blocked + self.error
-    }
-
-    fn highest_bucket(&self) -> Option<StatusBucket> {
-        if self.blocked > 0 {
-            Some(StatusBucket::Blocked)
-        } else if self.error > 0 {
-            Some(StatusBucket::Error)
-        } else if self.working > 0 {
-            Some(StatusBucket::Working)
-        } else if self.done > 0 {
-            Some(StatusBucket::Done)
-        } else if self.idle > 0 {
-            Some(StatusBucket::Idle)
-        } else {
-            None
+        for (count, add) in self.0.iter_mut().zip(other.0) {
+            *count += add;
         }
+    }
+
+    fn present(&self) -> impl Iterator<Item = (TerminalState, usize)> + '_ {
+        TerminalState::PRIORITY.into_iter().filter_map(|state| {
+            let n = self.0[state as usize];
+            (n > 0).then_some((state, n))
+        })
+    }
+
+    fn has(&self, bucket: StatusBucket) -> bool {
+        self.present().any(|(state, _)| state.bucket() == bucket)
+    }
+
+    fn needs_attention(&self) -> bool {
+        self.present()
+            .any(|(state, _)| bucket_is_attention(state.bucket()))
     }
 
     fn summary_tooltip(&self, ui: &Ui) -> String {
-        [
-            (StatusBucket::Blocked, self.blocked),
-            (StatusBucket::Error, self.error),
-            (StatusBucket::Working, self.working),
-            (StatusBucket::Done, self.done),
-            (StatusBucket::Idle, self.idle),
-        ]
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(bucket, count)| format!("{} {count}", bucket.label(ui)))
-        .collect::<Vec<_>>()
-        .join(" · ")
-    }
-}
-
-impl StatusBucket {
-    pub(super) fn label(self, ui: &Ui) -> &'static str {
-        match self {
-            Self::Idle => tr!(ui, "switch.treeIdle"),
-            Self::Done => tr!(ui, "program.done"),
-            Self::Working => tr!(ui, "program.working"),
-            Self::Blocked => tr!(ui, "program.blocked"),
-            Self::Error => tr!(ui, "program.error"),
-        }
-    }
-
-    fn sized_icon(self, ui: &Ui, key: String, size: f32) -> El {
-        use tabs::SignalBadge;
-        let signal = match self {
-            Self::Idle => return tabs::idle_icon_sized(ui, key, size),
-            Self::Done => SignalBadge::Done,
-            Self::Working => SignalBadge::Working,
-            Self::Blocked => SignalBadge::Blocked,
-            Self::Error => SignalBadge::Error,
-        };
-        tabs::signal_icon_sized(ui, signal, key, size)
-    }
-
-    fn workspace_icon(self, ui: &Ui, key: String) -> El {
-        self.sized_icon(ui, key, 18.)
-    }
-
-    fn card_icon(self, ui: &Ui, key: String) -> El {
-        self.sized_icon(ui, key, 19.)
+        self.present()
+            .map(|(state, count)| format!("{} {count}", state.label(ui)))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 
@@ -175,7 +117,7 @@ fn bucket_is_attention(bucket: StatusBucket) -> bool {
 }
 
 fn attention_color(ui: &Ui, counts: StatusCounts) -> rune::Color {
-    if counts.error > 0 {
+    if counts.has(StatusBucket::Error) {
         ui.danger
     } else {
         ui.warning
@@ -222,6 +164,48 @@ enum TerminalState {
 }
 
 impl TerminalState {
+    const PRIORITY: [Self; 8] = [
+        Self::Blocked,
+        Self::Bell,
+        Self::Error,
+        Self::Stopped,
+        Self::Working,
+        Self::Connecting,
+        Self::Done,
+        Self::Idle,
+    ];
+
+    fn label(self, ui: &Ui) -> &'static str {
+        match self {
+            Self::Idle => tr!(ui, "switch.treeIdle"),
+            Self::Done => tr!(ui, "program.done"),
+            Self::Working => tr!(ui, "program.working"),
+            Self::Blocked => tr!(ui, "program.blocked"),
+            Self::Error => tr!(ui, "program.error"),
+            Self::Bell => tr!(ui, "notify.bell"),
+            Self::Connecting => tr!(ui, "switch.treeConnecting"),
+            Self::Stopped => tr!(ui, "switch.treeExited"),
+        }
+    }
+
+    fn icon(self, ui: &Ui, key: String) -> El {
+        use tabs::SignalBadge;
+        let size = icon_size::LEAD;
+        let mark = match self {
+            Self::Idle => tabs::idle_icon_sized(ui, key, size),
+            Self::Bell => tabs::bell_icon(ui, size).key(key),
+            Self::Stopped => symbol(&UNPLUG, size, ui.muted).key(key),
+            Self::Connecting => spinner(ui, size, ui.accent).key(key),
+            Self::Done => tabs::signal_icon_sized(ui, SignalBadge::Done, key, size),
+            Self::Working => tabs::signal_icon_sized(ui, SignalBadge::Working, key, size),
+            Self::Blocked => tabs::signal_icon_sized(ui, SignalBadge::Blocked, key, size),
+            Self::Error => tabs::signal_icon_sized(ui, SignalBadge::Error, key, size),
+        };
+        mark.label(self.label(ui))
+            .help(self.label(ui))
+            .shrink_by(0.)
+    }
+
     fn bucket(self) -> StatusBucket {
         match self {
             Self::Blocked | Self::Bell => StatusBucket::Blocked,
@@ -233,22 +217,12 @@ impl TerminalState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-enum RemoteNetSummary {
-    Off,
-    Env,
-    Transparent,
-    Stale,
-}
-
 struct TerminalLeaf {
     nav_idx: usize,
     session_id: usize,
     title: String,
     subtitle: Option<String>,
     state_kind: TerminalState,
-    state_label: &'static str,
     tooltip: String,
     focused: bool,
     in_focus_chain: bool,
@@ -273,7 +247,7 @@ struct MachineBranch {
     online: bool,
     connecting: bool,
     detached: bool,
-    net_summary: RemoteNetSummary,
+    net_summary: Option<ProxyIcon>,
     forward_count: usize,
     inspected: bool,
     in_focus_chain: bool,
@@ -284,7 +258,7 @@ struct MachineBranch {
 
 impl MachineBranch {
     fn has_meta_row(&self) -> bool {
-        !self.is_local && (self.net_summary != RemoteNetSummary::Off || self.forward_count > 0)
+        !self.is_local && (self.net_summary.is_some() || self.forward_count > 0)
     }
 
     fn card_height(&self) -> f32 {
@@ -391,36 +365,30 @@ fn link_siblings(nav: &mut [NavNode], indices: &[usize]) {
     }
 }
 
-fn remote_net_summary(state: &AppState, machine: &crate::config::Machine) -> RemoteNetSummary {
+fn remote_net_summary(state: &AppState, machine: &crate::config::Machine) -> Option<ProxyIcon> {
     if machine.is_local() {
-        return RemoteNetSummary::Off;
+        return None;
     }
-    #[cfg(unix)]
-    {
-        if state.host_network_summary(&machine.id).stale_upstream > 0 {
-            return RemoteNetSummary::Stale;
-        }
-        if !machine.share_network && state.shared_port(&machine.id).is_none() {
-            return RemoteNetSummary::Off;
-        }
-        match machine.network_share_mode {
-            crate::config::NetworkShareMode::Env => RemoteNetSummary::Env,
-            crate::config::NetworkShareMode::Auto | crate::config::NetworkShareMode::Tun => {
-                if matches!(
-                    state.helper_status(&machine.id),
-                    HelperDeployStatus::Healthy { .. }
-                ) {
-                    RemoteNetSummary::Transparent
-                } else {
-                    RemoteNetSummary::Env
-                }
-            }
-        }
+    let summary = state.host_network_summary(&machine.id);
+    if summary.stale_upstream > 0 {
+        return Some(ProxyIcon::Stale);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (state, machine);
-        RemoteNetSummary::Off
+    if summary.env_degraded > 0 {
+        return Some(ProxyIcon::Failed);
+    }
+    let sharing = machine.share_network || state.shared_port(&machine.id).is_some();
+    match (
+        summary.not_shared,
+        summary.env_working,
+        summary.ebpf_working,
+    ) {
+        (_, 0, 0) if !sharing => None,
+        (0, 0, 0) if summary.unknown == 0 => Some(ProxyIcon::preference(machine)),
+        (_, 0, 0) | (0, _, 0) | (0, 0, _) if summary.unknown > 0 => Some(ProxyIcon::Unknown),
+        (_, 0, 0) => Some(ProxyIcon::Direct),
+        (0, _, 0) => Some(ProxyIcon::Env),
+        (0, 0, _) => Some(ProxyIcon::Transparent),
+        _ => Some(ProxyIcon::Mixed),
     }
 }
 
@@ -530,31 +498,28 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     .unwrap_or_else(|| session.shell_name.clone());
                 let status = session.status();
                 let has_bell = state.tab_has_bell(sid);
-                let (state_kind, state_label) = match (state.session_activity(sid), status) {
-                    (SessionActivity::Working, _) => {
-                        (TerminalState::Working, tr!(ui, "program.working"))
-                    }
-                    (SessionActivity::Blocked, _) => {
-                        (TerminalState::Blocked, tr!(ui, "program.blocked"))
-                    }
-                    (SessionActivity::Error, _) => (TerminalState::Error, tr!(ui, "program.error")),
-                    (SessionActivity::Done, _) => (TerminalState::Done, tr!(ui, "program.done")),
+                let state_kind = match (state.session_activity(sid), status) {
+                    (SessionActivity::Working, _) => TerminalState::Working,
+                    (SessionActivity::Blocked, _) => TerminalState::Blocked,
+                    (SessionActivity::Error, _) => TerminalState::Error,
+                    (SessionActivity::Done, _) => TerminalState::Done,
                     (SessionActivity::Idle, SessionStatus::Connecting(_)) => {
-                        (TerminalState::Connecting, tr!(ui, "switch.treeConnecting"))
+                        TerminalState::Connecting
                     }
                     (
                         SessionActivity::Idle,
                         SessionStatus::Lost(_) | SessionStatus::Exited(_) | SessionStatus::Missing,
-                    ) => (TerminalState::Stopped, tr!(ui, "switch.treeExited")),
+                    ) => TerminalState::Stopped,
                     (SessionActivity::Idle, SessionStatus::Running | SessionStatus::Dormant)
                         if has_bell =>
                     {
-                        (TerminalState::Bell, tr!(ui, "notify.bell"))
+                        TerminalState::Bell
                     }
                     (SessionActivity::Idle, SessionStatus::Running | SessionStatus::Dormant) => {
-                        (TerminalState::Idle, tr!(ui, "switch.treeIdle"))
+                        TerminalState::Idle
                     }
                 };
+                let state_label = state_kind.label(ui);
                 page_counts.record(state_kind);
                 let subtitle =
                     terminal_subtitle(session.display_cwd(), &page.cwd, &home, machine.is_local())
@@ -585,7 +550,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     title,
                     subtitle,
                     state_kind,
-                    state_label,
                     tooltip: tip,
                     focused,
                     in_focus_chain: focused,
@@ -750,57 +714,41 @@ fn machine_meta_row(ui: &Ui, branch: &MachineBranch) -> Option<El> {
         .center_y()
         .gap(5.)
         .min_w(0.);
-    let mut need_sep = false;
-
-    match branch.net_summary {
-        RemoteNetSummary::Off => {}
-        RemoteNetSummary::Transparent => {
-            meta = meta.child(
-                symbol(&NET_PROXY_TRANSPARENT, 13.5, ui.accent)
-                    .help(tooltip::proxy_shield(
-                        ui,
-                        tooltip::ProxyTooltipKind::Transparent,
-                        None,
-                        None,
-                    ))
+    if let Some(proxy) = branch.net_summary {
+        meta = meta
+            .child(
+                proxy
+                    .render(ui, icon_size::INLINE)
+                    .key(format!("overview-network-{}", branch.id))
+                    .label(proxy.label(ui))
+                    .help(tooltip::proxy(ui, proxy, None, None))
                     .shrink_by(0.),
+            )
+            .child(
+                text(proxy.label(ui))
+                    .font(label_font(11.5, 520.))
+                    .color(if proxy.is_error() { ui.danger } else { ui.body })
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
             );
-            need_sep = true;
-        }
-        RemoteNetSummary::Env => {
-            meta = meta.child(
-                symbol(&NET_PROXY_ENV, 13.5, ui.online)
-                    .help(tooltip::proxy_shield(
-                        ui,
-                        tooltip::ProxyTooltipKind::Env,
-                        None,
-                        None,
-                    ))
-                    .shrink_by(0.),
-            );
-            need_sep = true;
-        }
-        RemoteNetSummary::Stale => {
-            meta = meta.child(
-                symbol(&NET_PROXY_STALE, 13.5, ui.danger)
-                    .help(tooltip::proxy_shield(
-                        ui,
-                        tooltip::ProxyTooltipKind::Stale,
-                        None,
-                        None,
-                    ))
-                    .shrink_by(0.),
-            );
-            need_sep = true;
-        }
     }
 
     if branch.forward_count > 0 {
-        if need_sep {
+        if branch.net_summary.is_some() {
             meta = meta.child(text("·").font(label_font(11.5, 500.)).color(ui.faint));
         }
         meta = meta
-            .child(symbol(&PORT_FORWARD, 12., ui.accent).shrink_by(0.))
+            .child(
+                symbol(&PORT_FORWARD, icon_size::INLINE, ui.accent)
+                    .label(tr!(ui, "tools.forwards"))
+                    .help(tr!(
+                        ui,
+                        "control.forwardsCount",
+                        count = branch.forward_count
+                    ))
+                    .shrink_by(0.),
+            )
             .child(
                 text(branch.forward_count.to_string())
                     .font(label_font(11.5, 560.).mono())
@@ -842,7 +790,7 @@ fn machine_card(
 ) -> El {
     let counts = branch.counts;
     let machine = state.config.machine(&branch.id);
-    let indicator = if counts.attention() > 0 {
+    let indicator = if counts.needs_attention() {
         attn_signal_dot(ui, attention_color(ui, counts), true)
     } else {
         let dot_color = if branch.detached {
@@ -937,14 +885,11 @@ fn machine_card(
 }
 
 fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
-    let tip = page.counts.summary_tooltip(ui);
-    if let Some(bucket) = page.counts.highest_bucket() {
-        bucket
-            .workspace_icon(ui, format!("overview-signal-{}", page.id))
-            .help(tip)
-            .shrink_by(0.)
+    let key = format!("overview-signal-{}", page.id);
+    if let Some((state, _)) = page.counts.present().next() {
+        state.icon(ui, key).help(page.counts.summary_tooltip(ui))
     } else {
-        crate::ui::tabs::idle_icon(ui, format!("overview-signal-{}", page.id)).shrink_by(0.)
+        tabs::idle_icon_sized(ui, key, icon_size::LEAD).shrink_by(0.)
     }
 }
 
@@ -1069,15 +1014,10 @@ fn terminal_card(
     target: OverviewTarget,
 ) -> El {
     let state_key = format!("overview-term-signal-{}", leaf.session_id);
-    let label = leaf.state_label;
     let bucket = leaf.state_kind.bucket();
     let is_attention = bucket_is_attention(bucket);
 
-    let status_el = bucket
-        .card_icon(ui, state_key)
-        .label(label)
-        .help(label)
-        .shrink_by(0.);
+    let status_el = leaf.state_kind.icon(ui, state_key);
 
     let mut info = col().min_w(0.).grow(1.).gap(2.).child(
         text(leaf.title.clone())
@@ -1602,8 +1542,8 @@ pub(super) fn canvas(
                 m_idx,
                 p_idx,
                 true,
-                page.counts.working > 0,
-                page.counts.attention() > 0,
+                page.counts.has(StatusBucket::Working),
+                page.counts.needs_attention(),
                 mp_focus,
                 false,
             ));
@@ -1789,7 +1729,7 @@ pub(super) fn canvas(
             .center_y()
             .px(2.)
             .gap(7.)
-            .child(symbol(icon, 15., ui.accent).shrink_by(0.))
+            .child(symbol(icon, icon_size::CONTROL, ui.accent).shrink_by(0.))
             .child(
                 text(title)
                     .font(label_font(13., 600.))

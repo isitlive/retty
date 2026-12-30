@@ -16,19 +16,40 @@ impl AppState {
             Some(DeleteTarget::KillHost(host.to_owned())).filter(|t| t.valid(self));
     }
 
+    /// Opens confirmation before shutting down and deleting remote `retty-daemon` files.
+    pub fn request_uninstall_remote_daemon(&mut self, host: &str) {
+        self.ensure_control_surface();
+        self.confirm_delete =
+            Some(DeleteTarget::UninstallRemoteDaemon(host.to_owned())).filter(|t| t.valid(self));
+    }
+
+    /// Opens confirmation before launching a visible `sudo` uninstall of `retty-net-helper`.
+    pub fn request_uninstall_net_helper(&mut self, host: &str) {
+        self.ensure_control_surface();
+        self.confirm_delete =
+            Some(DeleteTarget::UninstallNetHelper(host.to_owned())).filter(|t| t.valid(self));
+    }
+
     fn teardown_host_entry(&mut self, host: &str) -> Option<super::Shared> {
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
         self.hosts.route_switches.remove(host);
         self.hosts.upgrading.remove(host);
         self.hosts.startup_reconcile.remove(host);
+        self.hosts.clear_host_error(host);
+        self.hosts.clear_share_error(host);
+        self.clear_host_errors(host, None);
         let removed_entry = self.hosts.entries.remove(host);
         self.net_ui.invalidate_host(host);
         self.forwards.close_machine(host);
         if self.confirm_delete.as_ref().is_some_and(|target| {
             matches!(
                 target,
-                DeleteTarget::KillHost(id) | DeleteTarget::Machine(id) if id == host
+                DeleteTarget::KillHost(id)
+                    | DeleteTarget::Machine(id)
+                    | DeleteTarget::UninstallRemoteDaemon(id)
+                    | DeleteTarget::UninstallNetHelper(id)
+                    if id == host
             )
         }) {
             self.confirm_delete = None;
@@ -113,16 +134,7 @@ impl AppState {
             host: host.to_owned(),
         });
         let removed_entry = self.teardown_host_entry(host);
-        self.opened_machines.remove(host);
-        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
-            && matches!(
-                inspector,
-                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
-            )
-        {
-            *inspector = None;
-            self.net_ui.close_controls();
-        }
+        self.close_machine_inspector(host);
 
         if removed_entry.is_some() || !tracked_daemon_ids.is_empty() {
             let _ = std::thread::Builder::new()
@@ -151,7 +163,57 @@ impl AppState {
                 });
         }
 
-        for (id, _, hosted_remote) in host_sessions {
+        self.purge_host_tabs_and_reset(host, &tr!("host.killed", name = machine_name));
+    }
+
+    pub(super) fn finish_remote_daemon_uninstall(&mut self, host: &str) {
+        let machine_name = self
+            .config
+            .machine(host)
+            .map(|m| {
+                m.display_name(self.config.appearance.language.messages())
+                    .to_owned()
+            })
+            .unwrap_or_else(|| host.to_owned());
+        self.apply_host_lifecycle(HostEvent::Kill {
+            host: host.to_owned(),
+        });
+        let removed_entry = self.teardown_host_entry(host);
+        self.net_ui.component_reports.remove(host);
+        if let Some(entry) = removed_entry {
+            let _ = std::thread::Builder::new()
+                .name("retty-uninstall-drop".into())
+                .spawn(move || drop(entry));
+        }
+        self.purge_host_tabs_and_reset(host, &tr!("components.daemonRemoved", name = machine_name));
+    }
+
+    fn close_machine_inspector(&mut self, host: &str) {
+        self.opened_machines.remove(host);
+        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
+            && matches!(
+                inspector,
+                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
+            )
+        {
+            *inspector = None;
+            self.net_ui.close_controls();
+        }
+    }
+
+    fn purge_host_tabs_and_reset(&mut self, host: &str, announcement: &str) {
+        let host_sessions: Vec<(usize, bool)> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                self.config
+                    .page(&session.page_id)
+                    .is_some_and(|p| p.machine_id == host)
+            })
+            .map(|session| (session.id, session.hosted_remote))
+            .collect();
+
+        for (id, hosted_remote) in host_sessions {
             self.purge_session_state(id, true);
             if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
                 let mut session: TerminalSession = self.sessions.remove(pos);
@@ -167,16 +229,7 @@ impl AppState {
             }
         }
 
-        self.opened_machines.remove(host);
-        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
-            && matches!(
-                inspector,
-                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
-            )
-        {
-            *inspector = None;
-            self.net_ui.close_controls();
-        }
+        self.close_machine_inspector(host);
         let active_on_host = self
             .config
             .page(&self.config.active_page_id)
@@ -213,7 +266,7 @@ impl AppState {
             self.focus_requested = true;
         }
         self.refresh_notify_hud();
-        self.acknowledge(tr!("host.killed", name = machine_name));
+        self.acknowledge(announcement.to_owned());
         self.save();
     }
 }

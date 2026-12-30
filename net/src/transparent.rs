@@ -269,6 +269,10 @@ fn spawn_bridge_listener(
                 .spawn(move || {
                     if let Err(err) = handle_client(client, &upstream, &pool, res.as_ref(), &stats)
                     {
+                        crate::diag::warn(
+                            "net.transparent",
+                            format!("bridge client failed: {err}"),
+                        );
                         stats.record_io_failure(&err);
                     }
                 });
@@ -368,6 +372,10 @@ impl TransparentBridge {
             (None, None)
         };
 
+        crate::diag::info(
+            "net.transparent",
+            format!("transparent bridge listening v4={addr} v6={addr6:?}"),
+        );
         Ok(Self {
             addr,
             addr6,

@@ -732,6 +732,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 manage::SettingsTab::General,
                 manage::SettingsTab::Shortcuts,
                 manage::SettingsTab::Help,
+                manage::SettingsTab::Logs,
                 manage::SettingsTab::Servers,
             ] {
                 rt.update(|s, _| s.settings_tab(tab));

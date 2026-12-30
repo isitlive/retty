@@ -55,7 +55,19 @@ pub const PROXY_ENV_KEYS: [&str; 8] = [
     "no_proxy",
 ];
 
-/// Exact helper build identity expected by this daemon build (`<semver>+helper.2+<sha256>`).
+/// Returns whether a running helper matches this daemon's helper protocol generation,
+/// allowing Retty desktop/daemon upgrades without reinstalling or restarting `net-helper`.
+fn helper_protocols_compatible(
+    running_protocol: Option<u32>,
+    running_build: Option<&str>,
+    expected_protocol: u32,
+) -> bool {
+    let resolved = running_protocol
+        .or_else(|| running_build.and_then(helper_protocol::helper_protocol_version));
+    resolved == Some(expected_protocol)
+}
+
+/// Helper build identity expected by this daemon build (`<semver>+helper.<proto>`).
 pub fn expected_helper_build_id() -> &'static str {
     helper_protocol::build_id()
 }
@@ -64,14 +76,30 @@ pub fn expected_helper_build_id() -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NetworkHelperProbe {
     pub socket_path: String,
+    pub helper_running: bool,
+    pub ebpf_ready: bool,
     pub helper_ready: bool,
     pub ipv6_ready: bool,
     pub binary_lookup: bool,
+    pub hot_reload: bool,
+    pub expected_protocol: u32,
+    pub running_protocol: Option<u32>,
+    pub protocol_matches: bool,
     pub running_version: Option<String>,
     pub running_build: Option<String>,
     pub expected_build: String,
-    pub build_matches: bool,
     pub reason: Option<String>,
+}
+
+impl NetworkHelperProbe {
+    pub fn capability_tags(&self) -> Vec<&'static str> {
+        helper_protocol::helper_capability_tags(
+            self.helper_ready,
+            self.ipv6_ready,
+            self.binary_lookup,
+            self.hot_reload,
+        )
+    }
 }
 
 pub fn helper_socket_path() -> PathBuf {
@@ -95,7 +123,7 @@ fn rpc_call(socket: &Path, req: &HelperRequest) -> io::Result<HelperResponse> {
 }
 
 /// Probes whether the optional Linux `retty-net-helper` is installed, eBPF-ready,
-/// and running the exact build expected by this daemon.
+/// and speaks a compatible helper protocol generation.
 pub fn probe_helper_at(socket: &Path) -> NetworkHelperProbe {
     probe_helper_at_with_expected(socket, expected_helper_build_id())
 }
@@ -103,84 +131,120 @@ pub fn probe_helper_at(socket: &Path) -> NetworkHelperProbe {
 pub fn probe_helper_at_with_expected(socket: &Path, expected_build: &str) -> NetworkHelperProbe {
     let socket_path = socket.display().to_string();
     let expected = expected_build.to_owned();
+    let expected_protocol = helper_protocol::helper_protocol_version(expected_build)
+        .unwrap_or(helper_protocol::HELPER_PROTOCOL_VERSION);
     if !cfg!(target_os = "linux") {
         return NetworkHelperProbe {
             socket_path,
+            helper_running: false,
+            ebpf_ready: false,
             helper_ready: false,
             ipv6_ready: false,
             binary_lookup: false,
+            hot_reload: false,
+            expected_protocol,
+            running_protocol: None,
+            protocol_matches: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
-            build_matches: false,
             reason: Some("eBPF transparent driver is only supported on Linux".into()),
         };
     }
     match rpc_call(socket, &HelperRequest::Ping) {
         Ok(HelperResponse::Pong {
+            protocol,
             version,
             build,
             ebpf_ready,
             ipv6_ready,
             binary_lookup,
+            hot_reload,
             ..
         }) => {
             let build = (!build.is_empty()).then_some(build);
-            let build_matches = build.as_deref() == Some(expected_build);
-            let helper_ready = ebpf_ready && build_matches;
+            let running_protocol = helper_protocol::effective_helper_protocol(
+                protocol,
+                build.as_deref().unwrap_or(""),
+            );
+            let protocol_matches =
+                helper_protocols_compatible(running_protocol, build.as_deref(), expected_protocol);
+            let helper_ready = ebpf_ready && protocol_matches;
             let reason = if !ebpf_ready {
                 Some("retty-net-helper running without active eBPF".into())
-            } else if !build_matches {
-                let running = build.as_deref().unwrap_or(version.as_str());
+            } else if !protocol_matches {
+                let running_desc = running_protocol
+                    .map(|p| format!("p{p}"))
+                    .unwrap_or_else(|| "unknown".into());
                 Some(format!(
-                    "retty-net-helper build mismatch (running {running}; update helper for eBPF)"
+                    "retty-net-helper protocol mismatch (running {running_desc}; expected p{expected_protocol}; update helper for eBPF)"
                 ))
             } else {
                 None
             };
             NetworkHelperProbe {
                 socket_path,
+                helper_running: true,
+                ebpf_ready,
                 helper_ready,
-                ipv6_ready: helper_ready && ipv6_ready,
-                binary_lookup: helper_ready && binary_lookup,
-                running_version: Some(version),
+                ipv6_ready: ebpf_ready && ipv6_ready,
+                binary_lookup: ebpf_ready && binary_lookup,
+                hot_reload: ebpf_ready && hot_reload,
+                expected_protocol,
+                running_protocol,
+                protocol_matches,
+                running_version: (!version.is_empty()).then_some(version),
                 running_build: build,
                 expected_build: expected,
-                build_matches,
                 reason,
             }
         }
         Ok(HelperResponse::Error { message }) => NetworkHelperProbe {
             socket_path,
+            helper_running: true,
+            ebpf_ready: false,
             helper_ready: false,
             ipv6_ready: false,
             binary_lookup: false,
+            hot_reload: false,
+            expected_protocol,
+            running_protocol: None,
+            protocol_matches: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
-            build_matches: false,
             reason: Some(message),
         },
         Ok(_) => NetworkHelperProbe {
             socket_path,
+            helper_running: true,
+            ebpf_ready: false,
             helper_ready: false,
             ipv6_ready: false,
             binary_lookup: false,
+            hot_reload: false,
+            expected_protocol,
+            running_protocol: None,
+            protocol_matches: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
-            build_matches: false,
             reason: Some("unexpected response from retty-net-helper".into()),
         },
         Err(_) => NetworkHelperProbe {
             socket_path,
+            helper_running: false,
+            ebpf_ready: false,
             helper_ready: false,
             ipv6_ready: false,
             binary_lookup: false,
+            hot_reload: false,
+            expected_protocol,
+            running_protocol: None,
+            protocol_matches: false,
             running_version: None,
             running_build: None,
             expected_build: expected,
-            build_matches: false,
             reason: Some("retty-net-helper not installed (fallback to env proxy)".into()),
         },
     }
@@ -306,8 +370,6 @@ struct SharedStack {
     dns: FakeDnsServer,
     bridge: TransparentBridge,
     resolver: Arc<HelperOrigDstResolver>,
-    running_build: Option<String>,
-    expected_build: String,
     ipv6_ready: bool,
     binary_lookup: bool,
     ipv6_degrade_reason: Option<String>,
@@ -340,14 +402,19 @@ impl SharedNetRuntime {
     fn ensure_stack(&self, upstream: SocketAddr) -> Result<Arc<SharedStack>, String> {
         let probe = probe_helper_at(&self.socket);
         if !probe.helper_ready {
+            crate::diag::info(
+                "net_driver",
+                format!(
+                    "retty-net-helper unavailable ({}): {:?}",
+                    probe.socket_path, probe.reason
+                ),
+            );
             return Err(probe
                 .reason
                 .unwrap_or_else(|| "retty-net-helper unavailable".into()));
         }
         let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref()
-            && existing.expected_build == probe.expected_build
-            && existing.running_build == probe.running_build
             && existing.ipv6_ready == probe.ipv6_ready
             && existing.binary_lookup == probe.binary_lookup
         {
@@ -394,8 +461,6 @@ impl SharedNetRuntime {
             dns,
             bridge,
             resolver,
-            running_build: probe.running_build,
-            expected_build: probe.expected_build,
             ipv6_ready: ipv6_listeners_ready,
             binary_lookup: probe.binary_lookup,
             ipv6_degrade_reason,
@@ -733,6 +798,7 @@ impl PreparedSessionNetwork {
         upstream_port: Option<u16>,
         upstream_generation: u64,
     ) -> Self {
+        crate::diag::info("net_driver", format!("falling back to env proxy: {reason}"));
         Self {
             driver: "env",
             reason: Some(reason.clone()),
@@ -960,7 +1026,7 @@ mod tests {
                                 let build = if srv_match.load(Ordering::Relaxed) {
                                     expected_helper_build_id()
                                 } else {
-                                    "1.2.0+helper.2+0000000000000000"
+                                    "1.2.0+helper.1"
                                 };
                                 serde_json::json!({
                                     "status": "pong",
@@ -1329,5 +1395,41 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn helper_protocols_with_matching_generation_stay_compatible() {
+        let expected_proto = helper_protocol::HELPER_PROTOCOL_VERSION;
+        assert!(helper_protocols_compatible(
+            Some(expected_proto),
+            None,
+            expected_proto
+        ));
+        assert!(helper_protocols_compatible(
+            None,
+            Some("2.4.0+helper.2+f45eaed7"),
+            expected_proto
+        ));
+        assert!(helper_protocols_compatible(
+            None,
+            Some("1.4.0+helper.2+99191cc3"),
+            expected_proto
+        ));
+        assert!(helper_protocols_compatible(
+            Some(expected_proto),
+            Some("3.0.0+helper.2"),
+            expected_proto
+        ));
+        assert!(!helper_protocols_compatible(
+            Some(1),
+            Some("2.4.0+helper.1+deadbeef"),
+            expected_proto
+        ));
+        assert!(!helper_protocols_compatible(
+            None,
+            Some("2.6.0+helper.3"),
+            expected_proto
+        ));
+        assert!(!helper_protocols_compatible(None, None, expected_proto));
     }
 }

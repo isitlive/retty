@@ -174,8 +174,10 @@ fn bsp_composer_presets_multipage_splits_and_pane_header_drag() {
     };
 
     // Compose Page 1 with 3 named terminals [a, b, c] via SplitComposer.
-    rt.state.activate_terminal(a);
-    rt.state.open_split_composer();
+    rt.update(|s, _| {
+        s.activate_terminal(a);
+        s.open_split_composer();
+    });
     rt.frame(0.5);
     tap(&mut rt, &format!("split-member-toggle-{b}"));
     tap(&mut rt, &format!("split-member-toggle-{c}"));
@@ -207,7 +209,7 @@ fn bsp_composer_presets_multipage_splits_and_pane_header_drag() {
     // Switch back to Split Page 1 (`LeftMain`) and test direct pane-header drag-drop:
     tap(&mut rt, "split-page-0");
     tap(&mut rt, "split-layout-left-main");
-    rt.state.close_panel();
+    rt.update(|s, _| s.close_panel());
     rt.frame(0.8);
 
     // 1. Drag `c` (bottom-right) pane header to bottom outer edge -> BottomMain (上二下大)!

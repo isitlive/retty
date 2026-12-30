@@ -1846,6 +1846,260 @@ fn wheel_direction_reversal_resets_fractional_accumulation() {
 
 #[cfg(unix)]
 #[test]
+fn scroll_lines_setting_controls_notched_wheel_trackpad_and_settings_stepper() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    print_lines(&mut rt, 140);
+    let (cx, cy) = rt.find(app::PRIMARY_PANE).unwrap();
+    let line_height = rt.state.line_height();
+
+    // Default: 3 lines per notched tick, independent of OS point delta (e.g. Linux 120pt).
+    assert_eq!(rt.state.config.scroll_lines, config::DEFAULT_SCROLL_LINES);
+    rt.wheel_event(
+        rune::WheelEvent::new(0.0, 120.0)
+            .ticks(Some(1.0))
+            .at(cx, cy),
+    );
+    rt.frame(0.1);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 3);
+
+    // Open Settings -> General and use stepper / input field (range 1..=20).
+    rt.update(|s, _| {
+        s.config.reduce_motion = true;
+        s.open_settings();
+        s.settings_tab(manage::SettingsTab::General);
+    });
+    rt.frame(0.1);
+    rt.update(|_, tx| tx.scroll_into_view("setting-scroll-lines"));
+    rt.frame(0.2);
+    assert!(rt.find("setting-scroll-lines").is_some());
+
+    // Stepper up 3 -> 4 -> 5, and down 5 -> 4.
+    press_button(&mut rt, "scroll-lines-up");
+    rt.frame(0.25);
+    press_button(&mut rt, "scroll-lines-up");
+    rt.frame(0.3);
+    assert_eq!(rt.state.config.scroll_lines, 5);
+    assert_eq!(rt.state.form_field(3).text, "5");
+
+    press_button(&mut rt, "scroll-lines-down");
+    rt.frame(0.35);
+    assert_eq!(rt.state.config.scroll_lines, 4);
+
+    // Out-of-range value shows an error and leaves config untouched.
+    rt.update(|s, _| {
+        s.form_field(3).text = "25".into();
+    });
+    rt.frame(0.45);
+    assert_eq!(rt.state.config.scroll_lines, 4);
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.error.is_some()
+    ));
+
+    // Valid value (9 lines/notch) applies cleanly and clears error.
+    rt.update(|s, _| {
+        s.form_field(3).text = "9".into();
+    });
+    rt.frame(0.55);
+    assert_eq!(rt.state.config.scroll_lines, 9);
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.error.is_none()
+    ));
+    press_button(&mut rt, "close-panel");
+    rt.frame(0.65);
+
+    // Notched wheel now moves 9 lines (3 -> 12).
+    rt.wheel_event(
+        rune::WheelEvent::new(0.0, 120.0)
+            .ticks(Some(1.0))
+            .at(cx, cy),
+    );
+    rt.frame(0.75);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 12);
+
+    // Continuous/trackpad delta scales proportionally (9/3 = 3x => 2 lines raw -> 6 lines down: 12 -> 6).
+    rt.wheel_event(rune::WheelEvent::new(0.0, -line_height * 2.0).at(cx, cy));
+    rt.frame(0.85);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 6);
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_settings_cover_appearance_cursor_bell_scrollback_scroll_on_input_links_and_word_chars()
+{
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    print_lines(&mut rt, 100);
+    let (cx, cy) = rt.find(app::PRIMARY_PANE).unwrap();
+
+    // 1. Scroll on input: false keeps scrollback offset while typing, true resets to 0.
+    rt.update(|s, _| {
+        s.config.scroll_on_input = false;
+        s.config.reduce_motion = true;
+    });
+    rt.wheel_event(
+        rune::WheelEvent::new(0.0, 120.0)
+            .ticks(Some(2.0))
+            .at(cx, cy),
+    );
+    rt.frame(0.05);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 6);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("a".into())));
+    rt.frame(0.1);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 6);
+    rt.update(|s, _| s.config.scroll_on_input = true);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("b".into())));
+    rt.frame(0.15);
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), 0);
+
+    // 2. Unified NotifyCore policy governs foreground BEL: Off & ImportantOnly silence both
+    //    flash and chime; All with HUD enabled shows pane flash without spawning HUD cards.
+    rt.update(|s, _| {
+        s.config.notify_hud = false;
+        s.config.notify_sound = false;
+        s.sync_notify_policy();
+    });
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("\x15printf '\\007'\r");
+    assert!(wait(&mut rt, |s| {
+        s.focused_session().unwrap().bell_count() >= 1
+    }));
+    rt.frame(0.2);
+    assert!(rt.state.bell_flash.is_empty());
+    assert!(rt.state.last_aux_chime_at.is_none());
+
+    rt.update(|s, _| {
+        s.config.notify_hud = true;
+        s.config.notify_sound = true;
+        s.config.notify_scope = crate::core::notify::NotifyScope::ImportantOnly;
+        s.sync_notify_policy();
+    });
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("\x15printf '\\007'\r");
+    assert!(wait(&mut rt, |s| {
+        s.focused_session().unwrap().bell_count() >= 2
+    }));
+    rt.frame(0.25);
+    assert!(rt.state.bell_flash.is_empty());
+    assert!(rt.state.last_aux_chime_at.is_none());
+
+    rt.update(|s, _| {
+        s.config.notify_scope = crate::core::notify::NotifyScope::All;
+        s.sync_notify_policy();
+    });
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("\x15printf '\\007'\r");
+    assert!(wait(&mut rt, |s| !s.bell_flash.is_empty()));
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+    assert!(rt.state.last_aux_chime_at.is_none());
+
+    // 3. Double-click word chars customization & link modifier requirement.
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("printf '\\n%s_%s/%s https://example.invalid\\n' foo bar baz\r");
+    assert!(wait(&mut rt, |s| {
+        row_of(s, "foo_bar/baz https://example.invalid").is_some()
+    }));
+    let row = row_of(&rt.state, "foo_bar/baz https://example.invalid").unwrap();
+    let (word_x, line_y) = cell_point(&rt, row, 1);
+    let (url_x, _) = cell_point(&rt, row, 14);
+
+    // Default word chars keep "foo_bar/baz" together.
+    rt.pointer_down(word_x, line_y);
+    rt.pointer_up(word_x, line_y);
+    rt.pointer_down(word_x, line_y);
+    rt.pointer_up(word_x, line_y);
+    rt.frame(0.25);
+    assert_eq!(rt.state.selected_text().as_deref(), Some("foo_bar/baz"));
+
+    // Restrict word_chars to "" -> splits at '_' and '/' (wait past double-click window first).
+    rt.frame(1.1);
+    rt.update(|s, _| s.config.word_chars.clear());
+    rt.pointer_down(word_x, line_y);
+    rt.pointer_up(word_x, line_y);
+    rt.pointer_down(word_x, line_y);
+    rt.pointer_up(word_x, line_y);
+    rt.frame(1.2);
+    assert_eq!(rt.state.selected_text().as_deref(), Some("foo"));
+
+    // With link_open_with_modifier = true, hovering URL without Cmd/Ctrl sets no link_preview.
+    rt.update(|s, _| s.config.link_open_with_modifier = true);
+    rt.pointer_move(url_x, line_y);
+    rt.frame(1.3);
+    assert!(rt.state.link_preview().is_none());
+
+    // 4. Settings UI controls persist Appearance (line height, cursor shape/blink) & General prefs,
+    //    and changing line_height recomputes live terminal grid rows immediately.
+    let rows_before = rt.state.focused_session().unwrap().size().0;
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.1);
+    for _ in 0..6 {
+        press_button(&mut rt, "line-height-up");
+    }
+    rt.update(|_, tx| tx.scroll_into_view("setting-cursor-style"));
+    rt.frame(0.05);
+    press_button(&mut rt, "setting-cursor-bar");
+    press_button(&mut rt, "setting-cursor-blink");
+    rt.frame(0.05);
+    assert!((rt.state.config.line_height - 1.86).abs() < 0.01);
+    assert!(
+        rt.state.focused_session().unwrap().size().0 < rows_before,
+        "increasing line_height must immediately shrink live PTY row count"
+    );
+    assert_eq!(
+        rt.state.config.cursor_shape,
+        config::TerminalCursorShape::Bar
+    );
+    assert!(!rt.state.config.cursor_blink);
+
+    rt.update(|s, _| s.settings_tab(manage::SettingsTab::General));
+    rt.frame(0.05);
+    rt.update(|_, tx| tx.scroll_into_view("setting-notify-focused-sound"));
+    rt.frame(0.05);
+    press_button(&mut rt, "setting-notify-focused-sound");
+    rt.update(|_, tx| tx.scroll_into_view("setting-scrollback-lines"));
+    rt.frame(0.05);
+    press_button(&mut rt, "scrollback-up");
+    rt.update(|_, tx| tx.scroll_into_view("setting-word-chars"));
+    rt.frame(0.05);
+    press_button(&mut rt, "setting-scroll-on-input");
+    press_button(&mut rt, "setting-option-meta");
+    press_button(&mut rt, "setting-link-modifier");
+    press_button(&mut rt, "word-chars-reset");
+    rt.frame(0.05);
+    assert!(rt.state.config.notify_focused_sound);
+    assert_eq!(rt.state.config.scrollback_lines, 5_000);
+    assert!(!rt.state.config.scroll_on_input);
+    assert!(!rt.state.config.option_as_meta);
+    assert!(!rt.state.config.link_open_with_modifier);
+    assert_eq!(rt.state.config.word_chars, config::DEFAULT_WORD_CHARS);
+
+    // Enabling focused bell sound routes real foreground BEL through NotifyCore chime pipeline.
+    rt.update(|s, _| s.close_panel());
+    rt.frame(1.0);
+    let prev_bells = rt.state.focused_session().unwrap().bell_count();
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("\x15printf '\\007'\r");
+    assert!(wait(&mut rt, |s| {
+        s.focused_session().unwrap().bell_count() > prev_bells
+    }));
+    assert!(rt.state.last_aux_chime_at.is_some());
+}
+
+#[cfg(unix)]
+#[test]
 fn inline_status_cursor_stays_with_the_grid() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);

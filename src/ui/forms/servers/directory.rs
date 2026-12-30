@@ -5,12 +5,13 @@ use crate::manage::{KeyTarget, ServerBrowser};
 
 fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
     let small = ui.panel.width < 780.;
+    let compact = ui.panel.width < 580.;
     let mut bar = row()
         .key("servers-toolbar")
         .w_full()
         .h(38.)
         .center_y()
-        .gap(10.)
+        .gap(if compact { 6. } else { 10. })
         .child(
             text(tr!(ui, "settings.servers"))
                 .font(label_font(if small { 16. } else { 20. }, 650.))
@@ -31,7 +32,7 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
         );
 
     // Prominent 2-way segmented view switcher: Server List | Network Topology
-    let view_seg = row()
+    let mut view_seg = row()
         .key("servers-view-switch")
         .role("radiogroup")
         .h(32.)
@@ -41,76 +42,55 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
         .shrink_by(0.)
         .radius(8.)
         .fill(ui.field_bg)
-        .border(1., ui.hairline)
-        .child({
-            let active = !topology;
-            button(ui, row())
-                .key("back-servers")
-                .role("radio")
-                .checked(active)
-                .label(tr!(ui, "servers.viewList"))
-                .h(26.)
-                .px(10.)
-                .gap(5.)
-                .center_y()
-                .radius(6.)
-                .fill(if active {
-                    ui.raised
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .on_press(|s: &mut AppState| {
-                    if let Panel::Settings(f) = &mut s.panel {
-                        f.servers.topology = false;
+        .border(1., ui.hairline);
+    for (key, icon, label, to_topology) in [
+        ("back-servers", &SERVER, tr!(ui, "servers.viewList"), false),
+        (
+            "servers-topology",
+            &LINK,
+            tr!(ui, "servers.topologyTitle"),
+            true,
+        ),
+    ] {
+        let active = topology == to_topology;
+        let mut btn = button(ui, row())
+            .key(key)
+            .role("radio")
+            .checked(active)
+            .label(label)
+            .h(26.)
+            .px(if compact { 8. } else { 10. })
+            .gap(5.)
+            .center_y()
+            .radius(6.)
+            .fill(if active {
+                ui.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.servers.topology = to_topology;
+                    if !to_topology {
                         f.servers.reveal = f.servers.selected().map(str::to_string);
                     }
-                })
-                .child(symbol(
-                    &SERVER,
-                    13.5,
-                    if active { ui.accent } else { ui.muted },
-                ))
-                .child(
-                    text(tr!(ui, "servers.viewList"))
-                        .font(label_font(12., if active { 620. } else { 520. }))
-                        .color(if active { ui.foreground } else { ui.muted })
-                        .nowrap(),
-                )
-        })
-        .child({
-            let active = topology;
-            button(ui, row())
-                .key("servers-topology")
-                .role("radio")
-                .checked(active)
-                .label(tr!(ui, "servers.topologyTitle"))
-                .h(26.)
-                .px(10.)
-                .gap(5.)
-                .center_y()
-                .radius(6.)
-                .fill(if active {
-                    ui.raised
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .on_press(|s: &mut AppState| {
-                    if let Panel::Settings(f) = &mut s.panel {
-                        f.servers.topology = true;
-                    }
-                })
-                .child(symbol(
-                    &LINK,
-                    13.5,
-                    if active { ui.accent } else { ui.muted },
-                ))
-                .child(
-                    text(tr!(ui, "servers.topologyTitle"))
-                        .font(label_font(12., if active { 620. } else { 520. }))
-                        .color(if active { ui.foreground } else { ui.muted })
-                        .nowrap(),
-                )
-        });
+                }
+            })
+            .child(symbol(
+                icon,
+                13.5,
+                if active { ui.accent } else { ui.muted },
+            ));
+        if !compact {
+            btn = btn.child(
+                text(label)
+                    .font(label_font(12., if active { 620. } else { 520. }))
+                    .color(if active { ui.foreground } else { ui.muted })
+                    .nowrap(),
+            );
+        }
+        view_seg = view_seg.child(tooltip::attach_when(btn, compact, label));
+    }
 
     bar = bar.child(view_seg).child(el().grow(1.));
     if topology {
@@ -125,7 +105,7 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
         ),
         ("add-machine", &PLUS, tr!(ui, "machine.add"), false),
     ] {
-        let icon_only = small && import;
+        let icon_only = compact || (small && import);
         let control = tooltip::attach_when(
             button(ui, row())
                 .role("button")
@@ -133,7 +113,7 @@ fn toolbar(ui: &Ui, count: usize, topology: bool) -> El {
                 .label(label)
                 .focusable(true)
                 .gap(7.)
-                .px(11.)
+                .px(if compact { 9. } else { 11. })
                 .h(34.)
                 .center_y()
                 .radius(8.)

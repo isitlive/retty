@@ -2212,7 +2212,9 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
         },
     });
     assert!(rt.state.reattaching_notify_seed.contains(&remote_id));
-    rt.update(|s, tx| s.poll_notifications(10.0, tx));
+    rt.update(|s, tx| {
+        let _ = s.poll_notifications(10.0, tx);
+    });
     assert!(rt.state.notify_core.active_alerts().is_empty());
     assert!(rt.state.notify_center.records().is_empty());
 

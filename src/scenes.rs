@@ -74,8 +74,22 @@ pub(super) const SCENES: &[Scene] = &[
         workspace::desktop(s, i18n::Language::Chinese);
         s.open_switcher();
     }),
+    // System lets --theme exercise the exact same legend on a light or dark surface.
     ("help-zh", |s| {
         chinese(s);
+        s.config.appearance.theme = appearance::Theme::System;
+        s.open_help_settings();
+    }),
+    ("help-en", |s| {
+        s.config.appearance.language = i18n::Language::English;
+        #[cfg(not(test))]
+        s.config.appearance.language.apply();
+        s.config.appearance.theme = appearance::Theme::System;
+        s.open_help_settings();
+    }),
+    ("help-forest", |s| {
+        chinese(s);
+        s.config.appearance.theme = appearance::Theme::Forest;
         s.open_help_settings();
     }),
     ("connect-zh", |s| {

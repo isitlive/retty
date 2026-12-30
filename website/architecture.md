@@ -10,7 +10,7 @@ Retty 用 `retty-core` 判断重连、粘贴和恢复操作何时有效。桌面
 | --- | --- | --- |
 | `core/`（`retty-core`） | 4 大纯同步控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore`） | 全平台；**零 I/O、零线程、零墙钟（`Instant::now`/`SystemTime::now`）、零 UI/daemon 依赖** |
 | `src/`（`retty`） | Rune 桌面客户端、Shell 适配器（执行 `Effect`）、画布、文件传输与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH） |
-| `daemon/`（`retty-daemon`） | 协议 20（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir`）、`pty-holder`、画布文档、文件收发、缓存与 CLI | Unix 主机，支持经 SSH 接入的 Linux 主机 |
+| `daemon/`（`retty-daemon`） | 协议 21（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir`）、`pty-holder`、画布文档、文件收发、缓存与 CLI | Unix 主机，支持经 SSH 接入的 Linux 主机 |
 | `vt/`（`retty-vt`） | VT100/ANSI/OSC 解析器、软折行重排、DEC 2026/2027 | 全平台；零 UI 依赖 |
 | `net/`（`retty-net`） | URL 识别与重写、按需端口转发、反向混合代理、Fake-IP DNS / 透明桥接、Mesh Relay | 全平台；**`#![forbid(unsafe_code)]`** |
 | `net-helper/`（`retty-net-helper`） | 可选隔离 Linux cgroup v2 eBPF 透明网络辅助进程 | Linux（显式 `sudo retty-net-helper install`，`SO_PEERCRED` 鉴权） |

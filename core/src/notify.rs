@@ -78,6 +78,7 @@ pub struct NotifyPolicy {
     pub hud_enabled: bool,
     pub sound_enabled: bool,
     pub only_when_unfocused: bool,
+    pub focused_bell_sound: bool,
     pub settle_delay_secs: u64,
     pub scope: NotifyScope,
 }
@@ -88,6 +89,7 @@ impl Default for NotifyPolicy {
             hud_enabled: true,
             sound_enabled: true,
             only_when_unfocused: true,
+            focused_bell_sound: false,
             settle_delay_secs: DEFAULT_SETTLE_DELAY_SECS,
             scope: NotifyScope::All,
         }
@@ -148,6 +150,7 @@ pub enum NotifyEvent {
 pub enum NotifyEffect {
     SyncHud(Vec<AlertItem>),
     PlayChime(AlertKind),
+    FlashBell { session_id: usize, bell_count: u64 },
     FocusSession { session_id: usize, page_id: String },
     WakeAfter(Duration),
 }
@@ -404,10 +407,15 @@ impl NotifyCore {
             }
             *hud_changed = true;
         }
-        if self.policy.sound_enabled
-            && self
-                .last_chime_at
-                .is_none_or(|last| now - last >= CHIME_MIN_GAP_SECS)
+        if self.policy.sound_enabled {
+            self.try_play_chime(kind, now, effects);
+        }
+    }
+
+    fn try_play_chime(&mut self, kind: AlertKind, now: f64, effects: &mut Vec<NotifyEffect>) {
+        if self
+            .last_chime_at
+            .is_none_or(|last| now - last >= CHIME_MIN_GAP_SECS)
         {
             self.last_chime_at = Some(now);
             effects.push(NotifyEffect::PlayChime(kind));
@@ -508,8 +516,19 @@ impl NotifyCore {
         let suppressed = self.policy.only_when_unfocused && self.is_focused(snap.session_id);
         let mut schedule_wake = hud_changed;
 
-        if let Some(kind) = alert_kind
-            && !suppressed
+        if suppressed {
+            if snap.bell_count > prev_bell && self.policy.scope.allows(AlertKind::Bell) {
+                if self.policy.hud_enabled {
+                    effects.push(NotifyEffect::FlashBell {
+                        session_id: snap.session_id,
+                        bell_count: snap.bell_count,
+                    });
+                }
+                if self.policy.sound_enabled && self.policy.focused_bell_sound {
+                    self.try_play_chime(AlertKind::Bell, now, effects);
+                }
+            }
+        } else if let Some(kind) = alert_kind
             && self.policy.scope.allows(kind)
             && (self.policy.hud_enabled || self.policy.sound_enabled)
         {

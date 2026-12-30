@@ -5,6 +5,7 @@ use crate::manage::SettingsTab;
 use rune_kit_core::{Combobox, ComboboxOption, Kit};
 
 mod help;
+mod logs;
 mod surface;
 pub(super) use surface::surface;
 
@@ -52,6 +53,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child(scroll_lines_row(ui, form))
         .children(cfg!(unix).then_some(switch(
             ui,
             "setting-receive",
@@ -66,6 +68,53 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         )))
         .children(cfg!(unix).then_some(download_dir_row(ui, form)))
+        .child(divider(ui))
+        .child(section_heading(
+            ui,
+            "settings-terminal-heading",
+            tr!(ui, "settings.groupTerminal"),
+        ))
+        .child(scrollback_row(ui, form))
+        .child(switch(
+            ui,
+            "setting-scroll-on-input",
+            tr!(ui, "settings.scrollOnInput"),
+            tr!(ui, "settings.scrollOnInputHelp"),
+            form.scroll_on_input,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.scroll_on_input = !f.scroll_on_input;
+                    s.apply_settings_now();
+                }
+            },
+        ))
+        .child(switch(
+            ui,
+            "setting-option-meta",
+            tr!(ui, "settings.optionAsMeta"),
+            tr!(ui, "settings.optionAsMetaHelp"),
+            form.option_as_meta,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.option_as_meta = !f.option_as_meta;
+                    s.apply_settings_now();
+                }
+            },
+        ))
+        .child(switch(
+            ui,
+            "setting-link-modifier",
+            tr!(ui, "settings.linkModifier"),
+            tr!(ui, "settings.linkModifierHelp"),
+            form.link_open_with_modifier,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.link_open_with_modifier = !f.link_open_with_modifier;
+                    s.apply_settings_now();
+                }
+            },
+        ))
+        .child(word_chars_row(ui, form))
         .child(divider(ui))
         .child(section_heading(
             ui,
@@ -428,6 +477,24 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                         .wrap_anywhere(),
                 ),
         )
+        .child(el().w_full().h(1.).fill(ui.hairline))
+        .child({
+            let active = form.notify_sound && form.notify_scope == NotifyScope::All;
+            switch(
+                ui,
+                "setting-notify-focused-sound",
+                tr!(ui, "settings.notifyFocusedSound"),
+                tr!(ui, "settings.notifyFocusedSoundHelp"),
+                form.notify_focused_sound,
+                |s, _| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        f.notify_focused_sound = !f.notify_focused_sound;
+                        s.apply_settings_now();
+                    }
+                },
+            )
+            .opacity(if active { 1. } else { 0.5 })
+        })
 }
 
 fn update_card(ui: &Ui, state: &AppState) -> El {
@@ -700,6 +767,21 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         )
         .child(motion(ui, form))
         .child(divider(ui))
+        .child(cursor_style_row(ui, form))
+        .child(switch(
+            ui,
+            "setting-cursor-blink",
+            tr!(ui, "settings.cursorBlink"),
+            tr!(ui, "settings.cursorBlinkHelp"),
+            form.cursor_blink,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.cursor_blink = !f.cursor_blink;
+                    s.apply_settings_now();
+                }
+            },
+        ))
+        .child(divider(ui))
         .child(switch(
             ui,
             "setting-paste",
@@ -848,7 +930,11 @@ pub(super) fn reset(ui: &Ui) -> El {
                 f.appearance.accent = Accent::default();
                 f.appearance.fonts = Fonts::default();
                 f.fields[0] = TextEdit::new(crate::config::DEFAULT_FONT_SIZE.to_string());
-                f.error = None;
+                f.line_height = TextEdit::new(format!("{:.2}", crate::config::DEFAULT_LINE_HEIGHT));
+                f.last_text_fields[0] = f.fields[0].text.clone();
+                f.last_text_fields[4] = f.line_height.text.clone();
+                f.cursor_shape = crate::config::TerminalCursorShape::default();
+                f.cursor_blink = true;
                 s.apply_settings_now();
             }
         })
@@ -1021,7 +1107,18 @@ fn preview(ui: &Ui, form: &SettingsForm) -> El {
         .ok()
         .filter(|v| (8.0..=32.0).contains(v))
         .unwrap_or(crate::config::DEFAULT_FONT_SIZE);
-    let style = super::super::grid_font(size);
+    let line_height = form
+        .line_height
+        .text
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| {
+            v.is_finite()
+                && (crate::config::MIN_LINE_HEIGHT..=crate::config::MAX_LINE_HEIGHT).contains(v)
+        })
+        .unwrap_or(crate::config::DEFAULT_LINE_HEIGHT);
+    let style = super::super::grid_font_with_line_height(size, line_height);
     let sample = |value: &'static str, color| {
         text(value)
             .font(style)
@@ -1098,12 +1195,27 @@ fn preview(ui: &Ui, form: &SettingsForm) -> El {
                 .w_full()
                 .child(sample("❯ ", ui.online))
                 .child(sample("Aa 0O1l → ", ui.foreground))
-                .child(
-                    el().key("preview-cursor")
+                .child(match form.cursor_shape {
+                    crate::config::TerminalCursorShape::Block => el()
+                        .key("preview-cursor")
                         .size(size * 0.56, size * 1.14)
                         .radius(1.)
                         .fill(ui.accent),
-                ),
+                    crate::config::TerminalCursorShape::Bar => el()
+                        .key("preview-cursor")
+                        .size(2.0, size * 1.14)
+                        .radius(1.)
+                        .fill(ui.accent),
+                    crate::config::TerminalCursorShape::Underline => {
+                        col().size(size * 0.56, size * 1.14).justify_end().child(
+                            el().key("preview-cursor")
+                                .w_full()
+                                .h(2.0)
+                                .radius(1.)
+                                .fill(ui.accent),
+                        )
+                    }
+                }),
         ),
     )
 }
@@ -1364,6 +1476,316 @@ fn kit(ui: &Ui) -> Kit {
     super::super::ui_kit(ui)
 }
 
+struct StepperSpec<'a> {
+    down_key: &'static str,
+    down_label: &'static str,
+    up_key: &'static str,
+    up_label: &'static str,
+    field: &'a TextEdit,
+    field_key: &'static str,
+    field_label: &'static str,
+    field_index: usize,
+    field_width: f32,
+}
+
+fn stepper_box(
+    ui: &Ui,
+    spec: StepperSpec<'_>,
+    on_step: impl Fn(&mut SettingsForm, i32) + Clone + 'static,
+) -> El {
+    let step = |delta: i32, key: &'static str, label: &'static str, icon: &'static rune::Icon| {
+        let on_step = on_step.clone();
+        glyph_button(ui, key, label, icon, move |s, _| {
+            if let Panel::Settings(f) = &mut s.panel {
+                on_step(f, delta);
+                f.error = None;
+                s.apply_settings_now();
+            }
+        })
+        .size(27., 28.)
+    };
+    let field_index = spec.field_index;
+    let input = text_input(spec.field, label_font(12., 600.))
+        .key(spec.field_key)
+        .label(spec.field_label)
+        .single_line()
+        .w(spec.field_width)
+        .h(30.)
+        .px(8.)
+        .py(6.)
+        .color(ui.foreground)
+        .on_edit(move |s: &mut AppState| s.form_field(field_index))
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel());
+    row()
+        .h(32.)
+        .shrink_by(0.)
+        .center_y()
+        .gap(1.)
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.foreground.alpha(0.10))
+        .child(step(-1, spec.down_key, spec.down_label, &MINUS))
+        .child(input)
+        .child(step(1, spec.up_key, spec.up_label, &PLUS))
+}
+
+fn labeled_control_row(
+    ui: &Ui,
+    key: &'static str,
+    title: &'static str,
+    help: &'static str,
+    control: El,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .center_y()
+        .gap(20.0)
+        .py(4.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(title)
+                        .font(label_font(13., 600.))
+                        .color(ui.foreground)
+                        .w_full()
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(help)
+                        .font(label_font(12., 450.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(control)
+}
+
+fn compact_pill<F>(ui: &Ui, key: &'static str, label: &'static str, active: bool, on_press: F) -> El
+where
+    F: Fn(&mut SettingsForm) + 'static,
+{
+    let mut btn = button(ui, row())
+        .key(key)
+        .role("radio")
+        .checked(active)
+        .label(label)
+        .h(26.)
+        .px(9.)
+        .flex_basis(0.)
+        .grow(1.)
+        .min_w(0.)
+        .center()
+        .radius(6.)
+        .fill(if active {
+            ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState| {
+            if let Panel::Settings(f) = &mut s.panel {
+                on_press(f);
+                s.apply_settings_now();
+            }
+        })
+        .child(
+            text(label)
+                .font(label_font(12., if active { 620. } else { 520. }))
+                .color(if active { ui.accent } else { ui.body })
+                .nowrap(),
+        );
+    if active {
+        btn = btn.border(1., ui.accent.alpha(0.35));
+    }
+    btn
+}
+
+fn cursor_style_row(ui: &Ui, form: &SettingsForm) -> El {
+    use crate::config::TerminalCursorShape;
+    let mut bar = row()
+        .key("setting-cursor-style-group")
+        .role("radiogroup")
+        .label(tr!(ui, "settings.cursorStyle"))
+        .h(32.)
+        .px(2.)
+        .gap(2.)
+        .shrink_by(0.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.hairline);
+    for (key, label, shape) in [
+        (
+            "setting-cursor-block",
+            tr!(ui, "settings.cursorBlock"),
+            TerminalCursorShape::Block,
+        ),
+        (
+            "setting-cursor-bar",
+            tr!(ui, "settings.cursorBar"),
+            TerminalCursorShape::Bar,
+        ),
+        (
+            "setting-cursor-underline",
+            tr!(ui, "settings.cursorUnderline"),
+            TerminalCursorShape::Underline,
+        ),
+    ] {
+        bar = bar.child(compact_pill(
+            ui,
+            key,
+            label,
+            form.cursor_shape == shape,
+            move |f| f.cursor_shape = shape,
+        ));
+    }
+    row()
+        .key("setting-cursor-style")
+        .w_full()
+        .center_y()
+        .gap(12.)
+        .py(4.)
+        .child(
+            text(tr!(ui, "settings.cursorStyle"))
+                .min_w(0.)
+                .grow(1.)
+                .font(label_font(13., 600.))
+                .color(ui.foreground)
+                .wrap_anywhere(),
+        )
+        .child(bar)
+}
+
+fn scroll_lines_row(ui: &Ui, form: &SettingsForm) -> El {
+    let stepper = stepper_box(
+        ui,
+        StepperSpec {
+            down_key: "scroll-lines-down",
+            down_label: tr!(ui, "settings.scrollLinesDown"),
+            up_key: "scroll-lines-up",
+            up_label: tr!(ui, "settings.scrollLinesUp"),
+            field: &form.scroll_lines,
+            field_key: "form-field-3",
+            field_label: tr!(ui, "settings.scrollLinesHint"),
+            field_index: 3,
+            field_width: 35.,
+        },
+        |f, delta| {
+            let n = f
+                .scroll_lines
+                .text
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(crate::config::DEFAULT_SCROLL_LINES as i32);
+            let next = n.saturating_add(delta).clamp(
+                crate::config::MIN_SCROLL_LINES as i32,
+                crate::config::MAX_SCROLL_LINES as i32,
+            );
+            f.scroll_lines = TextEdit::new(next.to_string());
+            f.last_text_fields[3] = f.scroll_lines.text.clone();
+        },
+    );
+    labeled_control_row(
+        ui,
+        "setting-scroll-lines",
+        tr!(ui, "settings.scrollLines"),
+        tr!(ui, "settings.scrollLinesHelp"),
+        stepper,
+    )
+}
+
+fn scrollback_row(ui: &Ui, form: &SettingsForm) -> El {
+    let stepper = stepper_box(
+        ui,
+        StepperSpec {
+            down_key: "scrollback-down",
+            down_label: tr!(ui, "settings.scrollbackDown"),
+            up_key: "scrollback-up",
+            up_label: tr!(ui, "settings.scrollbackUp"),
+            field: &form.scrollback_lines,
+            field_key: "form-field-5",
+            field_label: tr!(ui, "settings.scrollbackHint"),
+            field_index: 5,
+            field_width: 64.,
+        },
+        |f, delta| {
+            let step = delta * 1000;
+            let n = f
+                .scrollback_lines
+                .text
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(crate::config::DEFAULT_SCROLLBACK_LINES as i32);
+            let next = n.saturating_add(step).clamp(
+                crate::config::MIN_SCROLLBACK_LINES as i32,
+                crate::config::MAX_SCROLLBACK_LINES as i32,
+            );
+            f.scrollback_lines = TextEdit::new(next.to_string());
+            f.last_text_fields[5] = f.scrollback_lines.text.clone();
+        },
+    );
+    labeled_control_row(
+        ui,
+        "setting-scrollback-lines",
+        tr!(ui, "settings.scrollback"),
+        tr!(ui, "settings.scrollbackHelp"),
+        stepper,
+    )
+}
+
+fn word_chars_row(ui: &Ui, form: &SettingsForm) -> El {
+    let input = text_input(&form.word_chars, label_font(12., 500.).mono())
+        .key("form-field-6")
+        .label(tr!(ui, "settings.wordCharsHint"))
+        .single_line()
+        .w(142.)
+        .h(30.)
+        .px(8.)
+        .py(6.)
+        .color(ui.foreground)
+        .on_edit(|s: &mut AppState| s.form_field(6))
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel());
+    let mut controls = row().shrink_by(0.).center_y().gap(4.).child(
+        row()
+            .h(32.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.raised)
+            .border(1., ui.foreground.alpha(0.10))
+            .child(input),
+    );
+    if form.word_chars.text != crate::config::DEFAULT_WORD_CHARS {
+        controls = controls.child(
+            glyph_button(
+                ui,
+                "word-chars-reset",
+                tr!(ui, "settings.wordCharsReset"),
+                &ROTATE_CCW,
+                |s, _| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        f.word_chars = TextEdit::new(crate::config::DEFAULT_WORD_CHARS);
+                        f.last_text_fields[6] = f.word_chars.text.clone();
+                        f.error = None;
+                        s.apply_settings_now();
+                    }
+                },
+            )
+            .size(28., 28.),
+        );
+    }
+    labeled_control_row(
+        ui,
+        "setting-word-chars",
+        tr!(ui, "settings.wordChars"),
+        tr!(ui, "settings.wordCharsHelp"),
+        controls,
+    )
+}
+
 fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec<El>) -> El {
     use rune_kit_core::{Select, SelectOption};
     let selected = match form.appearance.language {
@@ -1398,51 +1820,62 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
         }
     })
     .build(&kit(ui), overlays);
-    let step = |delta: i32| {
-        let (key, label, icon) = if delta < 0 {
-            ("size-down", tr!(ui, "settings.smaller"), &MINUS)
-        } else {
-            ("size-up", tr!(ui, "settings.larger"), &PLUS)
-        };
-        glyph_button(ui, key, label, icon, move |s, _| {
-            if let Panel::Settings(f) = &mut s.panel {
-                let n = f.fields[0]
-                    .text
-                    .parse::<f32>()
-                    .unwrap_or(crate::config::DEFAULT_FONT_SIZE);
-                f.fields[0] = TextEdit::new(
-                    (n.round() as i32)
-                        .saturating_add(delta)
-                        .clamp(8, 32)
-                        .to_string(),
-                );
-                f.error = None;
-                s.apply_settings_now();
-            }
-        })
-        .size(27., 28.)
-    };
-    let size = text_input(&form.fields[0], label_font(12., 600.))
-        .key("form-field-0")
-        .label(tr!(ui, "settings.sizeHint"))
-        .single_line()
-        .w(35.)
-        .h(30.)
-        .px(8.)
-        .py(6.)
-        .color(ui.foreground)
-        .on_edit(|s: &mut AppState| s.form_field(0))
-        .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel());
-    let size = row()
-        .h(32.)
-        .center_y()
-        .gap(1.)
-        .radius(8.)
-        .fill(ui.raised)
-        .border(1., ui.foreground.alpha(0.10))
-        .child(step(-1))
-        .child(size)
-        .child(step(1));
+    let size = stepper_box(
+        ui,
+        StepperSpec {
+            down_key: "size-down",
+            down_label: tr!(ui, "settings.smaller"),
+            up_key: "size-up",
+            up_label: tr!(ui, "settings.larger"),
+            field: &form.fields[0],
+            field_key: "form-field-0",
+            field_label: tr!(ui, "settings.sizeHint"),
+            field_index: 0,
+            field_width: 35.,
+        },
+        |f, delta| {
+            let n = f.fields[0]
+                .text
+                .trim()
+                .parse::<f32>()
+                .unwrap_or(crate::config::DEFAULT_FONT_SIZE);
+            f.fields[0] = TextEdit::new(
+                (n.round() as i32)
+                    .saturating_add(delta)
+                    .clamp(8, 32)
+                    .to_string(),
+            );
+            f.last_text_fields[0] = f.fields[0].text.clone();
+        },
+    );
+    let line_height = stepper_box(
+        ui,
+        StepperSpec {
+            down_key: "line-height-down",
+            down_label: tr!(ui, "settings.lineHeightDown"),
+            up_key: "line-height-up",
+            up_label: tr!(ui, "settings.lineHeightUp"),
+            field: &form.line_height,
+            field_key: "form-field-4",
+            field_label: tr!(ui, "settings.lineHeightHint"),
+            field_index: 4,
+            field_width: 46.,
+        },
+        |f, delta| {
+            let current = f
+                .line_height
+                .text
+                .trim()
+                .parse::<f32>()
+                .unwrap_or(crate::config::DEFAULT_LINE_HEIGHT);
+            let next = (current + delta as f32 * 0.05).clamp(
+                crate::config::MIN_LINE_HEIGHT,
+                crate::config::MAX_LINE_HEIGHT,
+            );
+            f.line_height = TextEdit::new(format!("{next:.2}"));
+            f.last_text_fields[4] = f.line_height.text.clone();
+        },
+    );
     let heading = |title: &'static str| {
         text(title)
             .font(label_font(14., 640.))
@@ -1462,6 +1895,8 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
         ))
         .child(divider(ui))
         .child(setting(ui, tr!(ui, "settings.textSize"), size))
+        .child(divider(ui))
+        .child(setting(ui, tr!(ui, "settings.lineHeight"), line_height))
         .child(divider(ui))
         .child(setting(
             ui,

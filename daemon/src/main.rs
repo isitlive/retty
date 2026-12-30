@@ -13,16 +13,21 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     let mut args = std::env::args_os().skip(1);
-    let path = match (args.next(), args.next(), args.next()) {
-        (None, None, None) => retty_daemon::socket_path()?,
-        (Some(flag), Some(path), None) if flag == "--socket" => path.into(),
-        (Some(flag), Some(path), None) if flag == "--ensure" => return ensure(path.as_ref()),
-        (Some(flag), None, None) if flag == "--version" || flag == "-V" => {
+    let path = match (args.next(), args.next(), args.next(), args.next()) {
+        (None, None, None, None) => retty_daemon::socket_path()?,
+        (Some(flag), Some(path), None, None) if flag == "--socket" => path.into(),
+        (Some(flag), Some(path), None, None) if flag == "--ensure" => {
+            return ensure_with(path.as_ref(), false);
+        }
+        (Some(flag), Some(opt), Some(path), None) if flag == "--ensure" && opt == "--restart" => {
+            return ensure_with(path.as_ref(), true);
+        }
+        (Some(flag), None, None, None) if flag == "--version" || flag == "-V" => {
             println!("{}", retty_daemon::build_id());
             return Ok(());
         }
-        (Some(flag), None, None) if flag == "--help" || flag == "-h" => {
-            println!("Usage: retty-daemon [--socket PATH | --ensure PATH | --version]");
+        (Some(flag), None, None, None) if flag == "--help" || flag == "-h" => {
+            println!("Usage: retty-daemon [--socket PATH | --ensure [--restart] PATH | --version]");
             println!();
             println!("{}", retty_daemon::FILE_HELP);
             println!();
@@ -31,7 +36,7 @@ fn main() -> std::io::Result<()> {
         }
         _ => {
             return Err(Error::other(
-                "usage: retty-daemon [--socket PATH | --ensure PATH | --version | --help]",
+                "usage: retty-daemon [--socket PATH | --ensure [--restart] PATH | --version | --help]",
             ));
         }
     };
@@ -42,6 +47,11 @@ fn main() -> std::io::Result<()> {
 /// Return only after hello succeeds, with no child inheriting the SSH channel's descriptors.
 #[cfg(unix)]
 fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
+    ensure_with(socket, false)
+}
+
+#[cfg(unix)]
+fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result<()> {
     use retty_daemon::{Client, PROTOCOL_VERSION, build_id};
     use std::io::{Error, ErrorKind};
     use std::os::unix::process::CommandExt;
@@ -60,9 +70,10 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
                 }
                 Err(e) => return Err(e),
             };
-            if info
-                .as_ref()
-                .is_some_and(|info| info.build == build_id() && info.protocol == PROTOCOL_VERSION)
+            if !force_restart
+                && info.as_ref().is_some_and(|info| {
+                    info.build == build_id() && info.protocol == PROTOCOL_VERSION
+                })
             {
                 return Ok(());
             }
@@ -119,12 +130,26 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
             )));
         }
         if let Some(status) = child.try_wait()? {
-            return Err(Error::other(format!("daemon startup failed ({status})")));
+            let detail = retty_net::diag::read_tail_lines(&socket.with_file_name("daemon.log"), 4)
+                .into_iter()
+                .rev()
+                .find(|l| l.contains("[ERROR]") || l.contains("[WARN]"));
+            return Err(Error::other(match detail {
+                Some(line) => format!("daemon startup failed ({status}): {line}"),
+                None => format!("daemon startup failed ({status})"),
+            }));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::other("daemon startup timed out"));
+            let detail = retty_net::diag::read_tail_lines(&socket.with_file_name("daemon.log"), 4)
+                .into_iter()
+                .rev()
+                .find(|l| l.contains("[ERROR]") || l.contains("[WARN]"));
+            return Err(Error::other(match detail {
+                Some(line) => format!("daemon startup timed out: {line}"),
+                None => "daemon startup timed out".into(),
+            }));
         }
         pause();
     }

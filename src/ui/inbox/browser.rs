@@ -501,7 +501,7 @@ pub(super) fn pull_sheet_view(ui: &Ui, state: &AppState) -> El {
                 .w_full()
                 .px(16.)
                 .py(16.)
-                .child(super::tools::inline_error_strip(
+                .child(crate::ui::error_strip::inline(
                     ui,
                     "browser-dir-error",
                     error,
@@ -694,7 +694,7 @@ pub(super) fn pull_sheet_view(ui: &Ui, state: &AppState) -> El {
     }
     content = content.child(table_card);
     if let Some(err) = inbox.fetch_error.as_ref() {
-        content = content.child(super::tools::inline_error_strip(
+        content = content.child(crate::ui::error_strip::inline(
             ui,
             "inbox-fetch-error",
             err,
