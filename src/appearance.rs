@@ -54,12 +54,12 @@ impl Accent {
     /// Each pair stays readable on the corresponding window and button surfaces.
     pub fn color(self, dark: bool) -> u32 {
         let (night, day) = match self {
-            Self::Blue => (0x86baff, 0x3065b4),
-            Self::Violet => (0xa59aff, 0x6449c3),
-            Self::Teal => (0x75dcca, 0x147868),
-            Self::Amber => (0xf0c484, 0x975a0e),
-            Self::Coral => (0xff9f89, 0xad4432),
-            Self::Pink => (0xf1a4cf, 0xaa3a75),
+            Self::Blue => (0x82b3f2, 0x3065b4),
+            Self::Violet => (0xa599f5, 0x6449c3),
+            Self::Teal => (0x5db5a6, 0x147868),
+            Self::Amber => (0xe3b878, 0x975a0e),
+            Self::Coral => (0xef9480, 0xad4432),
+            Self::Pink => (0xe59bc4, 0xaa3a75),
         };
         if dark { night } else { day }
     }

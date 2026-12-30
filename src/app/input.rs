@@ -688,9 +688,6 @@ impl AppState {
                     tx.focus("remote-browser-filter", false);
                     return true;
                 }
-                if self.inbox.filter == crate::inbox::Filter::Servers {
-                    self.inbox.select(crate::inbox::Filter::All);
-                }
                 self.inbox.search_open = true;
                 tx.focus("inbox-find", false);
                 return true;
@@ -727,7 +724,7 @@ impl AppState {
                         self.switch_control_tab(OverviewTab::Graph);
                         if self.overview_graph_open() {
                             let host = self.current_machine_id().to_owned();
-                            if self.config.machine(&host).is_some_and(|m| !m.is_local()) {
+                            if self.config.machine(&host).is_some() {
                                 self.inspect_machine_in_overview(&host);
                             }
                         }

@@ -338,7 +338,6 @@ pub enum Filter {
     Unread,
     Pending,
     Sent,
-    Servers,
 }
 
 struct Catalog {
@@ -394,7 +393,6 @@ pub struct Inbox {
     pub(super) acknowledged_failures: HashSet<TransferId>,
     changes: Option<Changes>,
     pub filter: Filter,
-    pub previous: Filter,
     pub search_open: bool,
     pub fetch_open: bool,
     pub path_open: bool,
@@ -462,7 +460,6 @@ impl Inbox {
             removing: HashSet::new(),
             changes: None,
             filter: Filter::All,
-            previous: Filter::All,
             search_open: false,
             fetch_open: false,
             path_open: false,
@@ -497,9 +494,6 @@ impl Inbox {
     }
 
     pub fn select(&mut self, filter: Filter) {
-        if filter == Filter::Servers && self.filter != Filter::Servers {
-            self.previous = self.filter;
-        }
         self.filter = filter;
         self.actions = None;
         self.clear_confirmations();
@@ -532,7 +526,7 @@ impl Inbox {
                 Filter::All => true,
                 Filter::Unread => entry.unread,
                 Filter::Pending => entry.phase != Phase::Received,
-                Filter::Sent | Filter::Servers => false,
+                Filter::Sent => false,
             }) && (query.is_empty()
                 || entry.record.file.name.to_lowercase().contains(&query)
                 || entry

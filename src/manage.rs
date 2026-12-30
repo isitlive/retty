@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, ControlModal, OverviewMenu, OverviewTab, Panel};
+use crate::app::{AppState, ControlModal, OverviewInspector, OverviewTab, Panel};
 use crate::config::NetworkShareMode;
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_proxy_jump, valid_user};
@@ -66,15 +66,13 @@ impl DeleteTarget {
     pub(crate) fn valid(&self, state: &AppState) -> bool {
         match self {
             Self::Page(id) => {
-                (matches!(&state.control_modal, Some(ControlModal::Page(form)) if form.page_id == *id)
-                    || matches!(
-                        &state.panel,
-                        Panel::Overview {
-                            menu: Some(OverviewMenu::Page(page)),
-                            ..
-                        } if page == id
-                    ))
-                    && state.config.pages.len() > 1
+                matches!(
+                    &state.panel,
+                    Panel::Overview {
+                        inspector: Some(OverviewInspector::Page(form)),
+                        ..
+                    } if form.page_id == *id
+                ) && state.config.pages.len() > 1
                     && state.config.page(id).is_some()
             }
             Self::Machine(id) => {
@@ -238,7 +236,6 @@ pub struct MachineForm {
 
 /// Editing a work page's definition.
 pub struct PageForm {
-    pub new_on: Option<String>,
     pub page_id: String,
     pub fields: [TextEdit; 4],
     pub error: Option<String>,
@@ -301,13 +298,26 @@ impl AppState {
             Some(ControlModal::Machine(form)) => {
                 return form.fields.get_mut(index).unwrap_or(&mut self.scratch);
             }
-            Some(ControlModal::Page(form)) if index < form.fields.len() => {
-                return &mut form.fields[index];
-            }
-            Some(ControlModal::Page(_)) => return &mut self.scratch,
             None => {}
         }
         match &mut self.panel {
+            Panel::Overview {
+                inspector: Some(OverviewInspector::Page(form)),
+                ..
+            } if index < form.fields.len() => &mut form.fields[index],
+            Panel::Overview {
+                inspector:
+                    Some(OverviewInspector::Machine {
+                        local_cwd,
+                        local_shell,
+                        ..
+                    }),
+                ..
+            } => match index {
+                0 => local_cwd,
+                1 => local_shell,
+                _ => &mut self.scratch,
+            },
             Panel::Settings(form) => {
                 if index < form.fields.len() {
                     &mut form.fields[index]
@@ -350,12 +360,12 @@ impl AppState {
     pub(crate) fn ensure_control_surface(&mut self) {
         if !self.in_control_mode() {
             self.begin_panel();
+            self.control_tab_dir = 0;
             self.panel = Panel::Overview {
                 tab: OverviewTab::Graph,
                 selected: None,
                 last_child: HashMap::new(),
-                inspect_machine: None,
-                menu: None,
+                inspector: None,
             };
         } else {
             self.key_picker_id = self.key_picker_id.wrapping_add(1);
@@ -363,9 +373,6 @@ impl AppState {
             self.renaming = None;
             self.cancel_ime();
             self.focus_requested = false;
-            if let Panel::Overview { menu, .. } = &mut self.panel {
-                *menu = None;
-            }
         }
     }
 
@@ -421,7 +428,7 @@ impl AppState {
             &self.panel,
             Panel::Overview {
                 tab: OverviewTab::Graph,
-                inspect_machine: Some(_),
+                inspector: Some(OverviewInspector::Machine { .. }),
                 ..
             }
         )
@@ -441,9 +448,20 @@ impl AppState {
         match &self.panel {
             Panel::Overview {
                 tab: OverviewTab::Graph,
-                inspect_machine,
+                inspector: Some(OverviewInspector::Machine { id, .. }),
                 ..
-            } => inspect_machine.as_deref(),
+            } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn inspected_page(&self) -> Option<&str> {
+        match &self.panel {
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                inspector: Some(OverviewInspector::Page(form)),
+                ..
+            } => Some(form.page_id.as_str()),
             _ => None,
         }
     }
@@ -459,19 +477,18 @@ impl AppState {
             || self.scratchpad.closing_document().is_some()
     }
 
-    /// The page under the menu may be different from the active page.
+    /// Requests deletion of the active server or inspected workspace.
     pub(crate) fn request_delete(&mut self) {
         if self.confirm_delete.is_some() {
             return;
         }
         let target = match &self.control_modal {
-            Some(ControlModal::Page(form)) => Some(DeleteTarget::Page(form.page_id.clone())),
             Some(ControlModal::Machine(form)) => form.id.clone().map(DeleteTarget::Machine),
             _ => match &self.panel {
                 Panel::Overview {
-                    menu: Some(OverviewMenu::Page(id)),
+                    inspector: Some(OverviewInspector::Page(form)),
                     ..
-                } => Some(DeleteTarget::Page(id.clone())),
+                } => Some(DeleteTarget::Page(form.page_id.clone())),
                 Panel::Settings(_) => self
                     .active_machine_form()
                     .and_then(|f| f.id.clone())
@@ -525,11 +542,10 @@ impl AppState {
         }
         match target {
             DeleteTarget::Page(id) => {
-                if self.control_modal.is_some() {
-                    self.dismiss_control_modal();
-                }
-                if let Panel::Overview { menu, .. } = &mut self.panel {
-                    *menu = None;
+                if let Panel::Overview { inspector, .. } = &mut self.panel
+                    && matches!(inspector, Some(OverviewInspector::Page(form)) if form.page_id == id)
+                {
+                    *inspector = None;
                 }
                 self.remove_page_preserving_panel(&id);
             }
@@ -562,9 +578,6 @@ impl AppState {
             return;
         }
         if self.confirm_delete.take().is_some() {
-            if let Panel::Overview { menu, .. } = &mut self.panel {
-                *menu = None;
-            }
             return;
         }
         if self.renaming.is_some() {
@@ -580,16 +593,7 @@ impl AppState {
             self.dismiss_control_modal();
             return;
         }
-        if let Panel::Overview {
-            tab,
-            inspect_machine,
-            menu,
-            ..
-        } = &mut self.panel
-        {
-            if menu.take().is_some() {
-                return;
-            }
+        if let Panel::Overview { tab, inspector, .. } = &mut self.panel {
             match *tab {
                 #[cfg(unix)]
                 OverviewTab::Inbox => {
@@ -624,10 +628,6 @@ impl AppState {
                         self.inbox.clear_selected();
                         return;
                     }
-                    if self.inbox.filter == crate::inbox::Filter::Servers {
-                        self.inbox.select(self.inbox.previous);
-                        return;
-                    }
                     if self.inbox.search_open {
                         self.inbox.search_open = false;
                         self.inbox.clear_search();
@@ -642,7 +642,7 @@ impl AppState {
                         self.net_ui.forward_error = None;
                         return;
                     }
-                    if inspect_machine.take().is_some() {
+                    if inspector.take().is_some() {
                         self.net_ui.close_controls();
                         return;
                     }
@@ -685,20 +685,45 @@ impl AppState {
         self.dismiss_panel();
     }
 
+    fn control_tab_rank(&self) -> Option<i8> {
+        match &self.panel {
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                ..
+            } => Some(0),
+            #[cfg(unix)]
+            Panel::Overview {
+                tab: OverviewTab::Inbox,
+                ..
+            } => Some(1),
+            Panel::Settings(_) => Some(2),
+            _ => None,
+        }
+    }
+
+    fn overview_tab_rank(tab: OverviewTab) -> i8 {
+        match tab {
+            OverviewTab::Graph => 0,
+            #[cfg(unix)]
+            OverviewTab::Inbox => 1,
+        }
+    }
+
     pub(crate) fn open_control_tab(&mut self, tab: OverviewTab) {
+        let prev_rank = self.control_tab_rank();
+        let next_rank = Self::overview_tab_rank(tab);
+        self.control_tab_dir = prev_rank.map_or(0, |prev| (next_rank - prev).signum());
         self.control_modal = None;
         self.server_other_modal = None;
         if let Panel::Overview {
             tab: cur,
-            inspect_machine,
-            menu,
+            inspector,
             ..
         } = &mut self.panel
         {
             *cur = tab;
-            *menu = None;
             if tab != OverviewTab::Graph {
-                *inspect_machine = None;
+                *inspector = None;
                 self.net_ui.close_controls();
             }
             self.focus_form = tab == OverviewTab::Graph;
@@ -713,8 +738,7 @@ impl AppState {
             tab,
             selected: None,
             last_child: HashMap::new(),
-            inspect_machine: None,
-            menu: None,
+            inspector: None,
         };
         if tab == OverviewTab::Graph {
             self.probe_online_helpers();
@@ -769,41 +793,128 @@ impl AppState {
     }
 
     pub fn inspect_machine_in_overview(&mut self, id: &str) {
-        let is_remote = self.config.machine(id).is_some_and(|m| !m.is_local());
+        let Some(machine) = self.config.machine(id).cloned() else {
+            return;
+        };
+        let is_local = machine.is_local();
+        let local_cwd = Box::new(edit(
+            machine
+                .cwd
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        ));
+        let local_shell = Box::new(edit(machine.shell.clone().unwrap_or_default()));
         if !matches!(self.panel, Panel::Overview { .. }) {
             self.open_control_tab(OverviewTab::Graph);
         }
-        if let Panel::Overview {
-            tab,
-            inspect_machine,
-            menu,
-            ..
-        } = &mut self.panel
-        {
+        if let Panel::Overview { tab, inspector, .. } = &mut self.panel {
             *tab = OverviewTab::Graph;
-            *menu = None;
-            *inspect_machine = is_remote.then(|| id.to_owned());
+            *inspector = Some(OverviewInspector::Machine {
+                id: id.to_owned(),
+                local_cwd,
+                local_shell,
+                local_error: None,
+            });
         }
         self.net_ui.forward_form_open = false;
         self.net_ui.forward_error = None;
-        if !is_remote {
+        if is_local {
             self.net_ui.close_controls();
             return;
         }
         #[cfg(unix)]
-        if self.config.machine(id).is_some_and(|m| {
-            !m.is_local()
-                && m.remote_daemon
-                && m.share_network
-                && m.network_share_mode == NetworkShareMode::Auto
-        }) && self
-            .net_ui
-            .helper
-            .get(id)
-            .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
+        if machine.remote_daemon
+            && machine.share_network
+            && machine.network_share_mode == NetworkShareMode::Auto
+            && self
+                .net_ui
+                .helper
+                .get(id)
+                .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
         {
             self.probe_net_helper(id);
         }
+    }
+
+    pub fn inspect_page_in_overview(&mut self, page_id: &str) {
+        let Some(page) = self.config.page(page_id).cloned() else {
+            return;
+        };
+        let env: Vec<String> = page.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let form = PageForm {
+            page_id: page.id.clone(),
+            fields: [
+                edit(page.display_name(&crate::i18n::APP).to_owned()),
+                edit(page.cwd.display().to_string()),
+                edit(env.join("\n")),
+                edit(page.init.join("\n")),
+            ],
+            error: None,
+        };
+        if !matches!(self.panel, Panel::Overview { .. }) {
+            self.open_control_tab(OverviewTab::Graph);
+        }
+        if let Panel::Overview { tab, inspector, .. } = &mut self.panel {
+            *tab = OverviewTab::Graph;
+            *inspector = Some(OverviewInspector::Page(Box::new(form)));
+        }
+        self.focus_form = true;
+        self.net_ui.close_controls();
+    }
+
+    pub fn save_local_machine_inspector(&mut self) -> bool {
+        let (cwd_raw, shell_raw) = match &mut self.panel {
+            Panel::Overview {
+                inspector:
+                    Some(OverviewInspector::Machine {
+                        id,
+                        local_cwd,
+                        local_shell,
+                        local_error,
+                    }),
+                ..
+            } if self.config.machine(id).is_some_and(Machine::is_local) => {
+                *local_error = None;
+                (
+                    local_cwd.text.trim().to_owned(),
+                    local_shell.text.trim().to_owned(),
+                )
+            }
+            _ => return false,
+        };
+        let next_cwd = if cwd_raw.is_empty() {
+            None
+        } else {
+            let expanded = expand_home(std::path::Path::new(&cwd_raw));
+            if !expanded.is_dir() {
+                if let Panel::Overview {
+                    inspector: Some(OverviewInspector::Machine { local_error, .. }),
+                    ..
+                } = &mut self.panel
+                {
+                    *local_error = Some(tr!("form.directory").into());
+                }
+                return false;
+            }
+            Some(expanded)
+        };
+        let next_shell = if shell_raw.is_empty() {
+            None
+        } else {
+            Some(
+                expand_home(std::path::Path::new(&shell_raw))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        if let Some(local) = self.config.machines.iter_mut().find(|m| m.is_local()) {
+            local.cwd = next_cwd;
+            local.shell = next_shell;
+        }
+        self.save();
+        self.acknowledge(tr!("form.saved"));
+        true
     }
 
     #[cfg(any(test, feature = "tooling"))]
@@ -820,7 +931,7 @@ impl AppState {
             self.close_panel();
         } else {
             let machine = self.current_machine_id().to_owned();
-            if self.config.machine(&machine).is_some_and(|m| !m.is_local()) {
+            if self.config.machine(&machine).is_some() {
                 self.inspect_machine_in_overview(&machine);
             } else if self.overview_graph_open() {
                 self.close_panel();
@@ -855,18 +966,6 @@ impl AppState {
             self.inbox.fetch_host = Some(target.clone());
             self.inbox.fetch_open = true;
             self.browse_remote_dir(&target, None);
-        }
-    }
-
-    pub fn open_overview_menu(&mut self, target: OverviewMenu) {
-        if let Panel::Overview { menu, .. } = &mut self.panel {
-            *menu = Some(target);
-        }
-    }
-
-    pub fn close_overview_menu(&mut self) {
-        if let Panel::Overview { menu, .. } = &mut self.panel {
-            *menu = None;
         }
     }
 
@@ -912,7 +1011,7 @@ impl AppState {
             self.focus_form = false;
             self.open_control_tab(OverviewTab::Graph);
             if let Some(host) = inspected
-                && self.config.machine(&host).is_some_and(|m| !m.is_local())
+                && self.config.machine(&host).is_some()
             {
                 self.inspect_machine_in_overview(&host);
             }
@@ -927,16 +1026,8 @@ impl AppState {
     }
 
     pub fn clear_inspected_machine(&mut self) {
-        if let Panel::Overview {
-            inspect_machine,
-            menu,
-            ..
-        } = &mut self.panel
-        {
-            *inspect_machine = None;
-            if matches!(menu, Some(OverviewMenu::DetailMachine(_))) {
-                *menu = None;
-            }
+        if let Panel::Overview { inspector, .. } = &mut self.panel {
+            *inspector = None;
         }
         self.net_ui.close_controls();
     }
@@ -953,10 +1044,6 @@ impl AppState {
 
     pub fn submit_form(&mut self) {
         match &self.control_modal {
-            Some(ControlModal::Page(_)) => {
-                self.save_page_form();
-                return;
-            }
             Some(ControlModal::Machine(form)) if form.id.is_none() => {
                 self.save_and_connect_machine_form();
                 return;
@@ -973,6 +1060,18 @@ impl AppState {
             None => {}
         }
         match &self.panel {
+            Panel::Overview {
+                inspector: Some(OverviewInspector::Page(_)),
+                ..
+            } => {
+                self.save_page_form();
+            }
+            Panel::Overview {
+                inspector: Some(OverviewInspector::Machine { id, .. }),
+                ..
+            } if self.config.machine(id).is_some_and(Machine::is_local) => {
+                self.save_local_machine_inspector();
+            }
             Panel::Settings(f) if f.tab == SettingsTab::Servers && f.servers.editor.is_some() => {
                 self.save_machine_form();
             }
@@ -1014,6 +1113,8 @@ impl AppState {
     }
 
     pub fn switch_to_settings_tab(&mut self) {
+        let prev_rank = self.control_tab_rank();
+        self.control_tab_dir = prev_rank.map_or(0, |prev| (2 - prev).signum());
         self.control_modal = None;
         self.server_other_modal = None;
         if let Panel::Settings(form) = &mut self.panel {
@@ -1207,6 +1308,7 @@ impl AppState {
     }
 
     /// Server management connects directly since settings apply live.
+    #[cfg(test)]
     pub fn connect_from_settings(&mut self, id: &str) {
         if !self.apply_settings_now() {
             return;
@@ -2149,13 +2251,16 @@ impl AppState {
         if self.machine_home.as_deref() == Some(id) {
             self.machine_home = None;
         }
-        if let Panel::Overview {
-            inspect_machine, ..
-        } = &mut self.panel
-            && inspect_machine.as_deref() == Some(id)
-        {
-            *inspect_machine = None;
-            self.net_ui.close_controls();
+        if let Panel::Overview { inspector, .. } = &mut self.panel {
+            let clear = match inspector {
+                Some(OverviewInspector::Machine { id: mid, .. }) => mid == id,
+                Some(OverviewInspector::Page(form)) => pages.contains(&form.page_id),
+                None => false,
+            };
+            if clear {
+                *inspector = None;
+                self.net_ui.close_controls();
+            }
         }
         if matches!(self.control_modal, Some(ControlModal::Machine(_))) {
             self.dismiss_control_modal();
@@ -2187,17 +2292,31 @@ impl AppState {
         self.create_workspace_on(&host);
     }
 
+    /// Immediately creates a new default-named workspace on `host` in place without
+    /// opening a modal or altering Work Mode's `(active_page_id, focused_terminal)`.
     pub fn create_workspace_on(&mut self, host: &str) {
-        if self.config.machine(host).is_none() {
+        let Some(machine) = self.config.machine(host).cloned() else {
             return;
-        }
-        self.begin_control_modal();
-        self.control_modal = Some(ControlModal::Page(Box::new(PageForm {
-            new_on: Some(host.to_owned()),
-            page_id: String::new(),
-            fields: Default::default(),
-            error: None,
-        })));
+        };
+        let lang = self.config.appearance.language.messages();
+        let existing_names: std::collections::HashSet<String> = self
+            .config
+            .pages_of(host)
+            .map(|p| p.display_name(lang).to_owned())
+            .collect();
+        let mut idx = self.config.pages_of(host).count().max(1);
+        let name = loop {
+            let candidate = tr!(@get lang, "workspace.defaultName", index = idx);
+            if !existing_names.contains(&candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let mut page = crate::config::WorkPage::new(&name, &machine);
+        page.default_name = Some(false);
+        self.config.pages.push(page);
+        self.collapsed.remove(host);
+        self.save();
     }
 
     /// Silently adds a new terminal inside `page_id` while remaining in Control Mode.
@@ -2220,26 +2339,6 @@ impl AppState {
         }
     }
 
-    pub fn add_terminal_on_machine(&mut self, host: &str) {
-        let Some(machine) = self.config.machine(host).cloned() else {
-            return;
-        };
-        let existing = self
-            .config
-            .pages_of(host)
-            .find(|page| page.is_root())
-            .map(|p| p.id.clone());
-        let root_id = if let Some(id) = existing {
-            id
-        } else {
-            let root = crate::config::WorkPage::default_for(&machine);
-            let id = root.id.clone();
-            self.config.pages.push(root);
-            id
-        };
-        self.add_terminal_in_page(&root_id);
-    }
-
     pub fn connect_offline_machine(&mut self, host: &str) {
         if self.config.machine(host).is_none_or(Machine::is_local) {
             return;
@@ -2247,27 +2346,17 @@ impl AppState {
         self.connect_machine(host);
     }
 
+    #[cfg(test)]
     pub fn open_page_settings(&mut self, page_id: &str) {
-        let Some(page) = self.config.page(page_id).cloned() else {
-            return;
-        };
-        let env: Vec<String> = page.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        self.begin_control_modal();
-        self.control_modal = Some(ControlModal::Page(Box::new(PageForm {
-            new_on: None,
-            page_id: page.id.clone(),
-            fields: [
-                edit(page.display_name(&crate::i18n::APP).to_owned()),
-                edit(page.cwd.display().to_string()),
-                edit(env.join("\n")),
-                edit(page.init.join("\n")),
-            ],
-            error: None,
-        })));
+        self.inspect_page_in_overview(page_id);
     }
 
     pub fn save_page_form(&mut self) -> bool {
-        let Some(ControlModal::Page(form)) = &mut self.control_modal else {
+        let Panel::Overview {
+            inspector: Some(OverviewInspector::Page(form)),
+            ..
+        } = &mut self.panel
+        else {
             return false;
         };
         let env = match parse_env(&form.fields[2].text) {
@@ -2282,31 +2371,28 @@ impl AppState {
             form.error = Some(tr!("form.nameRequired").into());
             return false;
         }
-        let cwd = form.fields[1].text.trim().to_owned();
-        let Some(machine) = form
-            .new_on
-            .as_deref()
-            .or_else(|| {
-                self.config
-                    .page(&form.page_id)
-                    .map(|p| p.machine_id.as_str())
-            })
-            .and_then(|id| self.config.machine(id))
+        let cwd_text = form.fields[1].text.trim().to_owned();
+        let page_id = form.page_id.clone();
+        let Some(machine) = self
+            .config
+            .page(&page_id)
+            .and_then(|p| self.config.machine(&p.machine_id))
+            .cloned()
         else {
             form.error = Some(tr!("machine.missing").into());
             return false;
         };
-        let cwd = if cwd.is_empty() {
+        let cwd = if cwd_text.is_empty() {
             machine.default_cwd()
         } else if machine.is_local() {
-            let path = expand_home(std::path::Path::new(&cwd));
+            let path = expand_home(std::path::Path::new(&cwd_text));
             if !path.is_dir() {
                 form.error = Some(tr!("form.directory").into());
                 return false;
             }
             path
         } else {
-            PathBuf::from(cwd)
+            PathBuf::from(cwd_text)
         };
         let init: Vec<String> = form.fields[3]
             .text
@@ -2315,14 +2401,7 @@ impl AppState {
             .filter(|line| !line.trim().is_empty())
             .map(str::to_owned)
             .collect();
-        let page_id = if let Some(id) = &form.new_on {
-            let Some(page) = self.config.insert_page(id) else {
-                return false;
-            };
-            page
-        } else {
-            form.page_id.clone()
-        };
+        form.error = None;
         if let Some(page) = self.config.pages.iter_mut().find(|page| page.id == page_id) {
             page.set_name(name);
             page.cwd = cwd;
@@ -2330,8 +2409,8 @@ impl AppState {
             page.init = init;
         }
         // Stay inside Control Mode and preserve Work Mode's `(active_page_id, focused_terminal)`.
-        self.dismiss_control_modal();
         self.save();
+        self.acknowledge(tr!("form.saved"));
         true
     }
 
@@ -2339,19 +2418,6 @@ impl AppState {
         if self.config.move_page(page_id, delta) {
             self.save();
         }
-    }
-
-    pub fn start_rename(&mut self, page_id: &str, tx: &mut Tx) {
-        let Some(page) = self.config.page(page_id) else {
-            return;
-        };
-        let name = page.display_name(&crate::i18n::APP);
-        let mut field = TextEdit::new(name.to_owned());
-        field.anchor = 0;
-        field.focus = name.len();
-        self.focus_requested = false;
-        self.renaming = Some((page_id.to_owned(), field));
-        tx.focus(RENAME_FIELD, false);
     }
 
     pub fn rename_field(&mut self) -> &mut TextEdit {
@@ -2568,10 +2634,7 @@ mod tests {
         assert!(state.config.page(&deleted).is_some());
         assert!(state.config.page(&original).is_some());
         assert!(state.confirm_delete.is_none());
-        assert!(matches!(
-            &state.control_modal,
-            Some(ControlModal::Page(form)) if form.page_id == original
-        ));
+        assert_eq!(state.inspected_page(), Some(original.as_str()));
 
         let machine = crate::config::Machine::ssh("Build", "build.invalid");
         let machine_id = machine.id.clone();

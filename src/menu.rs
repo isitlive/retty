@@ -9,19 +9,11 @@ use crate::app::{AppState, Panel};
 use crate::i18n::Language;
 use crate::manage::SettingsTab;
 
-pub const DOCS_URL: &str = "https://isitlive.github.io/retty/";
-
 impl AppState {
     pub fn open_shortcuts_settings(&mut self) {
         self.open_settings();
         if let Panel::Settings(form) = &mut self.panel {
             form.tab = SettingsTab::Shortcuts;
-        }
-    }
-
-    pub(crate) fn open_docs_url(&mut self, tx: &mut rune::Tx) {
-        if let Err(error) = tx.open_url(DOCS_URL) {
-            self.warn(tr!("links.open", error = error));
         }
     }
 }
@@ -227,13 +219,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
                 s.open_shortcuts_settings();
             },
         ),
-        MenuItem::separator().menu(help),
-        item(
-            tr!(@get lang, "menu.docs"),
-            "help-docs",
-            Some(help),
-            |s, tx| s.open_docs_url(tx),
-        ),
     ]
 }
 
@@ -261,7 +246,7 @@ mod tests {
             assert!(ids.contains("app-permissions"));
             assert!(ids.contains("shell-connect-machine"));
             assert!(ids.contains("view-canvas"));
-            assert!(ids.contains("help-docs"));
+            assert!(ids.contains("help-guide"));
             assert!(ids.contains("edit-copy-screen"));
             assert!(ids.contains("shell-new-terminal"));
         }

@@ -86,7 +86,14 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert!(rt.find("quick-inbox").is_none());
-    assert!(rt.find("unread-count").is_some());
+    assert!(
+        rt.find("unread-count").is_none(),
+        "Work Mode chrome must not display an ambiguous numeric unread badge"
+    );
+    assert!(
+        rt.find("control-attention-dot").is_none(),
+        "routine received files without pending/failed action stay silent on top-left chrome"
+    );
     press_button(&mut rt, "quick-switch");
     rt.frame(0.3);
     press_button(&mut rt, "control-tab-inbox");

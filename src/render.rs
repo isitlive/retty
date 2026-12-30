@@ -65,21 +65,33 @@ impl Palette {
             }
         };
         Self {
-            foreground: color(0xececf0, 0x222535, 0xebece3),
-            background: color(0x101114, 0xfefefe, 0x111b1c),
+            foreground: color(0xdce0ea, 0x222535, 0xdde3d8),
+            background: color(0x1b1e26, 0xfafafc, 0x1f2621),
             cursor,
-            preedit: color(0x94bdfe, 0x20559d, 0x8fb8de),
-            selection: color(0x3e3c58, 0xdad7f9, 0x355154),
-            search: color(0x735425, 0xffdf91, 0x775823),
-            ansi: if dark { &ANSI } else { &LIGHT_ANSI },
+            preedit: color(0x89b4ec, 0x20559d, 0x88b4c4),
+            selection: color(0x363b52, 0xdad7f9, 0x35483e),
+            search: color(0x6e5428, 0xffdf91, 0x6f582a),
+            ansi: if forest {
+                &FOREST_ANSI
+            } else if dark {
+                &ANSI
+            } else {
+                &LIGHT_ANSI
+            },
         }
     }
 }
 
-/// The 16 ANSI colors, tuned to sit on Retty's dark background.
+/// The 16 ANSI colors, tuned for Retty's slate-charcoal dark background (`#1b1e26`).
 const ANSI: [u32; 16] = [
-    0x35364b, 0xf390a0, 0x95d6a4, 0xedd093, 0x85b9fa, 0xbca6ff, 0x88d6de, 0xe3e4ec, //
-    0x858aa7, 0xff9ca5, 0xa5eabf, 0xffdc9e, 0x8fc6ff, 0xcbadff, 0x99eee4, 0xfafaff,
+    0x2d3242, 0xe57b88, 0x78be8c, 0xdfc07c, 0x7aa8ea, 0xb49ae8, 0x6ec0c8, 0xc6cbd9, //
+    0x737c96, 0xf08e9a, 0x8fd0a1, 0xedd08e, 0x92bbf4, 0xc5aff2, 0x85d2d8, 0xe6e9f2,
+];
+
+/// Harmonious warm-pine ANSI palette tuned for the Forest theme (`#1f2621`).
+const FOREST_ANSI: [u32; 16] = [
+    0x333e37, 0xe28082, 0x83be8b, 0xdfc280, 0x7daec9, 0xc49ec4, 0x73b9a8, 0xc7cfc4, //
+    0x7a8b80, 0xec9395, 0x99cf9f, 0xecd293, 0x93c1da, 0xd4b1d4, 0x88cab9, 0xe3e8df,
 ];
 
 const LIGHT_ANSI: [u32; 16] = [

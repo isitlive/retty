@@ -254,12 +254,6 @@ pub(super) fn view(ui: &Ui) -> El {
             tr!(ui, "help.legendPortForwardTitle"),
             tr!(ui, "help.legendPortForwardDesc"),
         ),
-        legend_tile(
-            ui,
-            symbol(&CHANNELS, 15., ui.body),
-            tr!(ui, "help.legendChannelsTitle"),
-            tr!(ui, "help.legendChannelsDesc"),
-        ),
     ];
 
     let status_items = vec![
@@ -388,45 +382,27 @@ pub(super) fn view(ui: &Ui) -> El {
             )),
     );
 
-    let docs_btn = text_button(
-        ui,
-        "help-open-docs",
-        tr!(ui, "menu.docs"),
-        false,
-        |s, tx| s.open_docs_url(tx),
-    )
-    .h(30.)
-    .px(12.);
-
     col()
         .key("help-guide")
         .w_full()
         .gap(16.)
         .pb(16.)
         .child(
-            row()
+            col()
                 .w_full()
-                .center_y()
-                .gap(10.)
+                .gap(3.)
                 .child(
-                    col()
-                        .min_w(0.)
-                        .grow(1.)
-                        .gap(3.)
-                        .child(
-                            text(tr!(ui, "settings.help"))
-                                .font(label_font(19., 650.))
-                                .color(ui.foreground),
-                        )
-                        .child(
-                            text(tr!(ui, "help.subtitle"))
-                                .font(label_font(12.5, 460.))
-                                .color(ui.muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
+                    text(tr!(ui, "settings.help"))
+                        .font(label_font(19., 650.))
+                        .color(ui.foreground),
                 )
-                .child(docs_btn),
+                .child(
+                    text(tr!(ui, "help.subtitle"))
+                        .font(label_font(12.5, 460.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
         )
         .child(philosophy)
         .child(notifications)

@@ -22,17 +22,22 @@ fn connecting_machine_from_control_mode_preserves_work_mode_focus_and_never_spaw
     assert_eq!(rt.state.config.pages.len(), initial);
     assert_eq!(rt.state.sessions.len(), 1);
 
-    // Clicking the local machine card does NOT open right-side control card or leave Control Mode.
+    // Clicking the local machine card opens its right-side local settings card without leaving Control Mode.
     let (x, y) = rt.find("switch-item-0").unwrap();
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.3);
     assert!(rt.state.overview_graph_open());
-    assert!(rt.state.inspected_machine().is_none());
-    assert!(rt.find("overview-machine-detail").is_none());
+    assert_eq!(rt.state.inspected_machine(), Some("local"));
+    assert!(rt.find("overview-machine-detail").is_some());
+    assert!(rt.find("local-machine-body").is_some());
 
-    // Leaving Control Mode via Escape returns cleanly to exact prior Work Mode focus.
+    // First Escape collapses the right-side inspector; second Escape returns to exact prior Work Mode focus.
+    rt.key(Key::Escape.into());
+    rt.frame(0.3);
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.inspected_machine().is_none());
     rt.key(Key::Escape.into());
     rt.frame(0.3);
     assert!(matches!(rt.state.panel, app::Panel::None));
@@ -42,7 +47,7 @@ fn connecting_machine_from_control_mode_preserves_work_mode_focus_and_never_spaw
 }
 
 #[test]
-fn workspace_is_defined_before_its_first_terminal() {
+fn workspace_is_created_instantly_and_edited_in_overview_inspector() {
     let mut rt = runtime(state_with_terminal());
     let before = rt.state.config.pages.len();
     let origin_page = rt.state.active_page_id();
@@ -53,28 +58,25 @@ fn workspace_is_defined_before_its_first_terminal() {
     rt.state.create_workspace_on("local");
     rt.frame(0.3);
     assert!(rt.state.in_control_mode());
-    assert!(matches!(
-        rt.state.control_modal,
-        Some(app::ControlModal::Page(_))
-    ));
-    assert!(!rt.state.save_page_form());
-    rt.state.dismiss_panel();
-    assert!(rt.state.overview_graph_open());
     assert!(rt.state.control_modal.is_none());
-    assert_eq!(rt.state.config.pages.len(), before);
+    assert_eq!(rt.state.config.pages.len(), before + 1);
+    assert_eq!(
+        rt.state.active_page_id(),
+        origin_page,
+        "creating a workspace in Control Mode must not steal Work Mode focus"
+    );
+    assert_eq!(rt.state.focused_id(), origin_focus);
     assert_eq!(rt.state.sessions.len(), 1);
 
-    rt.state.create_workspace_on("local");
+    let new_page_id = rt.state.config.pages.last().unwrap().id.clone();
+    rt.state.inspect_page_in_overview(&new_page_id);
+    rt.frame(0.4);
+    assert_eq!(rt.state.inspected_page(), Some(new_page_id.as_str()));
     rt.state.form_field(0).text = "Build".into();
     rt.state.form_field(1).text = std::env::temp_dir().display().to_string();
     assert!(rt.state.save_page_form());
     assert!(rt.state.overview_graph_open());
-    assert!(rt.state.control_modal.is_none());
-    assert_eq!(
-        rt.state.active_page_id(),
-        origin_page,
-        "saving a new workspace in Control Mode must not steal Work Mode focus"
-    );
+    assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(rt.state.focused_id(), origin_focus);
     assert_eq!(rt.state.sessions.len(), 1);
     let page = rt
@@ -96,30 +98,44 @@ fn workspace_is_defined_before_its_first_terminal() {
         "empty workspace must stay visible on Control Mode overview graph"
     );
     assert!(
-        rt.find(&format!("overview-empty-add-term-{page}"))
-            .is_some(),
-        "empty workspace must expose a dashed + New terminal guide node in Column 3"
+        rt.find(&format!("overview-page-add-term-{page}")).is_some(),
+        "empty workspace must expose its in-card + button to spawn a terminal"
     );
+    // Clicking the workspace card opens the right-side Workspace inspector (never auto-spawns a terminal or exits Control Mode).
+    rt.state.clear_inspected_machine();
+    rt.frame(0.2);
     press_button(&mut rt, &format!("overview-title-{page}"));
     rt.frame(0.4);
-    assert!(matches!(rt.state.panel, app::Panel::None));
-    assert_eq!(rt.state.active_page_id(), page);
+    assert!(rt.state.overview_graph_open());
+    assert_eq!(rt.state.inspected_page(), Some(page.as_str()));
+    assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(
         rt.state.sessions.len(),
         1,
-        "revisiting an empty workspace is navigation"
+        "clicking a workspace card must not auto-create a terminal"
     );
-    press_button(&mut rt, "empty-new-terminal");
-    rt.frame(0.2);
+    // Clicking the in-card + button spawns a terminal immediately without leaving Overview.
+    press_button(&mut rt, &format!("overview-page-add-term-{page}"));
+    rt.frame(0.3);
     assert_eq!(rt.state.sessions.len(), 2);
-    assert_eq!(
-        rt.state.focused_session().unwrap().page_id,
-        rt.state.active_page_id()
-    );
+    assert!(rt.state.overview_graph_open());
+    let new_sid = rt
+        .state
+        .sessions
+        .iter()
+        .find(|s| s.page_id == page)
+        .unwrap()
+        .id;
+    // Clicking the terminal card is the sole action that enters Work Mode focused on that terminal.
+    press_button(&mut rt, &format!("overview-terminal-title-{new_sid}"));
+    rt.frame(0.3);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert_eq!(rt.state.active_page_id(), page);
+    assert_eq!(rt.state.focused_id(), Some(new_sid));
 }
 
 #[test]
-fn browsing_an_offline_destination_never_allocates_a_default_workspace() {
+fn connecting_an_empty_machine_creates_one_ready_initial_workspace_without_stealing_focus() {
     let mut s = state_with_terminal();
     let mut host = config::Machine::ssh("Lab", "lab.example.test");
     host.remote_daemon = false;
@@ -132,7 +148,11 @@ fn browsing_an_offline_destination_never_allocates_a_default_workspace() {
         assert!(s.overview_graph_open());
         assert!(s.opened_machines.contains(&id));
         assert!(s.machine_home.is_none());
-        assert_eq!(s.config.pages_of(&id).count(), 0);
+        assert_eq!(
+            s.config.pages_of(&id).count(),
+            1,
+            "connected machine starts with one ready equal workspace (no duplicates on repeat)"
+        );
         assert_eq!(s.active_page_id(), old);
         assert_eq!(s.focused_id(), old_focus);
         assert_eq!(s.sessions.len(), 1);
@@ -228,19 +248,12 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
         press_button(&mut rt, "control-tab-graph");
         rt.frame(0.3);
         assert!(rt.state.overview_graph_open());
-
-        let more_key = format!("overview-machine-more-{id}");
-        if width < 580. {
-            rt.update(|_, tx| tx.scroll_into_view(more_key.clone()));
-            rt.frame(0.2);
-        }
-        press_button(&mut rt, &more_key);
-        rt.frame(0.3);
-        assert!(rt.find(&format!("machine-settings-{id}")).is_some());
-        assert!(rt.find(&format!("machine-tools-{id}")).is_some());
-        rt.key(Key::Escape.into());
-        rt.frame(0.2);
-        assert!(rt.state.overview_graph_open());
+        // No duplicate `⋯` menu buttons on Overview cards; in-card `+` creates a workspace directly.
+        assert!(rt.find(&format!("overview-machine-more-{id}")).is_none());
+        assert!(
+            rt.find(&format!("overview-machine-add-page-{id}"))
+                .is_some()
+        );
 
         press_button(&mut rt, "close-panel");
         rt.frame(0.3);
@@ -298,6 +311,8 @@ fn empty_workspace_survives_relaunch_until_a_terminal_is_requested() {
     assert_eq!(first.sessions.len(), 1, "a first local launch has a shell");
     let before_page = first.active_page_id();
     first.create_workspace_on("local");
+    let created_id = first.config.pages.last().unwrap().id.clone();
+    first.inspect_page_in_overview(&created_id);
     first.form_field(0).text = "Build".into();
     first.form_field(1).text = dir.path().display().to_string();
     assert!(first.save_page_form());
@@ -335,7 +350,7 @@ fn empty_workspace_survives_relaunch_until_a_terminal_is_requested() {
 }
 
 #[test]
-fn new_workspace_accepts_the_name_immediately_and_enter_leaves_it_empty() {
+fn new_workspace_is_created_instantly_and_renamed_in_inspector_while_staying_empty() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     let original = rt.state.focused_id().unwrap();
@@ -345,7 +360,11 @@ fn new_workspace_accepts_the_name_immediately_and_enter_leaves_it_empty() {
     rt.frame(0.3);
     rt.state.create_workspace_on("local");
     rt.frame(0.4);
-    rt.frame(0.7);
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
+    let new_id = rt.state.config.pages.last().unwrap().id.clone();
+    rt.state.inspect_page_in_overview(&new_id);
+    rt.frame(0.5);
     assert_eq!(focused_key(&rt).as_deref(), Some("form-field-0"));
     type_text(&mut rt, "alpha");
     rt.key(Key::Enter.into());
@@ -365,7 +384,7 @@ fn new_workspace_accepts_the_name_immediately_and_enter_leaves_it_empty() {
         .id
         .clone();
     assert!(
-        rt.find(&format!("overview-empty-add-term-{alpha_id}"))
+        rt.find(&format!("overview-page-add-term-{alpha_id}"))
             .is_some()
     );
 }

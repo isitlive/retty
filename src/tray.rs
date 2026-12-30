@@ -116,7 +116,6 @@ impl Summary {
             TrayItem::Separator,
             TrayItem::action("settings", tr!(@get lang,"settings.title")),
             TrayItem::action("help", tr!(@get lang,"tray.help")),
-            TrayItem::action("docs", tr!(@get lang,"tray.docs")),
             TrayItem::Separator,
             TrayItem::action("quit", tr!(@get lang,"tray.quit")),
         ]);
@@ -125,11 +124,7 @@ impl Summary {
 }
 
 impl AppState {
-    fn tray_action(&mut self, action: &str, tx: &mut rune::Tx) {
-        if action == "docs" {
-            self.open_docs_url(tx);
-            return;
-        }
+    fn tray_action(&mut self, action: &str, _tx: &mut rune::Tx) {
         // Bringing Retty to the foreground must not discard edits in an open form.
         if !matches!(self.panel, Panel::None) {
             return;
@@ -274,7 +269,7 @@ mod tests {
         assert!(items.iter().any(
             |item| matches!(item, TrayItem::Action { id, enabled: true, .. } if id == "inbox")
         ));
-        for required in ["new_terminal", "switcher", "help", "docs"] {
+        for required in ["new_terminal", "switcher", "help"] {
             assert!(
                 items
                     .iter()
@@ -282,6 +277,12 @@ mod tests {
                 "missing tray action {required}"
             );
         }
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, TrayItem::Action { id, .. } if id == "docs")),
+            "online docs tray item must be removed"
+        );
         rt.update(|s, tx| s.tray_action("settings", tx));
         rt.state.form_field(0).text = "18".into();
         rt.update(|s, tx| s.tray_action("inbox", tx));

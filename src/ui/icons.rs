@@ -214,26 +214,26 @@ line!(
     HARD_DRIVE,
     r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>"#
 );
-// Mutually exclusive outbound network mode icon family (24x24, stroke-width="1.65", crisp at 13–15px):
-// - Direct: flat horizontal origin-dot + straight right arrow
-// - Env proxy: rounded vertical process shell + outbound right arrow
-// - Transparent proxy (eBPF/Auto): full shield enclosing bolt
-// - Stale / failed proxy: shield enclosing exclamation alert
+// Official Lucide Shield family for outbound network proxy states (24x24, stroke-width="1.65"):
+// - Direct (no shared proxy): `shield-off`
+// - Env proxy: `shield`
+// - Transparent proxy (eBPF/Auto): `shield-check`
+// - Stale / failed proxy: `shield-alert`
 line!(
     NET_DIRECT,
-    r#"<circle cx="5" cy="12" r="2.5"/><path d="M7.5 12H20"/><path d="m16 8 4 4-4 4"/>"#
+    r#"<path d="m2 2 20 20"/><path d="M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71"/><path d="M9.309 3.652A12.252 12.252 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a9.784 9.784 0 0 1-.08 1.264"/>"#
 );
 line!(
     NET_PROXY_ENV,
-    r#"<rect x="3" y="4" width="12" height="16" rx="2.5"/><path d="M11 12h10"/><path d="m17 8 4 4-4 4"/>"#
+    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>"#
 );
 line!(
     NET_PROXY_TRANSPARENT,
-    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M13 8.5 9.5 13h3l-1 3.5L15 12h-3l1-3.5Z"/>"#
+    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>"#
 );
 line!(
     NET_PROXY_STALE,
-    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8.5v4.5"/><path d="M12 16.5h.01"/>"#
+    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/>"#
 );
 line!(
     BOOK_OPEN,

@@ -358,80 +358,6 @@ fn sync_button(ui: &Ui, state: &AppState, host: String, key: String) -> El {
     }
 }
 
-fn servers(ui: &Ui, state: &AppState) -> El {
-    let mut list = col().w_full().gap(3.);
-    let active = &state.config.active_page().machine_id;
-    let mut machines: Vec<_> = state
-        .config
-        .machines
-        .iter()
-        .filter(|m| m.is_local() || m.remote_daemon)
-        .collect();
-    machines.sort_by_key(|m| {
-        (
-            &m.id != active,
-            !(m.is_local() || state.hosts.connected(&m.id)),
-        )
-    });
-    for machine in machines {
-        let id = machine.id.clone();
-        let name = machine.display_name(ui.messages);
-        let connected = machine.is_local() || state.hosts.connected(&id);
-        let mut entry = row()
-            .w_full()
-            .h(48.)
-            .px(5.)
-            .gap(8.)
-            .center_y()
-            .key(format!("inbox-host-{id}"))
-            .child(dot(if connected { ui.online } else { ui.faint }))
-            .child(
-                text(name.to_owned())
-                    .min_w(0.)
-                    .grow(1.)
-                    .truncate_fade()
-                    .font(label_font(13., 600.))
-                    .color(ui.foreground),
-            );
-        if connected {
-            if !machine.is_local() && state.inbox_only(&id) {
-                let host = id.clone();
-                entry = entry.child(glyph_button(
-                    ui,
-                    format!("stop-inbox-{id}"),
-                    tr!(ui, "inbox.detach"),
-                    &CLOSE,
-                    move |s, _| {
-                        if s.inbox_only(&host) {
-                            s.detach_host(&host);
-                        }
-                    },
-                ));
-            }
-            entry = entry.child(
-                text_button(
-                    ui,
-                    format!("send-to-{id}"),
-                    tr!(ui, "upload.select"),
-                    false,
-                    move |s, tx| s.pick_delivery(&id, tx),
-                )
-                .h(30.)
-                .px(10.),
-            );
-        } else {
-            entry = entry.child(sync_button(
-                ui,
-                state,
-                id.clone(),
-                format!("sync-inbox-{id}"),
-            ));
-        }
-        list = list.child(entry);
-    }
-    list
-}
-
 fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
     let (label, ink, progress) = match &item.status {
         Delivery::Sending { sent, total } => {
@@ -741,81 +667,6 @@ fn filters(ui: &Ui, state: &AppState) -> El {
     group
 }
 
-fn send_header(ui: &Ui) -> El {
-    row()
-        .key("send-heading")
-        .h(30.)
-        .w_full()
-        .gap(7.)
-        .center_y()
-        .child(glyph_button(
-            ui,
-            "send-back",
-            tr!(ui, "inbox.back"),
-            &BACK,
-            |s, _| s.back(),
-        ))
-        .child(
-            text(tr!(ui, "inbox.send"))
-                .font(label_font(14., 650.))
-                .color(ui.foreground),
-        )
-}
-
-fn send_help(ui: &Ui, state: &AppState) -> El {
-    col()
-        .w_full()
-        .gap(13.)
-        .child(
-            row()
-                .w_full()
-                .h(44.)
-                .center_y()
-                .px(10.)
-                .gap(8.)
-                .radius(8.)
-                .fill(ui.field_bg)
-                .child(symbol(&PROMPT, 16., ui.accent))
-                .child(
-                    text("retty send ./report.pdf")
-                        .font(field_font().mono())
-                        .color(ui.foreground)
-                        .truncate_fade()
-                        .min_w(0.)
-                        .grow(1.),
-                )
-                .child(glyph_button(
-                    ui,
-                    "copy-send",
-                    tr!(ui, "inbox.command"),
-                    &COPY,
-                    |s, tx| {
-                        tx.copy("retty send ./report.pdf".to_owned());
-                        s.acknowledge(tr!("inbox.copiedCommand"));
-                    },
-                )),
-        )
-        .child(row().child(text_button(
-            ui,
-            "copy-agent",
-            tr!(ui, "inbox.agent"),
-            false,
-            |s, tx| {
-                tx.copy(tr!("inbox.agentInstruction").to_owned());
-                s.acknowledge(tr!("inbox.copiedAgent"));
-            },
-        )))
-        .child(el().w_full().h(1.).fill(ui.border))
-        .child(servers(ui, state))
-        .child(row().child(text_button(
-            ui,
-            "inbox-manage",
-            tr!(ui, "inbox.manage"),
-            false,
-            |s, _| s.open_servers_settings(),
-        )))
-}
-
 fn day_title(ui: &Ui, day: Option<NaiveDate>, today: NaiveDate) -> El {
     let name = match day {
         Some(t) if t == today => tr!(ui, "inbox.today").to_owned(),
@@ -869,7 +720,6 @@ fn list(ui: &Ui, state: &AppState) -> El {
             Filter::Unread => "unread-list",
             Filter::Pending => "pending-list",
             Filter::Sent => "sent-list",
-            Filter::Servers => "server-list",
         })
         .w_full()
         .grow(1.)
@@ -878,9 +728,6 @@ fn list(ui: &Ui, state: &AppState) -> El {
         .gap(3.)
         .scroll(rune::ScrollSpec::default());
     let mut matches = inbox.matching().peekable();
-    if inbox.filter == Filter::Servers {
-        return list.child(send_help(ui, state));
-    }
     let mut show_sent = false;
     if !matches!(inbox.filter, Filter::Sent | Filter::Pending) && !inbox.staging_pulls.is_empty() {
         let query = inbox.query.text.trim().to_lowercase();
@@ -1422,9 +1269,6 @@ fn source_strip(ui: &Ui, state: &AppState) -> El {
                     s.inbox.fetch_open = false;
                     s.inbox.path_open = false;
                     s.inbox.fetch_error = None;
-                    if s.inbox.filter == Filter::Servers {
-                        s.inbox.select(Filter::All);
-                    }
                 })
                 .child(symbol(
                     &INBOX,
@@ -1530,11 +1374,6 @@ fn source_strip(ui: &Ui, state: &AppState) -> El {
 
 fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
     let inbox = &state.inbox;
-    let has_remote_daemon = state
-        .config
-        .machines
-        .iter()
-        .any(|m| !m.is_local() && m.remote_daemon);
     let fetch_default_host = active_fetch_host(state);
     type ClearAction = (&'static str, fn(&mut AppState));
     let clear_action: Option<ClearAction> = match inbox.filter {
@@ -1585,16 +1424,7 @@ fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
                 s.inbox.fetch_host = Some(host.clone());
                 s.browse_remote_dir(&host, None);
             },
-        ))
-        .children(has_remote_daemon.then(|| {
-            glyph_button(
-                ui,
-                "inbox-servers",
-                tr!(ui, "inbox.servers"),
-                &SERVER,
-                |s, _| s.inbox.select(Filter::Servers),
-            )
-        }));
+        ));
     if let Some((label, action)) = clear_action {
         actions = actions.child(
             glyph_button(ui, "inbox-clear", label, &TRASH, move |s, _| action(s))
@@ -1631,7 +1461,6 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             .child(source_strip(ui, state))
             .child(pull_sheet_view(ui, state));
     }
-    let sending = inbox.filter == Filter::Servers;
     let mut page = col()
         .key("inbox-body")
         .w_full()
@@ -1640,9 +1469,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         .px(18.)
         .pt(10.)
         .gap(if ui.panel.short { 8. } else { 12. });
-    if sending {
-        page = page.child(send_header(ui));
-    } else {
+    {
         if inbox.search_open {
             page = page.child(search(ui, state))
         }
@@ -1759,7 +1586,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             s.inbox.drop_hover = false;
             s.stage_files_for_send(files.to_vec(), None);
         })
-        .children((!sending).then(|| source_strip(ui, state)))
+        .child(source_strip(ui, state))
         .child(page.child(list(ui, state)));
     if inbox.drop_hover {
         body = body.child(
@@ -1779,8 +1606,7 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             ),
         );
     }
-    if !sending
-        && inbox.unread() > 0
+    if inbox.unread() > 0
         && inbox.filter != Filter::Sent
         && (!inbox.query.text.trim().is_empty() || inbox.filter == Filter::Pending)
     {

@@ -833,7 +833,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
 }
 
 fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
-    let unread = state.notification_bell_count();
+    let attention = state.control_switch_attention();
     let title = tr!(ui, "control.modeTitle");
     let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch);
     let page = state.config.active_page();
@@ -842,7 +842,7 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         .machine(state.current_machine_id())
         .map(|m| m.display_name(ui.messages))
         .unwrap_or_else(|| tr!(ui, "machine.local"));
-    let (context, machine_sep) = if state.machine_home.is_some() || page.is_root() {
+    let (context, machine_sep) = if state.machine_home.is_some() {
         (machine_name.to_owned(), None)
     } else if avail_w >= 720. {
         let full = format!("{machine_name} · {}", page.display_name(ui.messages));
@@ -851,40 +851,39 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         (page.display_name(ui.messages).to_owned(), None)
     };
     let show_context = avail_w >= 460.;
-    let label = if unread > 0 {
-        format!("{title} · {context} · {unread}")
-    } else {
-        format!("{title} · {context}")
-    };
-    let help = if unread > 0 {
-        format!(
-            "{title}  {shortcut}\n{}",
-            tr!(ui, "notify.unreadSummary", count = unread)
-        )
-    } else {
-        format!("{title}  {shortcut}")
-    };
+    let mut help_lines = vec![format!("{title}  {shortcut}")];
+    if let Some(attn) = attention {
+        if attn.blocked > 0 {
+            help_lines.push(tr!(ui, "control.attnBlocked", count = attn.blocked));
+        }
+        if attn.error > 0 {
+            help_lines.push(tr!(ui, "control.attnError", count = attn.error));
+        }
+        let files = attn.pending_files + attn.failed_files;
+        if files > 0 {
+            help_lines.push(tr!(ui, "control.attnFiles", count = files));
+        }
+    }
+    let label = format!("{title} · {context}");
     let mut btn = button(ui, row())
         .key("quick-switch")
         .role("button")
         .label(label)
-        .help(help)
-        .h(28.)
-        .px(if show_context || unread > 0 { 8. } else { 6. })
+        .help(help_lines.join("\n"))
+        .h(30.)
+        .px(if show_context || attention.is_some() {
+            8.
+        } else {
+            6.
+        })
         .gap(6.)
         .shrink_by(0.)
         .center_y()
         .radius(7.)
-        .fill(if unread > 0 {
-            ui.accent.alpha(if ui.dark { 0.10 } else { 0.07 })
-        } else {
-            rune::Color::TRANSPARENT
-        })
+        .fill(rune::Color::TRANSPARENT)
+        .hover(ui.foreground.alpha(0.055))
         .on_press(|s: &mut AppState| s.open_switcher())
-        .child(symbol(&GRID, 14.5, if unread > 0 { ui.accent } else { ui.muted }).shrink_by(0.));
-    if unread > 0 {
-        btn = btn.border(1., ui.accent.alpha(0.32));
-    }
+        .child(symbol(&GRID, 14.5, ui.muted).shrink_by(0.));
     if show_context {
         let mut ctx_el = text(context)
             .key("work-context-label")
@@ -902,36 +901,35 @@ fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
         }
         btn = btn.child(ctx_el);
     }
-    if unread > 0 {
-        let count_text = if unread > 99 {
-            "99+".to_owned()
+    if let Some(attn) = attention {
+        let (dot_color, breathe) = if attn.error > 0 || attn.failed_files > 0 {
+            (ui.danger, false)
+        } else if attn.blocked > 0 {
+            (ui.warning, true)
         } else {
-            unread.to_string()
+            (ui.accent, false)
         };
-        btn = btn.child(
-            row()
-                .key("unread-count")
-                .inert()
-                .shrink_by(0.)
-                .min_w(18.)
-                .h(18.)
-                .px(5.)
-                .center()
-                .radius(9.)
-                .fill(ui.accent)
-                .child(
-                    text(count_text)
-                        .font(label_font(10.5, 700.))
-                        .color(ui.accent_text)
-                        .nowrap(),
-                ),
-        );
+        let mut marker = el()
+            .key("control-attention-dot")
+            .inert()
+            .size(6., 6.)
+            .radius(3.)
+            .fill(dot_color)
+            .shrink_by(0.);
+        if breathe && !ui.reduce_motion {
+            marker = marker.cycle(rune::Cycle {
+                period: 2.6,
+                ..BREATHE_CYCLE
+            });
+        }
+        btn = btn.child(marker);
     }
     btn
 }
 
-/// Passive, strictly non-clickable 3-segment telemetry for the active machine in Work Mode.
-/// Transparent at rest (no heavy pill box) with full diagnostic details on hover.
+/// Passive, non-clickable telemetry for the active machine in Work Mode.
+/// Outbound proxy mode and numeric link latency are presented as two separate,
+/// cleanly legible chips without channel names or redundant signal bars.
 fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     if avail_w < 540. {
         return None;
@@ -940,10 +938,11 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     let machine = state.config.machine(host)?;
     let is_local = machine.is_local();
     let mut forward_count = 0usize;
-    let mut help_lines = Vec::new();
+    let mut forward_lines = Vec::new();
+    let mut proxy_lines = Vec::new();
 
-    // Segment 1 (remote only): outbound network mode, prioritizing focused terminal's real state.
-    let net_segment: Option<(&'static rune::Icon, &'static str, rune::Color)> = if is_local {
+    // Chip 1 (remote only): outbound network proxy mode with official Lucide Shield icons.
+    let net_segment: Option<(&'static rune::Icon, &'static str, bool, bool)> = if is_local {
         None
     } else {
         #[cfg(unix)]
@@ -955,33 +954,32 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                 .filter(|r| !r.is_local);
             let shared_port = state.shared_port(host);
             let resolved_badge = focused_net.as_ref().map(|r| r.badge_kind());
-            let (icon, label, icon_tint) = match resolved_badge {
+            // (icon, label, is_active_proxy, is_warn)
+            let (icon, label, active_proxy, is_warn) = match resolved_badge {
                 Some(NetBadgeKind::StaleUpstream) => (
                     &NET_PROXY_STALE,
                     tr!(ui, "control.netModeStale"),
-                    ui.warning,
+                    false,
+                    true,
                 ),
                 Some(NetBadgeKind::EbpfWorking) => (
                     &NET_PROXY_TRANSPARENT,
                     tr!(ui, "control.netModeAuto"),
-                    ui.online,
+                    true,
+                    false,
                 ),
                 Some(NetBadgeKind::EnvWorking | NetBadgeKind::EnvDegraded) => {
-                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), ui.online)
+                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), true, false)
                 }
                 Some(NetBadgeKind::NotShared) => {
-                    (&NET_DIRECT, tr!(ui, "control.netModeDirect"), ui.muted)
+                    (&NET_DIRECT, tr!(ui, "control.netModeDirect"), false, false)
                 }
                 Some(NetBadgeKind::Unknown) | None => {
                     if machine.share_network || shared_port.is_some() {
-                        let tint = if shared_port.is_some() {
-                            ui.online
-                        } else {
-                            ui.muted
-                        };
+                        let active = shared_port.is_some();
                         match machine.network_share_mode {
                             crate::config::NetworkShareMode::Env => {
-                                (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), tint)
+                                (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), active, false)
                             }
                             crate::config::NetworkShareMode::Auto
                             | crate::config::NetworkShareMode::Tun => {
@@ -989,14 +987,19 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                                     state.helper_status(host),
                                     HelperDeployStatus::Healthy { .. }
                                 ) {
-                                    (&NET_PROXY_TRANSPARENT, tr!(ui, "control.netModeAuto"), tint)
+                                    (
+                                        &NET_PROXY_TRANSPARENT,
+                                        tr!(ui, "control.netModeAuto"),
+                                        active,
+                                        false,
+                                    )
                                 } else {
-                                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), tint)
+                                    (&NET_PROXY_ENV, tr!(ui, "control.netModeEnv"), active, false)
                                 }
                             }
                         }
                     } else {
-                        (&NET_DIRECT, tr!(ui, "control.netModeDirect"), ui.muted)
+                        (&NET_DIRECT, tr!(ui, "control.netModeDirect"), false, false)
                     }
                 }
             };
@@ -1005,27 +1008,27 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                 .and_then(|r| r.upstream_port)
                 .or(shared_port)
             {
-                help_lines.push(format!(
+                proxy_lines.push(format!(
                     "{label} · {}",
                     tr!(ui, "sidebar.reverse", port = port)
                 ));
             } else {
-                help_lines.push(label.to_owned());
+                proxy_lines.push(label.to_owned());
             }
             if let Some(reason) = focused_net.as_ref().and_then(|r| r.reason.as_deref()) {
-                help_lines.push(reason.to_owned());
+                proxy_lines.push(reason.to_owned());
             }
-            Some((icon, label, icon_tint))
+            Some((icon, label, active_proxy, is_warn))
         }
         #[cfg(not(unix))]
         {
             let label = tr!(ui, "control.netModeDirect");
-            help_lines.push(label.to_owned());
-            Some((&NET_DIRECT, label, ui.muted))
+            proxy_lines.push(label.to_owned());
+            Some((&NET_DIRECT, label, false, false))
         }
     };
 
-    // Segment 2: active port forwards (shown only when > 0).
+    // Chip 2: active port forwards (shown only when > 0).
     for mapping in ui.mappings.iter().filter(|m| m.machine_id == host) {
         forward_count += 1;
         let remote = if mapping.remote_host.contains(':') {
@@ -1033,7 +1036,7 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
         } else {
             format!("{}:{}", mapping.remote_host, mapping.remote_port)
         };
-        help_lines.push(tr!(
+        forward_lines.push(tr!(
             ui,
             "sidebar.forward",
             local = mapping.local_port,
@@ -1041,7 +1044,7 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
         ));
     }
 
-    // Segment 3 (remote only): active channel + unified single-source RTT.
+    // Chip 3 (remote only): pure numeric RTT (no channel name, no redundant signal bars).
     let endpoint = (!is_local)
         .then(|| state.connection_endpoint(machine))
         .flatten();
@@ -1054,92 +1057,147 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     let mut telemetry = row()
         .key("work-machine-status")
         .shrink_by(0.)
-        .h(26.)
-        .px(6.)
-        .gap(5.)
+        .h(30.)
+        .gap(6.)
         .center_y();
-    let mut need_sep = false;
 
-    if let Some((icon, label, icon_tint)) = net_segment {
-        let is_warn = icon.name == NET_PROXY_STALE.name;
-        let is_direct = icon.name == NET_DIRECT.name;
-        telemetry = telemetry
-            .child(symbol(icon, 13., icon_tint).shrink_by(0.))
-            .child(
-                text(label)
-                    .key("work-status-net-mode")
-                    .font(label_font(11.5, 520.))
-                    .color(if is_warn {
-                        ui.warning
-                    } else if is_direct {
-                        ui.muted
-                    } else {
-                        ui.body
-                    })
-                    .nowrap(),
-            );
-        need_sep = true;
+    if let Some((icon, label, active_proxy, is_warn)) = net_segment {
+        let (chip_fill, chip_border, icon_color, text_color) = if is_warn {
+            (
+                ui.warning.alpha(if ui.dark { 0.16 } else { 0.14 }),
+                ui.warning.alpha(0.34),
+                ui.warning,
+                ui.warning,
+            )
+        } else if active_proxy {
+            (
+                ui.online.alpha(if ui.dark { 0.14 } else { 0.12 }),
+                ui.online.alpha(0.28),
+                ui.online,
+                ui.online,
+            )
+        } else {
+            (
+                ui.foreground.alpha(if ui.dark { 0.06 } else { 0.05 }),
+                ui.foreground.alpha(if ui.dark { 0.09 } else { 0.10 }),
+                ui.muted,
+                ui.body,
+            )
+        };
+        telemetry = telemetry.child(
+            row()
+                .key("work-status-net-chip")
+                .shrink_by(0.)
+                .h(24.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(chip_fill)
+                .border(1., chip_border)
+                .help(proxy_lines.join("\n"))
+                .child(symbol(icon, 13., icon_color).shrink_by(0.))
+                .child(
+                    text(label)
+                        .key("work-status-net-mode")
+                        .font(label_font(11.5, 560.))
+                        .color(text_color)
+                        .nowrap(),
+                ),
+        );
     }
 
     if forward_count > 0 {
-        if need_sep {
-            telemetry = telemetry.child(
-                text("·")
-                    .font(label_font(11.5, 500.))
-                    .color(ui.faint)
-                    .nowrap(),
-            );
-        }
-        telemetry = telemetry
-            .child(symbol(&PORT_FORWARD, 13., ui.accent).shrink_by(0.))
-            .child(
-                text(forward_count.to_string())
-                    .key("work-status-forwards")
-                    .font(label_font(11.5, 560.).mono())
-                    .color(ui.body)
-                    .nowrap(),
-            );
-        need_sep = true;
+        telemetry = telemetry.child(
+            row()
+                .key("work-status-forwards-chip")
+                .shrink_by(0.)
+                .h(24.)
+                .px(7.)
+                .gap(4.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.accent.alpha(if ui.dark { 0.13 } else { 0.10 }))
+                .border(1., ui.accent.alpha(0.26))
+                .help(forward_lines.join("\n"))
+                .child(symbol(&PORT_FORWARD, 12.5, ui.accent).shrink_by(0.))
+                .child(
+                    text(forward_count.to_string())
+                        .key("work-status-forwards")
+                        .font(label_font(11.5, 600.).mono())
+                        .color(ui.foreground)
+                        .nowrap(),
+                ),
+        );
     }
 
     if remote {
         use crate::latency::Reading;
         let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
-        let (rtt, tint) = match snapshot.as_ref().map(|s| s.reading) {
-            Some(Reading::Timed(d)) => (
-                latency_duration(d),
-                if d.as_millis() >= 200 {
-                    ui.warning
+        let (rtt, text_color, chip_fill, chip_border) = match snapshot.as_ref().map(|s| s.reading) {
+            Some(Reading::Timed(d)) => {
+                let ms = d.as_millis();
+                if ms >= 200 {
+                    (
+                        latency_duration(d),
+                        ui.danger,
+                        ui.danger.alpha(if ui.dark { 0.15 } else { 0.12 }),
+                        ui.danger.alpha(0.30),
+                    )
+                } else if ms >= 80 {
+                    (
+                        latency_duration(d),
+                        ui.warning,
+                        ui.warning.alpha(if ui.dark { 0.13 } else { 0.10 }),
+                        ui.warning.alpha(0.26),
+                    )
                 } else {
-                    ui.muted
-                },
+                    (
+                        latency_duration(d),
+                        ui.online,
+                        ui.online.alpha(if ui.dark { 0.12 } else { 0.09 }),
+                        ui.online.alpha(0.22),
+                    )
+                }
+            }
+            Some(Reading::TimedOut) => (
+                tr!(ui, "latency.timeout").to_owned(),
+                ui.danger,
+                ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }),
+                ui.danger.alpha(0.32),
             ),
-            Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
-            Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
-            _ => ("…".to_owned(), ui.faint),
+            Some(Reading::Unreachable) => (
+                tr!(ui, "latency.unreachable").to_owned(),
+                ui.danger,
+                ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }),
+                ui.danger.alpha(0.32),
+            ),
+            _ => (
+                "…".to_owned(),
+                ui.muted,
+                ui.foreground.alpha(if ui.dark { 0.05 } else { 0.04 }),
+                ui.foreground.alpha(if ui.dark { 0.08 } else { 0.09 }),
+            ),
         };
+
+        let mut latency_lines = Vec::new();
         #[cfg(unix)]
-        let route_label = if machine.all_routes().len() > 1 {
+        if machine.all_routes().len() > 1 {
             let active_id = state.hosts.route_id(host);
-            machine
+            if let Some(rl) = machine
                 .all_routes()
                 .into_iter()
                 .find(|r| active_id.as_deref() == Some(r.id.as_str()))
                 .map(|r| r.display_label(ui.messages))
                 .filter(|l| !l.trim().is_empty())
-        } else {
-            None
-        };
-        #[cfg(not(unix))]
-        let route_label: Option<String> = None;
-
-        if let Some(ref rl) = route_label {
-            help_lines.push(format!("{}: {rl}", tr!(ui, "tools.routes")));
+            {
+                latency_lines.push(format!("{}: {rl}", tr!(ui, "tools.routes")));
+            }
         }
-        help_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
+        latency_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
         if let Some(snap) = snapshot {
             if let Some(jitter) = snap.statistics.jitter {
-                help_lines.push(format!(
+                latency_lines.push(format!(
                     "{}: {}",
                     tr!(ui, "latency.jitter"),
                     latency_duration(jitter)
@@ -1150,7 +1208,7 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                     .statistics
                     .timeout_rate
                     .map_or(0., |r| (r * 100.).round());
-                help_lines.push(format!(
+                latency_lines.push(format!(
                     "{}: {}% ({}/{})",
                     tr!(ui, "latency.timeoutRate"),
                     rate,
@@ -1160,39 +1218,27 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
             }
         }
 
-        if need_sep {
-            telemetry = telemetry.child(
-                text("·")
-                    .font(label_font(11.5, 500.))
-                    .color(ui.faint)
-                    .nowrap(),
-            );
-        }
-        if avail_w >= 760.
-            && let Some(rl) = route_label
-        {
-            telemetry = telemetry.child(
-                text(rl)
-                    .key("work-status-route")
-                    .font(label_font(11.5, 500.))
-                    .color(ui.muted)
-                    .max_w(88.)
-                    .truncate_fade()
-                    .nowrap(),
-            );
-        }
         telemetry = telemetry.child(
-            text(rtt)
-                .key("work-status-latency")
-                .font(label_font(11.5, 520.).mono())
-                .color(tint)
-                .nowrap(),
+            row()
+                .key("work-status-latency-chip")
+                .shrink_by(0.)
+                .h(24.)
+                .px(8.)
+                .center_y()
+                .radius(6.)
+                .fill(chip_fill)
+                .border(1., chip_border)
+                .help(latency_lines.join("\n"))
+                .child(
+                    text(rtt)
+                        .key("work-status-latency")
+                        .font(label_font(11.5, 600.).mono())
+                        .color(text_color)
+                        .nowrap(),
+                ),
         );
     }
 
-    if !help_lines.is_empty() {
-        telemetry = telemetry.help(help_lines.join("\n"));
-    }
     Some(telemetry)
 }
 

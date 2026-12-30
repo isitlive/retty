@@ -348,9 +348,7 @@ fn identity(ui: &Ui, state: &AppState, m: &Machine, form: &MachineForm) -> El {
     area
 }
 
-fn footer(ui: &Ui, state: &AppState, m: &Machine) -> El {
-    #[cfg(unix)]
-    use crate::core::host_lifecycle::HostPhase;
+fn footer(ui: &Ui, state: &AppState, _m: &Machine) -> El {
     let mut actions = row()
         .w_full()
         .center_y()
@@ -362,38 +360,10 @@ fn footer(ui: &Ui, state: &AppState, m: &Machine) -> El {
             tr!(ui, "form.delete"),
             &TRASH,
             |s, _| s.request_delete(),
-        ));
-    #[cfg(unix)]
-    if m.remote_daemon && state.host_phase(&m.id) != HostPhase::Idle {
-        if state.host_phase(&m.id) == HostPhase::Attached {
-            let id = m.id.clone();
-            actions = actions.child(
-                glyph_button(
-                    ui,
-                    format!("detach-server-{id}"),
-                    tr!(ui, "host.detach"),
-                    &UNPLUG,
-                    move |s, _| s.detach_host(&id),
-                )
-                .help(tr!(ui, "host.detachHelp")),
-            );
-        }
-        let id = m.id.clone();
-        actions = actions.child(
-            text_button(
-                ui,
-                format!("kill-server-{id}"),
-                tr!(ui, "host.kill"),
-                false,
-                move |s, _| s.request_kill_host(&id),
-            )
-            .help(tr!(ui, "host.killHelp"))
-            .px(8.),
-        );
-    }
-    actions = actions.child(el().grow(1.));
+        ))
+        .child(el().grow(1.));
     if state.active_server_changed() {
-        return actions
+        actions = actions
             .child(text_button(
                 ui,
                 "server-discard",
@@ -413,14 +383,7 @@ fn footer(ui: &Ui, state: &AppState, m: &Machine) -> El {
                 },
             ));
     }
-    let id = m.id.clone();
-    actions.child(text_button(
-        ui,
-        format!("connect-server-{id}"),
-        tr!(ui, "servers.enter"),
-        true,
-        move |s, _| s.connect_from_settings(&id),
-    ))
+    actions
 }
 
 pub(super) fn view(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {

@@ -80,33 +80,47 @@ pub(super) fn network_mode_segmented(
         } else {
             ui.muted
         };
-        bar = bar.child(
-            button(ui, row())
-                .key(format!("{key_prefix}-{suffix}"))
-                .role("radio")
-                .checked(selected)
-                .label(label)
-                .help(label)
-                .h(btn_h)
-                .px(5.)
-                .gap(5.)
-                .flex_basis(0.)
-                .grow(1.)
-                .min_w(0.)
-                .center()
+        let mut radio = button(ui, row())
+            .key(format!("{key_prefix}-{suffix}"))
+            .role("radio")
+            .checked(selected)
+            .label(label)
+            .help(label)
+            .h(btn_h)
+            .px(5.)
+            .gap(5.)
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .center()
+            .radius(5.)
+            .fill(rune::Color::TRANSPARENT)
+            .on_press(move |s: &mut AppState| {
+                s.set_machine_network_mode(&host, share, mode);
+            });
+        if selected {
+            let mut pill = el()
+                .key(format!("{key_prefix}-active-{suffix}"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
                 .radius(5.)
-                .fill(if selected {
-                    if idx == 0 {
-                        ui.raised
-                    } else {
-                        ui.accent.alpha(if ui.dark { 0.20 } else { 0.14 })
-                    }
+                .fill(if idx == 0 {
+                    ui.raised
                 } else {
-                    rune::Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut AppState| {
-                    s.set_machine_network_mode(&host, share, mode);
-                })
+                    ui.accent.alpha(if ui.dark { 0.20 } else { 0.14 })
+                });
+            if !ui.reduce_motion {
+                pill = pill
+                    .matched(format!("{key_prefix}-pill"))
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.22, 0.06));
+            }
+            radio = radio.child(pill);
+        }
+        bar = bar.child(
+            radio
                 .child(symbol(icon, if compact { 12.5 } else { 13.5 }, tone).shrink_by(0.))
                 .child(
                     text(label)
@@ -1377,37 +1391,77 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
             )
             .child(el().grow(1.));
         #[cfg(unix)]
-        let actions = if online && m.remote_daemon {
-            let id = m.id.clone();
-            actions.child(
-                button(ui, row())
-                    .key("tools-disconnect")
-                    .role("button")
-                    .label(tr!(ui, "host.detach"))
-                    .help(tr!(ui, "host.detachHelp"))
-                    .h(30.)
-                    .gap(6.)
-                    .px(6.)
-                    .center_y()
-                    .radius(6.)
-                    .on_press(move |s: &mut AppState| {
-                        if let Panel::Overview {
-                            inspect_machine, ..
-                        } = &mut s.panel
-                        {
-                            *inspect_machine = None;
-                        }
-                        s.net_ui.close_controls();
-                        s.detach_host(&id);
-                    })
-                    .child(symbol(&UNPLUG, 15., ui.danger))
-                    .child(
-                        text(tr!(ui, "host.detach"))
-                            .font(label_font(12., 530.))
-                            .color(ui.danger),
-                    ),
-            )
-        } else {
+        let actions = {
+            use crate::core::host_lifecycle::HostPhase;
+            let phase = state.host_phase(&m.id);
+            let mut actions = actions;
+            if online && m.remote_daemon {
+                let id = m.id.clone();
+                actions = actions.child(
+                    button(ui, row())
+                        .key("tools-disconnect")
+                        .role("button")
+                        .label(tr!(ui, "host.detach"))
+                        .help(tr!(ui, "host.detachHelp"))
+                        .h(30.)
+                        .gap(5.)
+                        .px(7.)
+                        .center_y()
+                        .radius(6.)
+                        .on_press(move |s: &mut AppState| {
+                            s.clear_inspected_machine();
+                            s.detach_host(&id);
+                        })
+                        .child(symbol(&UNPLUG, 14., ui.warning))
+                        .child(
+                            text(tr!(ui, "host.detach"))
+                                .font(label_font(12., 530.))
+                                .color(ui.body),
+                        ),
+                );
+            } else if phase == HostPhase::Detached && m.remote_daemon {
+                let id = m.id.clone();
+                actions = actions.child(
+                    button(ui, row())
+                        .key("tools-reattach")
+                        .role("button")
+                        .label(tr!(ui, "host.reattach"))
+                        .h(30.)
+                        .gap(5.)
+                        .px(7.)
+                        .center_y()
+                        .radius(6.)
+                        .on_press(move |s: &mut AppState| s.connect_machine(&id))
+                        .child(symbol(&LINK, 14., ui.accent))
+                        .child(
+                            text(tr!(ui, "host.reattach"))
+                                .font(label_font(12., 530.))
+                                .color(ui.accent),
+                        ),
+                );
+            }
+            if m.remote_daemon && phase != HostPhase::Idle {
+                let kill_id = m.id.clone();
+                actions = actions.child(
+                    button(ui, row())
+                        .key("tools-kill-host")
+                        .role("button")
+                        .label(tr!(ui, "host.kill"))
+                        .help(tr!(ui, "host.killHelp"))
+                        .h(30.)
+                        .gap(5.)
+                        .px(7.)
+                        .center_y()
+                        .radius(6.)
+                        .on_press(move |s: &mut AppState| s.request_kill_host(&kill_id))
+                        .child(symbol(&TRASH, 14., ui.danger))
+                        .child(
+                            text(tr!(ui, "host.kill"))
+                                .font(label_font(12., 530.))
+                                .color(ui.danger),
+                        ),
+                );
+            }
             actions
         };
         scroll = scroll.child(divider()).child(actions);
@@ -1428,63 +1482,214 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         .child(scroll)
 }
 
-/// Equal-height resizable machine control card rendered beside Overview Graph.
-/// On narrow viewports (`full_width == true`), replaces the graph card with a Back header.
-pub(super) fn machine_detail_panel(
+fn inspector_field_input(
+    ui: &Ui,
+    label: &str,
+    index: usize,
+    edit: &TextEdit,
+    multiline: bool,
+    placeholder: &str,
+) -> El {
+    let input = text_input(edit, field_font())
+        .key(format!("form-field-{index}"))
+        .label(label.to_owned())
+        .w_full()
+        .px(10.)
+        .py(7.)
+        .radius(7.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .hover_border(ui.faint)
+        .color(ui.foreground)
+        .placeholder(placeholder.to_owned(), ui.muted)
+        .on_edit(move |s: &mut AppState| s.form_field(index))
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.back());
+    if multiline {
+        input.h(84.).return_inserts_newline(true)
+    } else {
+        input
+            .single_line()
+            .h(34.)
+            .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form())
+    }
+}
+
+fn inspector_labeled_field(ui: &Ui, label: &str, input: El) -> El {
+    col()
+        .w_full()
+        .gap(6.)
+        .child(
+            text(label.to_owned())
+                .font(label_font(12.5, 580.))
+                .color(ui.body),
+        )
+        .child(input)
+}
+
+fn local_machine_body(
     ui: &Ui,
     state: &AppState,
     machine_id: &str,
-    full_width: bool,
-    width: f32,
+    local_cwd: &TextEdit,
+    local_shell: &TextEdit,
+    local_error: Option<&String>,
 ) -> El {
-    let machine = state.config.machine(machine_id);
-    let name = machine
-        .map(|m| m.display_name(ui.messages).to_owned())
-        .unwrap_or_else(|| machine_id.to_owned());
-    let destination = machine
-        .and_then(|m| {
-            m.destination().map(|mut d| {
-                if let Some(port) = m.port {
-                    d.push_str(&format!(":{port}"));
-                }
-                d
-            })
-        })
-        .unwrap_or_else(|| tr!(ui, "tools.title").to_owned());
-    let rtt_suffix = machine
-        .and_then(|m| state.connection_endpoint(m))
-        .and_then(|ep| state.probes.get(&ep))
-        .and_then(|reading| match reading {
-            crate::latency::Reading::Timed(d) => Some(latency_duration(d)),
-            crate::latency::Reading::TimedOut => Some(tr!(ui, "latency.timeout").to_owned()),
-            crate::latency::Reading::Unreachable => Some(tr!(ui, "latency.unreachable").to_owned()),
-            _ => None,
-        });
-    let subline = match rtt_suffix {
-        Some(rtt) => format!("{destination} · {rtt}"),
-        None => destination.clone(),
-    };
-    let presence = state.machine_presence(machine_id);
-    let online = machine.is_some_and(crate::config::Machine::is_local) || presence.connected;
-    let is_local = machine.is_some_and(crate::config::Machine::is_local);
-    let edit_id = machine_id.to_owned();
-    let more_id = machine_id.to_owned();
+    let cwd_row = row()
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .child(col().grow(1.).min_w(0.).child(inspector_field_input(
+            ui,
+            tr!(ui, "machine.cwd"),
+            0,
+            local_cwd,
+            false,
+            "~",
+        )))
+        .child(
+            glyph_button(
+                ui,
+                "local-cwd-browse",
+                tr!(ui, "settings.downloadDirChoose"),
+                &FOLDER_OPEN,
+                |_, tx| {
+                    let opts = rune::FileDialogOptions {
+                        title: tr!("machine.cwd").into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |s: &mut AppState, result, _| {
+                        if let Ok(Some(folder)) = result {
+                            let field = s.form_field(0);
+                            field.text = folder.display().to_string();
+                            field.anchor = field.text.len();
+                            field.focus = field.text.len();
+                        }
+                    });
+                },
+            )
+            .size(34., 34.),
+        );
 
-    let mut identity_help = destination;
-    if machine_id == state.current_machine_id() && state.machine_home.is_none() {
-        identity_help.push_str(&format!("\n{}", state.daemon_label()));
-    } else {
-        #[cfg(unix)]
-        if let Some(status) = state.hosts.label(machine_id) {
-            identity_help.push_str(&format!("\n{status}"));
+    let mut scroll = col()
+        .key("local-machine-scroll")
+        .scroll(rune::ScrollSpec::default())
+        .min_h(0.)
+        .grow(1.)
+        .w_full()
+        .py(14.)
+        .gap(14.)
+        .child(inspector_labeled_field(ui, tr!(ui, "machine.cwd"), cwd_row))
+        .child(inspector_labeled_field(
+            ui,
+            tr!(ui, "machine.shell"),
+            inspector_field_input(ui, tr!(ui, "machine.shell"), 1, local_shell, false, ""),
+        ));
+
+    if let Some(err) = local_error {
+        scroll = scroll.child(
+            text(err.clone())
+                .key("field-error")
+                .font(label_font(12., 520.))
+                .color(ui.warning)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+
+    scroll = scroll.child(
+        row().w_full().center_y().child(el().grow(1.)).child(
+            text_button(ui, "form-save", tr!(ui, "form.save"), true, |s, _| {
+                s.save_local_machine_inspector();
+            })
+            .h(32.)
+            .px(14.),
+        ),
+    );
+
+    let local_forwards: Vec<_> = ui
+        .mappings
+        .iter()
+        .filter(|m| m.machine_id == machine_id)
+        .collect();
+    if !local_forwards.is_empty() {
+        let mut list = col().w_full().gap(6.).child(
+            text(tr!(ui, "tools.forwards"))
+                .font(label_font(12., 620.))
+                .color(ui.muted),
+        );
+        for mapping in local_forwards {
+            let label = forward_label(ui, mapping);
+            let id = mapping.id;
+            list = list.child(
+                row()
+                    .key(format!("local-fwd-{id}"))
+                    .w_full()
+                    .h(32.)
+                    .px(10.)
+                    .gap(8.)
+                    .center_y()
+                    .radius(7.)
+                    .fill(ui.field_bg)
+                    .child(symbol(&PORT_FORWARD, 13., ui.accent).shrink_by(0.))
+                    .child(
+                        text(label)
+                            .font(label_font(12., 500.).mono())
+                            .color(ui.body)
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate_fade(),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("close-fwd-{id}"),
+                            tr!(ui, "terminal.dismiss"),
+                            &CLOSE,
+                            move |s, _| {
+                                s.forwards.close(id);
+                                s.forward_urls.remove(&id);
+                            },
+                        )
+                        .size(22., 22.),
+                    ),
+            );
         }
+        scroll = scroll
+            .child(el().w_full().h(1.).fill(ui.hairline))
+            .child(list);
     }
-    #[cfg(unix)]
-    if let Some(route) = state.hosts.route_label(machine_id)
-        && !route.is_empty()
-    {
-        identity_help.push_str(&format!("\n{route}"));
-    }
+
+    let _ = state;
+    col()
+        .key("local-machine-body")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(if ui.panel.width < 600. { 12. } else { 18. })
+        .child(scroll)
+}
+
+fn page_inspector_content(
+    ui: &Ui,
+    state: &AppState,
+    form: &crate::manage::PageForm,
+    full_width: bool,
+) -> El {
+    let page = state.config.page(&form.page_id);
+    let page_title = page
+        .map(|p| p.display_name(ui.messages).to_owned())
+        .unwrap_or_else(|| form.fields[0].text.clone());
+    let machine = page.and_then(|p| state.config.machine(&p.machine_id));
+    let is_local = machine.is_some_and(crate::config::Machine::is_local);
+    let machine_name = machine
+        .map(|m| m.display_name(ui.messages).to_owned())
+        .unwrap_or_default();
+    let siblings = page
+        .map(|p| state.config.pages_of(&p.machine_id).count())
+        .unwrap_or(0);
+    let can_delete = state.config.pages.len() > 1;
+    let page_id_up = form.page_id.clone();
+    let page_id_down = form.page_id.clone();
 
     let mut header = row()
         .key("detail-panel-header")
@@ -1505,36 +1710,14 @@ pub(super) fn machine_detail_panel(
         ));
     }
     header = header
-        .child(
-            el().size(22., 22.)
-                .shrink_by(0.)
-                .child(symbol(
-                    if is_local { &LAPTOP } else { &SERVER },
-                    20.,
-                    ui.body,
-                ))
-                .child(
-                    dot(if online {
-                        ui.online
-                    } else if presence.connecting {
-                        ui.warning
-                    } else {
-                        ui.faint
-                    })
-                    .absolute(12., 12.)
-                    .size(10., 10.)
-                    .radius(5.)
-                    .border(1.5, ui.panel_bg),
-                ),
-        )
+        .child(symbol(&FOLDER_OPEN, 18., ui.accent).shrink_by(0.))
         .child(
             col()
                 .grow(1.)
                 .min_w(0.)
                 .gap(2.)
-                .help(identity_help)
                 .child(
-                    text(name)
+                    text(page_title)
                         .font(label_font(14., 640.))
                         .color(ui.foreground)
                         .w_full()
@@ -1542,40 +1725,384 @@ pub(super) fn machine_detail_panel(
                         .truncate_fade(),
                 )
                 .child(
-                    text(subline)
-                        .key("tools-session-detail")
-                        .font(label_font(11.5, 480.).mono())
+                    text(machine_name)
+                        .font(label_font(11.5, 480.))
                         .color(ui.muted)
                         .w_full()
                         .min_w(0.)
                         .truncate_fade(),
                 ),
+        );
+    if siblings > 1 {
+        header = header
+            .child(glyph_button(
+                ui,
+                "inspector-page-up",
+                tr!(ui, "workspace.up"),
+                &UP,
+                move |s, _| s.move_page(&page_id_up, -1),
+            ))
+            .child(glyph_button(
+                ui,
+                "inspector-page-down",
+                tr!(ui, "workspace.down"),
+                &DOWN,
+                move |s, _| s.move_page(&page_id_down, 1),
+            ));
+    }
+    header = header.child(glyph_button(
+        ui,
+        "detail-panel-close",
+        tr!(ui, "control.closeDetails"),
+        &CLOSE,
+        |s, _| s.clear_inspected_machine(),
+    ));
+
+    let cwd_input =
+        inspector_field_input(ui, tr!(ui, "workspace.cwd"), 1, &form.fields[1], false, "~");
+    let cwd_control = if is_local {
+        row()
+            .w_full()
+            .gap(6.)
+            .center_y()
+            .child(col().grow(1.).min_w(0.).child(cwd_input))
+            .child(
+                glyph_button(
+                    ui,
+                    "workspace-cwd-browse",
+                    tr!(ui, "settings.downloadDirChoose"),
+                    &FOLDER_OPEN,
+                    |_, tx| {
+                        let opts = rune::FileDialogOptions {
+                            title: tr!("workspace.cwd").into(),
+                            ..Default::default()
+                        };
+                        tx.open_folder(opts, |s: &mut AppState, result, _| {
+                            if let Ok(Some(folder)) = result {
+                                let field = s.form_field(1);
+                                field.text = folder.display().to_string();
+                                field.anchor = field.text.len();
+                                field.focus = field.text.len();
+                            }
+                        });
+                    },
+                )
+                .size(34., 34.),
+            )
+    } else {
+        cwd_input
+    };
+
+    let mut scroll = col()
+        .key("workspace-inspector-scroll")
+        .scroll(rune::ScrollSpec::default())
+        .min_h(0.)
+        .grow(1.)
+        .w_full()
+        .py(14.)
+        .gap(13.)
+        .child(
+            text(tr!(ui, "workspace.settingsHint"))
+                .font(label_font(12., 460.))
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
         )
-        .child(glyph_button(
+        .child(inspector_labeled_field(
             ui,
-            "tools-machine",
-            tr!(ui, "machine.edit"),
-            &SLIDERS,
-            move |s, _| s.edit_server(&edit_id),
+            tr!(ui, "form.name"),
+            inspector_field_input(
+                ui,
+                tr!(ui, "form.name"),
+                0,
+                &form.fields[0],
+                false,
+                tr!(ui, "workspace.nameHint"),
+            )
+            .autofocus(),
         ))
-        .child(glyph_button(
+        .child(inspector_labeled_field(
             ui,
-            "detail-panel-more",
-            tr!(ui, "machine.actions"),
-            &MORE,
-            move |s, _| {
-                s.open_overview_menu(crate::app::OverviewMenu::DetailMachine(more_id.clone()))
-            },
+            tr!(ui, "workspace.cwd"),
+            cwd_control,
         ))
-        .child(glyph_button(
+        .child(inspector_labeled_field(
             ui,
-            "detail-panel-close",
-            tr!(ui, "control.closeDetails"),
-            &CLOSE,
-            |s, _| s.clear_inspected_machine(),
+            tr!(ui, "workspace.env"),
+            inspector_field_input(
+                ui,
+                tr!(ui, "workspace.env"),
+                2,
+                &form.fields[2],
+                true,
+                "KEY=value",
+            ),
+        ))
+        .child(inspector_labeled_field(
+            ui,
+            tr!(ui, "workspace.commands"),
+            inspector_field_input(
+                ui,
+                tr!(ui, "workspace.commands"),
+                3,
+                &form.fields[3],
+                true,
+                tr!(ui, "workspace.initHint"),
+            ),
         ));
 
-    let border_color = ui.foreground.alpha(if ui.dark { 0.06 } else { 0.085 });
+    if let Some(err) = &form.error {
+        scroll = scroll.child(
+            text(err.clone())
+                .key("field-error")
+                .font(label_font(12., 520.))
+                .color(ui.warning)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+
+    let mut footer = row().key("form-actions").w_full().center_y().gap(8.);
+    if can_delete {
+        footer = footer.child(
+            button(ui, row())
+                .key("form-delete")
+                .role("button")
+                .label(tr!(ui, "workspace.delete"))
+                .help(tr!(ui, "workspace.delete"))
+                .h(32.)
+                .px(9.)
+                .gap(5.)
+                .center_y()
+                .radius(7.)
+                .on_press(|s: &mut AppState| s.request_delete())
+                .child(symbol(&TRASH, 14.5, ui.danger))
+                .child(
+                    text(tr!(ui, "form.delete"))
+                        .font(label_font(12.5, 540.))
+                        .color(ui.danger),
+                ),
+        );
+    }
+    footer = footer.child(el().grow(1.)).child(
+        text_button(ui, "form-save", tr!(ui, "form.save"), true, |s, _| {
+            s.save_page_form();
+        })
+        .h(32.)
+        .px(14.),
+    );
+
+    let inner = col()
+        .key(format!("inspector-page-{}", form.page_id))
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .px(if ui.panel.width < 600. { 12. } else { 18. })
+                .child(scroll),
+        )
+        .child(
+            footer
+                .h(52.)
+                .px(16.)
+                .border_sides([1., 0., 0., 0.], ui.hairline),
+        );
+    if ui.reduce_motion {
+        inner
+    } else {
+        inner.transition(Transition::offset(0., 8.).springs(SpringPair::new(
+            Spring::snappy(0.22, 0.04),
+            Spring::smooth(0.14, 0.0),
+        )))
+    }
+}
+
+/// Equal-height resizable right-side inspector card rendered beside Overview Graph.
+/// Supports Local Machine settings, Remote Machine runtime controls, and Workspace operations.
+/// On narrow viewports (`full_width == true`), replaces the graph card with a Back header.
+pub(super) fn inspector_panel(
+    ui: &Ui,
+    state: &AppState,
+    inspector: &crate::app::OverviewInspector,
+    full_width: bool,
+    width: f32,
+) -> El {
+    let inner = match inspector {
+        crate::app::OverviewInspector::Page(form) => {
+            page_inspector_content(ui, state, form, full_width)
+        }
+        crate::app::OverviewInspector::Machine {
+            id: machine_id,
+            local_cwd,
+            local_shell,
+            local_error,
+        } => {
+            let machine = state.config.machine(machine_id);
+            let is_local = machine.is_some_and(crate::config::Machine::is_local);
+            let name = machine
+                .map(|m| m.display_name(ui.messages).to_owned())
+                .unwrap_or_else(|| machine_id.clone());
+            let destination = if is_local {
+                state.daemon_label()
+            } else {
+                machine
+                    .and_then(|m| {
+                        m.destination().map(|mut d| {
+                            if let Some(port) = m.port {
+                                d.push_str(&format!(":{port}"));
+                            }
+                            d
+                        })
+                    })
+                    .unwrap_or_else(|| tr!(ui, "tools.title").to_owned())
+            };
+            let rtt_suffix = (!is_local)
+                .then(|| {
+                    machine
+                        .and_then(|m| state.connection_endpoint(m))
+                        .and_then(|ep| state.probes.get(&ep))
+                        .and_then(|reading| match reading {
+                            crate::latency::Reading::Timed(d) => Some(latency_duration(d)),
+                            crate::latency::Reading::TimedOut => {
+                                Some(tr!(ui, "latency.timeout").to_owned())
+                            }
+                            crate::latency::Reading::Unreachable => {
+                                Some(tr!(ui, "latency.unreachable").to_owned())
+                            }
+                            _ => None,
+                        })
+                })
+                .flatten();
+            let subline = match rtt_suffix {
+                Some(rtt) => format!("{destination} · {rtt}"),
+                None => destination.clone(),
+            };
+            let presence = state.machine_presence(machine_id);
+            let online = is_local || presence.connected;
+
+            let mut identity_help = destination;
+            if !is_local {
+                #[cfg(unix)]
+                if let Some(status) = state.hosts.label(machine_id) {
+                    identity_help.push_str(&format!("\n{status}"));
+                }
+                #[cfg(unix)]
+                if let Some(route) = state.hosts.route_label(machine_id)
+                    && !route.is_empty()
+                {
+                    identity_help.push_str(&format!("\n{route}"));
+                }
+            }
+
+            let mut header = row()
+                .key("detail-panel-header")
+                .w_full()
+                .h(52.)
+                .px(14.)
+                .gap(8.)
+                .center_y()
+                .shrink_by(0.)
+                .border_sides([0., 0., 1., 0.], ui.hairline);
+            if full_width {
+                header = header.child(glyph_button(
+                    ui,
+                    "detail-panel-back",
+                    tr!(ui, "control.backToGraph"),
+                    &BACK,
+                    |s, _| s.clear_inspected_machine(),
+                ));
+            }
+            header = header
+                .child(
+                    el().size(22., 22.)
+                        .shrink_by(0.)
+                        .child(symbol(
+                            if is_local { &LAPTOP } else { &SERVER },
+                            20.,
+                            ui.body,
+                        ))
+                        .child(
+                            dot(if online {
+                                ui.online
+                            } else if presence.connecting {
+                                ui.warning
+                            } else {
+                                ui.faint
+                            })
+                            .absolute(12., 12.)
+                            .size(10., 10.)
+                            .radius(5.)
+                            .border(1.5, ui.panel_bg),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(2.)
+                        .help(identity_help)
+                        .child(
+                            text(name)
+                                .font(label_font(14., 640.))
+                                .color(ui.foreground)
+                                .w_full()
+                                .min_w(0.)
+                                .truncate_fade(),
+                        )
+                        .child(
+                            text(subline)
+                                .key("tools-session-detail")
+                                .font(label_font(11.5, 480.).mono())
+                                .color(ui.muted)
+                                .w_full()
+                                .min_w(0.)
+                                .truncate_fade(),
+                        ),
+                )
+                .child(glyph_button(
+                    ui,
+                    "detail-panel-close",
+                    tr!(ui, "control.closeDetails"),
+                    &CLOSE,
+                    |s, _| s.clear_inspected_machine(),
+                ));
+
+            let body = if is_local {
+                local_machine_body(
+                    ui,
+                    state,
+                    machine_id,
+                    local_cwd,
+                    local_shell,
+                    local_error.as_ref(),
+                )
+            } else {
+                connections_body(ui, state, machine_id)
+            };
+
+            let wrap = col()
+                .key(format!("inspector-machine-{machine_id}"))
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .child(header)
+                .child(body);
+            if ui.reduce_motion {
+                wrap
+            } else {
+                wrap.transition(Transition::offset(0., 8.).springs(SpringPair::new(
+                    Spring::snappy(0.22, 0.04),
+                    Spring::smooth(0.14, 0.0),
+                )))
+            }
+        }
+    };
+
     let mut panel = col()
         .key("overview-machine-detail")
         .h_full()
@@ -1583,13 +2110,20 @@ pub(super) fn machine_detail_panel(
         .radius(CARD_RADIUS)
         .clip_rounded(CARD_RADIUS)
         .fill(ui.panel_bg)
-        .border(1., border_color)
-        .child(header)
-        .child(connections_body(ui, state, machine_id));
+        .border(1., card_border_color(ui))
+        .child(inner);
     if full_width {
         panel = panel.w_full().grow(1.).min_w(0.);
     } else {
         panel = panel.w(width).shrink_by(0.);
+    }
+    if state.overview_detail_drag.is_some() {
+        panel = panel.motion(Spring::NONE);
+    } else if !ui.reduce_motion {
+        panel = panel.transition(Transition::offset(24., 0.).springs(SpringPair::new(
+            Spring::snappy(0.26, 0.06),
+            Spring::smooth(0.16, 0.0),
+        )));
     }
     panel
 }

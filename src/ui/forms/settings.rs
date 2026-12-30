@@ -1295,7 +1295,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
                         .mt(3.)
                         .ml(if system { 17. } else { 3. })
                         .radius(7.)
-                        .fill(c(0xffffff)),
+                        .fill(if ui.dark { c(0xe6e8ef) } else { c(0xffffff) }),
                 ),
         );
     let mut cards = row().w_full().gap(8.);
@@ -1304,19 +1304,19 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
             "theme-dark",
             tr!(ui, "theme.dark"),
             Theme::Dark,
-            [0x101114, 0x24252b, 0xac9fff, 0x626370],
+            [0x1b1e26, 0x14161c, 0xa599f5, 0x70788e],
         ),
         (
             "theme-light",
             tr!(ui, "theme.light"),
             Theme::Light,
-            [0xffffff, 0xe8eaf2, 0x7862cd, 0xb0b6c6],
+            [0xfafafc, 0xebedf3, 0x6449c3, 0xa8afc0],
         ),
         (
             "theme-forest",
             tr!(ui, "theme.forest"),
             Theme::Forest,
-            [0x101c1b, 0x233937, 0x7cd5b4, 0x537167],
+            [0x1f2621, 0x181e1a, 0x67b88d, 0x788c7f],
         ),
     ] {
         let [paper, side, accent, ink] = colors.map(c);
@@ -1340,7 +1340,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
                     .fill(side)
                     .child(
                         row().h(8.).gap(3.).children(
-                            [0xff7475, 0xffc369, 0x62d6a4]
+                            [0xe8777e, 0xe2b063, 0x5cb88a]
                                 .map(|t| el().size(4., 4.).radius(2.).fill(c(t))),
                         ),
                     )

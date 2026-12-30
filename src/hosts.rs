@@ -782,17 +782,6 @@ impl AppState {
         });
     }
 
-    pub fn inbox_only(&self, host: &str) -> bool {
-        !self.sessions.iter().any(|s| {
-            s.hosted_remote
-                && (s.alive() || matches!(s.status(), SessionStatus::Connecting(_)))
-                && self
-                    .config
-                    .page(&s.page_id)
-                    .is_some_and(|p| p.machine_id == host)
-        }) && !self.forwards.list().iter().any(|m| m.machine_id == host)
-    }
-
     /// Make-Before-Break live route switch (or explicit route connect when offline).
     /// Builds the replacement SSH tunnel in the background, verifies it reaches the
     /// exact same running `retty-daemon`, pre-attaches all active terminals, and swaps

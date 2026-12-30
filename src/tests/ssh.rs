@@ -39,9 +39,7 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(rt.state.inbox_open());
-    press_button(&mut rt, "inbox-servers");
-    rt.frame(0.5);
-    press_button(&mut rt, &format!("sync-inbox-{host}"));
+    rt.update(|s, _| s.sync_inbox(&host));
     assert!(
         wait(&mut rt, |s| s.inbox.watching(&host)),
         "{:?}",
@@ -52,7 +50,7 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     assert_eq!(rt.state.focused_id(), original);
     // Simulate a reboot with the app disconnected and no daemon. An
     // independent agent can still queue its files before the next login.
-    press_button(&mut rt, &format!("stop-inbox-{host}"));
+    rt.update(|s, _| s.detach_host(&host));
     assert!(wait(&mut rt, |s| !s.inbox.watching(&host)));
     let old_pid = client.hello().unwrap().pid;
     client.shutdown(false).unwrap();
@@ -95,7 +93,7 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
     assert!(rt.state.inbox.entries.is_empty());
     rt.frame(0.4);
-    press_button(&mut rt, &format!("sync-inbox-{host}"));
+    rt.update(|s, _| s.sync_inbox(&host));
     assert!(wait(&mut rt, |s| s.inbox.unread() == 1));
     let got = &rt.state.inbox.entries[0].record;
     assert_eq!(got.file, sent[0]);
@@ -107,7 +105,7 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     assert!(client.list().unwrap().is_empty());
     assert!(!base.join("unexpected-init").exists());
     assert!(rt.find("inbox-panel").is_some());
-    press_button(&mut rt, &format!("stop-inbox-{host}"));
+    rt.update(|s, _| s.detach_host(&host));
     assert!(wait(&mut rt, |s| !s.inbox.watching(&host)));
     assert_eq!(rt.state.focused_id(), original);
     client.shutdown(false).unwrap();
@@ -1018,21 +1016,23 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     rt.state.open_inbox();
     rt.frame(3.);
     rt.frame(3.5);
-    press_button(&mut rt, "inbox-servers");
+    press_button(&mut rt, "inbox-send");
     rt.frame(4.);
     rt.frame(4.5);
-    let send = format!("send-to-{host}");
-    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
-    press_button(&mut rt, &send);
+    assert!(rt.state.hosts.connected(&host) && rt.find("send-draft-sheet").is_some());
+    press_button(&mut rt, "send-dropzone");
     rt.frame(4.7);
     rt.resolve_file_dialog_files(None).unwrap();
     rt.frame(5.);
     assert!(rt.state.inbox.sent.is_empty());
-    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
-    press_button(&mut rt, &send);
+    press_button(&mut rt, "send-dropzone");
     rt.frame(5.3);
     rt.resolve_file_dialog_files(Some(vec![source.clone()]))
         .unwrap();
+    rt.frame(5.4);
+    press_button(&mut rt, &format!("send-target-{host}"));
+    rt.frame(5.5);
+    press_button(&mut rt, "send-draft-submit");
     assert!(
         wait(&mut rt, |s| s
             .inbox
@@ -1055,22 +1055,19 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
             .unwrap()
             .contains(source.to_str().unwrap())
     );
-    // The first delivery expands the empty history into the full list.
-    // Allow the footer to settle at its new position before clicking again.
     rt.frame(0.35);
     assert!(rt.find("sent-list").is_some());
-    press_button(&mut rt, "inbox-servers");
+    press_button(&mut rt, "inbox-send");
     rt.frame(6.);
-    rt.frame(6.5);
-    assert!(rt.state.hosts.connected(&host) && rt.find("server-list").is_some());
-    press_button(&mut rt, &send);
-    rt.frame(6.7);
+    press_button(&mut rt, "send-dropzone");
+    rt.frame(6.2);
     assert!(rt.file_dialog_multiple());
-    rt.state.detach_host(&host);
     rt.resolve_file_dialog_files(Some(vec![source])).unwrap();
-    rt.frame(7.);
+    rt.frame(6.4);
+    rt.state.detach_host(&host);
+    rt.frame(6.6);
     assert_eq!(rt.state.inbox.sent.len(), 1);
-    assert!(rt.state.notice.as_ref().is_some_and(|t| t.warning));
+    rt.update(|s, _| s.inbox.send_draft = None);
     drop(rt);
     let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
     assert!(wait(&mut rt, |s| !s.inbox.loading()));
@@ -1824,7 +1821,7 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.frame(0.3);
-    press_button(&mut rt, &format!("connect-server-{host}"));
+    rt.update(|s, _| s.connect_machine(&host));
     assert!(
         wait(&mut rt, |s| s.hosts.connected(&host)),
         "{:?}",
@@ -1833,7 +1830,7 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     let control = rt.state.hosts.control(&host).unwrap();
     let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
     rt.frame(0.3);
-    assert_eq!(rt.state.config.pages.len(), page_count);
+    assert_eq!(rt.state.config.pages.len(), page_count + 1);
     assert_eq!(rt.state.sessions.len(), 1);
     assert!(
         rt.state.overview_graph_open(),
@@ -1858,10 +1855,9 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     assert!(rt.state.connections_open());
     assert!(rt.find("detail-net-auto").is_some());
     assert!(client.list().unwrap().is_empty());
-    // Spawn a temporary terminal on the connected host via the right-side card's `⋯` menu.
-    press_button(&mut rt, "detail-panel-more");
-    rt.frame(0.2);
-    press_button(&mut rt, &format!("detail-add-temp-term-{host}"));
+    // Spawn a terminal inside the connected host's initial workspace via its in-card `+` button.
+    let remote_page_id = rt.state.config.pages_of(&host).next().unwrap().id.clone();
+    press_button(&mut rt, &format!("overview-page-add-term-{remote_page_id}"));
     assert!(wait(&mut rt, |s| {
         s.sessions
             .iter()

@@ -579,7 +579,7 @@ impl WorkPage {
             .unwrap_or(self.id == "page-1" && self.machine_id == "local")
             && matches!(
                 self.name.as_str(),
-                "General" | "常用" | "Terminal" | "临时终端"
+                "General" | "常用" | "Terminal" | "临时终端" | "Workspace 1" | "工作区 1"
             )
     }
 
@@ -1230,13 +1230,13 @@ mod tests {
         assert_eq!(config.active_page_id, id);
         assert_eq!(
             config.page(&id).unwrap().name,
-            tr!("workspace.number", number = 1)
+            tr!("workspace.number", number = 2)
         );
         let second = config.new_page("local").unwrap();
         assert_ne!(id, second);
         assert_eq!(
             config.page(&second).unwrap().name,
-            tr!("workspace.number", number = 2)
+            tr!("workspace.number", number = 3)
         );
         assert!(config.new_page("nope").is_none());
         assert!(config.remove_page(&second));
