@@ -8,7 +8,7 @@
 
 Retty 基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染构建，零 Electron、零 WebView。连接 Linux 服务器时，复用系统 OpenSSH 自动部署单文件静态 musl `retty-daemon`，无需预装 Rust、root 权限、systemd 服务或修改 Shell 配置。
 
-[在线文档](https://isitlive.github.io/retty/) · [快速开始](https://isitlive.github.io/retty/getting-started) · [架构设计](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [路线图 (#32)](https://github.com/isitlive/retty/issues/32) · [MIT License](LICENSE)
+[在线文档](https://isitlive.github.io/retty/) · [快速开始](https://isitlive.github.io/retty/getting-started) · [架构设计](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [MIT License](LICENSE)
 
 ---
 

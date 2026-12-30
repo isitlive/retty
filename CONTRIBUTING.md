@@ -2,7 +2,7 @@
 
 感谢关注并参与 Retty 的开发！无论是反馈 Bug、补充文档与翻译、改进终端兼容性还是提交代码，都非常欢迎。
 
-在投入较大功能或架构改动之前，建议先查看 [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32) 与 [架构与状态约束](docs/architecture.md) 中的「核心立意与坚决不做清单（Non-Goals）」，并通过 [GitHub Issues](https://github.com/isitlive/retty/issues) 沟通方向，避免做不符合项目定位的返工。
+在投入较大功能或架构改动之前，建议先查看 [架构与状态约束](docs/architecture.md) 中的「核心立意与坚决不做清单（Non-Goals）」，并通过 [GitHub Issues](https://github.com/isitlive/retty/issues) 沟通方向，避免做不符合项目定位的返工。
 
 ---
 
