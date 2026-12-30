@@ -274,6 +274,9 @@ fn is_floating_layer_root(el: &ElementInfo) -> bool {
             "overlay"
                 | "confirmation"
                 | "dialog"
+                | "modal-overlay"
+                | "modal-dialog"
+                | "modal-scrim"
                 | "drawer"
                 | "scrim"
                 | "image-preview"
@@ -749,7 +752,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             );
             rt.state.close_search();
 
-            // 3. Control Mode: Overview graph, offline shelf expanded, docked details, and Activity.
+            // 3. Control Mode: Overview graph, offline drawer, remote machine control card, and nested ConnectPicker.
             rt.state.open_switcher();
             assert_clean_frame(
                 &mut rt,
@@ -763,28 +766,38 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 (w, h),
             );
             rt.state.saved_machines_open = false;
-            let inspect_id = rt.state.current_machine_id().to_owned();
-            rt.state.inspect_machine_in_overview(&inspect_id);
+            if let Some(remote_id) = rt
+                .state
+                .config
+                .machines
+                .iter()
+                .find(|m| !m.is_local())
+                .map(|m| m.id.clone())
+            {
+                rt.state.inspect_machine_in_overview(&remote_id);
+                assert_clean_frame(
+                    &mut rt,
+                    &format!("control-overview-detail(theme={theme:?},dark={dark})"),
+                    (w, h),
+                );
+            }
+            rt.state.open_connection_picker();
             assert_clean_frame(
                 &mut rt,
-                &format!("control-overview-detail(theme={theme:?},dark={dark})"),
+                &format!("control-connect-picker(theme={theme:?},dark={dark})"),
                 (w, h),
             );
-            rt.state.open_notifications();
-            assert_clean_frame(
-                &mut rt,
-                &format!("control-notifications(theme={theme:?},dark={dark})"),
-                (w, h),
-            );
+            rt.state.dismiss_control_modal();
             rt.state.close_panel();
 
-            // 4. Settings dialog (all tabs).
+            // 4. Settings dialog (all tabs including Help guide).
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
                 manage::SettingsTab::About,
                 manage::SettingsTab::General,
                 manage::SettingsTab::Shortcuts,
+                manage::SettingsTab::Help,
                 manage::SettingsTab::Servers,
             ] {
                 rt.update(|s, _| s.settings_tab(tab));

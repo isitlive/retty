@@ -66,21 +66,22 @@ fn about(ui: &Ui) -> El {
         )
 }
 
-pub(in crate::ui::forms) fn header(ui: &Ui, state: &AppState, current: SettingsTab) -> El {
-    let chrome = ui.panel.chrome;
-    let width = ui.panel.width - chrome.leading - chrome.trailing;
-    let compact = width < 680.;
-    let mut nav = row()
+/// Level-2 vertical navigation rail on the left side of Control Mode → Settings,
+/// adhering strictly to the Level-1 top tabs / Level-2 left tabs hierarchy.
+fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -> El {
+    let mut nav = col()
         .key("settings-tabs")
         .role("group")
         .label(tr!(ui, "settings.tabs"))
-        .w_full()
-        .h(42.)
+        .w(sidebar_w)
+        .h_full()
         .shrink_by(0.)
-        .px(if compact { 12. } else { 26. })
-        .gap(if compact { 4. } else { 14. })
-        .center_y()
-        .border_sides([0., 0., 1., 0.], ui.hairline);
+        .px(if compact_rail { 6. } else { 12. })
+        .py(if ui.panel.short { 8. } else { 14. })
+        .gap(4.)
+        .fill(ui.field_bg.alpha(if ui.dark { 0.42 } else { 0.55 }))
+        .border_sides([0., 1., 0., 0.], ui.hairline);
+
     for (key, label, tab, icon) in [
         (
             "appearance-tab",
@@ -101,6 +102,12 @@ pub(in crate::ui::forms) fn header(ui: &Ui, state: &AppState, current: SettingsT
             &KEYBOARD,
         ),
         (
+            "help-tab",
+            tr!(ui, "settings.help"),
+            SettingsTab::Help,
+            &BOOK_OPEN,
+        ),
+        (
             "about-tab",
             tr!(ui, "settings.about"),
             SettingsTab::About,
@@ -116,43 +123,42 @@ pub(in crate::ui::forms) fn header(ui: &Ui, state: &AppState, current: SettingsT
             .checked(active)
             .label(label)
             .help(label)
-            .h(30.)
-            .px(if compact { 8. } else { 10. })
-            .gap(6.)
-            .center()
+            .w_full()
+            .h(34.)
+            .px(if compact_rail { 0. } else { 10. })
+            .gap(9.)
+            .center_y()
             .radius(7.)
-            .min_w(0.)
             .fill(if active {
-                ui.accent.alpha(if ui.dark { 0.14 } else { 0.10 })
+                ui.accent.alpha(if ui.dark { 0.14 } else { 0.11 })
             } else {
                 rune::Color::TRANSPARENT
             })
             .on_press(move |s: &mut AppState| s.settings_tab(tab));
-        if !compact || width < 388. {
-            item = item.child(symbol(icon, 14., tone).key(format!("{key}-icon")));
-        }
-        if width >= 388. {
-            item = item.child(
-                text(label)
-                    .key(format!("{key}-label"))
-                    .font(label_font(12.5, if active { 630. } else { 520. }))
-                    .color(if active { ui.accent } else { ui.body })
-                    .min_w(0.)
-                    .truncate_fade(),
-            );
+        if compact_rail {
+            item = item
+                .center()
+                .child(symbol(icon, 16., tone).key(format!("{key}-icon")));
+        } else {
+            item = item
+                .child(
+                    symbol(icon, 15., tone)
+                        .key(format!("{key}-icon"))
+                        .shrink_by(0.),
+                )
+                .child(
+                    text(label)
+                        .key(format!("{key}-label"))
+                        .font(label_font(13., if active { 620. } else { 510. }))
+                        .color(if active { ui.accent } else { ui.body })
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                );
         }
         nav = nav.child(item);
     }
-    col()
-        .w_full()
-        .shrink_by(0.)
-        .child(super::super::super::switcher::control_header(
-            ui,
-            state,
-            super::super::super::switcher::ControlTab::Settings,
-            Vec::new(),
-        ))
-        .child(nav)
+    nav
 }
 
 pub(in crate::ui::forms) fn surface(
@@ -161,20 +167,18 @@ pub(in crate::ui::forms) fn surface(
     form: &SettingsForm,
     overlays: &mut Vec<El>,
 ) -> El {
-    let mut root = col()
-        .key("section-settings")
-        .w_full()
-        .h_full()
-        .child(header(ui, state, form.tab));
-    if let Some(err) = form.error.as_ref() {
-        root = root.child(
-            hint(ui, err.clone())
-                .key("field-error")
-                .color(ui.warning)
-                .px(24.)
-                .pt(8.),
-        );
-    }
+    let header = super::super::super::switcher::control_header(
+        ui,
+        state,
+        super::super::super::switcher::ControlTab::Settings,
+        Vec::new(),
+    );
+    let compact_rail = ui.panel.width < 680.;
+    let sidebar_w = if compact_rail { 50. } else { 196. };
+    let mut content_ui = ui.clone();
+    content_ui.panel.width = (ui.panel.width - sidebar_w).max(1.);
+    let cui = &content_ui;
+
     let lead = |title, action: El| {
         row()
             .h(40.)
@@ -184,67 +188,103 @@ pub(in crate::ui::forms) fn surface(
             .child(
                 text(title)
                     .font(label_font(19., 650.))
-                    .color(ui.foreground)
+                    .color(cui.foreground)
                     .min_w(0.)
                     .grow(1.)
                     .truncate_fade(),
             )
             .child(action)
     };
-    let content = match form.tab {
-        SettingsTab::About => return full_overlay(ui, state, root.child(about(ui))),
-        SettingsTab::Appearance => appearance(ui, state, form, overlays),
-        SettingsTab::General => col()
-            .w_full()
-            .gap(12.)
-            .child(
-                row()
-                    .gap(8.)
-                    .center_y()
+
+    let pane = match form.tab {
+        SettingsTab::About => about(cui),
+        SettingsTab::Servers => super::super::servers::view(cui, state, form),
+        _ => {
+            let content = match form.tab {
+                SettingsTab::Appearance => appearance(cui, state, form, overlays),
+                SettingsTab::General => col()
                     .w_full()
-                    .child(glyph_button(
-                        ui,
-                        "appearance-back",
-                        tr!(ui, "settings.appearance"),
-                        &BACK,
-                        |s, _| s.settings_tab(SettingsTab::Appearance),
-                    ))
+                    .gap(12.)
                     .child(
-                        lead(tr!(ui, "settings.additional"), open_config(ui))
-                            .grow(1.)
-                            .min_w(0.),
-                    ),
-            )
-            .child(general(ui, state, form)),
-        SettingsTab::Shortcuts => col()
-            .gap(14.)
-            .w_full()
-            .child(lead(tr!(ui, "settings.shortcuts"), reset_shortcuts(ui)))
-            .child(shortcuts(ui, form)),
-        SettingsTab::Servers => {
-            return full_overlay(
-                ui,
-                state,
-                root.child(super::super::servers::view(ui, state, form)),
-            );
+                        row()
+                            .gap(8.)
+                            .center_y()
+                            .w_full()
+                            .child(glyph_button(
+                                cui,
+                                "appearance-back",
+                                tr!(cui, "settings.appearance"),
+                                &BACK,
+                                |s, _| s.settings_tab(SettingsTab::Appearance),
+                            ))
+                            .child(
+                                lead(tr!(cui, "settings.additional"), open_config(cui))
+                                    .grow(1.)
+                                    .min_w(0.),
+                            ),
+                    )
+                    .child(general(cui, state, form)),
+                SettingsTab::Shortcuts => col()
+                    .gap(14.)
+                    .w_full()
+                    .child(lead(tr!(cui, "settings.shortcuts"), reset_shortcuts(cui)))
+                    .child(shortcuts(cui, form)),
+                SettingsTab::Help => help::view(cui),
+                SettingsTab::About | SettingsTab::Servers => unreachable!(),
+            };
+            let max_width = match form.tab {
+                SettingsTab::Appearance => 940.,
+                SettingsTab::Help => 860.,
+                _ => 780.,
+            };
+            let margin = ((cui.panel.width - max_width) * 0.5).max(if cui.panel.width < 600. {
+                18.
+            } else {
+                32.
+            });
+            col()
+                .key(format!("settings-scroll-{:?}", form.tab))
+                .scroll(rune::ScrollSpec::default())
+                .grow(1.)
+                .min_h(0.)
+                .w_full()
+                .px(margin)
+                .pt(if cui.panel.short { 12. } else { 28. })
+                .pb(32.)
+                .child(content)
         }
     };
-    let max_width = match form.tab {
-        SettingsTab::Appearance => 1024.,
-        SettingsTab::Servers => 1080.,
-        _ => 816.,
-    };
-    let margin =
-        ((ui.panel.width - max_width) * 0.5).max(if ui.panel.width < 700. { 20. } else { 36. });
-    let page = col()
-        .key(format!("settings-scroll-{:?}", form.tab))
-        .scroll(rune::ScrollSpec::default())
+
+    let mut right_pane = col()
+        .key("settings-content")
+        .min_w(0.)
         .grow(1.)
-        .min_h(0.)
+        .h_full()
+        .min_h(0.);
+    if let Some(err) = form.error.as_ref() {
+        right_pane = right_pane.child(
+            hint(cui, err.clone())
+                .key("field-error")
+                .color(cui.warning)
+                .px(24.)
+                .pt(8.),
+        );
+    }
+    right_pane = right_pane.child(pane);
+
+    let root = col()
+        .key("section-settings")
         .w_full()
-        .px(margin)
-        .pt(if ui.panel.short { 12. } else { 42. })
-        .pb(32.)
-        .child(content);
-    full_overlay(ui, state, root.child(page))
+        .h_full()
+        .child(header)
+        .child(
+            row()
+                .key("settings-body")
+                .w_full()
+                .min_h(0.)
+                .grow(1.)
+                .child(left_nav(ui, form.tab, compact_rail, sidebar_w))
+                .child(right_pane),
+        );
+    full_overlay(ui, state, root)
 }

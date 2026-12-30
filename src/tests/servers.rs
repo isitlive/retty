@@ -187,8 +187,7 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
             ..Default::default()
         };
         form.parse(&s.config);
-        let Panel::Settings(parent)=std::mem::replace(&mut s.panel,Panel::Import(Box::new(form))) else{panic!()};
-        s.settings_parent=Some(parent);
+        s.control_modal = Some(app::ControlModal::Import(Box::new(form)));
     });
     rt.frame(0.3);
     assert!(rt.find("import-host-1").is_none());
@@ -202,7 +201,9 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     for selected in [false, true] {
         press_button(&mut rt, "import-host-0");
         rt.frame(0.3);
-        assert!(matches!(&rt.state.panel, Panel::Import(f) if f.rows[0].selected==selected));
+        assert!(
+            matches!(&rt.state.control_modal, Some(app::ControlModal::Import(f)) if f.rows[0].selected==selected)
+        );
     }
     rt.set_viewport((1280., 800.), 1.);
     rt.frame(0.4);
@@ -211,7 +212,9 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     rt.frame(0.2);
     press_button(&mut rt, "import-host-1");
     rt.frame(0.2);
-    assert!(matches!(&rt.state.panel,Panel::Import(f) if f.rows[1].selected));
+    assert!(
+        matches!(&rt.state.control_modal, Some(app::ControlModal::Import(f)) if f.rows[1].selected)
+    );
     press_button(&mut rt, "import-filtered");
     rt.frame(0.2);
     press_button(&mut rt, "import-key-0");
@@ -219,7 +222,7 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     press_button(&mut rt, "import-key-0-1");
     rt.frame(0.2);
     rt.update(|s, _| {
-        if let Panel::Import(f) = &mut s.panel {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
             f.rows[2].address = TextEdit::new("bad address");
         }
     });
@@ -227,7 +230,7 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     rt.frame(0.2);
     assert_eq!(rt.state.config.machines.len(), 1, "no partial import");
     rt.update(|s, _| {
-        if let Panel::Import(f) = &mut s.panel {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
             f.rows[2].address = TextEdit::new("ci.invalid");
         }
     });

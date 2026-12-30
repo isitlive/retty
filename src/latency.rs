@@ -4,7 +4,7 @@
 //! `Endpoint::Ssh` latency is TCP connect time only. The bounded banner read
 //! classifies the service and is never presented as authentication success.
 //! `Endpoint::Tunnel` latency is the existing daemon's hello round trip.
-use crate::app::{AppState, Panel};
+use crate::app::{AppState, ControlModal, Panel};
 use crate::config::Machine;
 use crate::import::{parse_address, valid_host, valid_user};
 use crate::terminal::{SharedWaker, wake};
@@ -845,15 +845,15 @@ impl AppState {
             }
         }
         self.extend_connection_targets(&mut targets);
-        match &self.panel {
-            Panel::Machine(form) => targets.extend(Endpoint::draft(form)),
+        match &self.control_modal {
+            Some(ControlModal::Machine(form)) => targets.extend(Endpoint::draft(form)),
             // The directory is a local editor. Looking through a large set of
             // offline servers must never launch SSH or probe arbitrary hosts.
-            Panel::ConnectPicker {
+            Some(ControlModal::ConnectPicker {
                 query,
                 selected,
                 selected_for,
-            } => {
+            }) => {
                 let current = if *selected_for == query.text {
                     *selected
                 } else {

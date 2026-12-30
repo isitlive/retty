@@ -420,19 +420,19 @@ fn switching_auto_to_env_hides_helper_hint_and_persists_through_config_repair() 
 
     let mut rt = runtime(state);
     rt.set_viewport((1280.0, 800.0), 1.0);
-    rt.update(|s, _| s.open_switcher());
+    rt.update(|s, _| s.inspect_machine_in_overview(&host));
     rt.frame(0.2);
 
-    // Online remote in Auto mode with missing helper displays the compact 1-line helper hint.
-    assert!(rt.find(&format!("overview-helper-hint-{host}")).is_some());
-    assert!(rt.find(&format!("overview-helper-action-{host}")).is_some());
+    // Online remote in Auto mode with missing helper displays the helper card inside right-side machine control card.
+    assert!(rt.find("tools-net-helper-card").is_some());
+    assert!(rt.find("tools-net-helper-install").is_some());
 
-    // One-click downgrade to Env immediately hides the helper hint, resets helper state to Idle,
+    // One-click downgrade to Env immediately hides the helper card, resets helper state to Idle,
     // and survives AppConfig::repair() without reverting back to Auto.
-    press_button(&mut rt, &format!("overview-net-{host}-env"));
+    press_button(&mut rt, "detail-net-env");
     rt.frame(0.2);
     assert_eq!(rt.state.helper_status(&host), HelperDeployStatus::Idle);
-    assert!(rt.find(&format!("overview-helper-hint-{host}")).is_none());
+    assert!(rt.find("tools-net-helper-card").is_none());
     let mut repaired = rt.state.config.clone();
     repaired.repair();
     assert_eq!(

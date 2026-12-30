@@ -4,8 +4,9 @@ use crate::i18n::Language;
 use crate::manage::SettingsTab;
 use rune_kit_core::{Combobox, ComboboxOption, Kit};
 
+mod help;
 mod surface;
-pub(super) use surface::{header, surface};
+pub(super) use surface::surface;
 
 fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     col()
@@ -873,7 +874,7 @@ fn preview(ui: &Ui, form: &SettingsForm) -> El {
             .h(29.)
             .gap(14.)
             .center_y()
-            .child(symbol(&SIDE, 14., ui.muted))
+            .child(symbol(&GRID, 14., ui.muted))
             .child(
                 row()
                     .gap(7.)

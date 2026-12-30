@@ -565,7 +565,6 @@ impl AppState {
             ShortcutAction::ConnectMachine => self.open_connection_picker(),
             ShortcutAction::ClearHistory => self.clear_history(),
             ShortcutAction::OpenSettings => self.open_settings(),
-            ShortcutAction::OpenNotifications => self.open_notifications(),
             ShortcutAction::NextAttention => {
                 self.jump_next_attention();
             }
@@ -610,6 +609,31 @@ impl AppState {
         if self.record_shortcut_event(event) {
             return true;
         }
+        if self.control_modal.is_some() {
+            if let Some(ControlModal::Import(form)) = &self.control_modal
+                && event.is_command('f')
+                && form.rows.len() >= crate::import::FILTER_AT
+            {
+                tx.focus("import-filter", false);
+                return true;
+            }
+            if matches!(self.control_modal, Some(ControlModal::ConnectPicker { .. }))
+                && crate::shortcuts::matches_action(
+                    &self.config.shortcuts,
+                    crate::shortcuts::ShortcutAction::ConnectMachine,
+                    event,
+                )
+            {
+                self.dismiss_control_modal();
+            } else if event.key == Key::Escape || event.is_command('w') {
+                self.back();
+            } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
+                self.submit_form();
+            } else {
+                return false;
+            }
+            return true;
+        }
         if matches!(self.panel, Panel::Overview { .. }) {
             use crate::shortcuts::ShortcutAction;
             if self.renaming.is_some() {
@@ -626,7 +650,6 @@ impl AppState {
                     ShortcutAction::ToggleScratchpad,
                     ShortcutAction::QuickSwitch,
                     ShortcutAction::ToggleTools,
-                    ShortcutAction::OpenNotifications,
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
@@ -640,10 +663,6 @@ impl AppState {
                         return self.dispatch_shortcut(action, tx);
                     }
                     ShortcutAction::QuickSwitch if self.overview_graph_open() => {
-                        self.close_panel();
-                        return true;
-                    }
-                    ShortcutAction::OpenNotifications if self.notifications_open() => {
                         self.close_panel();
                         return true;
                     }
@@ -681,42 +700,24 @@ impl AppState {
         if self.server_shortcut(event, tx) {
             return true;
         }
-        if let Panel::Import(form) = &self.panel
-            && event.is_command('f')
-            && form.rows.len() >= crate::import::FILTER_AT
-        {
-            tx.focus("import-filter", false);
-            return true;
-        }
         if !matches!(self.panel, Panel::None) {
-            if matches!(self.panel, Panel::ConnectPicker { .. })
-                && crate::shortcuts::matches_action(
-                    &self.config.shortcuts,
-                    crate::shortcuts::ShortcutAction::ConnectMachine,
-                    event,
-                )
-            {
-                self.close_panel();
-            } else if matches!(self.panel, Panel::Settings(_))
+            if matches!(self.panel, Panel::Settings(_))
                 && !tx.text_focused()
                 && let Some(action) = crate::shortcuts::match_action(
                     &self.config.shortcuts,
                     event,
                     &[
                         crate::shortcuts::ShortcutAction::QuickSwitch,
-                        crate::shortcuts::ShortcutAction::OpenNotifications,
                         #[cfg(unix)]
                         crate::shortcuts::ShortcutAction::OpenInbox,
                         crate::shortcuts::ShortcutAction::ToggleTools,
+                        crate::shortcuts::ShortcutAction::ConnectMachine,
                     ],
                 )
             {
                 match action {
                     crate::shortcuts::ShortcutAction::QuickSwitch => {
                         self.switch_control_tab(OverviewTab::Graph);
-                    }
-                    crate::shortcuts::ShortcutAction::OpenNotifications => {
-                        self.switch_control_tab(OverviewTab::Notifications);
                     }
                     #[cfg(unix)]
                     crate::shortcuts::ShortcutAction::OpenInbox => {
@@ -726,8 +727,13 @@ impl AppState {
                         self.switch_control_tab(OverviewTab::Graph);
                         if self.overview_graph_open() {
                             let host = self.current_machine_id().to_owned();
-                            self.inspect_machine_in_overview(&host);
+                            if self.config.machine(&host).is_some_and(|m| !m.is_local()) {
+                                self.inspect_machine_in_overview(&host);
+                            }
                         }
+                    }
+                    crate::shortcuts::ShortcutAction::ConnectMachine => {
+                        self.open_connection_picker();
                     }
                     _ => {}
                 }
@@ -815,7 +821,6 @@ impl AppState {
                     ShortcutAction::OpenSettings,
                     ShortcutAction::QuickSwitch,
                     ShortcutAction::ConnectMachine,
-                    ShortcutAction::OpenNotifications,
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
@@ -881,7 +886,6 @@ impl AppState {
                     ShortcutAction::ConnectMachine,
                     ShortcutAction::ClearHistory,
                     ShortcutAction::OpenSettings,
-                    ShortcutAction::OpenNotifications,
                     ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,

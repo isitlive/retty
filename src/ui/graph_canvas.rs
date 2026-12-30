@@ -196,6 +196,7 @@ pub(crate) struct CurveEdge {
     pub draw_ports: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn sample_cubic_bezier(from: [f32; 2], to: [f32; 2], t: f32) -> [f32; 2] {
     let [x1, y1] = from;
     let [x2, y2] = to;

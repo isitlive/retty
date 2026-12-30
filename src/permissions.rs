@@ -333,7 +333,7 @@ impl AppState {
         };
         self.begin_panel();
         if let Some(form) = parent {
-            self.settings_parent = Some(form);
+            self.permissions_return_settings = Some(form);
         }
         self.panel = Panel::Permissions { onboarding };
         let effects = self.permissions.core.open_manual();

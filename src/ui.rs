@@ -9,7 +9,6 @@ mod home;
 mod icons;
 #[cfg(unix)]
 mod inbox;
-mod notifications;
 mod panes;
 mod scratchpad;
 mod switcher;
@@ -112,9 +111,9 @@ fn button(ui: &Ui, node: El) -> El {
 
 const TITLEBAR_HEIGHT: f32 = 44.0;
 const CARD_PAD_X: f32 = 8.0;
-const CARD_PAD_TOP: f32 = 2.0;
+const CARD_PAD_TOP: f32 = 5.0;
 const CARD_PAD_BOTTOM: f32 = 8.0;
-const CARD_RADIUS: f32 = 12.0;
+const CARD_RADIUS: f32 = 8.5;
 const DOCK_GAP: f32 = 8.0;
 const LIGHT_PADDING: f32 = (TITLEBAR_HEIGHT - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
 /// AppKit keeps its native buttons. The Work Mode tab row and Control Mode header share their centre line.
@@ -303,7 +302,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     let card = floating(
         ui,
         col()
-            .key("dialog")
+            .key("modal-dialog")
             .absolute(x, y)
             .size(w, h)
             .modal(true, |s: &mut AppState| s.back())
@@ -311,14 +310,14 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
         15.,
     );
     let scrim = el()
-        .key("scrim")
+        .key("modal-scrim")
         .inert()
         .absolute(0., 0.)
         .w_full()
         .h_full()
         .fill(c(0x050615).alpha(if ui.dark { 0.42 } else { 0.22 }));
     col()
-        .key("overlay")
+        .key("modal-overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
@@ -343,6 +342,25 @@ fn full_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
         .child(body);
     col()
         .key("overlay")
+        .absolute(0., panel.chrome.top)
+        .size(panel.width, panel.height)
+        .child(surface)
+}
+
+/// Full-window nested modal surface rendered strictly above Control Mode so
+/// multi-row forms (SSH Import, Quick Add Server) never collide with the base
+/// `"overlay"` / `"dialog"` keys or expose the underlying terminal.
+fn full_modal_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
+    let panel = ui.panel;
+    let surface = col()
+        .key("modal-dialog")
+        .absolute(0., 0.)
+        .size(panel.width, panel.height)
+        .fill(ui.panel_bg)
+        .modal(true, |s: &mut AppState| s.back())
+        .child(body);
+    col()
+        .key("modal-overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
         .child(surface)
@@ -469,13 +487,22 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.help_look(rune::HelpLook::system(theme.dark).on_focus(true));
     let ui = &theme;
     let bar_width = width;
+    let mut panel_overlays = Vec::new();
+    let confirm_prompt = confirm::view(ui, state);
+    let modal_layer = forms::control_modal(ui, state);
+    let base_panel = panel(ui, state, &mut panel_overlays);
+    let has_confirm = confirm_prompt.is_some();
+    let has_modal = modal_layer.is_some();
+    let toast_over_panel = base_panel.is_some() || has_modal || has_confirm;
+    let base_panel = base_panel.map(|el| {
+        if has_modal || has_confirm {
+            el.inert()
+        } else {
+            el
+        }
+    });
+    let modal_layer = modal_layer.map(|el| if has_confirm { el.inert() } else { el });
     let mut overlays = Vec::new();
-    let overlay = if let Some(prompt) = confirm::view(ui, state) {
-        Some(prompt)
-    } else {
-        panel(ui, state, &mut overlays)
-    };
-    let toast_over_panel = overlay.is_some();
     let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
     let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
     let tab_scratchpad = scratchpad::view(ui, state, inner_w, &mut overlays);
@@ -587,6 +614,12 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.)
         .flex_basis(0.)
         .grow(1.);
+    let active_overlays = if has_confirm || has_modal {
+        overlays
+    } else {
+        overlays.extend(panel_overlays);
+        overlays
+    };
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
@@ -611,8 +644,10 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             Spring::snappy(0.26, 0.)
         })
         .child(layout.child(workspace))
-        .children(overlay)
-        .children(overlays)
+        .children(base_panel)
+        .children(modal_layer)
+        .children(active_overlays)
+        .children(confirm_prompt)
         .children(resize_hint(ui, state))
         .children(notice(ui, state, toast_over_panel));
     if ui.reduce_motion {

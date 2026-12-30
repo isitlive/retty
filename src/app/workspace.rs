@@ -668,21 +668,24 @@ impl AppState {
         }
     }
 
-    /// A machine can have an SSH control connection without a workspace or PTY.
+    /// Initiates a background connection to `machine_id` and remains inside Control Mode
+    /// Overview without disturbing Work Mode's active workspace or focused terminal.
     pub fn connect_machine(&mut self, machine_id: &str) {
-        if self.config.machine(machine_id).is_none() {
+        let Some(machine) = self.config.machine(machine_id).cloned() else {
             return;
-        }
+        };
         if self.pause_server_exit(crate::manage::ServerExit::Enter(machine_id.to_owned())) {
             return;
         }
-        self.reset_workspace_input(true);
-        self.machine_home = Some(machine_id.to_owned());
+        self.dismiss_control_modal();
+        self.open_control_tab(OverviewTab::Graph);
         self.collapsed.remove(machine_id);
-        self.focus_requested = true;
-        #[cfg(unix)]
-        if !self.machine_active(machine_id) {
-            self.connect_control(machine_id);
+        if !machine.is_local() {
+            self.opened_machines.insert(machine_id.to_owned());
+            #[cfg(unix)]
+            if !self.machine_active(machine_id) && machine.remote_daemon {
+                self.connect_control(machine_id);
+            }
         }
     }
 
@@ -742,6 +745,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn remove_page(&mut self, page_id: &str) {
         if self.config.pages.len() <= 1 {
             self.warn(tr!("workspace.required"));
@@ -876,13 +880,13 @@ impl AppState {
     }
 
     pub fn open_connection_picker(&mut self) {
-        self.begin_panel();
+        self.ensure_control_surface();
         self.focus_form = true;
-        self.panel = Panel::ConnectPicker {
+        self.control_modal = Some(ControlModal::ConnectPicker {
             query: Box::new(TextEdit::new("")),
             selected_for: String::new(),
             selected: 0,
-        };
+        });
         if self.ssh_picker_rx.is_none() && self.ssh_candidates.is_empty() {
             let config_override = std::env::var_os("RETTY_TEST_SSH_CONFIG");
             if cfg!(test) && config_override.is_none() {

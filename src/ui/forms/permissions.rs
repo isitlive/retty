@@ -482,13 +482,13 @@ pub(in crate::ui::forms) fn surface(ui: &Ui, state: &AppState, onboarding: bool)
     let mut top = row()
         .key("permissions-heading")
         .w_full()
-        .h(56.)
+        .h(TITLEBAR_HEIGHT)
         .shrink_by(0.)
         .center_y()
         .window_drag()
         .preserve_focus_on_press(true)
-        .pl(chrome.leading + if compact { 12. } else { 26. })
-        .pr(chrome.trailing + 14.)
+        .pl(chrome.leading + if compact { 12. } else { 20. })
+        .pr(chrome.trailing + 12.)
         .gap(12.)
         .border_sides([0., 0., 1., 0.], ui.border)
         .child(symbol(&SHIELD_CHECK, 18., ui.accent))
@@ -502,20 +502,12 @@ pub(in crate::ui::forms) fn surface(ui: &Ui, state: &AppState, onboarding: bool)
     if !compact {
         top = top.child(summary_pill);
     }
-    top = top
-        .child(el().grow(1.))
-        .children((!compact).then(|| {
-            text("Esc")
-                .font(label_font(12., 460.).mono())
-                .color(ui.muted)
-        }))
-        .child(glyph_button(
-            ui,
-            "close-panel",
-            tr!(ui, "form.close"),
-            &CLOSE,
-            |s, _| s.dismiss_panel(),
-        ));
+    top = top.child(el().grow(1.)).child(
+        glyph_button(ui, "close-panel", tr!(ui, "form.close"), &CLOSE, |s, _| {
+            s.dismiss_panel()
+        })
+        .help(format!("{}  Esc", tr!(ui, "form.close"))),
+    );
 
     let intro = col()
         .w_full()

@@ -247,11 +247,25 @@ pub struct AppState {
     last_fit_key: Option<(String, Vec<usize>, u32, u32, u32)>,
     /// Transient layer above the workspace.
     pub panel: Panel,
-    /// Infinite pan/zoom camera for the Workspace Overview forest canvas.
-    pub(crate) overview_zoom: rune_kit_core::ZoomPan,
-    /// Preserve uncommitted preferences while a server subform is open.
-    pub(crate) server_other_tab: Option<Panel>,
-    pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
+    /// Nested management/configuration modal rendered strictly above Control Mode.
+    /// Invariant: whenever `control_modal.is_some()`, `panel` is a Control Mode surface
+    /// (`Panel::Overview` or `Panel::Settings`), never `Panel::None`.
+    pub control_modal: Option<ControlModal>,
+    /// Preserve sibling modal while switching between Quick Connect and SSH Import.
+    pub(crate) server_other_modal: Option<ControlModal>,
+    /// Remember Settings when opening the Permissions view from inside Settings.
+    pub(crate) permissions_return_settings: Option<Box<crate::manage::SettingsForm>>,
+    /// Resizable width ratio for the right-side machine control card in Overview Graph.
+    pub(crate) overview_detail_ratio: f32,
+    /// Active drag anchor `(start_window_x, start_ratio)` for the Overview split divider.
+    pub(crate) overview_detail_drag: Option<(f32, f32)>,
+    /// Measured outer width of the Overview Graph + Machine Detail split container.
+    pub(crate) overview_split_width: f32,
+    /// Native Rune `VectorPlayer` + `LiveShape` runtime for continuous Overview flow animation.
+    pub(crate) overview_flow: std::cell::RefCell<OverviewFlowRuntime>,
+    /// Non-daemon remote machines explicitly connected from Control Mode so they stay visible
+    /// on Overview Graph without creating a workspace or altering Work Mode focus.
+    pub(crate) opened_machines: HashSet<String>,
     pub(crate) focus_form: bool,
     pub(crate) key_picker_id: u64,
     pub forwards: ForwardManager,
@@ -263,10 +277,6 @@ pub struct AppState {
     pub(crate) bells_seen: HashMap<usize, u64>,
     #[cfg(unix)]
     pub(crate) signals_seen: HashMap<usize, u64>,
-    /// Signal sequence acknowledged or dismissed from the Notification Center per terminal,
-    /// preventing cleared/read live alerts from resurrecting until a newer signal arrives.
-    #[cfg(unix)]
-    pub(crate) notify_acked_signals: HashMap<usize, u64>,
     /// Safe post-reboot resume commands offered (or auto-run when opted in) for recreated tabs.
     pub(crate) pending_resumes: HashMap<usize, crate::config::SessionResume>,
     /// One-shot guard preventing repeated automatic rebuilds of the same missing remote session.
@@ -393,7 +403,6 @@ pub(crate) struct MachinePresence {
 pub enum OverviewTab {
     #[default]
     Graph,
-    Notifications,
     #[cfg(unix)]
     Inbox,
 }
@@ -403,9 +412,35 @@ pub enum OverviewTab {
 pub enum OverviewMenu {
     Machine(String),
     Page(String),
+    /// Context menu anchored on the right-side machine control card header (`⋯`).
+    DetailMachine(String),
 }
 
-/// Mutually exclusive forms, control-mode surfaces, and popovers.
+/// Nested management/configuration dialogs hosted strictly *above* Control Mode so
+/// opening them never exposes the underlying terminal plane, and saving/cancelling
+/// always returns to Control Mode without disturbing Work Mode focus.
+pub enum ControlModal {
+    ConnectPicker {
+        query: Box<TextEdit>,
+        selected_for: String,
+        selected: usize,
+    },
+    Machine(Box<crate::manage::MachineForm>),
+    Page(Box<crate::manage::PageForm>),
+    Import(Box<crate::import::ImportForm>),
+}
+
+/// Retained `VectorPlayer` + `LiveShape` driver for smooth, native-refresh-rate
+/// bezier flow strokes on active Overview Graph edges (zero View rebuilds).
+#[derive(Default)]
+pub(crate) struct OverviewFlowRuntime {
+    pub signature: u64,
+    pub player: Option<rune::VectorPlayer>,
+    pub live: rune::LiveShape,
+    pub active: bool,
+}
+
+/// Mutually exclusive control-mode surfaces and Work Mode context popovers.
 pub enum Panel {
     None,
     Overview {
@@ -415,24 +450,16 @@ pub enum Panel {
         inspect_machine: Option<String>,
         menu: Option<OverviewMenu>,
     },
-    ConnectPicker {
-        query: Box<TextEdit>,
-        selected_for: String,
-        selected: usize,
-    },
     CommandMenu {
         id: usize,
         x: f32,
         y: f32,
     },
     TerminalMenu(usize),
-    Machine(Box<crate::manage::MachineForm>),
-    Page(Box<crate::manage::PageForm>),
     Settings(Box<crate::manage::SettingsForm>),
     Permissions {
         onboarding: bool,
     },
-    Import(Box<crate::import::ImportForm>),
 }
 
 impl AppState {
@@ -658,9 +685,14 @@ impl AppState {
             ssh_loading: false,
             last_fit_key: None,
             panel: Panel::None,
-            overview_zoom: rune_kit_core::ZoomPan::new(),
-            settings_parent: None,
-            server_other_tab: None,
+            control_modal: None,
+            server_other_modal: None,
+            permissions_return_settings: None,
+            overview_detail_ratio: 0.46,
+            overview_detail_drag: None,
+            overview_split_width: 0.0,
+            overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
+            opened_machines: HashSet::new(),
             focus_form: false,
             key_picker_id: 0,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
@@ -669,8 +701,6 @@ impl AppState {
             bells_seen: HashMap::new(),
             #[cfg(unix)]
             signals_seen: HashMap::new(),
-            #[cfg(unix)]
-            notify_acked_signals: HashMap::new(),
             pending_resumes: HashMap::new(),
             #[cfg(unix)]
             auto_rebuilt_remote: HashSet::new(),
@@ -710,20 +740,14 @@ impl AppState {
     pub fn appearance(&self) -> &crate::appearance::Appearance {
         match &self.panel {
             Panel::Settings(form) => &form.appearance,
-            _ => self
-                .settings_parent
-                .as_ref()
-                .map_or(&self.config.appearance, |f| &f.appearance),
+            _ => &self.config.appearance,
         }
     }
 
     pub fn reduce_motion(&self) -> bool {
         match &self.panel {
             Panel::Settings(form) => form.reduce_motion,
-            _ => self
-                .settings_parent
-                .as_ref()
-                .map_or(self.config.reduce_motion, |f| f.reduce_motion),
+            _ => self.config.reduce_motion,
         }
     }
 
@@ -1257,10 +1281,15 @@ impl AppState {
             || self.closing.is_some()
             || self.scratchpad.closing_document().is_some()
             || self.pending_paste.is_some()
+            || self.control_modal.is_some()
             || !matches!(self.panel, Panel::None)
             || self.search.is_some()
             || self.renaming.is_some()
             || self.tab_renaming.is_some()
+    }
+
+    pub fn in_control_mode(&self) -> bool {
+        matches!(self.panel, Panel::Overview { .. } | Panel::Settings(_))
     }
 
     pub(crate) fn has_blocking_overlay(&self) -> bool {
@@ -1317,7 +1346,6 @@ impl AppState {
             self.reset_terminal_paste(id);
             self.upload_cancels.remove(&id);
             self.signals_seen.remove(&id);
-            self.notify_acked_signals.remove(&id);
             self.auto_rebuilt_remote.remove(&id);
         }
         self.selections.remove(&id);
@@ -1479,7 +1507,7 @@ impl AppState {
             self.applied_fonts = Some(fonts.clone());
             changed = true;
         }
-        if let Panel::Import(form) = &mut self.panel {
+        if let Some(ControlModal::Import(form)) = &mut self.control_modal {
             changed |= form.poll(&self.config);
         }
         changed |= self.poll_settings_live();
@@ -1773,6 +1801,25 @@ impl AppState {
         }
         wake::set_deadline(tx, wake::BELL_FLASH, bell_wake);
         changed |= self.poll_tools_and_network(clock, tx);
+        {
+            let flow_visible = self.overview_graph_open()
+                && self.control_modal.is_none()
+                && !self.confirming_removal()
+                && !self.reduce_motion()
+                && !self.system_reduced_motion.get();
+            let flow_wake = {
+                let mut flow = self.overview_flow.borrow_mut();
+                if flow_visible && flow.active {
+                    let live = flow.live.clone();
+                    flow.player
+                        .as_mut()
+                        .and_then(|p| p.step_and_sync(clock, false, true, &live).next_wake_at)
+                } else {
+                    None
+                }
+            };
+            wake::set_deadline(tx, wake::OVERVIEW_FLOW, flow_wake);
+        }
         changed |= self.update_tray(clock, tx);
         self.last_clock = clock;
         self.poll_notifications(clock, tx);
@@ -1823,30 +1870,38 @@ impl AppState {
             );
             changed = true;
         }
-        if std::mem::take(&mut self.focus_form) && !matches!(self.panel, Panel::None) {
-            let index = match &self.panel {
-                Panel::Machine(form) if form.id.is_none() => 1,
+        if std::mem::take(&mut self.focus_form)
+            && (self.control_modal.is_some() || !matches!(self.panel, Panel::None))
+        {
+            let index = match &self.control_modal {
+                Some(ControlModal::Machine(form)) if form.id.is_none() => 1,
                 _ => 0,
             };
             let field = self.form_field(index);
             field.anchor = 0;
             field.focus = field.text.len();
-            match &self.panel {
-                Panel::ConnectPicker { selected, .. } => {
+            match &self.control_modal {
+                Some(ControlModal::ConnectPicker { selected, .. }) => {
                     tx.focus("quick-query", false);
                     tx.scroll_into_view(format!("switch-item-{selected}"));
                 }
-                Panel::Overview { tab, selected, .. } => {
-                    if *tab == OverviewTab::Graph {
-                        tx.focus("quick-switcher", false);
-                        if let Some(sel) = selected {
-                            tx.scroll_into_view(format!("switch-item-{sel}"));
-                        }
-                    }
-                }
-                _ => {
+                Some(ControlModal::Machine(_) | ControlModal::Page(_)) => {
                     tx.focus(format!("form-field-{index}"), false);
                 }
+                Some(ControlModal::Import(_)) => {}
+                None => match &self.panel {
+                    Panel::Overview { tab, selected, .. } => {
+                        if *tab == OverviewTab::Graph {
+                            tx.focus("quick-switcher", false);
+                            if let Some(sel) = selected {
+                                tx.scroll_into_view(format!("switch-item-{sel}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        tx.focus(format!("form-field-{index}"), false);
+                    }
+                },
             }
             changed = true;
         }

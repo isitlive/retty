@@ -236,7 +236,10 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     form.parse(&rt.state.config);
     assert_eq!(form.rows.len(), 2);
     form.rows[0].selected = false;
-    rt.update(|s, _| s.panel = app::Panel::Import(Box::new(form)));
+    rt.update(|s, _| {
+        s.ensure_control_surface();
+        s.control_modal = Some(app::ControlModal::Import(Box::new(form)));
+    });
     rt.frame(4.1);
     rt.frame(5.1);
     press_button(&mut rt, "form-save");
@@ -331,10 +334,11 @@ fn import_filter_selects_only_matches_across_pages_without_connecting() {
     .unwrap();
     let mut form = import::ImportForm::default();
     form.load(dir.path().into(), rt.state.wake.clone());
-    rt.state.panel = app::Panel::Import(Box::new(form));
+    rt.state.ensure_control_surface();
+    rt.state.control_modal = Some(app::ControlModal::Import(Box::new(form)));
     assert!(wait(
         &mut rt,
-        |s| matches!(&s.panel, app::Panel::Import(f) if f.rows.len() == n+2)
+        |s| matches!(&s.control_modal, Some(app::ControlModal::Import(f)) if f.rows.len() == n+2)
     ));
     rt.frame(0.5);
     rt.frame(0.5);
@@ -460,7 +464,7 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     press_button(&mut rt, "overview-connect-machine");
     rt.frame(0.8);
     assert!(rt.find("switch-item-0").is_some());
-    assert!(rt.find("add-machine").is_some());
+    assert!(rt.find("add-machine").is_none());
     assert!(rt.find("import-machines").is_none());
     assert_eq!(rt.state.sessions.len(), 1);
     press_button(&mut rt, "manage-servers");
@@ -579,13 +583,21 @@ fn overview_tree_shows_local_and_connected_machines_with_network_controls_and_no
     assert!(rt.find(&format!("overview-machine-{prod_id}")).is_some());
     assert!(rt.find(&format!("overview-page-{prod_page_id}")).is_some());
     assert!(rt.find(&format!("overview-terminal-{sid}")).is_some());
-    assert!(rt.find("overview-status-strip").is_some());
+    assert!(rt.find("overview-status-strip").is_none());
+    assert!(rt.find("overview-footer").is_none());
+    assert!(rt.find("control-tab-notifications").is_none());
+    // Remote machine card is minimalist read-only; clicking opens right-side control card with 3-state segmented control.
+    assert!(rt.find(&format!("overview-net-{prod_id}-off")).is_none());
+    rt.update(|s, _| s.inspect_machine_in_overview(&prod_id));
+    rt.frame(0.2);
     #[cfg(unix)]
     {
-        assert!(rt.find(&format!("overview-net-{prod_id}-off")).is_some());
-        assert!(rt.find(&format!("overview-net-{prod_id}-env")).is_some());
-        assert!(rt.find(&format!("overview-net-{prod_id}-auto")).is_some());
+        assert!(rt.find("detail-net-off").is_some());
+        assert!(rt.find("detail-net-env").is_some());
+        assert!(rt.find("detail-net-auto").is_some());
     }
+    rt.update(|s, _| s.clear_inspected_machine());
+    rt.frame(0.2);
     assert!(rt.find(&format!("overview-forward-{fwd_id}")).is_none());
     let overlay_rect = rt.presented("overlay").unwrap().0;
     let dialog_rect = rt.presented("dialog").unwrap().0;
@@ -866,7 +878,14 @@ fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
     rt.frame(0.6);
     rt.frame(0.9);
     assert!(rt.find("remove-prompt").is_some());
-    assert!(rt.find("form-delete").is_none());
+    // Dual-plane isolation keeps the underlying form mounted & inert behind the confirmation prompt.
+    assert!(
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("form-delete") && !e.exiting)
+            .is_none_or(|e| e.inert),
+        "form-delete must be inert behind remove-prompt"
+    );
     assert!(rt.find("confirm-remove").is_some());
     assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
     rt.key(Key::Enter.into());
@@ -894,7 +913,10 @@ fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
     rt.key(Key::Enter.into());
     rt.frame(2.1);
     assert!(rt.state.config.page(&page).is_none());
-    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert!(
+        rt.state.overview_graph_open() && rt.state.control_modal.is_none(),
+        "confirming page deletion stays inside Control Mode Overview"
+    );
 }
 
 #[test]
@@ -1372,27 +1394,22 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
 
     press_button(&mut rt, "quick-switch");
     rt.frame(10.1);
-    press_button(&mut rt, "control-tab-notifications");
-    rt.frame(10.2);
     assert!(rt.find("control-tab-graph").is_some());
-    assert!(rt.find("control-tab-notifications").is_some());
+    assert!(rt.find("control-tab-notifications").is_none());
     #[cfg(unix)]
     assert!(rt.find("control-tab-inbox").is_some());
     assert!(rt.find("control-tab-settings").is_some());
-    assert!(rt.find("notify-mark-all-read").is_some());
-    rt.frame(10.3);
-    assert!(rt.state.notifications_open());
-    assert!(rt.find("notifications-drawer").is_some());
-
-    // Switching peer tabs stays in the unified full-screen Control Mode.
-    press_button(&mut rt, "control-tab-graph");
-    rt.frame(10.35);
     assert!(rt.state.overview_graph_open());
-    press_button(&mut rt, "control-tab-notifications");
-    rt.frame(10.4);
-    assert!(rt.state.notifications_open());
 
-    // Clicking the notification for `second` focuses that session, marks it read, and returns to Work Mode.
+    // Switching peer tabs stays in the unified 3-Tab full-screen Control Mode.
+    press_button(&mut rt, "control-tab-settings");
+    rt.frame(10.2);
+    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+    press_button(&mut rt, "control-tab-graph");
+    rt.frame(10.3);
+    assert!(rt.state.overview_graph_open());
+
+    // Activating the archived notification for `second` focuses that session, marks it read, and leaves Control Mode.
     let second_record_id = rt
         .state
         .notify_center
@@ -1401,35 +1418,23 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         .find(|r| r.session_id == second)
         .unwrap()
         .id;
-    assert!(
-        rt.find(&format!("notify-item-{second_record_id}"))
-            .is_some()
-    );
-    press_button(&mut rt, &format!("notify-item-{second_record_id}"));
+    rt.update(|s, _| s.activate_notification(second_record_id));
     rt.frame(10.6);
     assert_eq!(rt.state.focused_id(), Some(second));
     assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(rt.state.notify_center.unread_count(), 4);
 
-    // Mark all remaining read, then clear all notifications.
-    rt.state.open_notifications();
-    rt.frame(10.8);
-    press_button(&mut rt, "notify-mark-all-read");
-    rt.frame(11.0);
+    // Dismissing remaining archived alerts cleanly clears unread counts.
+    rt.state.notify_center.mark_all_read();
     assert_eq!(rt.state.notify_center.unread_count(), 0);
     assert_eq!(rt.state.notify_center.records().len(), 5);
-
-    press_button(&mut rt, "notify-clear");
-    rt.frame(11.2);
+    rt.state.notify_center.clear();
     assert!(rt.state.notify_center.records().is_empty());
-    assert!(rt.find("notify-center-empty").is_some());
 }
 
 #[cfg(unix)]
 #[test]
-fn notification_center_unifies_read_and_clear_across_files_and_live_signals_without_deleting_files()
-{
-    use crate::core::notify::{AlertItem, AlertKind};
+fn notification_badge_unifies_terminal_attention_and_file_transfers_without_deleting_files() {
     use crate::inbox::{Delivery, Dispatch, Entry, Phase, Record};
     use retty_daemon::{Transfer, TransferId};
 
@@ -1460,20 +1465,6 @@ fn notification_center_unifies_read_and_clear_across_files_and_live_signals_with
     );
     state.sessions.push(err_sess);
     state.pages.get_mut(&page).unwrap().tabs.push(archived_err);
-
-    state.notify_center.record_alerts(
-        &[AlertItem {
-            id: 91,
-            session_id: archived_err,
-            page_id: page.clone(),
-            machine_name: "Local".into(),
-            tab_title: "build".into(),
-            kind: AlertKind::Error,
-            created_at: 1.0,
-            expires_at: 15.0,
-        }],
-        std::time::Instant::now(),
-    );
 
     let received_id = TransferId::new_v4();
     let waiting_id = TransferId::new_v4();
@@ -1527,20 +1518,13 @@ fn notification_center_unifies_read_and_clear_across_files_and_live_signals_with
     let mut rt = runtime(state);
     rt.set_viewport((1280.0, 800.0), 2.0);
     rt.frame(0.1);
-    // 1 live blocked + 1 archived unread error + 1 unread file + 1 failed upload + 1 waiting file
+    // 2 unfocused attention terminals (blocked + error) + 3 file items (unread + waiting + failed upload)
     assert_eq!(rt.state.notification_bell_count(), 5);
-    assert_eq!(rt.state.notification_unread_total(), 4);
+    assert!(rt.find("unread-count").is_some());
 
-    rt.update(|s, _| s.open_notifications());
+    // Opening Control Mode -> Files shows clean top toolbar controls with zero layout violations.
+    rt.update(|s, _| s.open_inbox());
     rt.frame(0.2);
-    assert!(rt.find("notify-mark-all-read").is_some());
-    assert!(rt.find("notify-clear").is_some());
-    assert!(rt.find("notification-transfers").is_some());
-    assert!(rt.find("notification-transfers-read").is_some());
-    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
-    assert!(rt.find("notify-item-91").is_some());
-
-    // Layout audit with mixed files + live + archived items must pass cleanly.
     let elements = rt.elements();
     let issues = super::layout_audit::layout_violations(&elements, (1280.0, 800.0));
     assert!(
@@ -1548,92 +1532,8 @@ fn notification_center_unifies_read_and_clear_across_files_and_live_signals_with
         "layout audit failed:\n{}",
         issues.join("\n")
     );
-
-    // 1. Mark all read unifies terminal live + archived + unread files + failed uploads,
-    //    while preserving files on disk, failed upload retry record, and awaiting-decision file.
-    press_button(&mut rt, "notify-mark-all-read");
-    rt.frame(0.2);
-    rt.frame(0.2);
-    assert_eq!(rt.state.notify_center.unread_count(), 0);
-    assert_eq!(rt.state.unrecorded_attention().count(), 0);
-    assert_eq!(rt.state.notify_center.records().len(), 2);
-    assert_eq!(rt.state.inbox.unread(), 0);
-    assert_eq!(
-        rt.state.inbox.entries.len(),
-        2,
-        "files must never be deleted"
-    );
-    assert_eq!(
-        rt.state.inbox.failed_uploads(),
-        1,
-        "failed upload record must stay retryable in Files"
-    );
-    assert_eq!(rt.state.notification_unread_total(), 0);
-    assert_eq!(
-        rt.state.notification_bell_count(),
-        1,
-        "only the waiting large file still awaits explicit decision"
-    );
-    assert!(rt.find("notify-mark-all-read").is_none());
-    assert!(rt.find("notification-transfers-read").is_none());
-    assert!(rt.find("notify-clear").is_some());
-
-    // 2. Clear removes terminal history with ZERO zombie resurrection across subsequent frames,
-    //    and still preserves all files & failed upload records.
-    press_button(&mut rt, "notify-clear");
-    for _ in 0..3 {
-        rt.frame(0.2);
-    }
-    assert!(rt.state.notify_center.records().is_empty());
-    assert_eq!(
-        rt.state.unrecorded_attention().count(),
-        0,
-        "cleared live/archived alerts must never resurrect as zombies"
-    );
     assert_eq!(rt.state.inbox.entries.len(), 2);
     assert_eq!(rt.state.inbox.sent.len(), 1);
-    assert_eq!(rt.state.notification_bell_count(), 1);
-    assert!(rt.find("notify-clear").is_none());
-
-    // 3. Fresh signal on a previously cleared session triggers cleanly again,
-    //    and per-row dismiss + file quick-read work independently without zombie resurrection.
-    rt.update(|s, _| {
-        s.inbox.entries[0].unread = true;
-        s.inbox.entries.retain(|e| e.record.file.id != waiting_id);
-        s.session_mut(live_blocked)
-            .unwrap()
-            .feed_preview_bytes(b"\x1b]7501;state=done\x07");
-    });
-    rt.frame(0.2);
-    assert_eq!(rt.state.notification_bell_count(), 2);
-    assert!(rt.find("notification-transfers-read").is_some());
-    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
-
-    // Quick-read on Files row clears only the file reminder without touching terminal alert.
-    press_button(&mut rt, "notification-transfers-read");
-    rt.frame(0.2);
-    assert_eq!(rt.state.inbox.notification_count(), 0);
-    assert_eq!(
-        rt.state.inbox.entries.len(),
-        1,
-        "received file remains intact"
-    );
-    assert_eq!(rt.state.notification_bell_count(), 1);
-    assert!(rt.find(&format!("notify-live-{live_blocked}")).is_some());
-
-    // Single-item dismiss on live terminal alert silences it with zero resurrection.
-    rt.update(|s, _| s.dismiss_live_notification(live_blocked, AlertKind::Done));
-    for _ in 0..3 {
-        rt.frame(0.2);
-    }
-    assert_eq!(rt.state.notification_bell_count(), 0);
-    assert_eq!(rt.state.unrecorded_attention().count(), 0);
-    assert!(rt.find("notify-center-empty").is_some());
-    assert_eq!(
-        rt.state.inbox.entries.len(),
-        1,
-        "received file remains intact"
-    );
 }
 
 #[test]
@@ -1917,10 +1817,7 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
         }));
         rt.frame(0.2);
         rt.frame(0.2);
-        rt.update(|s, _| s.open_notifications());
-        rt.frame(0.2);
-        assert!(rt.find("top-attention-jump").is_some());
-        press_button(&mut rt, "top-attention-jump");
+        assert!(rt.state.jump_next_attention());
         rt.frame(0.2);
         assert_eq!(rt.state.focused_id(), Some(err_tab));
         assert!(rt.find("top-attention-return").is_some());
@@ -1933,12 +1830,18 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
 
 #[test]
 fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
-    let mut rt = runtime(state_with_terminal());
+    let mut state = state_with_terminal();
+    let remote = config::Machine::ssh("BuildBox", "ops@build.example.invalid");
+    let remote_id = remote.id.clone();
+    state.config.upsert_machine(remote);
+    state.opened_machines.insert(remote_id.clone());
+    let mut rt = runtime(state);
     rt.frame(0.0);
 
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
-    press_button(&mut rt, "overview-machine-details-local");
+    // Local card is non-selectable; clicking remote machine opens right-side control card.
+    rt.update(|s, _| s.inspect_machine_in_overview(&remote_id));
     rt.frame(0.2);
     assert!(rt.find("tools-add-forward-toggle").is_some());
     press_button(&mut rt, "tools-add-forward-toggle");
@@ -1999,7 +1902,9 @@ fn add_server_save_and_connect_and_offline_sidebar() {
     rt.frame(0.2);
     assert!(rt.find(&format!("saved-machine-{gpu_a}")).is_some());
 
-    // 2. Save & Connect opens the machine without creating a hidden workspace.
+    // 2. Save & Connect connects inside Control Mode Overview without creating a hidden workspace or stealing focus.
+    let before_page = rt.state.active_page_id();
+    let before_focus = rt.state.focused_id();
     rt.state.open_machine_form(None);
     rt.state.form_field(1).text = "ops@gpu-b.invalid".into();
     rt.frame(0.2);
@@ -2014,9 +1919,13 @@ fn add_server_save_and_connect_and_offline_sidebar() {
         .expect("gpu-b saved")
         .id
         .clone();
-    assert_eq!(rt.state.machine_home.as_ref(), Some(&gpu_b));
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
+    assert!(rt.state.machine_home.is_none());
+    assert!(rt.find(&format!("overview-machine-{gpu_b}")).is_some());
     assert!(rt.state.config.pages_of(&gpu_b).next().is_none());
-    assert!(rt.state.focused_session().is_none());
+    assert_eq!(rt.state.active_page_id(), before_page);
+    assert_eq!(rt.state.focused_id(), before_focus);
 }
 
 #[test]
@@ -2284,10 +2193,6 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.frame(0.4);
     assert!(rt.find("tools-machine").is_none());
     assert!(rt.find(&format!("overview-machine-{host_id}")).is_some());
-    assert!(
-        rt.find(&format!("overview-machine-reattach-{host_id}"))
-            .is_some()
-    );
     press_button(&mut rt, &format!("overview-machine-more-{host_id}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("machine-attach-{host_id}")).is_some());
@@ -2528,28 +2433,20 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
 
-    // The header and localized workspace tooltip expose all three live states.
-    for name in ["blocked", "working", "idle"] {
-        assert!(
-            rt.find(&format!("overview-stat-{name}")).is_some(),
-            "{name}"
-        );
-    }
-    assert!(rt.find("overview-stat-done").is_none());
-    assert!(rt.find("overview-canvas").is_some());
-    assert!(rt.find("overview-canvas-controls").is_some());
+    // The Overview renders centered 1:1 forest without redundant top status strip or zoom bar,
+    // rolls up all three states in workspace tooltip, highlights focus chain, and streams flow animation.
+    assert!(rt.find("overview-status-strip").is_none());
+    assert!(rt.find("overview-footer").is_none());
+    assert!(rt.find("overview-tree-canvas").is_some());
+    assert!(rt.find("overview-focus-chain-edges").is_some());
+    assert!(rt.find("overview-flow-live").is_some());
     assert!(rt.find("overview-machine-bar-local").is_none());
-    assert!(rt.elements().iter().any(|e| {
-        e.key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("overview-focus-"))
-    }));
     let signal_key = format!("overview-signal-{page_id}");
     let elements = rt.elements();
     let signal = elements
         .iter()
         .find(|e| e.key.as_deref() == Some(signal_key.as_str()))
-        .expect("workspace pip row must render");
+        .expect("workspace status icon must render");
     let help = signal.help.as_deref().unwrap_or("");
     let messages = rt.state.appearance().language.messages();
     let labels = [
@@ -2571,7 +2468,7 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
         working_rect[3] > idle_rect[3],
         "subdir terminal should be 2-line while matching cwd collapses to 1-line: working={working_rect:?} idle={idle_rect:?}"
     );
-    // Overview card status icons should be clearly legible (>= 20px) and vertically centered
+    // Overview card status icons should be clearly legible (>= 18px) and vertically centered
     // within both 2-line terminal cards and workspace cards.
     let working_icon = rt
         .presented(&format!("overview-term-signal-{t_working}"))
@@ -2584,8 +2481,8 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     let page_rect = rt.presented(&format!("overview-page-{page_id}")).unwrap().0;
     let page_icon = rt.presented(&signal_key).unwrap().0;
     assert!(
-        working_icon[2] >= 20.0 && idle_icon[2] >= 20.0 && page_icon[2] >= 20.0,
-        "overview card status icons must use enlarged card size: working={working_icon:?} idle={idle_icon:?} page={page_icon:?}"
+        working_icon[2] >= 18.0 && idle_icon[2] >= 18.0 && page_icon[2] >= 18.0,
+        "overview card status icons must use unified legible size: working={working_icon:?} idle={idle_icon:?} page={page_icon:?}"
     );
     let working_cy = working_rect[1] + working_rect[3] * 0.5;
     let working_icon_cy = working_icon[1] + working_icon[3] * 0.5;
@@ -2609,31 +2506,24 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
     rt.frame(0.2);
     assert_eq!(rt.state.focused_id(), Some(t_working));
 
-    // 3. Large 24-terminal forest auto-fits inside (1000, 640), pans unboundedly, and zooms/fits.
+    // 3. Large 24-terminal forest stays 1:1 crisp and scrolls naturally vertically inside Overview.
     for _ in 0..21 {
         rt.state.add_terminal();
     }
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
-    let fit_scale = rt.state.overview_zoom.scale();
+    assert!(rt.find("overview-tree-canvas").is_some());
+    assert!(rt.find("overview-footer").is_none());
+    let (canvas_rect, _) = rt.presented("overview-tree-canvas").unwrap();
+    let (stage_rect, _) = rt.presented("overview-graph-card").unwrap();
     assert!(
-        fit_scale < 0.99,
-        "24-terminal forest should auto-fit below 1.0 in 1000x640, got {fit_scale}"
+        canvas_rect[3] > stage_rect[3],
+        "24-terminal 1:1 forest should grow vertically and scroll naturally: canvas={canvas_rect:?} card={stage_rect:?}"
     );
-    let before_rect = rt.state.overview_zoom.content_rect();
-    rt.update(|s, tx| {
-        assert!(s.overview_zoom.pan_by([180.0, -90.0], tx));
-    });
-    rt.frame(0.1);
-    let panned_rect = rt.state.overview_zoom.content_rect();
-    assert!((panned_rect[0] - (before_rect[0] + 180.0)).abs() < 1.0);
-    assert!((panned_rect[1] - (before_rect[1] - 90.0)).abs() < 1.0);
-    rt.key(KeyEvent::from(Key::Text("+".into())));
-    rt.frame(0.1);
-    assert!(rt.state.overview_zoom.scale() > fit_scale);
-    rt.key(KeyEvent::from(Key::Text("0".into())));
-    rt.frame(0.1);
-    assert!((rt.state.overview_zoom.scale() - fit_scale).abs() < 0.01);
+    assert!(
+        canvas_rect[2] <= stage_rect[2] + 1.0,
+        "1:1 forest width must fit cleanly inside graph card without horizontal overflow: canvas={canvas_rect:?} card={stage_rect:?}"
+    );
 }
 
 #[test]
@@ -2674,13 +2564,19 @@ fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_a
     };
     rt.key(connect_key.clone());
     rt.frame(0.1);
-    assert!(matches!(rt.state.panel, Panel::ConnectPicker { .. }));
+    assert!(matches!(
+        rt.state.control_modal,
+        Some(app::ControlModal::ConnectPicker { .. })
+    ));
+    assert!(rt.state.in_control_mode());
     rt.key(connect_key);
     rt.frame(0.1);
-    assert!(matches!(rt.state.panel, Panel::None));
+    assert!(rt.state.control_modal.is_none());
+    assert!(rt.state.overview_graph_open());
 
-    // Add a second terminal with an attention state so Overview surfaces an attention pill.
+    // Add a second terminal with an attention state so Tab jumps to it cleanly in Overview.
     rt.update(|s, _| {
+        s.close_panel();
         let first = s.focused_id().unwrap();
         s.add_terminal();
         let second = s.focused_id().unwrap();
@@ -2692,25 +2588,21 @@ fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_a
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.1);
     assert!(rt.find("overview-connect-machine").is_some());
-    assert!(rt.find("overview-jump-attention").is_some());
-    press_button(&mut rt, "overview-jump-attention");
-    rt.frame(0.1);
-    let after_click = match &rt.state.panel {
-        Panel::Overview { selected, .. } => *selected,
-        _ => None,
-    };
-    assert!(after_click.is_some());
+    assert!(rt.find("overview-connect-machine-header").is_some());
     rt.key(Key::Tab.into());
     rt.frame(0.1);
     let after_tab = match &rt.state.panel {
         Panel::Overview { selected, .. } => *selected,
         _ => None,
     };
-    assert_eq!(after_tab, after_click);
+    assert!(after_tab.is_some());
 
     press_button(&mut rt, "overview-connect-machine");
     rt.frame(0.1);
-    assert!(matches!(rt.state.panel, Panel::ConnectPicker { .. }));
+    assert!(matches!(
+        rt.state.control_modal,
+        Some(app::ControlModal::ConnectPicker { .. })
+    ));
 }
 
 #[test]
@@ -2848,6 +2740,10 @@ fn permissions_onboarding_blocks_pty_persists_checked_version_and_roundtrips_fro
 #[test]
 fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_canvas() {
     let mut state = state_with_terminal();
+    let remote = config::Machine::ssh("Build 01", "ops@build01.invalid");
+    let remote_id = remote.id.clone();
+    state.config.upsert_machine(remote);
+    state.opened_machines.insert(remote_id.clone());
     let first = state.focused_id().unwrap();
     state.add_terminal();
     let second = state.focused_id().unwrap();
@@ -2888,32 +2784,30 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     rt.set_viewport((1280., 800.), 1.);
     rt.frame(0.0);
 
-    // 1. Opening machine details opens full-screen Control Mode with docked right machine detail panel.
+    // 1. Local card never opens right-side control card; remote machine opens equal-height control card.
     rt.update(|s, _| s.inspect_machine_in_overview(&machine_id));
+    rt.frame(0.2);
+    assert!(rt.find("overview-machine-detail").is_none());
+    rt.update(|s, _| s.inspect_machine_in_overview(&remote_id));
     rt.frame(0.3);
     rt.frame(0.8);
     assert!(rt.find("overview-machine-detail").is_some());
+    assert!(rt.find("overview-detail-divider").is_some());
     let (overlay_rect, _) = rt.presented("dialog").unwrap();
     assert!(
         (overlay_rect[2] - 1280.0).abs() < 2.0,
         "Control Mode must span full window width: {overlay_rect:?}"
     );
 
-    // 2. Switching to Activity (`control-tab-notifications`) stays in full-screen Control Mode.
-    press_button(&mut rt, "control-tab-notifications");
+    // 2. Switching directly to Control Mode -> Files works via the 3-Tab header.
+    press_button(&mut rt, "control-tab-inbox");
     rt.frame(1.1);
     rt.frame(1.8);
-    assert!(rt.state.notifications_open());
-    assert!(rt.state.inspected_machine().is_none());
-
-    // 3. Clicking Transfers inside Activity switches cleanly to Control Mode -> Files.
-    press_button(&mut rt, "notification-transfers");
-    rt.frame(2.1);
-    rt.frame(2.8);
     assert!(rt.state.inbox_open());
+    assert!(rt.state.inspected_machine().is_none());
     assert!(rt.find("inbox-source-strip").is_some());
 
-    // 3b. Opening remote file browser inside Files works via flat strip and returns cleanly to history.
+    // 3. Opening remote file browser inside Files works via flat strip and returns cleanly to history.
     press_button(&mut rt, "inbox-browse-local");
     rt.frame(2.9);
     rt.frame(3.0);
@@ -2922,15 +2816,8 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     rt.frame(3.05);
     assert!(!rt.state.inbox.fetch_open);
 
-    // 4. Switching back via top tab bar returns cleanly to Activity in Control Mode.
-    press_button(&mut rt, "control-tab-notifications");
-    rt.frame(3.1);
-    rt.frame(3.8);
-    assert!(rt.state.notifications_open());
-    assert!(rt.find(&format!("notify-live-{second}")).is_some());
-
-    // 5. Clicking the background Agent Canvas note jumps to that terminal AND opens Canvas.
-    press_button(&mut rt, &format!("notify-live-{second}"));
+    // 4. Jumping to next attention jumps to the unread Agent Canvas note AND opens Canvas automatically.
+    assert!(rt.state.jump_next_attention());
     rt.frame(4.1);
     assert_eq!(rt.state.focused_id(), Some(second));
     assert!(
@@ -2950,4 +2837,220 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     assert_eq!(rt.state.last_aux_chime_at, Some(10.0));
     rt.state.play_attention_chime(kind, 11.0);
     assert_eq!(rt.state.last_aux_chime_at, Some(11.0));
+}
+
+#[test]
+fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_telemetry() {
+    use crate::app::{ControlModal, Panel};
+    use crate::manage::SettingsTab;
+
+    let mut state = state_with_terminal();
+    let origin_page = state.active_page_id();
+    let origin_focus = state.focused_id().unwrap();
+
+    let mut gpu = config::Machine::ssh("GPU-A", "ops@gpu-a.invalid");
+    gpu.share_network = true;
+    gpu.network_share_mode = config::NetworkShareMode::Auto;
+    let gpu_id = gpu.id.clone();
+    let mut cpu = config::Machine::ssh("CPU-B", "ops@cpu-b.invalid");
+    cpu.share_network = false;
+    let cpu_id = cpu.id.clone();
+    state.config.upsert_machine(gpu);
+    state.config.upsert_machine(cpu);
+    state.opened_machines.insert(gpu_id.clone());
+    state.opened_machines.insert(cpu_id.clone());
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280., 800.), 1.);
+    rt.frame(0.1);
+
+    // 1. Work Mode local machine with 0 forwards shows NO top-right telemetry box.
+    assert!(rt.find("work-machine-status").is_none());
+
+    // 2. Every management modal mounts strictly ABOVE the opaque Control Mode surface (`dialog`),
+    //    never exposes the underlying terminal, stays in Control Mode on cancel/save, and preserves Work Mode focus.
+    rt.update(|s, _| s.open_connection_picker());
+    rt.frame(0.2);
+    assert!(
+        rt.find("dialog").is_some(),
+        "Control Mode backdrop must stay opaque"
+    );
+    assert!(
+        rt.find("modal-dialog").is_some(),
+        "ConnectPicker must render as nested modal"
+    );
+    assert!(rt.find("connect-group-saved").is_some());
+    assert!(rt.find("add-machine").is_none());
+    type_text(&mut rt, "root@fresh.example");
+    rt.frame(0.2);
+    // Omnibox raw SSH row appears FIRST (`switch-item-0`).
+    let first_item = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("switch-item-0"))
+        .expect("Omnibox direct SSH option must be first");
+    assert!(
+        first_item
+            .label
+            .as_deref()
+            .is_some_and(|l| l.contains("root@fresh.example")),
+        "expected raw SSH option first, got {:?}",
+        first_item.label
+    );
+    rt.key(Key::Escape.into());
+    rt.frame(0.2);
+    assert!(rt.state.control_modal.is_none());
+    assert!(rt.state.overview_graph_open());
+
+    // Creating a workspace + spawning a terminal via Column 3 guide node stays in Overview and keeps Work Mode focus.
+    rt.update(|s, _| s.create_workspace_on(&gpu_id));
+    rt.frame(0.2);
+    assert!(rt.find("dialog").is_some());
+    assert!(rt.find("modal-dialog").is_some());
+    rt.state.form_field(0).text = "Train".into();
+    assert!(rt.state.save_page_form());
+    rt.frame(0.2);
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
+    assert_eq!(rt.state.active_page_id(), origin_page);
+    assert_eq!(rt.state.focused_id(), Some(origin_focus));
+
+    let train_page_id = rt
+        .state
+        .config
+        .pages
+        .iter()
+        .find(|p| p.name == "Train")
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        rt.find(&format!("overview-empty-add-term-{train_page_id}"))
+            .is_some()
+    );
+    press_button(&mut rt, &format!("overview-empty-add-term-{train_page_id}"));
+    rt.frame(0.2);
+    assert!(rt.state.overview_graph_open());
+    assert_eq!(rt.state.active_page_id(), origin_page);
+    assert_eq!(rt.state.focused_id(), Some(origin_focus));
+
+    // 3. Control Mode top bar is 44px with 3 tabs only.
+    let (heading_rect, _) = rt.presented("panel-heading").unwrap();
+    assert!(
+        (heading_rect[3] - 44.0).abs() < 0.5,
+        "heading={heading_rect:?}"
+    );
+    assert!(rt.find("control-tab-graph").is_some());
+    assert!(rt.find("control-tab-settings").is_some());
+    assert!(rt.find("control-tab-notifications").is_none());
+
+    // 4. Local card is non-selectable; remote card opens equal-height resizable side card & switches in-place.
+    rt.update(|s, _| s.inspect_machine_in_overview("local"));
+    rt.frame(0.1);
+    assert!(rt.find("overview-machine-detail").is_none());
+
+    press_button(&mut rt, &format!("overview-machine-card-{gpu_id}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.inspected_machine(), Some(gpu_id.as_str()));
+    let (graph_rect, _) = rt.presented("overview-graph-card").unwrap();
+    let (detail_rect, _) = rt.presented("overview-machine-detail").unwrap();
+    assert!(
+        (graph_rect[3] - detail_rect[3]).abs() < 1.0,
+        "graph and detail cards must be equal height: graph={graph_rect:?} detail={detail_rect:?}"
+    );
+    // Dragging the split divider resizes the right card live and remembers ratio.
+    let ratio_before = rt.state.overview_detail_ratio;
+    let (dx, dy) = rt.find("overview-detail-divider").unwrap();
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx - 80.0, dy);
+    rt.pointer_up(dx - 80.0, dy);
+    rt.frame(0.2);
+    assert!(
+        rt.state.overview_detail_ratio > ratio_before + 0.03,
+        "dragging divider left should widen right detail card: before={ratio_before} after={}",
+        rt.state.overview_detail_ratio
+    );
+    // Clicking another remote machine switches right card in-place.
+    press_button(&mut rt, &format!("overview-machine-card-{cpu_id}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.inspected_machine(), Some(cpu_id.as_str()));
+    // Clicking blank canvas collapses right card without closing Overview.
+    let (bx, by) = rt.find("overview-canvas-backdrop").unwrap();
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.2);
+    assert!(rt.state.inspected_machine().is_none());
+    assert!(rt.state.overview_graph_open());
+
+    // 5. Settings left vertical navigation includes Help / User Guide with live icon legends.
+    press_button(&mut rt, "control-tab-settings");
+    rt.frame(0.2);
+    assert!(rt.find("settings-tabs").is_some());
+    press_button(&mut rt, "help-tab");
+    rt.frame(0.2);
+    assert!(matches!(
+        &rt.state.panel,
+        Panel::Settings(form) if form.tab == SettingsTab::Help
+    ));
+    assert!(rt.find("help-guide").is_some());
+    assert!(rt.find("help-card-philosophy").is_some());
+    assert!(rt.find("help-card-notifications").is_some());
+    assert!(rt.find("help-card-legend").is_some());
+    assert!(rt.find("help-legend-working").is_some());
+    assert!(rt.find("help-legend-idle").is_some());
+
+    // 6. Leaving Control Mode without selecting any workspace/terminal returns to exact prior Work Mode focus.
+    rt.key(Key::Escape.into());
+    rt.frame(0.2);
+    assert!(matches!(rt.state.panel, Panel::None));
+    assert_eq!(rt.state.active_page_id(), origin_page);
+    assert_eq!(rt.state.focused_id(), Some(origin_focus));
+
+    // 7. Remote Work Mode top-right telemetry reflects ResolvedTerminalNetwork (transparent/env/stale/direct)
+    //    and remote automatic tab title deduplicates redundant machine/host names.
+    rt.update(|s, _| {
+        s.select_page(&train_page_id);
+        #[cfg(unix)]
+        {
+            let sid = s.focused_id().unwrap();
+            use crate::network_state::{
+                CachedTerminalNet, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
+                TerminalNetRequested, TerminalNetworkInfo,
+            };
+            s.net_ui.session_meta.insert(
+                sid,
+                CachedTerminalNet {
+                    info: TerminalNetworkInfo {
+                        requested: TerminalNetRequested::Auto,
+                        actual_driver: TerminalNetDriver::Ebpf,
+                        health: TerminalNetHealth::Working,
+                        capability: TerminalNetCapability::DualStack,
+                        reason: None,
+                        upstream_port: Some(19000),
+                        upstream_generation: 1,
+                        cgroup_id: None,
+                    },
+                    helper_generation: 0,
+                },
+            );
+        }
+    });
+    rt.frame(0.2);
+    assert!(rt.find("work-machine-status").is_some());
+    assert!(rt.find("work-status-net-mode").is_some());
+    assert!(rt.find("work-status-latency").is_some());
+    // Ensure reduce_motion turns off Overview flow animation cleanly.
+    rt.update(|s, _| {
+        s.config.reduce_motion = true;
+        s.open_switcher();
+    });
+    rt.frame(0.2);
+    assert!(rt.find("overview-flow-live").is_none());
+    let _ = ControlModal::ConnectPicker {
+        query: Box::new(rune::TextEdit::default()),
+        selected_for: String::new(),
+        selected: 0,
+    };
 }

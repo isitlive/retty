@@ -30,7 +30,7 @@ pub const CURSOR_BLINK: WakeKey = WakeKey::new(6);
 pub const DRAIN_MORE: WakeKey = WakeKey::new(7);
 pub const BELL_FLASH: WakeKey = WakeKey::new(8);
 pub const TOOLS_TICK: WakeKey = WakeKey::new(9);
-pub const NOTIFY_AGE: WakeKey = WakeKey::new(10);
+pub const OVERVIEW_FLOW: WakeKey = WakeKey::new(10);
 pub const RESIZE_HINT: WakeKey = WakeKey::new(11);
 pub const TOAST: WakeKey = WakeKey::new(12);
 #[cfg(unix)]

@@ -1,5 +1,6 @@
 //! SSH import preview. A deliberate selection chooses a key path, never its contents.
 use super::*;
+use crate::app::ControlModal;
 use crate::import::{Candidate, ImportForm};
 
 fn key_picker(ui: &Ui, form: &ImportForm, c: &Candidate, index: usize) -> El {
@@ -41,7 +42,7 @@ fn key_picker(ui: &Ui, form: &ImportForm, c: &Candidate, index: usize) -> El {
             .fill(ui.field_bg)
             .border(1., if open { ui.accent } else { ui.border })
             .on_press(move |s: &mut AppState| {
-                if let Panel::Import(f) = &mut s.panel {
+                if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                     f.key_options = (!open).then_some(index);
                 }
             })
@@ -68,7 +69,7 @@ fn key_picker(ui: &Ui, form: &ImportForm, c: &Candidate, index: usize) -> El {
                     .radius(5.)
                     .center_y()
                     .on_press(move |s: &mut AppState| {
-                        if let Panel::Import(f) = &mut s.panel
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal
                             && let Some(r) = f.rows.get_mut(index)
                         {
                             r.machine.identity_file = i
@@ -125,7 +126,7 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         .gap(11.)
         .radius(5.)
         .on_press(move |s: &mut AppState| {
-            if let Panel::Import(f) = &mut s.panel
+            if let Some(ControlModal::Import(f)) = &mut s.control_modal
                 && let Some(row) = f.rows.get_mut(index)
             {
                 row.selected = !row.selected;
@@ -156,7 +157,7 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
             )
             .hover_border(ui.faint)
             .on_edit(move |s: &mut AppState| {
-                if let Panel::Import(f) = &mut s.panel
+                if let Some(ControlModal::Import(f)) = &mut s.control_modal
                     && let Some(row) = f.rows.get_mut(index)
                 {
                     &mut row.address
@@ -226,7 +227,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
         tr!(ui, "import.reload"),
         false,
         |s: &mut AppState, _: &mut Tx| {
-            if let Panel::Import(f) = &mut s.panel {
+            if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                 f.pasting = false;
                 f.load(crate::config::home_dir().join(".ssh"), s.wake.clone());
             }
@@ -239,7 +240,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
         tr!(ui, "import.hostedHelp"),
         !form.direct,
         |s, _| {
-            if let Panel::Import(f) = &mut s.panel {
+            if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                 f.direct = !f.direct;
             }
         },
@@ -278,7 +279,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                         tr!(ui, "import.enter"),
                         false,
                         |s, tx| {
-                            if let Panel::Import(f) = &mut s.panel {
+                            if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                                 f.pasting = true;
                                 tx.focus("form-field-0", false);
                             }
@@ -312,7 +313,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                 },
                 false,
                 |s: &mut AppState, _: &mut Tx| {
-                    if let Panel::Import(f) = &mut s.panel {
+                    if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                         f.select_results();
                     }
                 },
@@ -335,7 +336,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                     .color(ui.foreground)
                     .placeholder(tr!(ui, "import.filterHint"), ui.muted)
                     .on_edit(|s: &mut AppState| {
-                        if let Panel::Import(f) = &mut s.panel {
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                             f.limit = crate::import::PAGE_SIZE;
                             &mut f.filter
                         } else {
@@ -343,7 +344,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                         }
                     })
                     .on_escape(|s: &mut AppState, tx: &mut Tx| {
-                        if let Panel::Import(f) = &mut s.panel
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal
                             && !f.filter.text.is_empty()
                         {
                             f.filter = TextEdit::default();
@@ -361,7 +362,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                 tr!(ui, "import.clear"),
                 &CLOSE,
                 |s, tx| {
-                    if let Panel::Import(f) = &mut s.panel {
+                    if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                         f.filter = TextEdit::default();
                         tx.focus("import-filter", false);
                     }
@@ -379,7 +380,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                 tr!(ui, "list.more"),
                 false,
                 |s, _| {
-                    if let Panel::Import(f) = &mut s.panel {
+                    if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                         f.limit += crate::import::PAGE_SIZE;
                     }
                 },
@@ -411,7 +412,7 @@ pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {
                     .px(4.)
                     .radius(6.)
                     .on_press(|s: &mut AppState| {
-                        if let Panel::Import(f) = &mut s.panel {
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal {
                             f.toggle_providers();
                         }
                     })

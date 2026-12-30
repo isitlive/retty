@@ -357,9 +357,9 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     window.frame(0.0);
     window.update(|s, _| s.open_switcher());
     window.frame(0.4);
-    let details_btn = format!("overview-machine-details-{machine_id}");
-    assert!(window.find(&details_btn).is_some());
-    press_button(&mut window, &details_btn);
+    let machine_card = format!("overview-machine-card-{machine_id}");
+    assert!(window.find(&machine_card).is_some());
+    press_button(&mut window, &machine_card);
     window.frame(0.4);
     window.frame(0.9);
     assert_eq!(window.state.active_page_id(), local_page);

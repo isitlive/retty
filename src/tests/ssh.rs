@@ -179,10 +179,7 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
         .iter()
         .any(|e| e.phase == Phase::Waiting)));
     assert_eq!(rt.state.inbox.unread(), 1);
-    rt.update(|s, _| s.open_notifications());
-    rt.frame(0.3);
-    press_button(&mut rt, "notification-transfers");
-    rt.frame(0.3);
+    rt.update(|s, _| s.open_inbox());
     rt.frame(0.3);
     assert!(rt.find("inbox-panel").is_some());
     let id = rt.state.inbox.entries[0].record.file.id;
@@ -1801,7 +1798,8 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
         ..Default::default()
     };
     form.parse(&state.config);
-    state.panel = Panel::Import(Box::new(form));
+    state.ensure_control_surface();
+    state.control_modal = Some(app::ControlModal::Import(Box::new(form)));
     state.import_selected();
     let machine = state.config.machines.last().unwrap();
     let base = crate::deploy::test_install_dir(machine).unwrap();
@@ -1837,7 +1835,11 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     rt.frame(0.3);
     assert_eq!(rt.state.config.pages.len(), page_count);
     assert_eq!(rt.state.sessions.len(), 1);
-    assert_eq!(rt.state.machine_home.as_deref(), Some(host.as_str()));
+    assert!(
+        rt.state.overview_graph_open(),
+        "connecting from Control Mode must stay in Overview Graph without entering machine_home"
+    );
+    assert!(rt.state.machine_home.is_none());
     assert!(client.list().unwrap().is_empty());
     rt.update(|s, _| s.machine_files(&host));
     assert!(wait(&mut rt, |s| s
@@ -1855,16 +1857,30 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     rt.frame(0.3);
     assert!(rt.state.connections_open());
     assert!(rt.find("detail-net-auto").is_some());
-    press_button(&mut rt, "close-panel");
-    rt.frame(0.3);
     assert!(client.list().unwrap().is_empty());
-    press_button(&mut rt, "home-new-terminal");
-    assert!(wait(&mut rt, |s| s
-        .focused_session()
-        .is_some_and(|session| session.alive())));
+    // Spawn a temporary terminal on the connected host via the right-side card's `⋯` menu.
+    press_button(&mut rt, "detail-panel-more");
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("detail-add-temp-term-{host}"));
+    assert!(wait(&mut rt, |s| {
+        s.sessions
+            .iter()
+            .any(|session| session.hosted_remote && session.alive())
+    }));
     assert_eq!(client.list().unwrap().len(), 1);
     assert_eq!(rt.state.sessions.len(), 2);
     assert_eq!(rt.state.hosts.control(&host), Some(control));
+    let remote_sid = rt
+        .state
+        .sessions
+        .iter()
+        .find(|s| s.hosted_remote)
+        .unwrap()
+        .id;
+    let remote_page = rt.state.session(remote_sid).unwrap().page_id.clone();
+    rt.state.close_panel();
+    rt.state.select_page(&remote_page);
+    rt.state.activate_terminal(remote_sid);
     assert!(rt.state.config.active_page().is_root());
     rt.state.close_focused();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));

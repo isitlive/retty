@@ -234,8 +234,8 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
         let body = card(ui, ConfirmKind::Removal, prompt, None)
             .w(326.)
             .focus_return("inbox-clear")
-            .anchored_fit("inbox-clear", rune::Side::Top, rune::Align::End, 5.);
-        return Some(present(state, body, 0., 3.));
+            .anchored_fit("inbox-clear", rune::Side::Bottom, rune::Align::End, 5.);
+        return Some(present(state, body, 0., -3.));
     }
     let id = state.inbox.confirm_remove?;
     let entry = state

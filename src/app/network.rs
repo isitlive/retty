@@ -372,17 +372,6 @@ impl AppState {
         } else {
             tx.cancel_wake(super::wake::TOOLS_TICK);
         }
-        if self.notifications_open() && !self.notify_center.records().is_empty() {
-            if (clock / 30.0).floor() != (self.last_clock / 30.0).floor() {
-                changed = true;
-            }
-            tx.wake_at_key(
-                super::wake::NOTIFY_AGE,
-                ((clock / 30.0).floor() + 1.0) * 30.0,
-            );
-        } else {
-            tx.cancel_wake(super::wake::NOTIFY_AGE);
-        }
         changed
     }
 

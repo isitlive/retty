@@ -827,7 +827,7 @@ fn card_border(ui: &Ui, focused_split: bool) -> rune::Color {
     if focused_split {
         ui.accent.alpha(if ui.dark { 0.48 } else { 0.58 })
     } else {
-        ui.foreground.alpha(if ui.dark { 0.085 } else { 0.10 })
+        ui.foreground.alpha(if ui.dark { 0.055 } else { 0.075 })
     }
 }
 
@@ -1060,8 +1060,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             .w_full()
             .min_h(0.)
             .grow(1.)
-            .px(8.)
-            .py(6.)
+            .px(12.)
+            .py(10.)
             .motion(Spring::NONE)
             .on_press(move |s: &mut AppState| {
                 s.focus_terminal_from_dock();

@@ -175,7 +175,7 @@ fn overflow_pill(state: &HudState, label: &str) -> El {
         .on_press(|s: &mut HudState| {
             if let Some(app) = s.app.as_ref() {
                 app.open();
-                app.update(|state, _| state.open_notifications());
+                app.update(|state, _| state.open_attention_in_overview());
             }
         })
         .child(

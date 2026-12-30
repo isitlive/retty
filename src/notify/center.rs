@@ -9,7 +9,6 @@ use std::time::Instant;
 use crate::core::notify::{AlertItem, AlertKind};
 
 pub const MAX_NOTIFICATION_HISTORY: usize = 100;
-const LIVE_RECORD_ID_BASE: u64 = 1 << 62;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRecord {
@@ -27,7 +26,6 @@ pub struct NotificationRecord {
 pub struct NotificationCenter {
     records: Vec<NotificationRecord>,
     last_recorded_id: u64,
-    next_live_id: u64,
 }
 
 impl NotificationCenter {
@@ -35,6 +33,7 @@ impl NotificationCenter {
         &self.records
     }
 
+    #[cfg(test)]
     pub fn unread_count(&self) -> usize {
         self.records.iter().filter(|r| r.unread).count()
     }
@@ -99,52 +98,6 @@ impl NotificationCenter {
         true
     }
 
-    /// Promotes a live unrecorded terminal signal directly into read history when the user
-    /// clicks "Mark all read", using a disjoint synthetic ID space so `NotifyCore`'s monotonic
-    /// `last_recorded_id` watermark is never disturbed.
-    pub fn record_live_read(
-        &mut self,
-        session_id: usize,
-        page_id: String,
-        machine_name: String,
-        tab_title: String,
-        kind: AlertKind,
-        now: Instant,
-    ) -> bool {
-        if self
-            .records
-            .iter()
-            .any(|r| r.session_id == session_id && r.kind == kind)
-        {
-            return false;
-        }
-        let id = LIVE_RECORD_ID_BASE | self.next_live_id;
-        self.next_live_id = self.next_live_id.wrapping_add(1);
-        let single_line_title = tab_title
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        self.records.insert(
-            0,
-            NotificationRecord {
-                id,
-                session_id,
-                page_id,
-                machine_name,
-                tab_title: single_line_title,
-                kind,
-                received_at: now,
-                unread: false,
-            },
-        );
-        if self.records.len() > MAX_NOTIFICATION_HISTORY {
-            self.records.truncate(MAX_NOTIFICATION_HISTORY);
-        }
-        true
-    }
-
     pub fn mark_read(&mut self, id: u64) -> bool {
         let mut changed = false;
         for record in &mut self.records {
@@ -167,6 +120,7 @@ impl NotificationCenter {
         changed
     }
 
+    #[cfg(test)]
     pub fn mark_all_read(&mut self) -> bool {
         let mut changed = false;
         for record in &mut self.records {
@@ -191,12 +145,14 @@ impl NotificationCenter {
         self.records.len() != before
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|r| r.id != id);
         self.records.len() != before
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) -> bool {
         if self.records.is_empty() {
             return false;
