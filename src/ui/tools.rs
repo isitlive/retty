@@ -47,10 +47,11 @@ pub(super) fn network_mode_segmented(
         .radius(7.)
         .fill(ui.field_bg)
         .border(1., ui.hairline);
-    for (idx, suffix, label, share, mode) in [
+    for (idx, suffix, icon, label, share, mode) in [
         (
             0usize,
             "off",
+            &NET_DIRECT,
             tr!(ui, "control.netModeOff"),
             false,
             NetworkShareMode::Auto,
@@ -58,6 +59,7 @@ pub(super) fn network_mode_segmented(
         (
             1,
             "env",
+            &NET_PROXY_ENV,
             tr!(ui, "control.netModeEnv"),
             true,
             NetworkShareMode::Env,
@@ -65,6 +67,7 @@ pub(super) fn network_mode_segmented(
         (
             2,
             "auto",
+            &NET_PROXY_TRANSPARENT,
             tr!(ui, "control.netModeAuto"),
             true,
             NetworkShareMode::Auto,
@@ -72,6 +75,11 @@ pub(super) fn network_mode_segmented(
     ] {
         let selected = active_idx == idx;
         let host = id.clone();
+        let tone = if selected {
+            if idx == 0 { ui.foreground } else { ui.accent }
+        } else {
+            ui.muted
+        };
         bar = bar.child(
             button(ui, row())
                 .key(format!("{key_prefix}-{suffix}"))
@@ -80,7 +88,8 @@ pub(super) fn network_mode_segmented(
                 .label(label)
                 .help(label)
                 .h(btn_h)
-                .px(4.)
+                .px(5.)
+                .gap(5.)
                 .flex_basis(0.)
                 .grow(1.)
                 .min_w(0.)
@@ -98,14 +107,11 @@ pub(super) fn network_mode_segmented(
                 .on_press(move |s: &mut AppState| {
                     s.set_machine_network_mode(&host, share, mode);
                 })
+                .child(symbol(icon, if compact { 12.5 } else { 13.5 }, tone).shrink_by(0.))
                 .child(
                     text(label)
                         .font(label_font(font_size, if selected { 620. } else { 500. }))
-                        .color(if selected {
-                            if idx == 0 { ui.foreground } else { ui.accent }
-                        } else {
-                            ui.muted
-                        })
+                        .color(tone)
                         .min_w(0.)
                         .shrink()
                         .truncate_fade(),
@@ -1422,13 +1428,14 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         .child(scroll)
 }
 
-/// Docked right-hand machine details sidebar rendered inside Control Mode → Overview.
-/// On narrow viewports (`full_width == true`), replaces the graph pane with a Back header.
+/// Equal-height resizable machine control card rendered beside Overview Graph.
+/// On narrow viewports (`full_width == true`), replaces the graph card with a Back header.
 pub(super) fn machine_detail_panel(
     ui: &Ui,
     state: &AppState,
     machine_id: &str,
     full_width: bool,
+    width: f32,
 ) -> El {
     let machine = state.config.machine(machine_id);
     let name = machine
@@ -1444,12 +1451,26 @@ pub(super) fn machine_detail_panel(
             })
         })
         .unwrap_or_else(|| tr!(ui, "tools.title").to_owned());
+    let rtt_suffix = machine
+        .and_then(|m| state.connection_endpoint(m))
+        .and_then(|ep| state.probes.get(&ep))
+        .and_then(|reading| match reading {
+            crate::latency::Reading::Timed(d) => Some(latency_duration(d)),
+            crate::latency::Reading::TimedOut => Some(tr!(ui, "latency.timeout").to_owned()),
+            crate::latency::Reading::Unreachable => Some(tr!(ui, "latency.unreachable").to_owned()),
+            _ => None,
+        });
+    let subline = match rtt_suffix {
+        Some(rtt) => format!("{destination} · {rtt}"),
+        None => destination.clone(),
+    };
     let presence = state.machine_presence(machine_id);
     let online = machine.is_some_and(crate::config::Machine::is_local) || presence.connected;
     let is_local = machine.is_some_and(crate::config::Machine::is_local);
     let edit_id = machine_id.to_owned();
+    let more_id = machine_id.to_owned();
 
-    let mut identity_help = destination.clone();
+    let mut identity_help = destination;
     if machine_id == state.current_machine_id() && state.machine_home.is_none() {
         identity_help.push_str(&format!("\n{}", state.daemon_label()));
     } else {
@@ -1468,7 +1489,7 @@ pub(super) fn machine_detail_panel(
     let mut header = row()
         .key("detail-panel-header")
         .w_full()
-        .h(54.)
+        .h(52.)
         .px(14.)
         .gap(8.)
         .center_y()
@@ -1480,15 +1501,7 @@ pub(super) fn machine_detail_panel(
             "detail-panel-back",
             tr!(ui, "control.backToGraph"),
             &BACK,
-            |s, _| {
-                if let Panel::Overview {
-                    inspect_machine, ..
-                } = &mut s.panel
-                {
-                    *inspect_machine = None;
-                }
-                s.net_ui.close_controls();
-            },
+            |s, _| s.clear_inspected_machine(),
         ));
     }
     header = header
@@ -1529,9 +1542,9 @@ pub(super) fn machine_detail_panel(
                         .truncate_fade(),
                 )
                 .child(
-                    text(destination)
+                    text(subline)
                         .key("tools-session-detail")
-                        .font(label_font(12., 450.).mono())
+                        .font(label_font(11.5, 480.).mono())
                         .color(ui.muted)
                         .w_full()
                         .min_w(0.)
@@ -1547,35 +1560,36 @@ pub(super) fn machine_detail_panel(
         ))
         .child(glyph_button(
             ui,
+            "detail-panel-more",
+            tr!(ui, "machine.actions"),
+            &MORE,
+            move |s, _| {
+                s.open_overview_menu(crate::app::OverviewMenu::DetailMachine(more_id.clone()))
+            },
+        ))
+        .child(glyph_button(
+            ui,
             "detail-panel-close",
             tr!(ui, "control.closeDetails"),
             &CLOSE,
-            |s, _| {
-                if let Panel::Overview {
-                    inspect_machine, ..
-                } = &mut s.panel
-                {
-                    *inspect_machine = None;
-                }
-                s.net_ui.close_controls();
-            },
+            |s, _| s.clear_inspected_machine(),
         ));
 
+    let border_color = ui.foreground.alpha(if ui.dark { 0.06 } else { 0.085 });
     let mut panel = col()
         .key("overview-machine-detail")
         .h_full()
         .min_h(0.)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
         .fill(ui.panel_bg)
+        .border(1., border_color)
         .child(header)
         .child(connections_body(ui, state, machine_id));
     if full_width {
         panel = panel.w_full().grow(1.).min_w(0.);
     } else {
-        let w = if ui.panel.width >= 1200. { 384. } else { 340. };
-        panel = panel
-            .w(w)
-            .shrink_by(0.)
-            .border_sides([0., 0., 0., 1.], ui.border);
+        panel = panel.w(width).shrink_by(0.);
     }
     panel
 }

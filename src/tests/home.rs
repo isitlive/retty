@@ -2,78 +2,108 @@
 use super::*;
 
 #[test]
-fn home_is_not_a_terminal_and_only_explicit_creation_opens_one() {
+fn connecting_machine_from_control_mode_preserves_work_mode_focus_and_never_spawns_terminals() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     let original = rt.state.focused_id().unwrap();
+    let original_page = rt.state.active_page_id();
     let before = rt.state.session(original).unwrap().input_version();
     let initial = rt.state.config.pages.len();
+
     rt.state.connect_machine("local");
     rt.frame(0.4);
-    assert!(rt.find("machine-home").is_some());
-    assert!(rt.find("add-terminal").is_none());
-    assert_eq!(rt.state.focused_id(), None);
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.machine_home.is_none());
+    assert_eq!(rt.state.active_page_id(), original_page);
+    assert_eq!(rt.state.focused_id(), Some(original));
     type_text(&mut rt, "must-not-reach-pty");
     rt.frame(0.1);
     assert_eq!(rt.state.session(original).unwrap().input_version(), before);
     assert_eq!(rt.state.config.pages.len(), initial);
     assert_eq!(rt.state.sessions.len(), 1);
-    rt.key(Key::Escape.into());
-    rt.frame(0.3);
-    assert_eq!(rt.state.focused_id(), Some(original));
-    rt.update(|s, _| s.open_switcher());
-    rt.frame(0.4);
-    rt.frame(0.4);
+
+    // Clicking the local machine card does NOT open right-side control card or leave Control Mode.
     let (x, y) = rt.find("switch-item-0").unwrap();
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.3);
-    assert_eq!(rt.state.machine_home.as_deref(), Some("local"));
-    assert_eq!(rt.state.sessions.len(), 1);
-    press_button(&mut rt, &format!("home-session-{original}"));
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.inspected_machine().is_none());
+    assert!(rt.find("overview-machine-detail").is_none());
+
+    // Leaving Control Mode via Escape returns cleanly to exact prior Work Mode focus.
+    rt.key(Key::Escape.into());
     rt.frame(0.3);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert_eq!(rt.state.active_page_id(), original_page);
     assert_eq!(rt.state.focused_id(), Some(original));
-    rt.state.connect_machine("local");
-    rt.frame(0.4);
-    press_button(&mut rt, "home-new-terminal");
-    rt.frame(0.3);
-    assert_eq!(rt.state.sessions.len(), 2);
-    assert_ne!(rt.state.focused_id(), Some(original));
-    assert_eq!(rt.state.config.pages.len(), initial);
-    assert!(rt.state.config.active_page().is_root());
+    assert_eq!(rt.state.sessions.len(), 1);
 }
 
 #[test]
 fn workspace_is_defined_before_its_first_terminal() {
     let mut rt = runtime(state_with_terminal());
     let before = rt.state.config.pages.len();
-    rt.state.connect_machine("local");
-    rt.frame(0.);
+    let origin_page = rt.state.active_page_id();
+    let origin_focus = rt.state.focused_id();
+
+    rt.state.open_switcher();
+    rt.frame(0.2);
+    rt.state.create_workspace_on("local");
     rt.frame(0.3);
-    press_button(&mut rt, "home-new-workspace");
-    rt.frame(0.3);
+    assert!(rt.state.in_control_mode());
+    assert!(matches!(
+        rt.state.control_modal,
+        Some(app::ControlModal::Page(_))
+    ));
     assert!(!rt.state.save_page_form());
     rt.state.dismiss_panel();
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
     assert_eq!(rt.state.config.pages.len(), before);
     assert_eq!(rt.state.sessions.len(), 1);
-    rt.state.create_workspace();
+
+    rt.state.create_workspace_on("local");
     rt.state.form_field(0).text = "Build".into();
     rt.state.form_field(1).text = std::env::temp_dir().display().to_string();
     assert!(rt.state.save_page_form());
-    assert_eq!(rt.state.config.active_page().name, "Build");
-    assert_eq!(rt.state.config.active_page().cwd, std::env::temp_dir());
-    assert!(rt.state.machine_home.is_none());
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
+    assert_eq!(
+        rt.state.active_page_id(),
+        origin_page,
+        "saving a new workspace in Control Mode must not steal Work Mode focus"
+    );
+    assert_eq!(rt.state.focused_id(), origin_focus);
     assert_eq!(rt.state.sessions.len(), 1);
-    let page = rt.state.active_page_id();
-    rt.update(|s, _| s.open_switcher());
+    let page = rt
+        .state
+        .config
+        .pages
+        .iter()
+        .find(|p| p.name == "Build")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        rt.state.config.page(&page).unwrap().cwd,
+        std::env::temp_dir()
+    );
     rt.frame(0.3);
     assert!(
         rt.find(&format!("overview-page-{page}")).is_some(),
         "empty workspace must stay visible on Control Mode overview graph"
     );
+    assert!(
+        rt.find(&format!("overview-empty-add-term-{page}"))
+            .is_some(),
+        "empty workspace must expose a dashed + New terminal guide node in Column 3"
+    );
     press_button(&mut rt, &format!("overview-title-{page}"));
     rt.frame(0.4);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert_eq!(rt.state.active_page_id(), page);
     assert_eq!(
         rt.state.sessions.len(),
         1,
@@ -96,13 +126,15 @@ fn browsing_an_offline_destination_never_allocates_a_default_workspace() {
     let id = host.id.clone();
     s.config.upsert_machine(host);
     let old = s.active_page_id();
+    let old_focus = s.focused_id();
     for _ in 0..3 {
         s.connect_machine(&id);
-        assert!(s.current_view().is_none());
-        assert!(s.visible_ids().is_empty());
-        assert_eq!(s.current_machine_id(), id);
+        assert!(s.overview_graph_open());
+        assert!(s.opened_machines.contains(&id));
+        assert!(s.machine_home.is_none());
         assert_eq!(s.config.pages_of(&id).count(), 0);
         assert_eq!(s.active_page_id(), old);
+        assert_eq!(s.focused_id(), old_focus);
         assert_eq!(s.sessions.len(), 1);
     }
 }
@@ -120,7 +152,7 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
     state.config.upsert_machine(remote);
     state.hosts.preview_connected(&id);
     let endpoint = state
-        .machine_endpoint(state.config.machine(&id).unwrap())
+        .connection_endpoint(state.config.machine(&id).unwrap())
         .unwrap();
     state.probes.insert_for_test(
         endpoint,
@@ -143,7 +175,7 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
             rt.frame(0.2);
         }
 
-        // Read-only latency on machine card must never navigate or open details on click.
+        // Read-only latency on minimalist machine card is non-interactive text; clicking the card opens right-side control card.
         let lat_key = format!("overview-machine-latency-{id}");
         let lat_el = rt
             .elements()
@@ -152,33 +184,8 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
             .expect("machine latency readout rendered");
         assert_ne!(lat_el.role, "button");
         assert!(!lat_el.focusable);
-        let (lx, ly) = rt.find(&lat_key).unwrap();
-        rt.pointer_move(lx, ly);
-        rt.pointer_down(lx, ly);
-        rt.pointer_up(lx, ly);
-        rt.frame(0.2);
-        assert!(!rt.state.connections_open());
 
-        // First-level 3-state network mode switch downgrades Auto -> Env -> Off -> Auto in 1 click.
-        press_button(&mut rt, &format!("overview-net-{id}-env"));
-        rt.frame(0.2);
-        let m = rt.state.config.machine(&id).unwrap();
-        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Env);
-        press_button(&mut rt, &format!("overview-net-{id}-off"));
-        rt.frame(0.2);
-        assert!(!rt.state.config.machine(&id).unwrap().share_network);
-        press_button(&mut rt, &format!("overview-net-{id}-auto"));
-        rt.frame(0.2);
-        let m = rt.state.config.machine(&id).unwrap();
-        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Auto);
-
-        // Clicking [Forwards/Details] docks the machine detail panel inside Control Mode.
-        let details_key = format!("overview-machine-details-{id}");
-        if width < 580. {
-            rt.update(|_, tx| tx.scroll_into_view(details_key.clone()));
-            rt.frame(0.2);
-        }
-        press_button(&mut rt, &details_key);
+        press_button(&mut rt, &format!("overview-machine-card-{id}"));
         rt.frame(0.3);
         assert!(rt.state.connections_open());
         assert!(rt.find("overview-machine-detail").is_some());
@@ -189,7 +196,20 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
         assert!(rt.find("latency-history").is_some());
         assert_eq!(rt.state.inspected_machine(), Some(id.as_str()));
 
-        // Top-level Control Mode tabs switch cleanly between Files, Activity, Graph, and Settings.
+        // 3-state network mode segmented control in right-side card switches Auto -> Env -> Off -> Auto in 1 click.
+        press_button(&mut rt, "detail-net-env");
+        rt.frame(0.2);
+        let m = rt.state.config.machine(&id).unwrap();
+        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Env);
+        press_button(&mut rt, "detail-net-off");
+        rt.frame(0.2);
+        assert!(!rt.state.config.machine(&id).unwrap().share_network);
+        press_button(&mut rt, "detail-net-auto");
+        rt.frame(0.2);
+        let m = rt.state.config.machine(&id).unwrap();
+        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Auto);
+
+        // Top-level 3-Tab Control Mode switches cleanly between Files, Settings, and Overview.
         press_button(&mut rt, "control-tab-inbox");
         rt.frame(0.3);
         assert!(rt.state.inbox_open());
@@ -201,9 +221,9 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
         assert!(rt.find("remote-upload").is_some());
         assert_eq!(rt.state.inbox.browser.as_ref().unwrap().host, id);
 
-        press_button(&mut rt, "control-tab-notifications");
+        press_button(&mut rt, "control-tab-settings");
         rt.frame(0.3);
-        assert!(rt.state.notifications_open());
+        assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
 
         press_button(&mut rt, "control-tab-graph");
         rt.frame(0.3);
@@ -233,8 +253,7 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
 
 #[cfg(unix)]
 #[test]
-fn live_status_links_to_the_exact_tab_and_is_not_counted_again_in_history() {
-    use crate::core::notify::{AlertItem, AlertKind};
+fn live_status_surfaces_in_overview_and_jumps_to_exact_tab() {
     let mut s = state_with_terminal();
     let origin = s.focused_id().unwrap();
     let page = s.active_page_id();
@@ -251,37 +270,21 @@ fn live_status_links_to_the_exact_tab_and_is_not_counted_again_in_history() {
     s.pages.get_mut(&page).unwrap().tabs.push(waiting);
     let mut rt = runtime(s);
     rt.frame(0.);
-    rt.update(|s, _| s.open_notifications());
-    rt.frame(0.1);
+    assert_eq!(rt.state.notification_bell_count(), 1);
+    rt.update(|s, _| s.open_attention_in_overview());
     rt.frame(0.2);
-    let row = format!("notify-live-{waiting}");
-    assert_eq!(
-        rt.state.unrecorded_attention().collect::<Vec<_>>(),
-        vec![(waiting, AlertKind::Blocked)]
+    assert!(rt.state.overview_graph_open());
+    assert!(
+        rt.find(&format!("overview-term-signal-{waiting}"))
+            .is_some()
     );
-    press_button(&mut rt, &row);
+    assert!(rt.state.jump_next_attention());
     rt.frame(0.2);
     assert_eq!(rt.state.focused_id(), Some(waiting));
-    assert!(!rt.state.notifications_open());
-    rt.update(|s, _| {
-        s.activate_terminal(origin);
-        let alert = AlertItem {
-            id: 51,
-            session_id: waiting,
-            page_id: page.clone(),
-            machine_name: "Local".into(),
-            tab_title: "review".into(),
-            kind: AlertKind::Blocked,
-            created_at: 0.,
-            expires_at: 15.,
-        };
-        s.notify_center
-            .record_alerts(&[alert], std::time::Instant::now());
-        s.open_notifications();
-    });
-    rt.frame(0.3);
-    assert_eq!(rt.state.unrecorded_attention().count(), 0);
-    assert!(rt.find(&row).is_none() && rt.find("notify-item-51").is_some());
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    rt.update(|s, _| s.activate_terminal(origin));
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(origin));
 }
 
 #[test]
@@ -293,12 +296,26 @@ fn empty_workspace_survives_relaunch_until_a_terminal_is_requested() {
     let open = || AppState::open(dir.path().into(), || Ok(None));
     let mut first = open();
     assert_eq!(first.sessions.len(), 1, "a first local launch has a shell");
-    first.connect_machine("local");
-    first.create_workspace();
+    let before_page = first.active_page_id();
+    first.create_workspace_on("local");
     first.form_field(0).text = "Build".into();
     first.form_field(1).text = dir.path().display().to_string();
     assert!(first.save_page_form());
-    let id = first.active_page_id();
+    assert_eq!(
+        first.active_page_id(),
+        before_page,
+        "creating a workspace in Control Mode preserves Work Mode active_page_id"
+    );
+    let id = first
+        .config
+        .pages
+        .iter()
+        .find(|p| p.name == "Build")
+        .unwrap()
+        .id
+        .clone();
+    first.close_panel();
+    first.select_page(&id);
     drop(first);
 
     let second = open();
@@ -322,18 +339,33 @@ fn new_workspace_accepts_the_name_immediately_and_enter_leaves_it_empty() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     let original = rt.state.focused_id().unwrap();
+    let origin_page = rt.state.active_page_id();
     let before = rt.state.session(original).unwrap().input_version();
-    rt.state.connect_machine("local");
+    rt.state.open_switcher();
     rt.frame(0.3);
-    press_button(&mut rt, "home-new-workspace");
+    rt.state.create_workspace_on("local");
     rt.frame(0.4);
     rt.frame(0.7);
     assert_eq!(focused_key(&rt).as_deref(), Some("form-field-0"));
     type_text(&mut rt, "alpha");
     rt.key(Key::Enter.into());
     rt.frame(1.);
-    assert_eq!(rt.state.config.active_page().name, "alpha");
+    assert!(rt.state.overview_graph_open());
+    assert!(rt.state.control_modal.is_none());
+    assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(rt.state.sessions.len(), 1);
     assert_eq!(rt.state.session(original).unwrap().input_version(), before);
-    assert!(rt.find("empty-new-terminal").is_some());
+    let alpha_id = rt
+        .state
+        .config
+        .pages
+        .iter()
+        .find(|p| p.name == "alpha")
+        .expect("alpha workspace saved")
+        .id
+        .clone();
+    assert!(
+        rt.find(&format!("overview-empty-add-term-{alpha_id}"))
+            .is_some()
+    );
 }

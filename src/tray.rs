@@ -18,7 +18,6 @@ struct Summary {
     servers: usize,
     unread: usize,
     attention: usize,
-    unread_notifications: usize,
     network: Vec<(String, String, usize)>,
     language: Language,
 }
@@ -66,14 +65,11 @@ impl Summary {
         #[cfg(not(unix))]
         let unread = 0;
         let attention = state.attention_summary().map_or(0, |(_, count)| count);
-        let unread_notifications =
-            state.notify_center.unread_count() + state.unrecorded_attention().count();
         Self {
             terminals,
             servers,
             unread,
             attention,
-            unread_notifications,
             network,
             language,
         }
@@ -110,10 +106,6 @@ impl Summary {
                 tr!(@get lang,"tray.nextAttention",count=self.attention),
             ));
         }
-        items.push(TrayItem::action(
-            "notifications",
-            tr!(@get lang,"tray.notifications",unread=self.unread_notifications),
-        ));
         #[cfg(unix)]
         items.push(TrayItem::action(
             "inbox",
@@ -148,13 +140,16 @@ impl AppState {
             "next_attention" => {
                 self.jump_next_attention();
             }
-            "notifications" => self.open_notifications(),
             "inbox" => self.open_inbox(),
             "settings" => self.open_settings(),
-            "help" => self.open_settings(),
+            "help" => self.open_help_settings(),
             "tools" => {
                 let host = self.current_machine_id().to_owned();
-                self.inspect_machine_in_overview(&host);
+                if self.config.machine(&host).is_some_and(|m| !m.is_local()) {
+                    self.inspect_machine_in_overview(&host);
+                } else {
+                    self.open_switcher();
+                }
             }
             _ => {
                 if let Some(id) = action.strip_prefix("server:")
@@ -279,7 +274,7 @@ mod tests {
         assert!(items.iter().any(
             |item| matches!(item, TrayItem::Action { id, enabled: true, .. } if id == "inbox")
         ));
-        for required in ["new_terminal", "switcher", "notifications", "help", "docs"] {
+        for required in ["new_terminal", "switcher", "help", "docs"] {
             assert!(
                 items
                     .iter()
@@ -294,7 +289,10 @@ mod tests {
         assert_eq!(rt.state.form_field(0).text, "18");
         rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("help", tx));
-        assert!(matches!(rt.state.panel, Panel::Settings(_)));
+        assert!(matches!(
+            &rt.state.panel,
+            Panel::Settings(f) if f.tab == crate::manage::SettingsTab::Help
+        ));
         rt.state.close_panel();
         #[cfg(unix)]
         {
@@ -303,10 +301,7 @@ mod tests {
             rt.state.close_panel();
         }
         rt.update(|s, tx| s.tray_action("tools", tx));
-        assert!(rt.state.connections_open());
-        rt.state.close_panel();
-        rt.update(|s, tx| s.tray_action("notifications", tx));
-        assert!(rt.state.notifications_open());
+        assert!(rt.state.overview_graph_open());
         rt.state.close_panel();
         rt.update(|s, tx| s.tray_action("switcher", tx));
         assert!(rt.state.overview_graph_open());

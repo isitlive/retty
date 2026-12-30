@@ -837,7 +837,7 @@ impl AppConfig {
     }
 
     /// Adds a page on `machine_id`, makes it active and returns its id.
-    pub fn new_page(&mut self, machine_id: &str) -> Option<String> {
+    pub fn insert_page(&mut self, machine_id: &str) -> Option<String> {
         let machine = self.machine(machine_id)?.clone();
         let taken: Vec<&str> = self.pages.iter().map(|page| page.name.as_str()).collect();
         let name = (1..)
@@ -853,6 +853,11 @@ impl AppConfig {
             .rposition(|page| page.machine_id == machine.id)
             .map_or(self.pages.len(), |index| index + 1);
         self.pages.insert(at, page);
+        Some(id)
+    }
+
+    pub fn new_page(&mut self, machine_id: &str) -> Option<String> {
+        let id = self.insert_page(machine_id)?;
         self.active_page_id.clone_from(&id);
         Some(id)
     }

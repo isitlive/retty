@@ -156,17 +156,31 @@ impl Machine {
 impl Panel {
     pub(crate) fn machine_form(&self) -> Option<&MachineForm> {
         match self {
-            Self::Machine(f) => Some(f),
             Self::Settings(f) if f.tab == SettingsTab::Servers => f.servers.editor.as_deref(),
             _ => None,
         }
     }
     pub(crate) fn machine_form_mut(&mut self) -> Option<&mut MachineForm> {
         match self {
-            Self::Machine(f) => Some(f),
             Self::Settings(f) if f.tab == SettingsTab::Servers => f.servers.editor.as_deref_mut(),
             _ => None,
         }
+    }
+}
+
+impl AppState {
+    pub(crate) fn active_machine_form(&self) -> Option<&MachineForm> {
+        if let Some(ControlModal::Machine(f)) = &self.control_modal {
+            return Some(f);
+        }
+        self.panel.machine_form()
+    }
+
+    pub(crate) fn active_machine_form_mut(&mut self) -> Option<&mut MachineForm> {
+        if let Some(ControlModal::Machine(f)) = &mut self.control_modal {
+            return Some(f);
+        }
+        self.panel.machine_form_mut()
     }
 }
 
@@ -212,7 +226,7 @@ impl AppState {
     }
 
     pub(crate) fn active_server_changed(&self) -> bool {
-        self.panel.machine_form().is_some_and(|form| {
+        self.active_machine_form().is_some_and(|form| {
             form.id
                 .as_deref()
                 .and_then(|id| self.config.machine(id))
@@ -246,7 +260,11 @@ impl AppState {
             self.open_machine_form(Some(id));
             return;
         }
-        self.open_servers_settings();
+        let return_to_overview = self
+            .overview_graph_open()
+            .then(|| self.inspected_machine().map(str::to_owned));
+        self.open_settings_inner(false, return_to_overview);
+        self.settings_tab(SettingsTab::Servers);
         self.select_server(id);
     }
 
@@ -398,8 +416,7 @@ impl AppState {
     }
 
     pub fn server_field(&mut self, index: usize) -> &mut TextEdit {
-        self.panel
-            .machine_form_mut()
+        super::active_machine_form_parts(&mut self.control_modal, &mut self.panel)
             .and_then(|f| f.fields.get_mut(index))
             .unwrap_or(&mut self.scratch)
     }
@@ -432,7 +449,7 @@ impl AppState {
     pub fn pick_key(&mut self, target: KeyTarget, tx: &mut Tx) {
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         let token = self.key_picker_id;
-        let machine = self.panel.machine_form().and_then(|m| m.id.clone());
+        let machine = self.active_machine_form().and_then(|m| m.id.clone());
         tx.open_file(
             rune::FileDialogOptions {
                 title: tr!("machine.identity").into(),
@@ -441,7 +458,7 @@ impl AppState {
             },
             move |s: &mut Self, result, _| {
                 if token != s.key_picker_id
-                    || s.panel.machine_form().and_then(|m| m.id.as_ref()) != machine.as_ref()
+                    || s.active_machine_form().and_then(|m| m.id.as_ref()) != machine.as_ref()
                 {
                     return;
                 }
@@ -468,14 +485,13 @@ impl AppState {
                         }
                     }
                     KeyTarget::Machine => {
-                        if let Some(m) = s.panel.machine_form_mut() {
+                        if let Some(m) = s.active_machine_form_mut() {
                             m.fields[4] = TextEdit::new(raw);
                         }
                     }
                     KeyTarget::Channel(id) => {
                         if let Some(route) = s
-                            .panel
-                            .machine_form_mut()
+                            .active_machine_form_mut()
                             .and_then(|f| f.routes.iter_mut().find(|r| r.id == id))
                         {
                             route.identity_file = Some(path);

@@ -8,13 +8,10 @@ use crate::terminal::{SessionStatus, TerminalSession};
 
 impl AppState {
     /// Opens the confirmation modal for killing all tasks on `host` and disconnecting.
+    /// Keeps the opaque Control Mode surface behind the confirmation prompt so the
+    /// terminal plane never bleeds through.
     pub fn request_kill_host(&mut self, host: &str) {
-        if matches!(
-            &self.panel,
-            crate::app::Panel::Overview { .. } | crate::app::Panel::ConnectPicker { .. }
-        ) {
-            self.close_panel();
-        }
+        self.ensure_control_surface();
         self.confirm_delete =
             Some(DeleteTarget::KillHost(host.to_owned())).filter(|t| t.valid(self));
     }
@@ -67,6 +64,15 @@ impl AppState {
                 session.disconnect(SessionStatus::Dormant);
             }
         }
+        self.opened_machines.remove(host);
+        if let crate::app::Panel::Overview {
+            inspect_machine, ..
+        } = &mut self.panel
+            && inspect_machine.as_deref() == Some(host)
+        {
+            *inspect_machine = None;
+            self.net_ui.close_controls();
+        }
         if let Some(entry) = removed_entry {
             let _ = std::thread::Builder::new()
                 .name("retty-detach-host".into())
@@ -106,6 +112,15 @@ impl AppState {
             host: host.to_owned(),
         });
         let removed_entry = self.teardown_host_entry(host);
+        self.opened_machines.remove(host);
+        if let crate::app::Panel::Overview {
+            inspect_machine, ..
+        } = &mut self.panel
+            && inspect_machine.as_deref() == Some(host)
+        {
+            *inspect_machine = None;
+            self.net_ui.close_controls();
+        }
 
         if removed_entry.is_some() || !tracked_daemon_ids.is_empty() {
             let _ = std::thread::Builder::new()
@@ -150,10 +165,20 @@ impl AppState {
             }
         }
 
+        self.opened_machines.remove(host);
+        if let crate::app::Panel::Overview {
+            inspect_machine, ..
+        } = &mut self.panel
+            && inspect_machine.as_deref() == Some(host)
+        {
+            *inspect_machine = None;
+            self.net_ui.close_controls();
+        }
         let active_on_host = self
             .config
             .page(&self.config.active_page_id)
             .is_some_and(|p| p.machine_id == host);
+        let in_control = self.in_control_mode();
         if active_on_host {
             let fallback_page = self
                 .config
@@ -169,12 +194,21 @@ impl AppState {
                 .or_else(|| self.config.pages.iter().find(|p| p.machine_id != host))
                 .map(|p| p.id.clone());
             if let Some(page_id) = fallback_page {
-                self.select_page(&page_id);
-                self.ensure_terminal();
+                if in_control {
+                    self.config.active_page_id = page_id.clone();
+                    if self.pages.get(&page_id).is_none_or(|v| v.tabs.is_empty()) {
+                        self.add_terminal_in_page(&page_id);
+                    }
+                } else {
+                    self.select_page(&page_id);
+                    self.ensure_terminal();
+                }
             }
         }
 
-        self.focus_requested = true;
+        if !in_control {
+            self.focus_requested = true;
+        }
         self.refresh_notify_hud();
         self.acknowledge(tr!("host.killed", name = machine_name));
         self.save();

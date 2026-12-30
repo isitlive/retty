@@ -242,7 +242,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, machine: &Machine, width: f32, hei
         .h_full()
         .radius(CARD_RADIUS)
         .clip_rounded(CARD_RADIUS)
-        .border(1., ui.foreground.alpha(if ui.dark { 0.085 } else { 0.10 }))
+        .border(1., ui.foreground.alpha(if ui.dark { 0.055 } else { 0.075 }))
         .fill(c(ui.terminal.background))
         .scroll(rune::ScrollSpec::default())
         .focusable(true)

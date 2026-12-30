@@ -171,14 +171,6 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             |s, _| s.toggle_tools(),
         ),
         item(
-            tr!(@get lang, "notify.openDrawer"),
-            "view-notifications",
-            Some(view),
-            |s, _| {
-                s.open_notifications();
-            },
-        ),
-        item(
             tr!(@get lang, "notify.nextAttention"),
             "view-next-attention",
             Some(view),
@@ -219,6 +211,14 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             |s, _| s.zoom(0.0),
         ),
         // Help menu
+        item(
+            tr!(@get lang, "settings.help"),
+            "help-guide",
+            Some(help),
+            |s, _| {
+                s.open_help_settings();
+            },
+        ),
         item(
             tr!(@get lang, "settings.shortcuts"),
             "help-shortcuts",

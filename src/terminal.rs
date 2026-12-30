@@ -815,11 +815,6 @@ impl TerminalSession {
         session
     }
 
-    #[cfg(all(unix, test))]
-    pub(crate) fn feed_preview_bytes(&mut self, output: &[u8]) {
-        self.parser.process(output);
-    }
-
     #[cfg(all(test, not(unix)))]
     pub fn disconnect(&mut self, status: SessionStatus) {
         self.backend = Backend::Pending(None);

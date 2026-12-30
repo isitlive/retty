@@ -74,43 +74,14 @@ pub(super) const SCENES: &[Scene] = &[
         workspace::desktop(s, i18n::Language::Chinese);
         s.open_switcher();
     }),
-    #[cfg(all(unix, any(test, feature = "tooling")))]
-    ("notifications", |s| {
-        workspace::desktop(s, i18n::Language::Chinese);
-        s.open_notifications();
+    ("help-zh", |s| {
+        chinese(s);
+        s.open_help_settings();
     }),
-    #[cfg(all(unix, any(test, feature = "tooling")))]
-    ("notifications-mixed", |s| {
-        workspace::desktop(s, i18n::Language::Chinese);
-        s.inbox.entries.push(crate::inbox::Entry {
-            phase: crate::inbox::Phase::Received,
-            unread: true,
-            record: crate::inbox::Record {
-                host: "local".into(),
-                machine: "Build 01".into(),
-                file: retty_daemon::Transfer {
-                    id: retty_daemon::TransferId::new_v4(),
-                    name: "report.pdf".into(),
-                    bytes: 42_000,
-                    sha256: "a".repeat(64),
-                    created_at: 1,
-                },
-                received_at: Some(1),
-            },
-        });
-        s.inbox.sent.push(crate::inbox::Dispatch {
-            id: retty_daemon::TransferId::new_v4(),
-            name: "weights.bin".into(),
-            machine: "Build 01".into(),
-            status: crate::inbox::Delivery::Failed("connection reset".into()),
-            time: 1,
-            host: "local".into(),
-            bytes: 1024,
-            source: None,
-            cancel: None,
-            speed: None,
-        });
-        s.open_notifications();
+    ("connect-zh", |s| {
+        directory(s, 4);
+        s.open_switcher();
+        s.open_connection_picker();
     }),
     ("servers", |state| directory(state, 2)),
     ("servers-100", |state| directory(state, 100)),
@@ -149,6 +120,7 @@ pub(super) const SCENES: &[Scene] = &[
     #[cfg(unix)]
     ("inbox", |state| state.open_inbox()),
     ("import", |state| {
+        state.ensure_control_surface();
         let mut form = import::ImportForm {
             input: rune::TextEdit::new(
                 "dev@build.local:2222
@@ -158,7 +130,7 @@ ops@staging",
             ..Default::default()
         };
         form.parse(&state.config);
-        state.panel = app::Panel::Import(Box::new(form));
+        state.control_modal = Some(app::ControlModal::Import(Box::new(form)));
     }),
 ];
 
@@ -245,11 +217,7 @@ Host github.com gitlab.com bitbucket.org",
         ..Default::default()
     };
     form.parse(&state.config);
-    if let app::Panel::Settings(parent) =
-        std::mem::replace(&mut state.panel, app::Panel::Import(Box::new(form)))
-    {
-        state.settings_parent = Some(parent);
-    }
+    state.control_modal = Some(app::ControlModal::Import(Box::new(form)));
 }
 
 #[cfg(all(unix, any(test, feature = "tooling")))]

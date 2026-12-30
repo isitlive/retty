@@ -1482,6 +1482,8 @@ fn source_strip(ui: &Ui, state: &AppState) -> El {
                     text(name)
                         .font(label_font(12.5, if active { 620. } else { 520. }))
                         .color(if active { ui.foreground } else { ui.body })
+                        .max_w(if wide { 180. } else { 116. })
+                        .truncate_fade()
                         .nowrap(),
                 ),
         );
@@ -1518,12 +1520,98 @@ fn source_strip(ui: &Ui, state: &AppState) -> El {
         .w_full()
         .h(46.)
         .px(18.)
-        .gap(10.)
+        .gap(8.)
         .center_y()
         .shrink_by(0.)
         .border_sides([0., 0., 1., 0.], ui.hairline)
         .child(pills)
         .child(send_btn)
+}
+
+fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
+    let inbox = &state.inbox;
+    let has_remote_daemon = state
+        .config
+        .machines
+        .iter()
+        .any(|m| !m.is_local() && m.remote_daemon);
+    let fetch_default_host = active_fetch_host(state);
+    type ClearAction = (&'static str, fn(&mut AppState));
+    let clear_action: Option<ClearAction> = match inbox.filter {
+        Filter::All | Filter::Unread if inbox.clearable_received() > 0 => {
+            Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_received()))
+        }
+        Filter::Sent if inbox.clearable_sent() > 0 => {
+            Some((tr!(ui, "inbox.clearSent"), |s| s.inbox.request_clear_sent()))
+        }
+        Filter::Pending if inbox.clearable_pending() > 0 => {
+            Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_pending()))
+        }
+        _ => None,
+    };
+    let show_read_in_bar = inbox.unread() > 0
+        && inbox.filter != Filter::Sent
+        && inbox.query.text.trim().is_empty()
+        && inbox.filter != Filter::Pending;
+
+    let mut actions = row()
+        .shrink_by(0.)
+        .center_y()
+        .gap(4.)
+        .child(glyph_button(
+            ui,
+            "inbox-search-toggle",
+            tr!(ui, "inbox.search"),
+            &FIND,
+            |s, tx| {
+                s.inbox.search_open = !s.inbox.search_open;
+                if s.inbox.search_open {
+                    tx.focus("inbox-find", false)
+                } else {
+                    s.inbox.clear_search()
+                }
+            },
+        ))
+        .child(glyph_button(
+            ui,
+            "inbox-fetch-toggle",
+            tr!(ui, "inbox.fetch"),
+            &IMPORT,
+            move |s, _| {
+                let host = fetch_default_host.clone();
+                s.inbox.send_draft = None;
+                s.inbox.fetch_open = true;
+                s.inbox.fetch_error = None;
+                s.inbox.fetch_host = Some(host.clone());
+                s.browse_remote_dir(&host, None);
+            },
+        ))
+        .children(has_remote_daemon.then(|| {
+            glyph_button(
+                ui,
+                "inbox-servers",
+                tr!(ui, "inbox.servers"),
+                &SERVER,
+                |s, _| s.inbox.select(Filter::Servers),
+            )
+        }));
+    if let Some((label, action)) = clear_action {
+        actions = actions.child(
+            glyph_button(ui, "inbox-clear", label, &TRASH, move |s, _| action(s))
+                .focusable(true)
+                .preserve_focus_on_press(false),
+        );
+    }
+    if show_read_in_bar {
+        let all: Vec<_> = inbox
+            .entries
+            .iter()
+            .filter(|e| e.unread)
+            .map(|e| e.record.file.id)
+            .collect();
+        actions = actions.child(read_button(ui, "inbox-read", all, false));
+    }
+    actions
 }
 
 pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
@@ -1558,7 +1646,14 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         if inbox.search_open {
             page = page.child(search(ui, state))
         }
-        page = page.child(filters(ui, state));
+        page = page.child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(filters(ui, state).min_w(0.).grow(1.))
+                .child(history_toolbar_actions(ui, state)),
+        );
         let selected_ids = inbox.selected_received_ids();
         if !selected_ids.is_empty() && inbox.filter != Filter::Sent {
             let count = selected_ids.len();
@@ -1684,96 +1779,34 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
             ),
         );
     }
-    if !sending {
-        let has_remote_daemon = state
-            .config
-            .machines
+    if !sending
+        && inbox.unread() > 0
+        && inbox.filter != Filter::Sent
+        && (!inbox.query.text.trim().is_empty() || inbox.filter == Filter::Pending)
+    {
+        let all: Vec<_> = inbox
+            .entries
             .iter()
-            .any(|m| !m.is_local() && m.remote_daemon);
-        let fetch_default_host = active_fetch_host(state);
-        let mut footer = row()
-            .h(if ui.panel.short { 48. } else { 54. })
-            .w_full()
-            .px(18.)
-            .center_y()
-            .gap(6.)
-            .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.075))
-            .fill(ui.raised)
-            .child(glyph_button(
-                ui,
-                "inbox-fetch-toggle",
-                tr!(ui, "inbox.fetch"),
-                &IMPORT,
-                move |s, _| {
-                    let host = fetch_default_host.clone();
-                    s.inbox.send_draft = None;
-                    s.inbox.fetch_open = true;
-                    s.inbox.fetch_error = None;
-                    s.inbox.fetch_host = Some(host.clone());
-                    s.browse_remote_dir(&host, None);
-                },
-            ))
-            .children(has_remote_daemon.then(|| {
-                glyph_button(
-                    ui,
-                    "inbox-servers",
-                    tr!(ui, "inbox.servers"),
-                    &SERVER,
-                    |s, _| s.inbox.select(Filter::Servers),
-                )
-                .size(28., 28.)
-            }))
-            .child(el().grow(1.));
-        type ClearAction = (&'static str, fn(&mut AppState));
-        let clear_action: Option<ClearAction> = match inbox.filter {
-            Filter::All | Filter::Unread if inbox.clearable_received() > 0 => {
-                Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_received()))
-            }
-            Filter::Sent if inbox.clearable_sent() > 0 => {
-                Some((tr!(ui, "inbox.clearSent"), |s| s.inbox.request_clear_sent()))
-            }
-            Filter::Pending if inbox.clearable_pending() > 0 => {
-                Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_pending()))
-            }
-            _ => None,
-        };
-        if let Some((label, action)) = clear_action {
-            footer = footer.child(
-                glyph_button(ui, "inbox-clear", label, &TRASH, move |s, _| action(s))
-                    .focusable(true)
-                    .preserve_focus_on_press(false),
-            );
-        }
-        if inbox.unread() > 0 && inbox.filter != Filter::Sent {
-            let all: Vec<_> = inbox
-                .entries
-                .iter()
-                .filter(|e| e.unread)
-                .map(|e| e.record.file.id)
-                .collect();
-            if !inbox.query.text.trim().is_empty() || inbox.filter == Filter::Pending {
-                let results = inbox
-                    .matching()
-                    .filter(|e| e.unread)
-                    .map(|e| e.record.file.id)
-                    .collect();
-                body = body.child(
-                    row()
-                        .key("inbox-read-scope")
-                        .w_full()
-                        .px(14.)
-                        .py(3.)
-                        .center_y()
-                        .border_sides([1., 0., 0., 0.], ui.hairline)
-                        .child(read_button(ui, "inbox-read-all", all, false))
-                        .child(el().grow(1.))
-                        .child(read_button(ui, "inbox-read", results, true)),
-                );
-            } else {
-                footer = footer.child(read_button(ui, "inbox-read", all, false));
-            }
-        }
-        body = body.child(footer);
+            .filter(|e| e.unread)
+            .map(|e| e.record.file.id)
+            .collect();
+        let results = inbox
+            .matching()
+            .filter(|e| e.unread)
+            .map(|e| e.record.file.id)
+            .collect();
+        body = body.child(
+            row()
+                .key("inbox-read-scope")
+                .w_full()
+                .px(18.)
+                .py(6.)
+                .center_y()
+                .border_sides([1., 0., 0., 0.], ui.hairline)
+                .child(read_button(ui, "inbox-read-all", all, false))
+                .child(el().grow(1.))
+                .child(read_button(ui, "inbox-read", results, true)),
+        );
     }
     body
 }

@@ -160,7 +160,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
             tr!(ui, "machine.hostedHelp"),
             form.remote_daemon,
             |s, _| {
-                if let Some(f) = s.panel.machine_form_mut() {
+                if let Some(f) = s.active_machine_form_mut() {
                     f.remote_daemon = !f.remote_daemon;
                 }
             },
@@ -193,10 +193,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
             body = body
                 .gap(10.)
                 .children(
-                    state
-                        .settings_parent
-                        .is_none()
-                        .then(|| server_tabs(ui, false)),
+                    (!matches!(state.panel, Panel::Settings(_))).then(|| server_tabs(ui, false)),
                 )
                 .child(
                     col()
@@ -231,7 +228,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                         .px(4.)
                         .radius(5.)
                         .on_press(|s: &mut AppState| {
-                            if let Some(f) = s.panel.machine_form_mut() {
+                            if let Some(f) = s.active_machine_form_mut() {
                                 f.advanced = !f.advanced
                             }
                         })
@@ -787,28 +784,27 @@ fn add_server_surface(
     error: Option<&String>,
     actions: El,
 ) -> El {
-    let nested = state.settings_parent.is_some();
+    let in_settings = matches!(state.panel, Panel::Settings(_));
     let compact = ui.panel.width < 740.;
-    let max = if matches!(state.panel, Panel::Import(_)) {
+    let max = if matches!(
+        state.control_modal,
+        Some(crate::app::ControlModal::Import(_))
+    ) {
         1080.
     } else {
         720.
     };
     let margin = ((ui.panel.width - max) * 0.5).max(if compact { 20. } else { 36. });
-    let mut root = col().key("section-server-form").w_full().h_full();
-    if nested {
-        root = root.child(settings::header(
-            ui,
-            state,
-            crate::manage::SettingsTab::Servers,
-        ));
-    }
+    let root = col().key("section-server-form").w_full().h_full();
     let mut top = row()
         .w_full()
         .center_y()
         .gap(10.)
-        .h(if nested { 44. } else { 56. });
-    if nested {
+        .h(TITLEBAR_HEIGHT)
+        .pl(ui.panel.chrome.leading)
+        .pr(ui.panel.chrome.trailing)
+        .window_drag();
+    if in_settings {
         top = top.child(glyph_button(
             ui,
             "server-form-back",
@@ -816,36 +812,34 @@ fn add_server_surface(
             &BACK,
             |s, _| s.dismiss_panel(),
         ));
-    } else {
-        top = top
-            .pl(ui.panel.chrome.leading)
-            .pr(ui.panel.chrome.trailing)
-            .window_drag();
     }
-    top = top.child(
-        text(title.to_owned())
-            .font(label_font(20., 660.))
-            .color(ui.foreground)
-            .min_w(0.)
-            .grow(1.)
-            .truncate_fade(),
-    );
-    if !nested {
-        top = top.child(glyph_button(
+    top = top
+        .child(
+            text(title.to_owned())
+                .font(label_font(18., 650.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        )
+        .child(glyph_button(
             ui,
             "close-panel",
             tr!(ui, "form.close"),
             &CLOSE,
             |s, _| s.dismiss_panel(),
         ));
-    }
     let mut page = col()
         .key("server-form-body")
         .w_full()
         .grow(1.)
         .min_h(0.)
         .px(margin)
-        .pt(if nested && !ui.panel.short { 28. } else { 4. })
+        .pt(if in_settings && !ui.panel.short {
+            20.
+        } else {
+            4.
+        })
         .gap(10.)
         .child(top)
         .child(
@@ -860,7 +854,7 @@ fn add_server_surface(
     if let Some(error) = error {
         page = page.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
     }
-    full_overlay(
+    full_modal_overlay(
         ui,
         state,
         root.child(
@@ -874,14 +868,37 @@ fn add_server_surface(
 }
 
 pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option<El> {
-    let (title, content, save, error, delete) = match &state.panel {
-        Panel::None => return None,
-        Panel::Overview { .. } | Panel::ConnectPicker { .. } => {
-            return Some(super::switcher::view(ui, state, overlays));
+    match &state.panel {
+        Panel::None => None,
+        Panel::Overview { .. } => Some(super::switcher::view(ui, state, overlays)),
+        Panel::CommandMenu { .. } => super::commands::menu(ui, state),
+        Panel::TerminalMenu(_) => super::tabs::menu(ui, state),
+        Panel::Settings(form) => Some(settings::surface(ui, state, form, overlays)),
+        Panel::Permissions { onboarding } => Some(permissions::surface(ui, state, *onboarding)),
+    }
+}
+
+/// Nested management/configuration modals rendered strictly above the opaque
+/// Control Mode surface so the underlying terminal plane is never exposed.
+pub(super) fn control_modal(ui: &Ui, state: &AppState) -> Option<El> {
+    use crate::app::ControlModal;
+    let modal = state.control_modal.as_ref()?;
+    let in_settings = matches!(state.panel, Panel::Settings(_));
+    let (title, content, save, error, delete) = match modal {
+        ControlModal::ConnectPicker {
+            query,
+            selected,
+            selected_for,
+        } => {
+            return Some(super::switcher::connect_view(
+                ui,
+                state,
+                query,
+                *selected,
+                selected_for,
+            ));
         }
-        Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
-        Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),
-        Panel::Machine(form) => {
+        ControlModal::Machine(form) => {
             let local = form
                 .id
                 .as_deref()
@@ -902,27 +919,23 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 !local && form.id.is_some(),
             )
         }
-        Panel::Page(form) if form.new_on.is_some() => (
+        ControlModal::Page(form) if form.new_on.is_some() => (
             tr!(ui, "home.newWorkspace"),
             page(ui, form),
             tr!(ui, "home.createWorkspace").into(),
             form.error.as_ref(),
             false,
         ),
-        Panel::Page(form) => (
+        ControlModal::Page(form) => (
             tr!(ui, "workspace.settings"),
             page(ui, form),
             tr!(ui, "form.save").into(),
             form.error.as_ref(),
             state.config.pages.len() > 1,
         ),
-        Panel::Settings(form) => return Some(settings::surface(ui, state, form, overlays)),
-        Panel::Permissions { onboarding } => {
-            return Some(permissions::surface(ui, state, *onboarding));
-        }
-        Panel::Import(form) => (
+        ControlModal::Import(form) => (
             tr!(ui, "import.title"),
-            import::view(ui, form, state.settings_parent.is_some()),
+            import::view(ui, form, in_settings),
             if form.previewed != form.input.text {
                 tr!(ui, "import.preview").into()
             } else if form.pending.is_some() {
@@ -939,10 +952,10 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ),
     };
     let mut actions = row().key("form-actions").w_full().gap(9.0).center_y();
-    let new_remote_machine = matches!(&state.panel, Panel::Machine(form) if form.id.is_none());
+    let new_remote_machine = matches!(modal, ControlModal::Machine(form) if form.id.is_none());
     let import_can_connect = matches!(
-        &state.panel,
-        Panel::Import(form)
+        modal,
+        ControlModal::Import(form)
             if form.previewed == form.input.text
                 && form.pending.is_none()
                 && form.rows.iter().any(|c| c.selected)
@@ -971,7 +984,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 false,
                 |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
             ))
-            .children(state.settings_parent.is_none().then(|| {
+            .children((!in_settings).then(|| {
                 text_button(
                     ui,
                     "form-import-connect",
@@ -1027,19 +1040,17 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 |s: &mut AppState, _: &mut Tx| s.submit_form(),
             ));
     }
-    if matches!(state.panel, Panel::Import(_))
-        || (new_remote_machine && state.settings_parent.is_some())
-    {
+    if matches!(modal, ControlModal::Import(_)) || (new_remote_machine && in_settings) {
         return Some(add_server_surface(
             ui, state, title, content, error, actions,
         ));
     }
-    let (icon, width, height) = match &state.panel {
-        Panel::Machine(f) if f.id.is_none() && !f.advanced => {
+    let (icon, width, height) = match modal {
+        ControlModal::Machine(f) if f.id.is_none() && !f.advanced => {
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
-        Panel::Page(f) if f.new_on.is_some() => (&ADD_PAGE, 448., 320.),
-        Panel::Page(_) => (&PAGE, 544., 596.),
+        ControlModal::Page(f) if f.new_on.is_some() => (&ADD_PAGE, 448., 320.),
+        ControlModal::Page(_) => (&PAGE, 544., 596.),
         _ => (&SERVER, 548., 592.),
     };
     let mut wrap = col()

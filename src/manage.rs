@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, OverviewMenu, OverviewTab, Panel};
+use crate::app::{AppState, ControlModal, OverviewMenu, OverviewTab, Panel};
 use crate::config::NetworkShareMode;
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_proxy_jump, valid_user};
@@ -18,6 +18,7 @@ pub enum SettingsTab {
     General,
     Servers,
     Shortcuts,
+    Help,
     About,
 }
 
@@ -27,6 +28,7 @@ pub struct SettingsForm {
     pub servers: ServerBrowser,
     pub tab: SettingsTab,
     return_to_inbox: bool,
+    return_to_overview: Option<Option<String>>,
     pub fields: [TextEdit; 1],
     pub appearance: crate::appearance::Appearance,
     pub reduce_motion: bool,
@@ -64,7 +66,7 @@ impl DeleteTarget {
     pub(crate) fn valid(&self, state: &AppState) -> bool {
         match self {
             Self::Page(id) => {
-                (matches!(&state.panel, Panel::Page(form) if form.page_id == *id)
+                (matches!(&state.control_modal, Some(ControlModal::Page(form)) if form.page_id == *id)
                     || matches!(
                         &state.panel,
                         Panel::Overview {
@@ -77,8 +79,7 @@ impl DeleteTarget {
             }
             Self::Machine(id) => {
                 state
-                    .panel
-                    .machine_form()
+                    .active_machine_form()
                     .is_some_and(|form| form.id.as_deref() == Some(id))
                     && state
                         .config
@@ -278,9 +279,34 @@ fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(env)
 }
 
+pub(crate) fn active_machine_form_parts<'a>(
+    modal: &'a mut Option<ControlModal>,
+    panel: &'a mut Panel,
+) -> Option<&'a mut MachineForm> {
+    if let Some(ControlModal::Machine(form)) = modal {
+        return Some(form);
+    }
+    if let Panel::Settings(s) = panel {
+        return s.servers.editor.as_deref_mut();
+    }
+    None
+}
+
 impl AppState {
     /// The text field `index` of the open form (a scratch field once it closed).
     pub fn form_field(&mut self, index: usize) -> &mut TextEdit {
+        match &mut self.control_modal {
+            Some(ControlModal::Import(form)) => return &mut form.input,
+            Some(ControlModal::ConnectPicker { query, .. }) => return query,
+            Some(ControlModal::Machine(form)) => {
+                return form.fields.get_mut(index).unwrap_or(&mut self.scratch);
+            }
+            Some(ControlModal::Page(form)) if index < form.fields.len() => {
+                return &mut form.fields[index];
+            }
+            Some(ControlModal::Page(_)) => return &mut self.scratch,
+            None => {}
+        }
         match &mut self.panel {
             Panel::Settings(form) => {
                 if index < form.fields.len() {
@@ -293,17 +319,13 @@ impl AppState {
                     &mut self.scratch
                 }
             }
-            Panel::Import(form) => &mut form.input,
-            Panel::ConnectPicker { query, .. } => query,
-            Panel::Machine(form) => form.fields.get_mut(index).unwrap_or(&mut self.scratch),
-            Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
             _ => &mut self.scratch,
         }
     }
 
     /// The typed text field for a connection route row in the machine form.
     pub fn route_field(&mut self, row: usize, field: RouteField) -> &mut TextEdit {
-        match self.panel.machine_form_mut() {
+        match active_machine_form_parts(&mut self.control_modal, &mut self.panel) {
             Some(form) => match form.routes.get_mut(row) {
                 Some(route) if route.is_relay => match field {
                     RouteField::Label => &mut route.label,
@@ -323,15 +345,56 @@ impl AppState {
         }
     }
 
+    /// Guarantees the opaque full-screen Control Mode surface is mounted before
+    /// opening any nested `ControlModal` or Control Mode confirmation dialog.
+    pub(crate) fn ensure_control_surface(&mut self) {
+        if !self.in_control_mode() {
+            self.begin_panel();
+            self.panel = Panel::Overview {
+                tab: OverviewTab::Graph,
+                selected: None,
+                last_child: HashMap::new(),
+                inspect_machine: None,
+                menu: None,
+            };
+        } else {
+            self.key_picker_id = self.key_picker_id.wrapping_add(1);
+            self.clear_transient_overlays();
+            self.renaming = None;
+            self.cancel_ime();
+            self.focus_requested = false;
+            if let Panel::Overview { menu, .. } = &mut self.panel {
+                *menu = None;
+            }
+        }
+    }
+
+    /// Closes only the nested `ControlModal` layer, returning cleanly to the
+    /// underlying Control Mode surface (Overview or Settings) without touching Work Mode.
+    pub fn dismiss_control_modal(&mut self) {
+        self.key_picker_id = self.key_picker_id.wrapping_add(1);
+        self.server_other_modal = None;
+        self.confirm_delete = None;
+        self.control_modal = None;
+        self.focus_form = matches!(
+            self.panel,
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                ..
+            }
+        );
+        self.focus_requested = false;
+    }
+
     pub fn close_panel(&mut self) {
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
         self.permissions.core.set_panel_open(false);
+        self.control_modal = None;
+        self.server_other_modal = None;
         self.panel = Panel::None;
         self.scratchpad.zoom_target = None;
         self.scratchpad.drop_hover = false;
-        self.settings_parent = None;
-        self.server_other_tab = None;
         self.focus_form = false;
         self.focus_requested = true;
     }
@@ -401,18 +464,20 @@ impl AppState {
         if self.confirm_delete.is_some() {
             return;
         }
-        let target = match &self.panel {
-            Panel::Page(form) => Some(DeleteTarget::Page(form.page_id.clone())),
-            Panel::Overview {
-                menu: Some(OverviewMenu::Page(id)),
-                ..
-            } => Some(DeleteTarget::Page(id.clone())),
-            Panel::Machine(_) | Panel::Settings(_) => self
-                .panel
-                .machine_form()
-                .and_then(|f| f.id.clone())
-                .map(DeleteTarget::Machine),
-            _ => None,
+        let target = match &self.control_modal {
+            Some(ControlModal::Page(form)) => Some(DeleteTarget::Page(form.page_id.clone())),
+            Some(ControlModal::Machine(form)) => form.id.clone().map(DeleteTarget::Machine),
+            _ => match &self.panel {
+                Panel::Overview {
+                    menu: Some(OverviewMenu::Page(id)),
+                    ..
+                } => Some(DeleteTarget::Page(id.clone())),
+                Panel::Settings(_) => self
+                    .active_machine_form()
+                    .and_then(|f| f.id.clone())
+                    .map(DeleteTarget::Machine),
+                _ => None,
+            },
         };
         self.confirm_delete = target.filter(|target| target.valid(self));
     }
@@ -424,12 +489,12 @@ impl AppState {
             match exit {
                 ServerExit::Close => self.finish_dismiss_panel(),
                 ServerExit::Enter(id) if self.config.machine(&id).is_some() => {
-                    self.close_panel();
+                    self.open_control_tab(OverviewTab::Graph);
                     self.connect_machine(&id);
                 }
                 ServerExit::Enter(_) => {}
                 ServerExit::ControlTab(tab) => {
-                    self.close_panel();
+                    self.panel = Panel::None;
                     self.open_control_tab(tab);
                 }
             }
@@ -460,13 +525,13 @@ impl AppState {
         }
         match target {
             DeleteTarget::Page(id) => {
+                if self.control_modal.is_some() {
+                    self.dismiss_control_modal();
+                }
                 if let Panel::Overview { menu, .. } = &mut self.panel {
                     *menu = None;
-                    self.remove_page_preserving_panel(&id);
-                } else {
-                    self.dismiss_panel();
-                    self.remove_page(&id);
                 }
+                self.remove_page_preserving_panel(&id);
             }
             DeleteTarget::Machine(id) => self.delete_machine(&id),
             DeleteTarget::KillHost(id) => {
@@ -478,8 +543,8 @@ impl AppState {
         }
     }
 
-    /// Escape unwinds nested confirmations, menus, inspector panels, and sub-views top-down
-    /// before leaving Control Mode back to Work Mode.
+    /// Escape unwinds nested confirmations, nested control modals, menus, inspector cards,
+    /// and Control Mode sub-views top-down before leaving Control Mode back to Work Mode.
     pub fn back(&mut self) {
         if let Panel::Settings(form) = &mut self.panel
             && form.servers.pending_exit.take().is_some()
@@ -491,7 +556,9 @@ impl AppState {
             return;
         }
         if self.closing.take().is_some() {
-            self.focus_requested = true;
+            if !self.in_control_mode() {
+                self.focus_requested = true;
+            }
             return;
         }
         if self.confirm_delete.take().is_some() {
@@ -502,6 +569,15 @@ impl AppState {
         }
         if self.renaming.is_some() {
             self.cancel_rename();
+            return;
+        }
+        if let Some(modal) = &mut self.control_modal {
+            if let ControlModal::Import(form) = modal
+                && form.key_options.take().is_some()
+            {
+                return;
+            }
+            self.dismiss_control_modal();
             return;
         }
         if let Panel::Overview {
@@ -573,19 +649,10 @@ impl AppState {
                     self.close_panel();
                     return;
                 }
-                OverviewTab::Notifications => {
-                    self.close_panel();
-                    return;
-                }
             }
         }
         if !matches!(self.panel, Panel::None) {
             if self.back_in_servers() {
-                return;
-            }
-            if let Panel::Import(form) = &mut self.panel
-                && form.key_options.take().is_some()
-            {
                 return;
             }
             if let Panel::Settings(form) = &mut self.panel
@@ -619,6 +686,8 @@ impl AppState {
     }
 
     pub(crate) fn open_control_tab(&mut self, tab: OverviewTab) {
+        self.control_modal = None;
+        self.server_other_modal = None;
         if let Panel::Overview {
             tab: cur,
             inspect_machine,
@@ -640,9 +709,6 @@ impl AppState {
         }
         self.begin_panel();
         self.focus_form = tab == OverviewTab::Graph;
-        if tab == OverviewTab::Graph {
-            self.overview_zoom = rune_kit_core::ZoomPan::new();
-        }
         self.panel = Panel::Overview {
             tab,
             selected: None,
@@ -656,6 +722,8 @@ impl AppState {
     }
 
     pub fn switch_control_tab(&mut self, tab: OverviewTab) {
+        self.control_modal = None;
+        self.server_other_modal = None;
         if matches!(self.panel, Panel::Settings(_)) {
             if !self.apply_settings_now() {
                 return;
@@ -666,7 +734,6 @@ impl AppState {
         }
         match tab {
             OverviewTab::Graph => self.open_switcher(),
-            OverviewTab::Notifications => self.open_notifications(),
             #[cfg(unix)]
             OverviewTab::Inbox => self.open_inbox(),
         }
@@ -702,6 +769,7 @@ impl AppState {
     }
 
     pub fn inspect_machine_in_overview(&mut self, id: &str) {
+        let is_remote = self.config.machine(id).is_some_and(|m| !m.is_local());
         if !matches!(self.panel, Panel::Overview { .. }) {
             self.open_control_tab(OverviewTab::Graph);
         }
@@ -714,10 +782,14 @@ impl AppState {
         {
             *tab = OverviewTab::Graph;
             *menu = None;
-            *inspect_machine = Some(id.to_owned());
+            *inspect_machine = is_remote.then(|| id.to_owned());
         }
         self.net_ui.forward_form_open = false;
         self.net_ui.forward_error = None;
+        if !is_remote {
+            self.net_ui.close_controls();
+            return;
+        }
         #[cfg(unix)]
         if self.config.machine(id).is_some_and(|m| {
             !m.is_local()
@@ -731,20 +803,6 @@ impl AppState {
             .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
         {
             self.probe_net_helper(id);
-        }
-    }
-
-    pub fn toggle_inspect_machine(&mut self, id: &str) {
-        if self.inspected_machine() == Some(id) {
-            if let Panel::Overview {
-                inspect_machine, ..
-            } = &mut self.panel
-            {
-                *inspect_machine = None;
-                self.net_ui.close_controls();
-            }
-        } else {
-            self.inspect_machine_in_overview(id);
         }
     }
 
@@ -762,7 +820,13 @@ impl AppState {
             self.close_panel();
         } else {
             let machine = self.current_machine_id().to_owned();
-            self.inspect_machine_in_overview(&machine);
+            if self.config.machine(&machine).is_some_and(|m| !m.is_local()) {
+                self.inspect_machine_in_overview(&machine);
+            } else if self.overview_graph_open() {
+                self.close_panel();
+            } else {
+                self.open_switcher();
+            }
         }
     }
 
@@ -821,21 +885,37 @@ impl AppState {
     }
 
     pub fn dismiss_panel(&mut self) {
+        if self.control_modal.is_some() {
+            self.dismiss_control_modal();
+            return;
+        }
         if !self.pause_server_exit(ServerExit::Close) {
             self.finish_dismiss_panel();
         }
     }
 
     fn finish_dismiss_panel(&mut self) {
-        self.server_other_tab = None;
+        self.server_other_modal = None;
         if matches!(self.panel, Panel::Permissions { .. }) {
             let effects = self.permissions.core.dismiss();
             self.apply_permission_effects_without_close(effects);
+            if let Some(form) = self.permissions_return_settings.take() {
+                self.panel = Panel::Settings(form);
+                self.focus_form = false;
+                return;
+            }
         }
-        if let Some(parent) = self.settings_parent.take() {
-            self.panel = Panel::Settings(parent);
+        if let Panel::Settings(form) = &mut self.panel
+            && let Some(inspected) = form.return_to_overview.take()
+        {
+            self.panel = Panel::None;
             self.focus_form = false;
-            self.confirm_delete = None;
+            self.open_control_tab(OverviewTab::Graph);
+            if let Some(host) = inspected
+                && self.config.machine(&host).is_some_and(|m| !m.is_local())
+            {
+                self.inspect_machine_in_overview(&host);
+            }
         } else if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
             self.panel = Panel::None;
             self.focus_form = false;
@@ -844,6 +924,21 @@ impl AppState {
         } else {
             self.close_panel();
         }
+    }
+
+    pub fn clear_inspected_machine(&mut self) {
+        if let Panel::Overview {
+            inspect_machine,
+            menu,
+            ..
+        } = &mut self.panel
+        {
+            *inspect_machine = None;
+            if matches!(menu, Some(OverviewMenu::DetailMachine(_))) {
+                *menu = None;
+            }
+        }
+        self.net_ui.close_controls();
     }
 
     pub(crate) fn begin_panel(&mut self) {
@@ -857,6 +952,26 @@ impl AppState {
     }
 
     pub fn submit_form(&mut self) {
+        match &self.control_modal {
+            Some(ControlModal::Page(_)) => {
+                self.save_page_form();
+                return;
+            }
+            Some(ControlModal::Machine(form)) if form.id.is_none() => {
+                self.save_and_connect_machine_form();
+                return;
+            }
+            Some(ControlModal::Machine(_)) => {
+                self.save_machine_form();
+                return;
+            }
+            Some(ControlModal::Import(_)) => {
+                self.import_selected();
+                return;
+            }
+            Some(ControlModal::ConnectPicker { .. }) => return,
+            None => {}
+        }
         match &self.panel {
             Panel::Settings(f) if f.tab == SettingsTab::Servers && f.servers.editor.is_some() => {
                 self.save_machine_form();
@@ -866,20 +981,9 @@ impl AppState {
                     self.dismiss_panel();
                 }
             }
-            Panel::Page(_) => {
-                self.save_page_form();
-            }
-            Panel::Machine(form) if form.id.is_none() => {
-                self.save_and_connect_machine_form();
-            }
-            Panel::Machine(_) => {
-                self.save_machine_form();
-            }
-            Panel::Import(_) => self.import_selected(),
             Panel::Permissions { .. } => self.dismiss_panel(),
             Panel::None
             | Panel::Overview { .. }
-            | Panel::ConnectPicker { .. }
             | Panel::CommandMenu { .. }
             | Panel::TerminalMenu(_) => {}
         }
@@ -898,7 +1002,7 @@ impl AppState {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub fn open_inbox_with_filter(&mut self, filter: crate::inbox::Filter) {
         self.open_inbox();
         self.inbox.select(filter);
@@ -906,19 +1010,30 @@ impl AppState {
 
     pub fn open_settings(&mut self) {
         let return_to_inbox = self.inbox_open();
-        self.open_settings_inner(return_to_inbox);
+        self.open_settings_inner(return_to_inbox, None);
     }
 
     pub fn switch_to_settings_tab(&mut self) {
-        if matches!(self.panel, Panel::Settings(_)) {
+        self.control_modal = None;
+        self.server_other_modal = None;
+        if let Panel::Settings(form) = &mut self.panel {
+            form.return_to_overview = None;
+            form.return_to_inbox = false;
             return;
         }
-        self.open_settings_inner(false);
+        self.open_settings_inner(false, None);
     }
 
-    fn open_settings_inner(&mut self, return_to_inbox: bool) {
+    pub(crate) fn open_settings_inner(
+        &mut self,
+        return_to_inbox: bool,
+        return_to_overview: Option<Option<String>>,
+    ) {
+        self.control_modal = None;
+        self.server_other_modal = None;
         self.begin_panel();
-        self.focus_form = !return_to_inbox && self.window_width >= 680.0;
+        self.focus_form =
+            !return_to_inbox && return_to_overview.is_none() && self.window_width >= 680.0;
         self.font_pickers = Default::default();
         self.language_picker = Default::default();
         self.font_catalog.load(self.wake.clone());
@@ -929,6 +1044,7 @@ impl AppState {
                 SettingsTab::Appearance
             },
             return_to_inbox,
+            return_to_overview,
             servers: ServerBrowser::new(&self.config),
             appearance: self.config.appearance.clone(),
             fields: [edit(self.config.font_size.to_string())],
@@ -1062,9 +1178,14 @@ impl AppState {
         self.settings_tab(SettingsTab::About);
     }
 
+    pub fn open_help_settings(&mut self) {
+        self.open_settings();
+        self.settings_tab(SettingsTab::Help);
+    }
+
     pub fn settings_tab(&mut self, tab: SettingsTab) {
-        if self.settings_parent.is_some() {
-            self.dismiss_panel();
+        if self.control_modal.is_some() {
+            self.dismiss_control_modal();
         }
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         if let Panel::Settings(f) = &mut self.panel {
@@ -1235,37 +1356,34 @@ impl AppState {
         changed
     }
 
-    fn begin_server_panel(&mut self) {
-        if matches!(self.panel, Panel::Settings(_))
-            && let Panel::Settings(form) = std::mem::replace(&mut self.panel, Panel::None)
-        {
-            self.settings_parent = Some(form);
-        }
-        self.begin_panel();
+    fn begin_control_modal(&mut self) {
+        self.ensure_control_surface();
+        self.focus_form = true;
     }
+
     pub fn switch_server_method(&mut self) {
-        let current = std::mem::replace(&mut self.panel, Panel::None);
-        if let Some(prev) = self.server_other_tab.take() {
-            self.focus_form = matches!(prev, Panel::Machine(_));
-            self.panel = prev;
-        } else if matches!(current, Panel::Machine(_)) {
+        let current = self.control_modal.take();
+        if let Some(prev) = self.server_other_modal.take() {
+            self.focus_form = matches!(prev, ControlModal::Machine(_));
+            self.control_modal = Some(prev);
+        } else if matches!(current, Some(ControlModal::Machine(_))) {
             self.open_import();
         } else {
             self.open_machine_form(None);
         }
-        self.server_other_tab = Some(current);
+        self.server_other_modal = current;
     }
 
     pub fn open_import(&mut self) {
-        self.begin_server_panel();
+        self.begin_control_modal();
         self.focus_form = false;
         let mut form = ImportForm::default();
         form.load(home_dir().join(".ssh"), self.wake.clone());
-        self.panel = Panel::Import(Box::new(form));
+        self.control_modal = Some(ControlModal::Import(Box::new(form)));
     }
 
     pub fn import_selected(&mut self) {
-        let Panel::Import(form) = &mut self.panel else {
+        let Some(ControlModal::Import(form)) = &mut self.control_modal else {
             return;
         };
         if form.previewed != form.input.text {
@@ -1293,7 +1411,7 @@ impl AppState {
             machine.remote_daemon = cfg!(unix) && !form.direct;
             self.config.upsert_machine(machine);
         }
-        self.dismiss_panel();
+        self.dismiss_control_modal();
         if let Some(id) = first {
             self.reveal_saved_server(&id);
         }
@@ -1305,8 +1423,8 @@ impl AppState {
 
     pub fn open_machine_form(&mut self, id: Option<&str>) {
         let form = Self::make_machine_form(id.and_then(|id| self.config.machine(id)).cloned());
-        self.begin_server_panel();
-        self.panel = Panel::Machine(Box::new(form));
+        self.begin_control_modal();
+        self.control_modal = Some(ControlModal::Machine(Box::new(form)));
     }
 
     fn make_machine_form(machine: Option<Machine>) -> MachineForm {
@@ -1410,7 +1528,7 @@ impl AppState {
     }
 
     pub fn add_machine_route(&mut self) {
-        if let Some(form) = self.panel.machine_form_mut() {
+        if let Some(form) = self.active_machine_form_mut() {
             if form.routes.len() >= 8 {
                 return;
             }
@@ -1458,7 +1576,7 @@ impl AppState {
     }
 
     pub fn add_machine_relay_route(&mut self) {
-        let exclude = match self.panel.machine_form() {
+        let exclude = match self.active_machine_form() {
             Some(form) => form.id.clone(),
             _ => return,
         };
@@ -1471,7 +1589,7 @@ impl AppState {
             .as_deref()
             .and_then(|id| self.resolve_jump_relay(id));
 
-        if let Some(form) = self.panel.machine_form_mut() {
+        if let Some(form) = self.active_machine_form_mut() {
             if form.routes.len() >= 8 {
                 return;
             }
@@ -1543,7 +1661,7 @@ impl AppState {
 
     /// Cycles a relay route between configured Jump Servers and Custom Relay mode.
     pub fn cycle_relay_jump_machine(&mut self, index: usize) {
-        let (exclude, current) = match self.panel.machine_form() {
+        let (exclude, current) = match self.active_machine_form() {
             Some(form) => match form.routes.get(index) {
                 Some(route) if route.is_relay => (form.id.clone(), route.jump_machine_id.clone()),
                 _ => return,
@@ -1561,7 +1679,7 @@ impl AppState {
         let jump_info = next_id
             .as_deref()
             .and_then(|id| self.resolve_jump_relay(id));
-        if let Some(form) = self.panel.machine_form_mut()
+        if let Some(form) = self.active_machine_form_mut()
             && let Some(route) = form.routes.get_mut(index)
         {
             if let (Some(jid), Some((jname, server, token))) = (next_id, jump_info) {
@@ -1580,7 +1698,7 @@ impl AppState {
     }
 
     pub fn regenerate_relay_token(&mut self, index: usize) {
-        if let Some(form) = self.panel.machine_form_mut()
+        if let Some(form) = self.active_machine_form_mut()
             && let Some(route) = form.routes.get_mut(index)
             && route.is_relay
         {
@@ -1590,7 +1708,7 @@ impl AppState {
     }
 
     pub fn copy_relay_command(&mut self, index: usize, tx: &mut rune::Tx) {
-        let Some(form) = self.panel.machine_form_mut() else {
+        let Some(form) = self.active_machine_form_mut() else {
             return;
         };
         let Some(route) = form.routes.get(index) else {
@@ -1613,7 +1731,7 @@ impl AppState {
     }
 
     pub fn remove_machine_route(&mut self, index: usize) {
-        if let Some(form) = self.panel.machine_form_mut()
+        if let Some(form) = self.active_machine_form_mut()
             && index < form.routes.len()
             && (form.id.is_none() || form.routes.len() > 1)
         {
@@ -1623,7 +1741,7 @@ impl AppState {
     }
 
     pub fn move_machine_route(&mut self, index: usize, delta: isize) {
-        if let Some(form) = self.panel.machine_form_mut() {
+        if let Some(form) = self.active_machine_form_mut() {
             let target = index as isize + delta;
             if target >= 0 && (target as usize) < form.routes.len() {
                 form.routes.swap(index, target as usize);
@@ -1632,7 +1750,7 @@ impl AppState {
     }
 
     pub fn set_machine_route_policy(&mut self, policy: RoutePolicy) {
-        if let Some(form) = self.panel.machine_form_mut() {
+        if let Some(form) = self.active_machine_form_mut() {
             form.route_policy = policy;
         }
     }
@@ -1648,15 +1766,15 @@ impl AppState {
     }
 
     pub fn toggle_form_share(&mut self) {
-        if let Some(form) = self.panel.machine_form_mut() {
+        if let Some(form) = self.active_machine_form_mut() {
             form.share_network = !form.share_network;
         }
     }
 
     /// Validates and saves the machine form. Returns whether it was saved.
     pub fn save_machine_form(&mut self) -> bool {
-        let inline = matches!(self.panel, Panel::Settings(_));
-        let Some(form) = self.panel.machine_form_mut() else {
+        let inline = self.control_modal.is_none() && matches!(self.panel, Panel::Settings(_));
+        let Some(form) = active_machine_form_parts(&mut self.control_modal, &mut self.panel) else {
             return false;
         };
         let value = |i: usize| form.fields[i].text.trim().to_owned();
@@ -1993,7 +2111,7 @@ impl AppState {
             }
         }
         if !inline {
-            self.dismiss_panel();
+            self.dismiss_control_modal();
         }
         self.reveal_saved_server(&id);
         self.save();
@@ -2024,14 +2142,23 @@ impl AppState {
         }
         #[cfg(unix)]
         self.detach_host(id);
+        self.opened_machines.remove(id);
         self.net_ui.invalidate_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);
         if self.machine_home.as_deref() == Some(id) {
             self.machine_home = None;
         }
-        if !matches!(self.panel, Panel::Settings(_)) {
-            self.dismiss_panel();
+        if let Panel::Overview {
+            inspect_machine, ..
+        } = &mut self.panel
+            && inspect_machine.as_deref() == Some(id)
+        {
+            *inspect_machine = None;
+            self.net_ui.close_controls();
+        }
+        if matches!(self.control_modal, Some(ControlModal::Machine(_))) {
+            self.dismiss_control_modal();
         }
         if let Panel::Settings(form) = &mut self.panel {
             form.servers.editor = None;
@@ -2064,21 +2191,33 @@ impl AppState {
         if self.config.machine(host).is_none() {
             return;
         }
-        self.begin_panel();
-        self.panel = Panel::Page(Box::new(PageForm {
+        self.begin_control_modal();
+        self.control_modal = Some(ControlModal::Page(Box::new(PageForm {
             new_on: Some(host.to_owned()),
             page_id: String::new(),
             fields: Default::default(),
             error: None,
-        }));
+        })));
     }
 
+    /// Silently adds a new terminal inside `page_id` while remaining in Control Mode.
+    /// Never changes Work Mode's `active_page_id` or steals focus from an existing terminal.
     pub fn add_terminal_in_page(&mut self, page_id: &str) {
         if self.config.page(page_id).is_none() {
             return;
         }
-        self.select_page(page_id);
-        self.add_terminal();
+        match self.spawn_terminal(page_id, self.grid[0], crate::app::StartDirectory::Page) {
+            Ok(id) => {
+                let view = self.pages.entry(page_id.to_owned()).or_default();
+                view.tabs.push(id);
+                if view.active.is_none() {
+                    view.active = Some(id);
+                }
+                self.notice = None;
+                self.save();
+            }
+            Err(error) => self.warn(error),
+        }
     }
 
     pub fn add_terminal_on_machine(&mut self, host: &str) {
@@ -2102,15 +2241,7 @@ impl AppState {
     }
 
     pub fn connect_offline_machine(&mut self, host: &str) {
-        let Some(machine) = self.config.machine(host) else {
-            return;
-        };
-        if machine.is_local() {
-            return;
-        }
-        #[cfg(unix)]
-        if machine.remote_daemon {
-            self.connect_control(host);
+        if self.config.machine(host).is_none_or(Machine::is_local) {
             return;
         }
         self.connect_machine(host);
@@ -2121,8 +2252,8 @@ impl AppState {
             return;
         };
         let env: Vec<String> = page.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        self.begin_panel();
-        self.panel = Panel::Page(Box::new(PageForm {
+        self.begin_control_modal();
+        self.control_modal = Some(ControlModal::Page(Box::new(PageForm {
             new_on: None,
             page_id: page.id.clone(),
             fields: [
@@ -2132,11 +2263,11 @@ impl AppState {
                 edit(page.init.join("\n")),
             ],
             error: None,
-        }));
+        })));
     }
 
     pub fn save_page_form(&mut self) -> bool {
-        let Panel::Page(form) = &mut self.panel else {
+        let Some(ControlModal::Page(form)) = &mut self.control_modal else {
             return false;
         };
         let env = match parse_env(&form.fields[2].text) {
@@ -2184,9 +2315,8 @@ impl AppState {
             .filter(|line| !line.trim().is_empty())
             .map(str::to_owned)
             .collect();
-        let created = form.new_on.is_some();
         let page_id = if let Some(id) = &form.new_on {
-            let Some(page) = self.config.new_page(id) else {
+            let Some(page) = self.config.insert_page(id) else {
                 return false;
             };
             page
@@ -2199,11 +2329,8 @@ impl AppState {
             page.env = env;
             page.init = init;
         }
-        if created {
-            self.show_page(&page_id);
-        }
-        self.panel = Panel::None;
-        self.focus_requested = true;
+        // Stay inside Control Mode and preserve Work Mode's `(active_page_id, focused_terminal)`.
+        self.dismiss_control_modal();
         self.save();
         true
     }
@@ -2395,7 +2522,8 @@ mod tests {
         state.form_field(0).text = "26".into();
         state.connect_from_settings("local");
         assert_eq!(state.config.font_size, 26.0);
-        assert_eq!(state.machine_home.as_deref(), Some("local"));
+        assert!(state.overview_graph_open());
+        assert!(state.machine_home.is_none());
         assert!(state.sessions.is_empty());
         state.add_terminal();
         assert!(state.focused_session().unwrap().alive());
@@ -2440,7 +2568,10 @@ mod tests {
         assert!(state.config.page(&deleted).is_some());
         assert!(state.config.page(&original).is_some());
         assert!(state.confirm_delete.is_none());
-        assert!(matches!(&state.panel, Panel::Page(form) if form.page_id == original));
+        assert!(matches!(
+            &state.control_modal,
+            Some(ControlModal::Page(form)) if form.page_id == original
+        ));
 
         let machine = crate::config::Machine::ssh("Build", "build.invalid");
         let machine_id = machine.id.clone();
@@ -2514,7 +2645,10 @@ mod connection_tests {
         state.form_field(1).text = "ssh -p 2222 ops@build.example".into();
         state.form_field(3).text = "2022".into();
         assert!(!state.save_machine_form());
-        assert!(matches!(state.panel,Panel::Machine(ref f) if f.advanced));
+        assert!(matches!(
+            &state.control_modal,
+            Some(ControlModal::Machine(f)) if f.advanced
+        ));
         assert!(state.sessions.is_empty());
     }
 }

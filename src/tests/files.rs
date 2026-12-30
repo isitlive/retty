@@ -89,9 +89,7 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
     assert!(rt.find("unread-count").is_some());
     press_button(&mut rt, "quick-switch");
     rt.frame(0.3);
-    press_button(&mut rt, "control-tab-notifications");
-    rt.frame(0.3);
-    press_button(&mut rt, "notification-transfers");
+    press_button(&mut rt, "control-tab-inbox");
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(rt.find("inbox-more").is_some());
@@ -688,9 +686,7 @@ fn top_bar_shows_live_progress_for_download_and_upload_and_failed_upload_exposes
         2,
         "only the two failed uploads"
     );
-    rt.update(|s, _| s.open_notifications());
-    rt.frame(0.4);
-    press_button(&mut rt, "notification-transfers");
+    rt.update(|s, _| s.open_inbox_with_filter(inbox::Filter::Sent));
     rt.frame(0.4);
     assert!(rt.state.inbox_open());
     assert!(rt.state.inbox.filter == inbox::Filter::Sent);

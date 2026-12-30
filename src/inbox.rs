@@ -61,14 +61,6 @@ impl InboxNotificationSummary {
     pub fn total(&self) -> usize {
         self.unread_received + self.failed_downloads + self.failed_uploads + self.pending_decisions
     }
-
-    pub fn acknowledgeable(&self) -> usize {
-        self.unread_received + self.failed_downloads + self.failed_uploads
-    }
-
-    pub fn failed(&self) -> usize {
-        self.failed_downloads + self.failed_uploads
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -560,29 +552,6 @@ impl Inbox {
         self.pending_chime.take()
     }
 
-    /// Returns the most recent filename requiring attention (waiting, failed, or unread received).
-    pub fn latest_alert_filename(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|e| {
-                !self.removing(e.record.file.id)
-                    && (matches!(e.phase, Phase::Waiting | Phase::Paused(_))
-                        || (matches!(e.phase, Phase::Failed(_))
-                            && !self.acknowledged_failures.contains(&e.record.file.id))
-                        || (e.phase == Phase::Received && e.unread))
-            })
-            .map(|e| e.record.file.name.as_str())
-            .or_else(|| {
-                self.sent
-                    .iter()
-                    .find(|d| {
-                        matches!(d.status, Delivery::Failed(_))
-                            && !self.acknowledged_failures.contains(&d.id)
-                    })
-                    .map(|d| d.name.as_str())
-            })
-    }
-
     pub fn unread(&self) -> usize {
         self.entries.iter().filter(|e| e.unread).count()
     }
@@ -658,32 +627,6 @@ impl Inbox {
 
     pub fn notification_count(&self) -> usize {
         self.notification_summary().total()
-    }
-
-    /// Marks all unread received files as read and acknowledges current failed transfer alerts
-    /// so the Notification Center bell clears without deleting any files or retryable records.
-    pub fn acknowledge_notifications(&mut self) -> bool {
-        let unread_ids: Vec<TransferId> = self
-            .entries
-            .iter()
-            .filter(|e| e.phase == Phase::Received && e.unread)
-            .map(|e| e.record.file.id)
-            .collect();
-        let mut changed = !unread_ids.is_empty();
-        if !unread_ids.is_empty() {
-            self.mark_read_batch(&unread_ids);
-        }
-        for entry in &self.entries {
-            if matches!(entry.phase, Phase::Failed(_)) {
-                changed |= self.acknowledged_failures.insert(entry.record.file.id);
-            }
-        }
-        for dispatch in &self.sent {
-            if matches!(dispatch.status, Delivery::Failed(_)) {
-                changed |= self.acknowledged_failures.insert(dispatch.id);
-            }
-        }
-        changed
     }
 
     pub fn has_active_transfer(&self) -> bool {
