@@ -65,12 +65,13 @@ impl AppState {
             }
         }
         self.opened_machines.remove(host);
-        if let crate::app::Panel::Overview {
-            inspect_machine, ..
-        } = &mut self.panel
-            && inspect_machine.as_deref() == Some(host)
+        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
+            && matches!(
+                inspector,
+                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
+            )
         {
-            *inspect_machine = None;
+            *inspector = None;
             self.net_ui.close_controls();
         }
         if let Some(entry) = removed_entry {
@@ -113,12 +114,13 @@ impl AppState {
         });
         let removed_entry = self.teardown_host_entry(host);
         self.opened_machines.remove(host);
-        if let crate::app::Panel::Overview {
-            inspect_machine, ..
-        } = &mut self.panel
-            && inspect_machine.as_deref() == Some(host)
+        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
+            && matches!(
+                inspector,
+                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
+            )
         {
-            *inspect_machine = None;
+            *inspector = None;
             self.net_ui.close_controls();
         }
 
@@ -166,12 +168,13 @@ impl AppState {
         }
 
         self.opened_machines.remove(host);
-        if let crate::app::Panel::Overview {
-            inspect_machine, ..
-        } = &mut self.panel
-            && inspect_machine.as_deref() == Some(host)
+        if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
+            && matches!(
+                inspector,
+                Some(crate::app::OverviewInspector::Machine { id, .. }) if id == host
+            )
         {
-            *inspect_machine = None;
+            *inspector = None;
             self.net_ui.close_controls();
         }
         let active_on_host = self

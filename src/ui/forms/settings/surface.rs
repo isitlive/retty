@@ -75,12 +75,15 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
         .label(tr!(ui, "settings.tabs"))
         .w(sidebar_w)
         .h_full()
+        .min_h(0.)
         .shrink_by(0.)
-        .px(if compact_rail { 6. } else { 12. })
-        .py(if ui.panel.short { 8. } else { 14. })
+        .px(if compact_rail { 6. } else { 10. })
+        .py(if ui.panel.short { 8. } else { 12. })
         .gap(4.)
-        .fill(ui.field_bg.alpha(if ui.dark { 0.42 } else { 0.55 }))
-        .border_sides([0., 1., 0., 0.], ui.hairline);
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .fill(ui.panel_bg)
+        .border(1., card_border_color(ui));
 
     for (key, label, tab, icon) in [
         (
@@ -129,12 +132,26 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
             .gap(9.)
             .center_y()
             .radius(7.)
-            .fill(if active {
-                ui.accent.alpha(if ui.dark { 0.14 } else { 0.11 })
-            } else {
-                rune::Color::TRANSPARENT
-            })
+            .fill(rune::Color::TRANSPARENT)
+            .hover(ui.foreground.alpha(0.055))
             .on_press(move |s: &mut AppState| s.settings_tab(tab));
+        if active {
+            let mut active_pill = col()
+                .key(format!("{key}-pill"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(7.)
+                .fill(ui.foreground.alpha(0.09));
+            if !ui.reduce_motion {
+                active_pill = active_pill
+                    .matched("settings-nav-pill")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.22, 0.05));
+            }
+            item = item.child(active_pill);
+        }
         if compact_rail {
             item = item
                 .center()
@@ -150,13 +167,19 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
                     text(label)
                         .key(format!("{key}-label"))
                         .font(label_font(13., if active { 620. } else { 510. }))
-                        .color(if active { ui.accent } else { ui.body })
+                        .color(if active { ui.foreground } else { ui.muted })
                         .min_w(0.)
                         .grow(1.)
                         .truncate_fade(),
                 );
         }
         nav = nav.child(item);
+    }
+    if !ui.reduce_motion {
+        nav = nav.transition(Transition::offset(-14., 0.).springs(SpringPair::new(
+            Spring::snappy(0.25, 0.05),
+            Spring::smooth(0.15, 0.0),
+        )));
     }
     nav
 }
@@ -176,7 +199,7 @@ pub(in crate::ui::forms) fn surface(
     let compact_rail = ui.panel.width < 680.;
     let sidebar_w = if compact_rail { 50. } else { 196. };
     let mut content_ui = ui.clone();
-    content_ui.panel.width = (ui.panel.width - sidebar_w).max(1.);
+    content_ui.panel.width = (ui.panel.width - CARD_PAD_X * 2. - DOCK_GAP - sidebar_w).max(1.);
     let cui = &content_ui;
 
     let lead = |title, action: El| {
@@ -255,12 +278,35 @@ pub(in crate::ui::forms) fn surface(
         }
     };
 
+    let mut pane_wrap = col()
+        .key(format!("settings-pane-{:?}", form.tab))
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .child(pane);
+    if !ui.reduce_motion {
+        pane_wrap = pane_wrap.transition(Transition::offset(0., 8.).springs(SpringPair::new(
+            Spring::snappy(0.22, 0.04),
+            Spring::smooth(0.14, 0.0),
+        )));
+    }
+
     let mut right_pane = col()
         .key("settings-content")
         .min_w(0.)
         .grow(1.)
         .h_full()
-        .min_h(0.);
+        .min_h(0.)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .fill(ui.panel_bg)
+        .border(1., card_border_color(ui));
+    if !ui.reduce_motion {
+        right_pane = right_pane
+            .matched("control-primary-card")
+            .matched_in_place()
+            .matched_motion(Spring::snappy(0.26, 0.05));
+    }
     if let Some(err) = form.error.as_ref() {
         right_pane = right_pane.child(
             hint(cui, err.clone())
@@ -270,12 +316,22 @@ pub(in crate::ui::forms) fn surface(
                 .pt(8.),
         );
     }
-    right_pane = right_pane.child(pane);
+    right_pane = right_pane.child(tab_content_transition(
+        ui,
+        state.control_tab_dir,
+        col()
+            .key("control-body-settings")
+            .w_full()
+            .min_h(0.)
+            .grow(1.)
+            .child(pane_wrap),
+    ));
 
     let root = col()
         .key("section-settings")
         .w_full()
         .h_full()
+        .fill(ui.bg)
         .child(header)
         .child(
             row()
@@ -283,6 +339,10 @@ pub(in crate::ui::forms) fn surface(
                 .w_full()
                 .min_h(0.)
                 .grow(1.)
+                .px(CARD_PAD_X)
+                .pt(CARD_PAD_TOP)
+                .pb(CARD_PAD_BOTTOM)
+                .gap(DOCK_GAP)
                 .child(left_nav(ui, form.tab, compact_rail, sidebar_w))
                 .child(right_pane),
         );

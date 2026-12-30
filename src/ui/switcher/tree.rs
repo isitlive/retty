@@ -6,7 +6,6 @@
 
 use super::OverviewTarget;
 use super::*;
-use crate::app::OverviewMenu;
 use crate::core::notify::SessionActivity;
 #[cfg(unix)]
 use crate::network_state::HelperDeployStatus;
@@ -21,7 +20,6 @@ const REMOTE_TWO_LINE_H: f32 = 72.;
 const PAGE_H: f32 = 60.;
 const TERMINAL_TWO_LINE_H: f32 = 58.;
 const TERMINAL_ONE_LINE_H: f32 = 46.;
-const GROWTH_BTN_SPACE: f32 = 24.;
 const ROW_GAP: f32 = 8.;
 const TREE_GAP: f32 = 20.;
 const PAD_Y: f32 = 10.;
@@ -261,7 +259,7 @@ struct PageBranch {
     id: String,
     title: String,
     cwd: String,
-    is_current: bool,
+    inspected: bool,
     in_focus_chain: bool,
     counts: StatusCounts,
     terminals: Vec<TerminalLeaf>,
@@ -276,7 +274,6 @@ struct MachineBranch {
     connecting: bool,
     detached: bool,
     net_summary: RemoteNetSummary,
-    active_route_label: Option<String>,
     forward_count: usize,
     inspected: bool,
     in_focus_chain: bool,
@@ -287,10 +284,7 @@ struct MachineBranch {
 
 impl MachineBranch {
     fn has_meta_row(&self) -> bool {
-        !self.is_local
-            && (self.net_summary != RemoteNetSummary::Off
-                || self.active_route_label.is_some()
-                || self.forward_count > 0)
+        !self.is_local && (self.net_summary != RemoteNetSummary::Off || self.forward_count > 0)
     }
 
     fn card_height(&self) -> f32 {
@@ -462,31 +456,11 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             .iter()
             .filter(|m| m.machine_id == machine.id)
             .count();
-        let inspected =
-            !machine.is_local() && state.inspected_machine() == Some(machine.id.as_str());
+        let inspected = state.inspected_machine() == Some(machine.id.as_str());
         let in_focus_chain = active_machine_id == Some(machine.id.as_str());
         let net_summary = remote_net_summary(state, machine);
-        let active_route_label = if !machine.is_local() && machine.all_routes().len() > 1 {
-            #[cfg(unix)]
-            {
-                let route_id = state.hosts.route_id(&machine.id);
-                machine
-                    .all_routes()
-                    .into_iter()
-                    .find(|r| route_id.as_deref() == Some(r.id.as_str()))
-                    .map(|r| r.display_label(ui.messages))
-                    .filter(|l| !l.trim().is_empty())
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        } else {
-            None
-        };
 
         let all_pages: Vec<&crate::config::WorkPage> = state.config.pages_of(&machine.id).collect();
-        let has_named_pages = all_pages.iter().any(|p| !p.is_root());
         let mut visible_pages = Vec::new();
         for page in all_pages {
             let view = state.pages.get(&page.id);
@@ -503,10 +477,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                         .collect()
                 })
                 .unwrap_or_default();
-            if !page.is_root() || !sids.is_empty() || !has_named_pages || &page.id == active_page_id
-            {
-                visible_pages.push((page, sids));
-            }
+            visible_pages.push((page, sids));
         }
 
         let m_nav_idx = nav.len();
@@ -628,7 +599,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 id: page.id.clone(),
                 title: page.display_name(ui.messages).to_owned(),
                 cwd: shorten_display_cwd(&page.cwd, &home, machine.is_local()),
-                is_current,
+                inspected: state.inspected_page() == Some(page.id.as_str()),
                 in_focus_chain: is_current,
                 counts: page_counts,
                 terminals,
@@ -645,7 +616,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             connecting,
             detached,
             net_summary,
-            active_route_label,
             forward_count,
             inspected,
             in_focus_chain,
@@ -729,14 +699,19 @@ fn readonly_machine_latency(
     let endpoint = state.connection_endpoint(machine)?;
     let snapshot = state.probes.snapshot(&endpoint);
     let (label, color) = match snapshot.as_ref().map(|s| s.reading) {
-        Some(Reading::Timed(d)) => (
-            latency_duration(d),
-            if d.as_millis() >= 200 {
-                ui.warning
-            } else {
-                ui.muted
-            },
-        ),
+        Some(Reading::Timed(d)) => {
+            let ms = d.as_millis();
+            (
+                latency_duration(d),
+                if ms >= 200 {
+                    ui.danger
+                } else if ms >= 80 {
+                    ui.warning
+                } else {
+                    ui.online
+                },
+            )
+        }
         Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
         Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
         Some(Reading::Pending) | None => ("…".to_owned(), ui.faint),
@@ -826,21 +801,6 @@ fn machine_meta_row(ui: &Ui, branch: &MachineBranch) -> Option<El> {
         }
     }
 
-    if let Some(route_label) = &branch.active_route_label {
-        if need_sep {
-            meta = meta.child(text("·").font(label_font(11.5, 500.)).color(ui.faint));
-        }
-        meta = meta.child(
-            text(route_label.clone())
-                .font(label_font(11.5, 500.))
-                .color(ui.muted)
-                .min_w(0.)
-                .shrink()
-                .truncate_fade(),
-        );
-        need_sep = true;
-    }
-
     if branch.forward_count > 0 {
         if need_sep {
             meta = meta.child(text("·").font(label_font(11.5, 500.)).color(ui.faint));
@@ -856,6 +816,27 @@ fn machine_meta_row(ui: &Ui, branch: &MachineBranch) -> Option<El> {
     }
 
     Some(meta)
+}
+
+fn card_add_button(
+    ui: &Ui,
+    key: String,
+    tooltip: &'static str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    button(ui, row())
+        .key(key)
+        .role("button")
+        .label(tooltip)
+        .help(tooltip)
+        .size(24., 24.)
+        .radius(6.)
+        .center()
+        .shrink_by(0.)
+        .fill(rune::Color::TRANSPARENT)
+        .hover(ui.accent.alpha(0.14))
+        .on_press(on_press)
+        .child(symbol(&PLUS, 13., ui.muted))
 }
 
 fn machine_card(
@@ -886,7 +867,7 @@ fn machine_card(
         row().size(16., 16.).center().shrink_by(0.).child(d)
     };
 
-    let more_id = branch.id.clone();
+    let add_page_id = branch.id.clone();
     let tip = {
         let stats = counts.summary_tooltip(ui);
         if stats.is_empty() {
@@ -901,7 +882,6 @@ fn machine_card(
         .h(24.)
         .center_y()
         .gap(6.)
-        .child(indicator)
         .child(
             text(branch.name.clone())
                 .min_w(0.)
@@ -915,76 +895,70 @@ fn machine_card(
     {
         header = header.child(lat);
     }
-    header = header.child(
-        glyph_button(
-            ui,
-            format!("overview-machine-more-{}", branch.id),
-            tr!(ui, "machine.actions"),
-            &MORE,
-            move |s, _| s.open_overview_menu(OverviewMenu::Machine(more_id.clone())),
-        )
-        .size(22., 22.)
-        .shrink_by(0.),
-    );
 
     let (fill, border) = node_surface(ui, branch.in_focus_chain, selected, branch.inspected);
-    let menu_secondary_id = branch.id.clone();
 
-    let mut content = col()
+    let open_area = row()
         .key(item_key(state, branch.nav_idx))
-        .w_full()
-        .h_full()
-        .px(12.)
-        .py(if branch.has_meta_row() { 10. } else { 12. })
-        .gap(6.)
-        .center_y()
+        .role("button")
+        .checked(branch.inspected)
+        .label(branch.name.clone())
         .help(tip)
-        .child(header)
-        .children(machine_meta_row(ui, branch));
+        .min_w(0.)
+        .grow(1.)
+        .h_full()
+        .gap(8.)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
+        .child(indicator)
+        .child(
+            col()
+                .min_w(0.)
+                .grow(1.)
+                .gap(4.)
+                .center_y()
+                .child(header)
+                .children(machine_meta_row(ui, branch)),
+        );
 
-    if !branch.is_local {
-        // Remote machine card is directly clickable to open/switch the right-side control card.
-        content = content
-            .role("button")
-            .checked(branch.inspected)
-            .label(branch.name.clone())
-            .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s));
-    }
-
-    let mut card = col()
+    row()
         .key(format!("overview-machine-card-{}", branch.id))
         .w_full()
         .h_full()
+        .pl(12.)
+        .pr(7.)
+        .gap(4.)
+        .center_y()
         .radius(10.)
         .clip_rounded(10.)
         .fill(fill)
         .border(if branch.inspected { 1.25 } else { 1.0 }, border)
-        .on_secondary_press(move |s: &mut AppState, _, _| {
-            s.open_overview_menu(OverviewMenu::Machine(menu_secondary_id.clone()));
+        .hover(ui.foreground.alpha(0.035))
+        .hover_border(if branch.inspected {
+            ui.accent.alpha(0.88)
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.16 } else { 0.18 })
         })
-        .child(content);
-
-    if !branch.is_local {
-        card = card
-            .hover(ui.foreground.alpha(0.035))
-            .hover_border(if branch.inspected {
-                ui.accent.alpha(0.88)
-            } else {
-                ui.foreground.alpha(if ui.dark { 0.16 } else { 0.18 })
-            });
-    }
-    card
+        .child(open_area)
+        .child(card_add_button(
+            ui,
+            format!("overview-machine-add-page-{}", branch.id),
+            tr!(ui, "home.newWorkspace"),
+            move |s| s.create_workspace_on(&add_page_id),
+        ))
 }
 
-fn page_status_signal(ui: &Ui, page: &PageBranch) -> Option<El> {
-    let bucket = page.counts.highest_bucket()?;
-    Some(
+fn page_status_signal(ui: &Ui, page: &PageBranch) -> El {
+    let tip = page.counts.summary_tooltip(ui);
+    if let Some(bucket) = page.counts.highest_bucket() {
         bucket
             .workspace_icon(ui, format!("overview-signal-{}", page.id))
-            .help(page.counts.summary_tooltip(ui))
-            .shrink_by(0.),
-    )
+            .help(tip)
+            .shrink_by(0.)
+    } else {
+        crate::ui::tabs::idle_icon(ui, format!("overview-signal-{}", page.id)).shrink_by(0.)
+    }
 }
 
 fn page_card(
@@ -1030,7 +1004,11 @@ fn page_card(
                     .truncate_fade()
                     .font(label_font(
                         13.5,
-                        if page.in_focus_chain { 650. } else { 600. },
+                        if page.in_focus_chain || page.inspected {
+                            650.
+                        } else {
+                            600.
+                        },
                     ))
                     .color(ui.foreground)
                     .help(page.title.clone()),
@@ -1046,13 +1024,12 @@ fn page_card(
             )
     };
 
-    let (fill, border) = node_surface(ui, page.in_focus_chain, selected, false);
-    let more_id = page.id.clone();
-    let menu_secondary_id = page.id.clone();
+    let (fill, border) = node_surface(ui, page.in_focus_chain, selected, page.inspected);
+    let add_term_id = page.id.clone();
     let open_area = row()
         .key(item_key(state, page.nav_idx))
         .role("button")
-        .checked(page.is_current)
+        .checked(page.inspected)
         .label(format!("{} {}", page.title, page.cwd))
         .min_w(0.)
         .grow(1.)
@@ -1065,44 +1042,32 @@ fn page_card(
                 target.open(s);
             }
         })
-        .child(
-            symbol(
-                if page.is_current { &FOLDER_OPEN } else { &PAGE },
-                15.5,
-                if page.is_current { ui.accent } else { ui.muted },
-            )
-            .shrink_by(0.),
-        )
+        .child(page_status_signal(ui, page))
         .child(info);
     row()
         .w_full()
         .h_full()
         .pl(12.)
-        .pr(8.)
+        .pr(7.)
         .center_y()
-        .gap(6.)
+        .gap(4.)
         .radius(9.)
         .clip_rounded(9.)
         .fill(fill)
-        .border(1.0, border)
+        .border(if page.inspected { 1.25 } else { 1.0 }, border)
         .hover(ui.foreground.alpha(0.04))
-        .hover_border(ui.foreground.alpha(if ui.dark { 0.15 } else { 0.17 }))
-        .on_secondary_press(move |s: &mut AppState, _, _| {
-            s.open_overview_menu(OverviewMenu::Page(menu_secondary_id.clone()));
+        .hover_border(if page.inspected {
+            ui.accent.alpha(0.88)
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.15 } else { 0.17 })
         })
         .child(open_area)
-        .children(page_status_signal(ui, page))
-        .child(
-            glyph_button(
-                ui,
-                format!("overview-page-more-{}", page.id),
-                tr!(ui, "workspace.actions"),
-                &MORE,
-                move |s, _| s.open_overview_menu(OverviewMenu::Page(more_id.clone())),
-            )
-            .size(22., 22.)
-            .shrink_by(0.),
-        )
+        .child(card_add_button(
+            ui,
+            format!("overview-page-add-term-{}", page.id),
+            tr!(ui, "terminal.add"),
+            move |s| s.add_terminal_in_page(&add_term_id),
+        ))
 }
 
 fn terminal_card(
@@ -1178,15 +1143,15 @@ fn terminal_card(
         .center_y()
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
-        .child(info)
-        .child(status_el);
+        .child(status_el)
+        .child(info);
     row()
         .w_full()
         .h_full()
         .pl(12.)
         .pr(7.)
         .center_y()
-        .gap(5.)
+        .gap(4.)
         .radius(8.5)
         .clip_rounded(8.5)
         .fill(fill)
@@ -1207,63 +1172,6 @@ fn terminal_card(
             .shrink_by(0.)
             .group_opacity(0., 1.),
         )
-}
-
-fn empty_terminal_guide(ui: &Ui, page_id: &str) -> El {
-    let pid = page_id.to_owned();
-    let label = tr!(ui, "control.newTerminalGuide");
-    button(ui, row())
-        .key(format!("overview-empty-add-term-{page_id}"))
-        .role("button")
-        .label(label)
-        .help(tr!(ui, "terminal.add"))
-        .w_full()
-        .h_full()
-        .px(12.)
-        .gap(7.)
-        .center()
-        .radius(8.5)
-        .fill(rune::Color::TRANSPARENT)
-        .border(1., ui.foreground.alpha(if ui.dark { 0.13 } else { 0.16 }))
-        .border_dash(5., 4.)
-        .hover(ui.accent.alpha(0.06))
-        .hover_border(ui.accent.alpha(0.45))
-        .on_press(move |s: &mut AppState| s.add_terminal_in_page(&pid))
-        .child(symbol(&PLUS, 13.5, ui.muted).shrink_by(0.))
-        .child(
-            text(label)
-                .font(label_font(12.5, 540.))
-                .color(ui.muted)
-                .nowrap(),
-        )
-}
-
-fn edge_growth_button(
-    ui: &Ui,
-    key: String,
-    tooltip: &'static str,
-    on_press: impl Fn(&mut AppState) + 'static,
-    hover_reveal: bool,
-) -> El {
-    let mut btn = button(ui, row())
-        .key(key)
-        .role("button")
-        .label(tooltip)
-        .help(tooltip)
-        .size(20., 20.)
-        .radius(10.)
-        .center()
-        .shrink_by(0.)
-        .fill(ui.panel_bg)
-        .border(1., ui.border)
-        .hover(ui.accent.alpha(0.14))
-        .hover_border(ui.accent.alpha(0.55))
-        .on_press(on_press)
-        .child(symbol(&PLUS, 11., ui.muted));
-    if hover_reveal {
-        btn = btn.group_opacity(0., 1.);
-    }
-    btn
 }
 
 fn column1_footer(
@@ -1376,7 +1284,6 @@ fn column1_footer(
                                     return el();
                                 };
                                 let id = m.id.clone();
-                                let menu_id = id.clone();
                                 let name = m.display_name(ui_clone.messages).to_owned();
                                 let dest = m.destination().unwrap_or_default();
                                 let help = if dest.is_empty() {
@@ -1397,11 +1304,6 @@ fn column1_footer(
                                     .radius(7.)
                                     .on_press(move |s: &mut AppState| {
                                         s.connect_offline_machine(&id)
-                                    })
-                                    .on_secondary_press(move |s: &mut AppState, _, _| {
-                                        s.open_overview_menu(OverviewMenu::Machine(
-                                            menu_id.clone(),
-                                        ));
                                     })
                                     .child(dot(ui_clone.faint).shrink_by(0.))
                                     .child(
@@ -1428,7 +1330,22 @@ enum PlacedNode<'a> {
     Machine(&'a MachineBranch),
     Page(&'a PageBranch),
     Terminal(&'a TerminalLeaf),
-    EmptyGuide(String),
+}
+
+fn node_spring_transition(ui: &Ui, node: El) -> El {
+    if ui.reduce_motion {
+        node
+    } else {
+        node.transition(
+            Transition::scale(0.96)
+                .combined(Transition::offset(-8., 0.))
+                .combined(Transition::opacity())
+                .springs(SpringPair::new(
+                    Spring::snappy(0.24, 0.06),
+                    Spring::smooth(0.16, 0.0),
+                )),
+        )
+    }
 }
 
 /// Narrow fallback centered single-column list preserving all actions and status cues.
@@ -1453,88 +1370,45 @@ pub(super) fn list(
         });
     for branch in &model.branches {
         let i = branch.nav_idx;
-        let add_page_id = branch.id.clone();
         stack = stack.child(
             row()
                 .key(format!("overview-machine-{}", branch.id))
                 .w_full()
                 .h(branch.card_height())
                 .shrink_by(0.)
-                .center_y()
-                .gap(6.)
-                .child(row().min_w(0.).grow(1.).h_full().child(machine_card(
-                    ui,
-                    state,
-                    branch,
-                    active == i,
-                    target(i),
-                )))
-                .child(edge_growth_button(
-                    ui,
-                    format!("overview-machine-add-page-{}", branch.id),
-                    tr!(ui, "home.newWorkspace"),
-                    move |s| s.create_workspace_on(&add_page_id),
-                    false,
-                )),
+                .child(machine_card(ui, state, branch, active == i, target(i))),
         );
         for page in &branch.pages {
             let i = page.nav_idx;
-            let add_term_id = page.id.clone();
             let mut group = col()
                 .w_full()
                 .shrink_by(0.)
                 .pl(12.)
                 .gap(5.)
                 .key(format!("overview-page-{}", page.id))
-                .child(
-                    row()
-                        .w_full()
-                        .h(PAGE_H)
-                        .shrink_by(0.)
-                        .center_y()
-                        .gap(6.)
-                        .child(row().min_w(0.).grow(1.).h_full().child(page_card(
-                            ui,
-                            state,
-                            page,
-                            active == i,
-                            target(i),
-                        )))
-                        .child(edge_growth_button(
-                            ui,
-                            format!("overview-page-add-term-{}", page.id),
-                            tr!(ui, "terminal.add"),
-                            move |s| s.add_terminal_in_page(&add_term_id),
-                            false,
-                        )),
-                );
-            if page.terminals.is_empty() {
+                .child(row().w_full().h(PAGE_H).shrink_by(0.).child(page_card(
+                    ui,
+                    state,
+                    page,
+                    active == i,
+                    target(i),
+                )));
+            for leaf in &page.terminals {
+                let i = leaf.nav_idx;
+                let h = if leaf.subtitle.is_some() {
+                    TERMINAL_TWO_LINE_H
+                } else {
+                    TERMINAL_ONE_LINE_H
+                };
                 group = group.child(
                     row()
+                        .key(format!("overview-terminal-{}", leaf.session_id))
                         .w_full()
                         .pl(12.)
-                        .h(TERMINAL_ONE_LINE_H)
+                        .h(h)
                         .shrink_by(0.)
-                        .child(empty_terminal_guide(ui, &page.id)),
+                        .child(terminal_card(ui, state, leaf, active == i, target(i))),
                 );
-            } else {
-                for leaf in &page.terminals {
-                    let i = leaf.nav_idx;
-                    let h = if leaf.subtitle.is_some() {
-                        TERMINAL_TWO_LINE_H
-                    } else {
-                        TERMINAL_ONE_LINE_H
-                    };
-                    group = group.child(
-                        row()
-                            .key(format!("overview-terminal-{}", leaf.session_id))
-                            .w_full()
-                            .pl(12.)
-                            .h(h)
-                            .shrink_by(0.)
-                            .child(terminal_card(ui, state, leaf, active == i, target(i))),
-                    );
-                }
             }
             stack = stack.child(group);
         }
@@ -1734,44 +1608,32 @@ pub(super) fn canvas(
                 false,
             ));
 
-            if page.terminals.is_empty() {
-                let g_idx = specs.len();
+            for leaf in &page.terminals {
+                let t_idx = specs.len();
+                let h = if leaf.subtitle.is_some() {
+                    TERMINAL_TWO_LINE_H
+                } else {
+                    TERMINAL_ONE_LINE_H
+                };
                 specs.push(TreeSpec {
                     width: terminal_w,
-                    height: TERMINAL_ONE_LINE_H,
+                    height: h,
                     children: Vec::new(),
                 });
-                placed.push(PlacedNode::EmptyGuide(page.id.clone()));
-                specs[p_idx].children.push(g_idx);
-                edges_meta.push((p_idx, g_idx, false, false, false, false, true));
-            } else {
-                for leaf in &page.terminals {
-                    let t_idx = specs.len();
-                    let h = if leaf.subtitle.is_some() {
-                        TERMINAL_TWO_LINE_H
-                    } else {
-                        TERMINAL_ONE_LINE_H
-                    };
-                    specs.push(TreeSpec {
-                        width: terminal_w,
-                        height: h,
-                        children: Vec::new(),
-                    });
-                    placed.push(PlacedNode::Terminal(leaf));
-                    specs[p_idx].children.push(t_idx);
+                placed.push(PlacedNode::Terminal(leaf));
+                specs[p_idx].children.push(t_idx);
 
-                    let pt_focus = page.in_focus_chain && leaf.in_focus_chain;
-                    let bucket = leaf.state_kind.bucket();
-                    edges_meta.push((
-                        p_idx,
-                        t_idx,
-                        false,
-                        bucket == StatusBucket::Working,
-                        bucket_is_attention(bucket),
-                        pt_focus,
-                        false,
-                    ));
-                }
+                let pt_focus = page.in_focus_chain && leaf.in_focus_chain;
+                let bucket = leaf.state_kind.bucket();
+                edges_meta.push((
+                    p_idx,
+                    t_idx,
+                    false,
+                    bucket == StatusBucket::Working,
+                    bucket_is_attention(bucket),
+                    pt_focus,
+                    false,
+                ));
             }
         }
     }
@@ -1840,7 +1702,11 @@ pub(super) fn canvas(
     );
 
     let has_pages = model.branches.iter().any(|b| !b.pages.is_empty());
-    let has_col3 = has_pages;
+    let has_col3 = model
+        .branches
+        .iter()
+        .flat_map(|b| &b.pages)
+        .any(|p| !p.terminals.is_empty());
     let mut headers_w = pad_x * 2. + machine_w;
     if has_pages {
         headers_w += col_gap + page_w;
@@ -1880,102 +1746,39 @@ pub(super) fn canvas(
             PlacedNode::Machine(branch) => {
                 let selected = active == branch.nav_idx;
                 let target = model.nav[branch.nav_idx].target.clone();
-                let add_page_id = branch.id.clone();
                 row()
                     .key(format!("overview-machine-{}", branch.id))
                     .absolute(b.x, b.y)
-                    .size(b.w + GROWTH_BTN_SPACE, b.h)
-                    .center_y()
-                    .hover_group()
-                    .child(
-                        row()
-                            .size(b.w, b.h)
-                            .shrink_by(0.)
-                            .child(machine_card(ui, state, branch, selected, target)),
-                    )
-                    .child(el().w(4.).shrink_by(0.))
-                    .child(edge_growth_button(
-                        ui,
-                        format!("overview-machine-add-page-{}", branch.id),
-                        tr!(ui, "home.newWorkspace"),
-                        move |s| s.create_workspace_on(&add_page_id),
-                        true,
-                    ))
+                    .size(b.w, b.h)
+                    .child(machine_card(ui, state, branch, selected, target))
             }
             PlacedNode::Page(page) => {
                 let selected = active == page.nav_idx;
                 let target = model.nav[page.nav_idx].target.clone();
-                let add_term_id = page.id.clone();
-                row()
-                    .key(format!("overview-page-{}", page.id))
-                    .absolute(b.x, b.y)
-                    .size(b.w + GROWTH_BTN_SPACE, b.h)
-                    .center_y()
-                    .hover_group()
-                    .child(
-                        row()
-                            .size(b.w, b.h)
-                            .shrink_by(0.)
-                            .child(page_card(ui, state, page, selected, target)),
-                    )
-                    .child(el().w(4.).shrink_by(0.))
-                    .child(edge_growth_button(
-                        ui,
-                        format!("overview-page-add-term-{}", page.id),
-                        tr!(ui, "terminal.add"),
-                        move |s| s.add_terminal_in_page(&add_term_id),
-                        true,
-                    ))
+                node_spring_transition(
+                    ui,
+                    row()
+                        .key(format!("overview-page-{}", page.id))
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h)
+                        .child(page_card(ui, state, page, selected, target)),
+                )
             }
             PlacedNode::Terminal(leaf) => {
                 let selected = active == leaf.nav_idx;
                 let target = model.nav[leaf.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-terminal-{}", leaf.session_id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(terminal_card(ui, state, leaf, selected, target))
+                node_spring_transition(
+                    ui,
+                    row()
+                        .key(format!("overview-terminal-{}", leaf.session_id))
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h)
+                        .child(terminal_card(ui, state, leaf, selected, target)),
+                )
             }
-            PlacedNode::EmptyGuide(page_id) => row()
-                .key(format!("overview-empty-guide-{page_id}"))
-                .absolute(b.x, b.y)
-                .size(b.w, b.h)
-                .child(empty_terminal_guide(ui, &page_id)),
         };
         graph = graph.child(node_el);
     }
-
-    let connect_help = format!(
-        "{}  {}",
-        tr!(ui, "sidebar.connectMachine"),
-        state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
-    );
-    let col1_header = row()
-        .w(machine_w)
-        .shrink_by(0.)
-        .center_y()
-        .px(2.)
-        .gap(7.)
-        .child(symbol(&SERVER, 15., ui.accent).shrink_by(0.))
-        .child(
-            text(tr!(ui, "switch.treeMachine"))
-                .font(label_font(13., 600.))
-                .color(ui.body)
-                .min_w(0.)
-                .grow(1.)
-                .truncate_fade(),
-        )
-        .child(
-            glyph_button(
-                ui,
-                "overview-connect-machine-header",
-                tr!(ui, "sidebar.connectMachine"),
-                &PLUS,
-                |s, _| s.open_connection_picker(),
-            )
-            .size(22., 22.)
-            .help(connect_help),
-        );
 
     let column_title = |width, icon, title| {
         row()
@@ -1999,7 +1802,11 @@ pub(super) fn canvas(
         .h(header_h)
         .px(pad_x)
         .center_y()
-        .child(col1_header);
+        .child(column_title(
+            machine_w,
+            &SERVER,
+            tr!(ui, "switch.treeMachine"),
+        ));
     if has_pages {
         headers = headers
             .child(el().w(col_gap).shrink_by(0.))

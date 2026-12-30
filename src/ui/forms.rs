@@ -5,7 +5,7 @@ mod servers;
 mod settings;
 
 use super::*;
-use crate::manage::{MachineForm, PageForm, SettingsForm};
+use crate::manage::{MachineForm, SettingsForm};
 
 fn hint(ui: &Ui, value: impl Into<String>) -> El {
     text(value.into())
@@ -691,43 +691,6 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
     section
 }
 
-fn page(ui: &Ui, form: &PageForm) -> El {
-    let labels = [
-        tr!(ui, "form.name"),
-        tr!(ui, "workspace.cwd"),
-        tr!(ui, "workspace.env"),
-        tr!(ui, "workspace.commands"),
-    ];
-    let mut body = col().w_full().gap(16.);
-    if form.new_on.is_none() {
-        body = body.child(hint(ui, tr!(ui, "workspace.settingsHint")));
-    }
-    for (i, placeholder) in [
-        tr!(ui, "workspace.nameHint"),
-        "~",
-        "KEY=value",
-        tr!(ui, "workspace.initHint"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        if form.new_on.is_some() && i >= 2 {
-            break;
-        }
-        let mut input = field_input(ui, labels[i], i, &form.fields[i], i >= 2, placeholder);
-        if form.new_on.is_some() {
-            if i == 0 {
-                input = input.autofocus();
-            }
-            input = input.on_submit(|s: &mut AppState, _: &mut Tx| {
-                s.save_page_form();
-            });
-        }
-        body = body.child(labeled_field(ui, labels[i], input));
-    }
-    body
-}
-
 fn server_tabs(ui: &Ui, import: bool) -> El {
     let mut bar = row()
         .w_full()
@@ -919,20 +882,6 @@ pub(super) fn control_modal(ui: &Ui, state: &AppState) -> Option<El> {
                 !local && form.id.is_some(),
             )
         }
-        ControlModal::Page(form) if form.new_on.is_some() => (
-            tr!(ui, "home.newWorkspace"),
-            page(ui, form),
-            tr!(ui, "home.createWorkspace").into(),
-            form.error.as_ref(),
-            false,
-        ),
-        ControlModal::Page(form) => (
-            tr!(ui, "workspace.settings"),
-            page(ui, form),
-            tr!(ui, "form.save").into(),
-            form.error.as_ref(),
-            state.config.pages.len() > 1,
-        ),
         ControlModal::Import(form) => (
             tr!(ui, "import.title"),
             import::view(ui, form, in_settings),
@@ -1049,8 +998,6 @@ pub(super) fn control_modal(ui: &Ui, state: &AppState) -> Option<El> {
         ControlModal::Machine(f) if f.id.is_none() && !f.advanced => {
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
-        ControlModal::Page(f) if f.new_on.is_some() => (&ADD_PAGE, 448., 320.),
-        ControlModal::Page(_) => (&PAGE, 544., 596.),
         _ => (&SERVER, 548., 592.),
     };
     let mut wrap = col()

@@ -255,12 +255,14 @@ pub struct AppState {
     pub(crate) server_other_modal: Option<ControlModal>,
     /// Remember Settings when opening the Permissions view from inside Settings.
     pub(crate) permissions_return_settings: Option<Box<crate::manage::SettingsForm>>,
-    /// Resizable width ratio for the right-side machine control card in Overview Graph.
+    /// Resizable width ratio for the right-side inspector card in Overview Graph.
     pub(crate) overview_detail_ratio: f32,
     /// Active drag anchor `(start_window_x, start_ratio)` for the Overview split divider.
     pub(crate) overview_detail_drag: Option<(f32, f32)>,
-    /// Measured outer width of the Overview Graph + Machine Detail split container.
+    /// Measured outer width of the Overview Graph + Inspector split container.
     pub(crate) overview_split_width: f32,
+    /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
+    pub(crate) control_tab_dir: i8,
     /// Native Rune `VectorPlayer` + `LiveShape` runtime for continuous Overview flow animation.
     pub(crate) overview_flow: std::cell::RefCell<OverviewFlowRuntime>,
     /// Non-daemon remote machines explicitly connected from Control Mode so they stay visible
@@ -407,13 +409,17 @@ pub enum OverviewTab {
     Inbox,
 }
 
-/// Anchored context menu opened on a machine or workspace card inside Overview Graph.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OverviewMenu {
-    Machine(String),
-    Page(String),
-    /// Context menu anchored on the right-side machine control card header (`⋯`).
-    DetailMachine(String),
+/// Right-side inspector card active beside Overview Graph.
+pub enum OverviewInspector {
+    /// Machine inspector (Local settings OR Remote runtime control card).
+    Machine {
+        id: String,
+        local_cwd: Box<TextEdit>,
+        local_shell: Box<TextEdit>,
+        local_error: Option<String>,
+    },
+    /// Workspace operations & configuration card.
+    Page(Box<crate::manage::PageForm>),
 }
 
 /// Nested management/configuration dialogs hosted strictly *above* Control Mode so
@@ -426,7 +432,6 @@ pub enum ControlModal {
         selected: usize,
     },
     Machine(Box<crate::manage::MachineForm>),
-    Page(Box<crate::manage::PageForm>),
     Import(Box<crate::import::ImportForm>),
 }
 
@@ -447,8 +452,7 @@ pub enum Panel {
         tab: OverviewTab,
         selected: Option<usize>,
         last_child: HashMap<usize, usize>,
-        inspect_machine: Option<String>,
-        menu: Option<OverviewMenu>,
+        inspector: Option<OverviewInspector>,
     },
     CommandMenu {
         id: usize,
@@ -691,6 +695,7 @@ impl AppState {
             overview_detail_ratio: 0.46,
             overview_detail_drag: None,
             overview_split_width: 0.0,
+            control_tab_dir: 0,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
             opened_machines: HashSet::new(),
             focus_form: false,
@@ -1885,16 +1890,25 @@ impl AppState {
                     tx.focus("quick-query", false);
                     tx.scroll_into_view(format!("switch-item-{selected}"));
                 }
-                Some(ControlModal::Machine(_) | ControlModal::Page(_)) => {
+                Some(ControlModal::Machine(_)) => {
                     tx.focus(format!("form-field-{index}"), false);
                 }
                 Some(ControlModal::Import(_)) => {}
                 None => match &self.panel {
-                    Panel::Overview { tab, selected, .. } => {
+                    Panel::Overview {
+                        tab,
+                        selected,
+                        inspector,
+                        ..
+                    } => {
                         if *tab == OverviewTab::Graph {
-                            tx.focus("quick-switcher", false);
-                            if let Some(sel) = selected {
-                                tx.scroll_into_view(format!("switch-item-{sel}"));
+                            if matches!(inspector, Some(OverviewInspector::Page(_))) {
+                                tx.focus("form-field-0", false);
+                            } else {
+                                tx.focus("quick-switcher", false);
+                                if let Some(sel) = selected {
+                                    tx.scroll_into_view(format!("switch-item-{sel}"));
+                                }
                             }
                         }
                     }

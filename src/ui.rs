@@ -299,7 +299,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     };
     let h = height.min((panel.height - margin - top).max(1.));
     let y = ((panel.height - h) * 0.5).max(top);
-    let card = floating(
+    let mut card = floating(
         ui,
         col()
             .key("modal-dialog")
@@ -309,6 +309,22 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
             .child(body),
         15.,
     );
+    if !ui.reduce_motion {
+        card = card
+            .transition(
+                Transition::scale(0.95)
+                    .combined(Transition::offset(0., 8.))
+                    .combined(Transition::opacity())
+                    .springs(SpringPair::new(
+                        Spring::snappy(0.25, 0.06),
+                        Spring::smooth(0.16, 0.0),
+                    )),
+            )
+            .transition_opacity_motion(
+                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.10, rune::Easing::EASE_IN),
+            );
+    }
     let scrim = el()
         .key("modal-scrim")
         .inert()
@@ -321,25 +337,62 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
         .child(present(state, scrim, 0., 0.))
-        .child(present_solid(state, card, 0., 6.))
+        .child(card)
 }
 
 fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     layer(ui, state, body, width, height)
 }
 
-/// Full-window opaque overlay matching the entire application window surface.
-/// Used by Page Overview so active machines, work status, and network topology
-/// cover the underlying workspace completely without peeking chrome.
+fn card_border_color(ui: &Ui) -> rune::Color {
+    ui.foreground.alpha(if ui.dark { 0.065 } else { 0.085 })
+}
+
+fn tab_content_transition(ui: &Ui, dir: i8, node: El) -> El {
+    if ui.reduce_motion || dir == 0 {
+        node
+    } else {
+        let dx = (dir as f32) * 18.;
+        node.transition(Transition::offset(dx, 0.).springs(SpringPair::new(
+            Spring::snappy(0.24, 0.05),
+            Spring::smooth(0.14, 0.0),
+        )))
+    }
+}
+
+/// Full-window opaque overlay matching the entire application window stage (`ui.bg`).
+/// The backdrop stays immediately opaque (zero terminal bleed-through) while the inner
+/// Control Mode surface springs cleanly into place with Rune's scale + offset + opacity curve.
 fn full_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
     let panel = ui.panel;
+    let mut inner = col()
+        .key("control-surface-motion")
+        .w_full()
+        .h_full()
+        .child(body);
+    if !ui.reduce_motion {
+        inner = inner
+            .transition(
+                Transition::scale(0.975)
+                    .combined(Transition::offset(0., 8.))
+                    .combined(Transition::opacity())
+                    .springs(SpringPair::new(
+                        Spring::snappy(0.24, 0.05),
+                        Spring::smooth(0.15, 0.0),
+                    )),
+            )
+            .transition_opacity_motion(
+                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.10, rune::Easing::EASE_IN),
+            );
+    }
     let surface = col()
         .key("dialog")
         .absolute(0., 0.)
         .size(panel.width, panel.height)
-        .fill(ui.panel_bg)
+        .fill(ui.bg)
         .modal(true, |s: &mut AppState| s.back())
-        .child(body);
+        .child(inner);
     col()
         .key("overlay")
         .absolute(0., panel.chrome.top)
@@ -352,13 +405,29 @@ fn full_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
 /// `"overlay"` / `"dialog"` keys or expose the underlying terminal.
 fn full_modal_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
     let panel = ui.panel;
-    let surface = col()
+    let mut surface = col()
         .key("modal-dialog")
         .absolute(0., 0.)
         .size(panel.width, panel.height)
-        .fill(ui.panel_bg)
+        .fill(ui.bg)
         .modal(true, |s: &mut AppState| s.back())
         .child(body);
+    if !ui.reduce_motion {
+        surface = surface
+            .transition(
+                Transition::scale(0.97)
+                    .combined(Transition::offset(0., 10.))
+                    .combined(Transition::opacity())
+                    .springs(SpringPair::new(
+                        Spring::snappy(0.25, 0.05),
+                        Spring::smooth(0.16, 0.0),
+                    )),
+            )
+            .transition_opacity_motion(
+                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.10, rune::Easing::EASE_IN),
+            );
+    }
     col()
         .key("modal-overlay")
         .absolute(0., panel.chrome.top)

@@ -680,6 +680,12 @@ impl AppState {
         self.dismiss_control_modal();
         self.open_control_tab(OverviewTab::Graph);
         self.collapsed.remove(machine_id);
+        if self.config.pages_of(machine_id).next().is_none() {
+            self.config
+                .pages
+                .push(crate::config::WorkPage::default_for(&machine));
+            self.save();
+        }
         if !machine.is_local() {
             self.opened_machines.insert(machine_id.to_owned());
             #[cfg(unix)]

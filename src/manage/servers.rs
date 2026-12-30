@@ -255,6 +255,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn edit_server(&mut self, id: &str) {
         if self.config.machine(id).is_none_or(Machine::is_local) {
             self.open_machine_form(Some(id));

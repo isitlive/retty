@@ -98,7 +98,7 @@ fn zoom_changes_font_and_grid() {
 }
 
 #[test]
-fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
+fn pages_rename_in_inspector_and_tabs_drop_onto_the_right_pane() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
     runtime.state.new_page("local");
@@ -106,19 +106,13 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     let page = runtime.state.active_page_id();
     runtime.update(|s, _| s.open_switcher());
     runtime.frame(0.2);
-    press_button(&mut runtime, &format!("overview-page-more-{page}"));
+    press_button(&mut runtime, &format!("overview-title-{page}"));
     runtime.frame(0.2);
-    press_button(&mut runtime, &format!("rename-{page}"));
-    runtime.frame(0.1);
-    assert!(
-        runtime.state.renaming.is_some(),
-        "menu rename starts inline renaming"
-    );
-    runtime.frame(0.2);
+    assert_eq!(runtime.state.inspected_page(), Some(page.as_str()));
+    assert_eq!(focused_key(&runtime).as_deref(), Some("form-field-0"));
     type_text(&mut runtime, "Build");
     runtime.key(KeyEvent::from(Key::Enter));
     runtime.frame(0.3);
-    assert!(runtime.state.renaming.is_none());
     assert_eq!(runtime.state.config.page(&page).unwrap().name, "Build");
     runtime.update(|s, _| s.close_panel());
     runtime.frame(0.2);
@@ -472,7 +466,10 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     assert!(rt.find("add-machine").is_some());
     assert!(rt.find("import-machines").is_some());
     assert!(rt.find(&format!("server-settings-{machine_id}")).is_some());
-    assert!(rt.find(&format!("connect-server-{machine_id}")).is_some());
+    assert!(
+        rt.find(&format!("connect-server-{machine_id}")).is_none(),
+        "Settings -> Servers is a pure server archive with no duplicate runtime connect button"
+    );
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.);
     rt.frame(1.3);
@@ -831,14 +828,13 @@ fn overview_delete_confirms_the_chosen_page_without_switching_to_it() {
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.4);
     for cancel in [true, false] {
-        press_button(&mut rt, &format!("overview-page-more-{target}"));
+        press_button(&mut rt, &format!("overview-title-{target}"));
         rt.frame(0.4);
-        press_button(&mut rt, &format!("page-delete-{target}"));
+        assert_eq!(rt.state.inspected_page(), Some(target.as_str()));
+        press_button(&mut rt, "form-delete");
         rt.frame(0.4);
         rt.frame(0.4);
         assert!(rt.find("remove-prompt").is_some());
-        assert!(rt.find("context-menu").is_none());
-        assert!(rt.find("form-save").is_none());
         assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
         assert_eq!(rt.state.active_page_id(), active);
         assert!(rt.state.session(target_tab).is_some());
@@ -1364,12 +1360,14 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // Work Mode top bar removes the bell button and carries the single global unread badge on the mode switch.
+    // Work Mode top bar removes the bell button and the ambiguous numeric badge;
+    // actionable background alerts surface as a restrained semantic dot on the mode switch.
     assert!(rt.find("toggle-tools").is_none());
     assert!(rt.find("open-notifications").is_none());
     assert!(rt.find("top-attention-jump").is_none());
     assert!(rt.find("quick-switch").is_some());
-    assert!(rt.find("unread-count").is_some());
+    assert!(rt.find("unread-count").is_none());
+    assert!(rt.find("control-attention-dot").is_some());
 
     #[cfg(unix)]
     {
@@ -1382,12 +1380,12 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         }));
         rt.frame(0.1);
         assert!(rt.find("top-attention-jump").is_none());
-        assert!(rt.find("unread-count").is_some());
+        assert!(rt.find("control-attention-dot").is_some());
 
         rt.set_viewport((560.0, 600.0), 1.0);
         rt.frame(0.1);
         assert!(rt.find("top-attention-jump").is_none());
-        assert!(rt.find("unread-count").is_some());
+        assert!(rt.find("control-attention-dot").is_some());
         rt.set_viewport((1280.0, 800.0), 1.0);
         rt.frame(0.1);
     }
@@ -1520,7 +1518,8 @@ fn notification_badge_unifies_terminal_attention_and_file_transfers_without_dele
     rt.frame(0.1);
     // 2 unfocused attention terminals (blocked + error) + 3 file items (unread + waiting + failed upload)
     assert_eq!(rt.state.notification_bell_count(), 5);
-    assert!(rt.find("unread-count").is_some());
+    assert!(rt.find("unread-count").is_none());
+    assert!(rt.find("control-attention-dot").is_some());
 
     // Opening Control Mode -> Files shows clean top toolbar controls with zero layout violations.
     rt.update(|s, _| s.open_inbox());
@@ -1923,7 +1922,7 @@ fn add_server_save_and_connect_and_offline_sidebar() {
     assert!(rt.state.control_modal.is_none());
     assert!(rt.state.machine_home.is_none());
     assert!(rt.find(&format!("overview-machine-{gpu_b}")).is_some());
-    assert!(rt.state.config.pages_of(&gpu_b).next().is_none());
+    assert_eq!(rt.state.config.pages_of(&gpu_b).count(), 1);
     assert_eq!(rt.state.active_page_id(), before_page);
     assert_eq!(rt.state.focused_id(), before_focus);
 }
@@ -2108,20 +2107,21 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // 1. Connections detail panel keeps host lifecycle actions clean.
+    // 1. Overview remote machine inspector exposes pure runtime lifecycle actions (no duplicate archive gear).
     rt.update(|s, _| {
         s.inspect_machine_in_overview(&host_id);
     });
     rt.frame(0.2);
-    assert!(rt.find("tools-machine").is_some());
+    assert!(rt.find("tools-machine").is_none());
+    assert!(rt.find("tools-disconnect").is_some());
+    assert!(rt.find("tools-kill-host").is_some());
     assert!(rt.find("host-connect").is_none());
     assert!(rt.find("host-kill").is_none());
     rt.update(|s, _| s.close_panel());
     rt.frame(0.5);
     rt.frame(0.5);
 
-    //    Settings -> General no longer hides disconnect semantics behind a global mode toggle;
-    //    Settings -> Servers shows explicit phase badge and distinct Detach / Kill controls.
+    //    Settings -> Servers is a pure server archive (phase badge shown; runtime detach/kill stay in Overview).
     rt.state.open_settings();
     if let app::Panel::Settings(form) = &mut rt.state.panel {
         form.tab = crate::manage::SettingsTab::General;
@@ -2133,8 +2133,8 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.update(|_, tx| tx.scroll_into_view(format!("server-phase-{host_id}")));
     rt.frame(0.2);
     assert!(rt.find(&format!("server-phase-{host_id}")).is_some());
-    assert!(rt.find(&format!("detach-server-{host_id}")).is_some());
-    assert!(rt.find(&format!("kill-server-{host_id}")).is_some());
+    assert!(rt.find(&format!("detach-server-{host_id}")).is_none());
+    assert!(rt.find(&format!("kill-server-{host_id}")).is_none());
     rt.state.close_panel();
 
     // 2. Detach transitions Attached -> Detached, keeps remote tab Dormant, purges & silences
@@ -2181,38 +2181,23 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert!(rt.state.notify_core.active_alerts().is_empty());
     assert!(rt.state.notify_center.records().is_empty());
 
-    // Detached host stays visible on the Control Mode Overview graph with direct Reattach / Kill menu actions.
+    // Detached host stays visible on Overview with direct Reattach / Kill buttons inside its right-side card.
     rt.update(|s, _| {
         s.inspect_machine_in_overview(&host_id);
     });
     rt.frame(0.2);
-    assert!(rt.find("tools-machine").is_some());
-    assert!(rt.find("host-connect").is_none());
-    assert!(rt.find("host-kill").is_none());
-    press_button(&mut rt, "detail-panel-close");
-    rt.frame(0.4);
-    assert!(rt.find("tools-machine").is_none());
-    assert!(rt.find(&format!("overview-machine-{host_id}")).is_some());
-    press_button(&mut rt, &format!("overview-machine-more-{host_id}"));
-    rt.frame(0.2);
-    assert!(rt.find(&format!("machine-attach-{host_id}")).is_some());
-    assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
-    rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(0.15);
-
-    // Kill is also valid directly from Detached (and Escape cancels safely).
-    rt.state.open_servers_settings();
-    rt.frame(0.15);
-    rt.update(|_, tx| tx.scroll_into_view(format!("kill-server-{host_id}")));
-    rt.frame(0.2);
-    assert!(rt.find(&format!("connect-server-{host_id}")).is_some());
-    assert!(rt.find(&format!("kill-server-{host_id}")).is_some());
-    press_button(&mut rt, &format!("kill-server-{host_id}"));
+    assert!(rt.find("tools-reattach").is_some());
+    assert!(rt.find("tools-kill-host").is_some());
+    press_button(&mut rt, "tools-kill-host");
     rt.frame(0.2);
     assert!(rt.find("remove-prompt").is_some());
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.2);
     assert_eq!(rt.state.host_phase(&host_id), HostPhase::Detached);
+    press_button(&mut rt, "detail-panel-close");
+    rt.frame(0.4);
+    assert!(rt.find("tools-kill-host").is_none());
+    assert!(rt.find(&format!("overview-machine-{host_id}")).is_some());
     rt.state.close_panel();
 
     // Reattach from Detached via HostLifecycleCore automatically populates reattaching_notify_seed.
@@ -2257,17 +2242,11 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.state.apply_notify_effects_for_test(fx_new);
     assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
 
-    rt.update(|s, _| s.open_switcher());
+    rt.update(|s, _| s.inspect_machine_in_overview(&host_id));
     rt.frame(0.2);
-    assert!(
-        rt.find(&format!("overview-machine-more-{host_id}"))
-            .is_some()
-    );
-    press_button(&mut rt, &format!("overview-machine-more-{host_id}"));
-    rt.frame(0.2);
-    assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
-    assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
-    press_button(&mut rt, &format!("machine-kill-{host_id}"));
+    assert!(rt.find("tools-disconnect").is_some());
+    assert!(rt.find("tools-kill-host").is_some());
+    press_button(&mut rt, "tools-kill-host");
     rt.frame(0.2);
     assert!(rt.find("remove-prompt").is_some());
     assert!(rt.find("confirm-remove").is_some());
@@ -2588,7 +2567,7 @@ fn connect_machine_shortcut_toggles_picker_and_overview_supports_attention_tab_a
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.1);
     assert!(rt.find("overview-connect-machine").is_some());
-    assert!(rt.find("overview-connect-machine-header").is_some());
+    assert!(rt.find("overview-connect-machine-header").is_none());
     rt.key(Key::Tab.into());
     rt.frame(0.1);
     let after_tab = match &rt.state.panel {
@@ -2784,10 +2763,11 @@ fn attention_hub_and_inbox_open_centered_chime_on_transfers_and_jump_to_agent_ca
     rt.set_viewport((1280., 800.), 1.);
     rt.frame(0.0);
 
-    // 1. Local card never opens right-side control card; remote machine opens equal-height control card.
+    // 1. Both local and remote machines open the equal-height right-side inspector card.
     rt.update(|s, _| s.inspect_machine_in_overview(&machine_id));
     rt.frame(0.2);
-    assert!(rt.find("overview-machine-detail").is_none());
+    assert!(rt.find("overview-machine-detail").is_some());
+    assert!(rt.find("local-machine-body").is_some());
     rt.update(|s, _| s.inspect_machine_in_overview(&remote_id));
     rt.frame(0.3);
     rt.frame(0.8);
@@ -2902,11 +2882,16 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
     assert!(rt.state.control_modal.is_none());
     assert!(rt.state.overview_graph_open());
 
-    // Creating a workspace + spawning a terminal via Column 3 guide node stays in Overview and keeps Work Mode focus.
+    // Creating a workspace immediately in place + editing it in right inspector + spawning a terminal via in-card `+`
+    // stays in Overview and keeps Work Mode focus.
     rt.update(|s, _| s.create_workspace_on(&gpu_id));
     rt.frame(0.2);
     assert!(rt.find("dialog").is_some());
-    assert!(rt.find("modal-dialog").is_some());
+    assert!(rt.find("modal-dialog").is_none());
+    let train_page_id = rt.state.config.pages_of(&gpu_id).last().unwrap().id.clone();
+    press_button(&mut rt, &format!("overview-title-{train_page_id}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.inspected_page(), Some(train_page_id.as_str()));
     rt.state.form_field(0).text = "Train".into();
     assert!(rt.state.save_page_form());
     rt.frame(0.2);
@@ -2915,39 +2900,33 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
     assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(rt.state.focused_id(), Some(origin_focus));
 
-    let train_page_id = rt
-        .state
-        .config
-        .pages
-        .iter()
-        .find(|p| p.name == "Train")
-        .unwrap()
-        .id
-        .clone();
     assert!(
-        rt.find(&format!("overview-empty-add-term-{train_page_id}"))
+        rt.find(&format!("overview-page-add-term-{train_page_id}"))
             .is_some()
     );
-    press_button(&mut rt, &format!("overview-empty-add-term-{train_page_id}"));
+    press_button(&mut rt, &format!("overview-page-add-term-{train_page_id}"));
     rt.frame(0.2);
     assert!(rt.state.overview_graph_open());
     assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(rt.state.focused_id(), Some(origin_focus));
 
-    // 3. Control Mode top bar is 44px with 3 tabs only.
+    // 3. Control Mode top bar is 44px with 3 unified pill tabs only (no bottom underline).
     let (heading_rect, _) = rt.presented("panel-heading").unwrap();
     assert!(
         (heading_rect[3] - 44.0).abs() < 0.5,
         "heading={heading_rect:?}"
     );
     assert!(rt.find("control-tab-graph").is_some());
+    assert!(rt.find("control-tab-graph-pill").is_some());
+    assert!(rt.find("control-tab-graph-line").is_none());
     assert!(rt.find("control-tab-settings").is_some());
     assert!(rt.find("control-tab-notifications").is_none());
 
-    // 4. Local card is non-selectable; remote card opens equal-height resizable side card & switches in-place.
+    // 4. Both local & remote cards open equal-height resizable side card & switch in-place.
     rt.update(|s, _| s.inspect_machine_in_overview("local"));
     rt.frame(0.1);
-    assert!(rt.find("overview-machine-detail").is_none());
+    assert!(rt.find("overview-machine-detail").is_some());
+    assert!(rt.find("local-machine-body").is_some());
 
     press_button(&mut rt, &format!("overview-machine-card-{gpu_id}"));
     rt.frame(0.2);
@@ -2984,32 +2963,33 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
     assert!(rt.state.inspected_machine().is_none());
     assert!(rt.state.overview_graph_open());
 
-    // 5. Settings left vertical navigation includes Help / User Guide with live icon legends.
+    // 5. Settings left vertical navigation card includes Help / User Guide with live icon legends and no online docs button.
     press_button(&mut rt, "control-tab-settings");
-    rt.frame(0.2);
+    rt.frame(0.5);
+    rt.frame(0.9);
     assert!(rt.find("settings-tabs").is_some());
     press_button(&mut rt, "help-tab");
-    rt.frame(0.2);
+    rt.frame(1.2);
     assert!(matches!(
         &rt.state.panel,
         Panel::Settings(form) if form.tab == SettingsTab::Help
     ));
     assert!(rt.find("help-guide").is_some());
+    assert!(rt.find("help-open-docs").is_none());
     assert!(rt.find("help-card-philosophy").is_some());
     assert!(rt.find("help-card-notifications").is_some());
     assert!(rt.find("help-card-legend").is_some());
     assert!(rt.find("help-legend-working").is_some());
     assert!(rt.find("help-legend-idle").is_some());
 
-    // 6. Leaving Control Mode without selecting any workspace/terminal returns to exact prior Work Mode focus.
+    // 6. Leaving Control Mode without selecting any terminal returns to exact prior Work Mode focus.
     rt.key(Key::Escape.into());
     rt.frame(0.2);
     assert!(matches!(rt.state.panel, Panel::None));
     assert_eq!(rt.state.active_page_id(), origin_page);
     assert_eq!(rt.state.focused_id(), Some(origin_focus));
 
-    // 7. Remote Work Mode top-right telemetry reflects ResolvedTerminalNetwork (transparent/env/stale/direct)
-    //    and remote automatic tab title deduplicates redundant machine/host names.
+    // 7. Remote Work Mode top-right telemetry separates proxy chip and pure numeric latency chip (no channel name).
     rt.update(|s, _| {
         s.select_page(&train_page_id);
         #[cfg(unix)]
@@ -3039,8 +3019,11 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
     });
     rt.frame(0.2);
     assert!(rt.find("work-machine-status").is_some());
+    assert!(rt.find("work-status-net-chip").is_some());
     assert!(rt.find("work-status-net-mode").is_some());
+    assert!(rt.find("work-status-latency-chip").is_some());
     assert!(rt.find("work-status-latency").is_some());
+    assert!(rt.find("work-status-route").is_none());
     // Ensure reduce_motion turns off Overview flow animation cleanly.
     rt.update(|s, _| {
         s.config.reduce_motion = true;

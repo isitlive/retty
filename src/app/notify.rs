@@ -11,6 +11,14 @@ use crate::core::notify::{
 };
 use crate::terminal::TerminalSession;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControlAttention {
+    pub blocked: usize,
+    pub error: usize,
+    pub pending_files: usize,
+    pub failed_files: usize,
+}
+
 fn activity_of(session: &TerminalSession) -> SessionActivity {
     #[cfg(unix)]
     if let Some((_, state)) = session.program_signal() {
@@ -355,6 +363,7 @@ impl AppState {
 
     /// Unified count shown on the Work Mode top-left Control Mode switch badge:
     /// unfocused terminals needing attention plus unread/pending/failed file transfers.
+    #[cfg(test)]
     pub(crate) fn notification_bell_count(&self) -> usize {
         let focused = self.focused_id();
         let mut seen = std::collections::HashSet::new();
@@ -375,6 +384,56 @@ impl AppState {
         #[cfg(not(unix))]
         let files = 0;
         terminal + files
+    }
+
+    /// Actionable-only indicator for the Work Mode top-left Control Mode switch.
+    /// Triggers strictly on background terminal `Error` / `Blocked` or Files `pending` / `failed`;
+    /// routine background `Done` and `Bell` stay silent on the chrome.
+    pub(crate) fn control_switch_attention(&self) -> Option<ControlAttention> {
+        let focused = self.focused_id();
+        let mut blocked = 0usize;
+        let mut error = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for session in &self.sessions {
+            match self.session_attention_kind(session, focused) {
+                Some(AlertKind::Blocked) => {
+                    seen.insert(session.id);
+                    blocked += 1;
+                }
+                Some(AlertKind::Error) => {
+                    seen.insert(session.id);
+                    error += 1;
+                }
+                _ => {}
+            }
+        }
+        for rec in self.notify_center.records() {
+            if rec.unread && Some(rec.session_id) != focused && seen.insert(rec.session_id) {
+                match rec.kind {
+                    AlertKind::Blocked => blocked += 1,
+                    AlertKind::Error => error += 1,
+                    AlertKind::Done | AlertKind::Bell => {}
+                }
+            }
+        }
+        #[cfg(unix)]
+        let (pending_files, failed_files) = {
+            let s = self.inbox.notification_summary();
+            (s.pending_decisions, s.failed_downloads + s.failed_uploads)
+        };
+        #[cfg(not(unix))]
+        let (pending_files, failed_files) = (0usize, 0usize);
+
+        if error > 0 || blocked > 0 || pending_files > 0 || failed_files > 0 {
+            Some(ControlAttention {
+                blocked,
+                error,
+                pending_files,
+                failed_files,
+            })
+        } else {
+            None
+        }
     }
 
     pub(crate) fn refresh_notify_hud(&mut self) {

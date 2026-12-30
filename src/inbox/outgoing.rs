@@ -367,62 +367,6 @@ impl AppState {
             self.warn(err);
         }
     }
-
-    /// Capture the exact machine and SSH master *before* entering the system
-    /// picker. A tab switch or a reconnection must not redirect the selection.
-    pub fn pick_delivery(&mut self, host: &str, tx: &mut rune::Tx) {
-        let Some(machine) = self.config.machine(host).cloned() else {
-            return;
-        };
-        let name = machine
-            .display_name(self.appearance().language.messages())
-            .to_owned();
-        let control = self.hosts.control(host);
-        let socket = self.hosts.socket(host);
-        tx.open_files(
-            rune::FileDialogOptions {
-                title: tr!("upload.choose", name = name),
-                confirm_label: Some(tr!("upload.send").to_owned()),
-                add_to_recent: false,
-                ..Default::default()
-            },
-            move |state: &mut Self, selection, _| {
-                let paths = match selection {
-                    Ok(Some(paths)) if !paths.is_empty() => paths,
-                    Err(error) => {
-                        state.warn(tr!("file.dialogError", error = format_args!("{error:?}")));
-                        return;
-                    }
-                    _ => return,
-                };
-                if state.config.machine(&machine.id) != Some(&machine)
-                    || state.hosts.control(&machine.id) != control
-                    || state.hosts.socket(&machine.id) != socket
-                {
-                    state.warn(tr!("upload.disconnected"));
-                    return;
-                }
-                let target = if machine.is_local() {
-                    None
-                } else {
-                    match Target::with_socket(&machine, control, socket) {
-                        Ok(target) => Some(target),
-                        Err(e) => {
-                            state.warn(e);
-                            return;
-                        }
-                    }
-                };
-                if let Err(issue) =
-                    state
-                        .inbox
-                        .send_files_with_meta(&machine.id, &name, target, paths)
-                {
-                    state.warn(issue);
-                }
-            },
-        );
-    }
 }
 
 impl Inbox {
