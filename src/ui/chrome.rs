@@ -281,10 +281,10 @@ fn context_button(ui: &Ui, state: &AppState, bar: Bar) -> El {
     action
 }
 
-pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, icon_only: bool) -> El {
-    let machine = state
-        .config
-        .machine(state.current_machine_id())
+pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -> El {
+    let machine_entry = state.config.machine(state.current_machine_id());
+    let is_local = machine_entry.is_none_or(|m| m.is_local());
+    let machine = machine_entry
         .map(|m| m.display_name(ui.messages))
         .unwrap_or_else(|| tr!(ui, "machine.local"));
     let page = state.config.active_page().display_name(ui.messages);
@@ -322,28 +322,48 @@ pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, icon_only: bool
     let marker = terminal_mark(ui)
         .or_else(|| file_mark(ui))
         .map(|tone| ("control-attention-dot", tone));
+    let show_machine_tag =
+        !is_local && state.machine_home.is_none() && machine != page && avail_w >= 200.;
     let mut btn = button(ui, row())
         .key("quick-switch")
         .role("button")
         .label(label)
         .help(tooltip::lines(lines))
-        .h(30.)
+        .min_w(0.)
+        .grow(1.)
+        .h(36.)
+        .pl(9.)
+        .pr(10.)
+        .gap(8.)
         .center_y()
-        .radius(7.)
-        .hover(ui.foreground.alpha(0.055))
+        .radius(8.)
+        .fill(ui.foreground.alpha(if ui.dark { 0.04 } else { 0.035 }))
+        .hover(ui.foreground.alpha(if ui.dark { 0.08 } else { 0.065 }))
         .on_press(|s: &mut AppState| s.open_switcher())
-        .child(marked_icon(ui, &GRID, ui.muted, marker));
-    if icon_only {
-        btn = btn.size(30., 30.).center().shrink_by(0.);
-    } else {
-        btn = btn.px(6.).gap(6.).min_w(0.).grow(1.).child(
+        .child(
+            row()
+                .size(20., 20.)
+                .shrink_by(0.)
+                .center()
+                .child(marked_icon(ui, &GRID, ui.muted, marker)),
+        )
+        .child(
             text(context)
                 .key("work-context-label")
-                .font(label_font(12.5, 590.))
+                .font(label_font(13.5, 630.))
                 .color(ui.foreground)
                 .min_w(0.)
                 .grow(1.)
-                .truncate_middle(),
+                .truncate_fade(),
+        );
+    if show_machine_tag {
+        btn = btn.child(
+            text(machine)
+                .font(label_font(11.5, 500.))
+                .color(ui.faint)
+                .max_w(72.)
+                .shrink()
+                .truncate_fade(),
         );
     }
     btn

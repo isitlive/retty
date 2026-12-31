@@ -1090,7 +1090,7 @@
   "settings.system": "System",
   "settings.systemTheme": "Follow system appearance",
   "settings.tabLayout": "Tab bar layout",
-  "settings.tabLayoutHelp": "Switch between the top horizontal tab bar and the left vertical sidebar card (resizable seam & collapsible status rail).",
+  "settings.tabLayoutHelp": "Switch between the top horizontal tab bar and the left vertical sidebar card (resizable seam).",
   "settings.tabLayoutHorizontal": "Horizontal",
   "settings.tabLayoutVertical": "Vertical",
   "settings.tabs": "Settings",

@@ -1090,7 +1090,7 @@
   "settings.system": "跟随系统",
   "settings.systemTheme": "跟随系统外观",
   "settings.tabLayout": "标签页排布",
-  "settings.tabLayoutHelp": "切换顶部横向标签栏或左侧竖向双卡片侧栏（支持拖动中缝调宽与折叠为状态图标条）。",
+  "settings.tabLayoutHelp": "切换顶部横向标签栏或左侧竖向双卡片侧栏（支持拖动中缝调宽）。",
   "settings.tabLayoutHorizontal": "横向",
   "settings.tabLayoutVertical": "竖向",
   "settings.tabs": "设置",

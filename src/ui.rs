@@ -721,12 +721,8 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         } else {
             CARD_PAD_TOP
         };
-        let rail_w = if state.config.vertical_tab_collapsed {
-            AppState::vertical_tab_collapsed_width(chrome.leading)
-        } else {
-            let (min_w, max_w) = AppState::vertical_tab_bounds(bar_width, chrome.leading);
-            state.config.vertical_tab_width.clamp(min_w, max_w)
-        };
+        let (min_w, max_w) = AppState::vertical_tab_bounds(bar_width, chrome.leading);
+        let rail_w = state.config.vertical_tab_width.clamp(min_w, max_w);
         let inner_w = (bar_width - CARD_PAD_X * 2. - rail_w - DOCK_GAP).max(0.);
         let inner_h = (ui.panel.height - top_pad - CARD_PAD_BOTTOM).max(0.);
         let panes = panes::workspace(ui, state, inner_w, inner_h);
@@ -755,7 +751,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .h_full()
             .motion(Spring::NONE)
             .child(main_content);
-        row()
+        let ws = row()
             .key("workspace")
             .min_w(0.)
             .grow(1.)
@@ -764,10 +760,16 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .pt(top_pad)
             .pb(CARD_PAD_BOTTOM)
             .fill(ui.bg)
+            .preserve_focus_on_press(true)
             .motion(Spring::NONE)
             .child(tabs::vertical_tab_rail(ui, state, rail_w))
             .child(tabs::vertical_tab_divider(ui, state))
-            .child(main)
+            .child(main);
+        if chrome.trailing > 0.0 {
+            ws.window_drag()
+        } else {
+            ws.window_drag_only()
+        }
     } else {
         let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
         let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);

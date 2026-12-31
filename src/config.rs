@@ -31,9 +31,9 @@ impl TabBarLayout {
     }
 }
 
-pub const DEFAULT_VERTICAL_TAB_WIDTH: f32 = 224.0;
-pub const MIN_VERTICAL_TAB_WIDTH: f32 = 180.0;
-pub const MAX_VERTICAL_TAB_WIDTH: f32 = 320.0;
+pub const DEFAULT_VERTICAL_TAB_WIDTH: f32 = 240.0;
+pub const MIN_VERTICAL_TAB_WIDTH: f32 = 200.0;
+pub const MAX_VERTICAL_TAB_WIDTH: f32 = 360.0;
 
 fn default_vertical_tab_width() -> f32 {
     DEFAULT_VERTICAL_TAB_WIDTH
@@ -708,8 +708,6 @@ pub struct AppConfig {
         skip_serializing_if = "is_default_vertical_tab_width"
     )]
     pub vertical_tab_width: f32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vertical_tab_collapsed: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -830,7 +828,6 @@ impl Default for AppConfig {
             show_tray: cfg!(target_os = "macos"),
             tab_bar_layout: TabBarLayout::Horizontal,
             vertical_tab_width: DEFAULT_VERTICAL_TAB_WIDTH,
-            vertical_tab_collapsed: false,
             notify_hud: true,
             notify_sound: true,
             notify_focused_sound: false,

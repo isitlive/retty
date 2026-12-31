@@ -18,7 +18,7 @@ The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune)
 
 Stay focused when typing and manage everything cleanly when switching context:
 
-- **Work Mode (Use Plane)** defaults to a full-width top tab bar (or an optional resizable, collapsible vertical left sidebar card) with arbitrary recursive BSP splits and a visual 6-preset split composer;
+- **Work Mode (Use Plane)** defaults to a full-width top tab bar (or an optional resizable vertical left sidebar card) with arbitrary recursive BSP splits and a visual 6-preset split composer;
 - **Control Mode (Control Plane)** consolidates the Overview graph, Workspace Blackboard, read-only remote file browsing, SHA-256 verified file transfers, Settings, and redacted Debug Logs into one full-screen surface that never disturbs background terminal focus.
 
 ### 3. One stateless interface for scripts and CLI agents

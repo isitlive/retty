@@ -22,7 +22,7 @@ features:
     link: /en/guide/remote-daemon
     linkText: Remote sessions
   - title: Dual-plane workspace, vertical tabs & blackboard
-    details: Switch between a full-width top bar or a collapsible left vertical sidebar card with recursive BSP splits. Press ⌘K for Overview, Workspace Blackboard, Files, and Settings.
+    details: Switch between a full-width top bar or a resizable left vertical sidebar card with recursive BSP splits. Press ⌘K for Overview, Workspace Blackboard, Files, and Settings.
     link: /en/guide/workspace
     linkText: Organize your workspace
   - title: Forwarding, network sharing & Mesh

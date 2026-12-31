@@ -4,7 +4,7 @@
 
 Retty strictly separates terminal use from cross-machine management so there is no permanent sidebar eating horizontal space and no accidental focus steal:
 
-- **Work Mode (Use Plane)**: defaults to a full-width top tab bar so terminals occupy 100% of the window width, or switch under **Settings → Appearance** to a **vertical two-card sidebar** (a full-height left card holding the Overview trigger, proxy/latency status strip, vertical tab list, and New/Split footer alongside the terminal card; drag the center seam to resize with a visual max-width stop, collapse into a compact status-icon rail, drag vertically to reorder or drag right to split). A passive status chip shows the focused terminal's **actual outbound proxy status** (`Direct` / `Env proxy` / `Proxy lost`) and **live RTT latency**.
+- **Work Mode (Use Plane)**: defaults to a full-width top tab bar so terminals occupy 100% of the window width, or switch under **Settings → Appearance** to a **vertical two-card sidebar** (a full-height left card holding the Overview trigger, proxy/latency status strip, two-line terminal cards, and New/Split footer alongside the terminal card; drag the center seam to resize with a visual min/max stop, drag vertically to reorder or drag right to split). A passive status chip shows the focused terminal's **actual outbound proxy status** (`Direct` / `Env proxy` / `Proxy lost`) and **live RTT latency**.
 - **Control Mode (Control Plane)**: press `⌘ K` (`Ctrl Shift K` on Linux/Windows) or click the top-left breadcrumb to open a full-screen surface with three equal top tabs: **Overview · Files · Settings**. Pressing `Esc` unwinds layers cleanly back to the exact terminal you left.
 
 ---

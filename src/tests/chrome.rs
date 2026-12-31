@@ -497,10 +497,15 @@ fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_o
             "divider must sit cleanly between rail and stage: rail={rail:?} div={divider:?} stage={stage:?}"
         );
 
-        let (qs_x, qs_y) = rt.find("quick-switch").unwrap();
         assert!(
-            qs_x > inset && (qs_y - (lights[0][1] + lights[0][3] / 2.0)).abs() <= 1.5,
-            "overview button must align with traffic lights on the right: qs=({qs_x},{qs_y}) inset={inset}"
+            rt.find("vertical-rail-toggle").is_none(),
+            "vertical sidebar collapse toggle should be absent"
+        );
+
+        let (qs_rect, _) = rt.presented("quick-switch").unwrap();
+        assert!(
+            qs_rect[1] >= lights[0][1] + lights[0][3] && qs_rect[2] >= rail[2] - 20.0,
+            "full-width workspace switcher must sit cleanly below traffic lights without squeezing: qs={qs_rect:?} rail={rail:?}"
         );
 
         let (status, _) = rt.presented("work-machine-status").unwrap();
@@ -509,8 +514,16 @@ fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_o
         let (tab1, _) = rt.presented("terminal-tab-1").unwrap();
         let (tab2, _) = rt.presented("terminal-tab-2").unwrap();
         assert!(
-            status[1] >= qs_y && tab1[1] >= status[1] + status[3] - 0.5 && tab2[1] > tab1[1],
-            "vertical stack order must be overview -> proxy/latency -> vertical tabs: qs_y={qs_y} status={status:?} tab1={tab1:?} tab2={tab2:?}"
+            status[0] > inset
+                && (status[1] + status[3] / 2.0 - (lights[0][1] + lights[0][3] / 2.0)).abs() <= 2.0
+                && qs_rect[1] >= status[1] + status[3] - 0.5
+                && tab1[1] >= qs_rect[1] + qs_rect[3] - 0.5
+                && tab2[1] > tab1[1],
+            "macOS vertical stack order must be traffic lights + telemetry -> full-width workspace -> two-line cards: status={status:?} qs={qs_rect:?} tab1={tab1:?} tab2={tab2:?}"
+        );
+        assert!(
+            tab1[3] >= 48.0 && rt.presented("tab-sub-1").is_some(),
+            "Scheme A vertical terminal cards must render comfortable two-line height: tab1={tab1:?}"
         );
         assert!(
             (net_chip[1] - lat_chip[1]).abs() <= 2.0 && net_chip[0] < lat_chip[0],
@@ -527,7 +540,7 @@ fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_o
 }
 
 #[test]
-fn vertical_tab_divider_resizes_clamps_with_red_limit_and_collapses_to_status_rail() {
+fn vertical_tab_divider_resizes_clamps_both_bounds_with_red_limit_and_reorders_tabs() {
     let mut state = state_with_terminal();
     state.config.reduce_motion = true;
     state.config.tab_bar_layout = config::TabBarLayout::Vertical;
@@ -569,35 +582,31 @@ fn vertical_tab_divider_resizes_clamps_with_red_limit_and_collapses_to_status_ra
         "rail must clamp strictly at MAX_VERTICAL_TAB_WIDTH: {clamped_rail:?}"
     );
 
+    // Drag far left past hard minimum -> clamps at MIN_VERTICAL_TAB_WIDTH and activates red limit flag.
+    rt.pointer_move(div_x - 400.0, div_y);
+    rt.frame(0.32);
+    assert!(
+        rt.state.vertical_tab_at_limit,
+        "dragging past min left limit must trigger red limit feedback"
+    );
+    let (min_rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    assert!(
+        (min_rail[2] - config::MIN_VERTICAL_TAB_WIDTH).abs() <= 1.0,
+        "rail must clamp strictly at MIN_VERTICAL_TAB_WIDTH: {min_rail:?}"
+    );
+
     // Release clears limit highlight cleanly.
-    rt.pointer_up(div_x + 400.0, div_y);
+    rt.pointer_up(div_x - 400.0, div_y);
     rt.frame(0.35);
     assert!(!rt.state.vertical_tab_at_limit);
     assert!(rt.state.vertical_tab_drag.is_none());
 
-    // Collapse to status-icon rail and verify traffic-light clearance + status icon presence.
-    press_button(&mut rt, "vertical-rail-toggle");
-    rt.frame(0.4);
-    assert!(rt.state.config.vertical_tab_collapsed);
-    check_controls(&rt, 1280.0, inset + 4.0, 0.0);
-    let (collapsed_rail, _) = rt.presented("vertical-tab-rail").unwrap();
-    assert!(
-        collapsed_rail[2] < 100.0,
-        "collapsed rail should shrink to compact icon rail: {collapsed_rail:?}"
-    );
-    assert!(rt.find(&format!("tab-label-{first}")).is_none());
-    assert!(rt.find(&format!("tab-leading-{first}")).is_some());
-    assert!(rt.find(&format!("tab-leading-{second}")).is_some());
-
-    // Clicking the status icon in collapsed rail switches focus cleanly.
+    // Clicking a tab card switches focus cleanly.
     press_button(&mut rt, &format!("terminal-tab-{first}"));
     rt.frame(0.45);
     assert_eq!(rt.state.focused_id(), Some(first));
 
-    // Expand back and reorder tabs vertically by dragging downward.
-    press_button(&mut rt, "vertical-rail-toggle");
-    rt.frame(0.5);
-    assert!(!rt.state.config.vertical_tab_collapsed);
+    // Reorder tabs vertically by dragging downward.
     let (t1_x, t1_y) = rt.find(&format!("terminal-tab-{first}")).unwrap();
     let (_, t2_y) = rt.find(&format!("terminal-tab-{second}")).unwrap();
     assert!(t1_y < t2_y);
@@ -628,4 +637,225 @@ fn vertical_tab_divider_resizes_clamps_with_red_limit_and_collapses_to_status_ra
     );
     assert!(rt.find("vertical-tab-rail").is_none());
     assert!(rt.find("terminal-tabs").is_some());
+}
+
+#[test]
+fn vertical_tab_bounds_respects_min_max_and_window_protection() {
+    assert_eq!(config::DEFAULT_VERTICAL_TAB_WIDTH, 240.0);
+    assert_eq!(config::MIN_VERTICAL_TAB_WIDTH, 200.0);
+    assert_eq!(config::MAX_VERTICAL_TAB_WIDTH, 360.0);
+
+    // Wide desktop windows unlock the full 200..360 pt Scheme A range.
+    assert_eq!(AppState::vertical_tab_bounds(1600.0, 78.0), (200.0, 360.0));
+    assert_eq!(AppState::vertical_tab_bounds(1280.0, 78.0), (200.0, 360.0));
+    assert_eq!(AppState::vertical_tab_bounds(1280.0, 0.0), (200.0, 360.0));
+
+    // Half-screen windows proportionally cap max width at 42% while keeping >=360pt for terminal.
+    let (min_half, max_half) = AppState::vertical_tab_bounds(720.0, 78.0);
+    assert_eq!(min_half, 200.0);
+    assert!((max_half - 720.0 * 0.42).abs() <= 0.5);
+    assert!(720.0 - max_half >= 360.0);
+
+    // Compact windows clamp max smoothly while keeping min readable.
+    let (min_compact, max_compact) = AppState::vertical_tab_bounds(600.0, 78.0);
+    assert_eq!(min_compact, 200.0);
+    assert_eq!(max_compact, 240.0);
+
+    // Very narrow windows yield below 200pt gracefully instead of crushing the terminal.
+    let (min_narrow, max_narrow) = AppState::vertical_tab_bounds(440.0, 78.0);
+    assert!((166.0..200.0).contains(&min_narrow));
+    assert_eq!(min_narrow, max_narrow);
+}
+
+#[cfg(unix)]
+#[test]
+fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports_linux_header() {
+    let mut cfg = local_config();
+    let mut remote = config::Machine::ssh("forgets", "forgets.invalid");
+    remote.share_network = false;
+    let host = remote.id.clone();
+    let page = config::WorkPage::new("software", &remote);
+    let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
+    cfg.tab_bar_layout = config::TabBarLayout::Vertical;
+    cfg.upsert_machine(remote);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    state.config.reduce_motion = true;
+    let s1 = terminal::TerminalSession::preview(
+        1,
+        page_id.clone(),
+        "zsh",
+        "/home/hw/retty",
+        b"\x1b]0;Antigravity CLI \xc2\xb7 Design multi-agent\x07",
+    );
+    let s2 = terminal::TerminalSession::preview(
+        2,
+        page_id.clone(),
+        "zsh",
+        "/home/hw/pkuhelper",
+        b"\x1b]0;Antigravity\x07",
+    );
+    let s3 = terminal::TerminalSession::preview(
+        3,
+        page_id.clone(),
+        "/bin/zsh",
+        "/home/hw/projects/demo",
+        b"",
+    );
+    state.sessions.extend([s1, s2, s3]);
+    state.next_id = 4;
+    let view = state.pages.entry(page_id).or_default();
+    view.tabs = vec![1, 2, 3];
+    view.active = Some(1);
+    state.hosts.preview_connected(&host);
+    let endpoint = state
+        .connection_endpoint(state.config.machine(&host).unwrap())
+        .unwrap();
+    state.probes.insert_for_test(
+        endpoint,
+        latency::Service::Ssh,
+        vec![latency::Observation {
+            at: std::time::Instant::now(),
+            reading: latency::Reading::Timed(Duration::from_millis(49)),
+        }],
+    );
+
+    let mut rt = runtime(state);
+    let inset = ui::CHROME.titlebar_inset();
+    rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.set_titlebar_inset(inset);
+    rt.frame(0.2);
+
+    // 1. Verify smart two-line copy splits repeated "Antigravity · " prefix cleanly.
+    let elems = rt.elements();
+    let text_of = |key: &str| {
+        elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text.as_deref())
+    };
+    assert_eq!(text_of("tab-label-1"), Some("retty"));
+    assert_eq!(
+        text_of("tab-sub-1"),
+        Some("Antigravity CLI · Design multi-agent")
+    );
+    assert_eq!(text_of("tab-label-2"), Some("pkuhelper"));
+    assert_eq!(text_of("tab-sub-2"), Some("Antigravity"));
+    assert_eq!(text_of("tab-label-3"), Some("demo"));
+    assert_eq!(text_of("tab-sub-3"), Some("zsh · ~/projects/demo"));
+
+    // 2. Verify workspace switcher and two-line terminal cards share one calm vertical text spine.
+    let (ctx_label, _) = rt.presented("work-context-label").unwrap();
+    let (tab1_label, _) = rt.presented("tab-label-1").unwrap();
+    let (tab1_sub, _) = rt.presented("tab-sub-1").unwrap();
+    assert!(
+        (ctx_label[0] - tab1_label[0]).abs() <= 1.0 && (tab1_label[0] - tab1_sub[0]).abs() <= 1.0,
+        "sidebar sections must share one vertical text spine: ctx={ctx_label:?} title={tab1_label:?} sub={tab1_sub:?}"
+    );
+
+    // 3. Verify window dragging works across the macOS header strip (both open gap AND directly on
+    //    the passive proxy/latency chips) as well as the blank sidebar area below tabs without
+    //    stealing clicks/drags from interactive controls.
+    let (header, _) = rt.presented("vertical-rail-header").unwrap();
+    let header_gap_x = inset + 12.0;
+    let header_gap_y = header[1] + header[3] / 2.0;
+    rt.pointer_move(header_gap_x, header_gap_y);
+    rt.pointer_down(header_gap_x, header_gap_y);
+    rt.pointer_move(header_gap_x + 16.0, header_gap_y + 4.0);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "dragging open strip beside macOS traffic lights must drag the window"
+    );
+    rt.pointer_up(header_gap_x + 16.0, header_gap_y + 4.0);
+
+    let (net_chip, _) = rt.presented("work-status-net-chip").unwrap();
+    let net_x = net_chip[0] + net_chip[2] * 0.5;
+    let net_y = net_chip[1] + net_chip[3] * 0.5;
+    rt.pointer_move(net_x, net_y);
+    rt.pointer_down(net_x, net_y);
+    rt.pointer_move(net_x + 16.0, net_y + 4.0);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "dragging directly on passive proxy chip in macOS top strip must also drag the window"
+    );
+    rt.pointer_up(net_x + 16.0, net_y + 4.0);
+
+    let (lat_chip, _) = rt.presented("work-status-latency-chip").unwrap();
+    let lat_x = lat_chip[0] + lat_chip[2] * 0.5;
+    let lat_y = lat_chip[1] + lat_chip[3] * 0.5;
+    rt.pointer_move(lat_x, lat_y);
+    rt.pointer_down(lat_x, lat_y);
+    rt.pointer_move(lat_x + 16.0, lat_y + 4.0);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "dragging directly on passive latency chip in macOS top strip must also drag the window"
+    );
+    rt.pointer_up(lat_x + 16.0, lat_y + 4.0);
+
+    let (rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    let (tab3, _) = rt.presented("terminal-tab-3").unwrap();
+    let blank_x = rail[0] + rail[2] * 0.5;
+    let blank_y = tab3[1] + tab3[3] + 80.0;
+    rt.pointer_move(blank_x, blank_y);
+    rt.pointer_down(blank_x, blank_y);
+    rt.pointer_move(blank_x + 16.0, blank_y + 6.0);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "dragging empty lower area of the vertical sidebar must drag the window"
+    );
+    rt.pointer_up(blank_x + 16.0, blank_y + 6.0);
+
+    // Double-clicking the empty lower sidebar must NOT zoom/minimize (window_drag_only).
+    rt.frame(0.55);
+    rt.pointer_down(blank_x, blank_y);
+    rt.pointer_up(blank_x, blank_y);
+    rt.frame(0.6);
+    rt.pointer_down(blank_x, blank_y);
+    rt.pointer_up(blank_x, blank_y);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        None,
+        "double-clicking empty sidebar body must not trigger titlebar zoom"
+    );
+
+    // Interactive children (tab cards) still keep their own presses without starting window drag.
+    let (tab2_x, tab2_y) = rt.find("terminal-tab-2").unwrap();
+    rt.pointer_move(tab2_x, tab2_y);
+    rt.pointer_down(tab2_x, tab2_y);
+    rt.pointer_up(tab2_x, tab2_y);
+    rt.frame(0.65);
+    assert_eq!(rt.take_titlebar_action(), None);
+    assert_eq!(rt.state.focused_id(), Some(2));
+
+    // 4. Verify Linux/Windows (no left traffic lights: inset = 0.0) renders full-width workspace
+    //    switcher at the top, followed by aligned proxy/latency telemetry on the vertical spine.
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.set_titlebar_inset(0.0);
+    rt.frame(0.7);
+    assert!(rt.find("vertical-rail-toggle").is_none());
+    let (rail_linux, _) = rt.presented("vertical-tab-rail").unwrap();
+    let (qs_linux, _) = rt.presented("quick-switch").unwrap();
+    let (ctx_linux, _) = rt.presented("work-context-label").unwrap();
+    let (net_linux, _) = rt.presented("work-status-net-label").unwrap();
+    let (tab1_linux, _) = rt.presented("tab-label-1").unwrap();
+    assert!(
+        (qs_linux[1] - (rail_linux[1] + 8.0)).abs() <= 2.0 && qs_linux[2] >= rail_linux[2] - 20.0,
+        "without traffic lights, full-width workspace switcher sits directly at top of card: rail={rail_linux:?} qs={qs_linux:?}"
+    );
+    assert!(
+        (ctx_linux[0] - net_linux[0]).abs() <= 1.0 && (ctx_linux[0] - tab1_linux[0]).abs() <= 1.0,
+        "Linux vertical sidebar aligns workspace, proxy status, and tabs on one vertical spine: ctx={ctx_linux:?} net={net_linux:?} tab={tab1_linux:?}"
+    );
+    let issues = super::layout_audit::layout_violations(&rt.elements(), (1280.0, 800.0));
+    assert!(
+        issues.is_empty(),
+        "Linux vertical tabs layout audit failed:\n{}",
+        issues.join("\n")
+    );
 }

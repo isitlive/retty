@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `2.9.0`，Daemon 协议 `22`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `2.9.1`，Daemon 协议 `22`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -180,7 +180,7 @@ stateDiagram-v2
 
 ### 3.6 双模态界面、BSP 分屏、统一报错条与诊断日志
 
-- **双模态与浮层隔离**：工作模态支持顶部横向标签栏（默认）或左侧竖向双卡片侧栏（支持拖宽与折叠为紧凑状态条），展示被动式遥测（`ProxyIcon` 实际代理状态芯片 + 单源延迟）；控制模态提供全屏三标签（**总览 / 文件传输 / 设置**）与可拖拽等高右侧控制卡。`AppState::has_modal_overlay()`（与 `has_blocking_overlay()` 等价）直接从实时 `Panel` / 确认态派生。
+- **双模态与浮层隔离**：工作模态支持顶部横向标签栏（默认）或左侧竖向双卡片侧栏（支持拖宽限位），展示被动式遥测（`ProxyIcon` 实际代理状态芯片 + 单源延迟）；控制模态提供全屏三标签（**总览 / 文件传输 / 设置**）与可拖拽等高右侧控制卡。`AppState::has_modal_overlay()`（与 `has_blocking_overlay()` 等价）直接从实时 `Panel` / 确认态派生。
 - **BSP 递归分屏**：[`src/split.rs`](../src/split.rs) 以不可变二叉树维护任意切分与比例，支持拖拽边缘重切/交换与 6 种预设的图形化编排器（`SplitComposer`）。
 - **统一报错条与脱敏诊断日志**：所有错误统一汇入 `AppState::active_errors`，在屏幕上方居中以 [`src/ui/error_strip.rs`](../src/ui/error_strip.rs) 渲染（按来源去重、支持单条/全部关闭与一键复制/查看日志）；[`src/debug_log.rs`](../src/debug_log.rs) 维护单锁 600 条脱敏内存环形缓冲与可选后台单线程轮转日志 `<config_dir>/logs/retty.log`（受 `AppConfig::debug_log` / `--debug` / `RETTY_LOG` 控制），并在 **设置 → 诊断日志** 提供筛选与脱敏诊断报告导出。
 

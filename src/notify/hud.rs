@@ -21,6 +21,53 @@ use crate::ui::{UiTheme, label_font};
 const HUD_WIDTH: f32 = 360.;
 const HUD_HEIGHT: f32 = 420.;
 const PREVIEW_SECONDS: f64 = 4.;
+const DEFAULT_TOP_MARGIN: f32 = 12.;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_FALLBACK_TOP_MARGIN: f32 = 44.;
+/// Extra breathing room between the bottom of the macOS menu bar and the HUD
+/// surface (`view()` already adds `pt(6.)`, giving a 12 pt visual gap below the bar).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MENU_BAR_GAP: f32 = 6.;
+
+#[cfg(any(target_os = "macos", test))]
+fn top_margin_for_menu_bar(menu_bar_pt: f32) -> f32 {
+    if menu_bar_pt > 0.0 && menu_bar_pt.is_finite() {
+        menu_bar_pt + MACOS_MENU_BAR_GAP
+    } else {
+        DEFAULT_TOP_MARGIN
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_top_margin_from_displays(displays: &[rune::Display]) -> f32 {
+    let Some(primary) = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+    else {
+        return MACOS_FALLBACK_TOP_MARGIN;
+    };
+    let scale = if primary.scale.is_finite() && primary.scale > 0.0 {
+        primary.scale
+    } else {
+        1.0
+    };
+    let ((_, work_y), _) = primary.work_area();
+    let work_top_pt = ((work_y - primary.position.1).max(0) as f64 / scale) as f32;
+    let safe_top_pt = primary.safe_area()[0].max(0.0);
+    top_margin_for_menu_bar(work_top_pt.max(safe_top_pt))
+}
+
+fn initial_top_margin() -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_FALLBACK_TOP_MARGIN
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DEFAULT_TOP_MARGIN
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HudCard {
@@ -92,10 +139,29 @@ pub struct NotificationHud {
     shown: bool,
     preview_seq: u64,
     preview_until: Option<f64>,
+    #[cfg(target_os = "macos")]
+    last_top_margin: Option<f32>,
 }
 
 impl NotificationHud {
+    fn sync_top_margin(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = &self.handle {
+            let margin = macos_top_margin_from_displays(&rune::displays());
+            if self
+                .last_top_margin
+                .is_none_or(|prev| (prev - margin).abs() > 0.5)
+            {
+                self.last_top_margin = Some(margin);
+                handle.place(ScreenEdge::Top, margin);
+            }
+        }
+    }
+
     fn set_visible(&mut self, visible: bool, reduce_motion: bool) {
+        if visible {
+            self.sync_top_margin();
+        }
         if self.shown == visible {
             return;
         }
@@ -121,7 +187,12 @@ impl NotificationHud {
             return;
         };
         self.preview_until = None;
-        if alerts.is_empty() && !self.shown {
+        if alerts.is_empty() {
+            // Keep the last visible cards intact while fading out so the overlay
+            // fades smoothly instead of shrinking to an empty 32 pt stack mid-fade.
+            if self.shown {
+                self.set_visible(false, theme.reduce_motion);
+            }
             return;
         }
         let cards = alerts
@@ -145,7 +216,7 @@ impl NotificationHud {
             state.extra_unread = extra_unread;
             state.theme = theme;
         });
-        self.set_visible(!alerts.is_empty(), theme.reduce_motion);
+        self.set_visible(true, theme.reduce_motion);
     }
 
     pub fn preview_until(&self) -> Option<f64> {
@@ -177,9 +248,15 @@ impl NotificationHud {
         self.preview_until = Some(clock + PREVIEW_SECONDS);
         let mut card = HudCard::new(id, kind, machine, "", tab);
         card.preview = true;
+        let was_shown = self.shown;
         handle.update(move |state, _| {
             state.theme = theme;
-            state.cards.retain(|c| !c.preview);
+            if !was_shown {
+                state.cards.clear();
+                state.extra_unread = 0;
+            } else {
+                state.cards.retain(|c| !c.preview);
+            }
             state.cards.insert(0, card);
         });
         self.set_visible(true, theme.reduce_motion);
@@ -187,20 +264,35 @@ impl NotificationHud {
 }
 
 pub fn overlay_spec() -> OverlaySpec<HudState> {
-    OverlaySpec::new("retty-notify", (HUD_WIDTH, HUD_HEIGHT), view)
+    let spec = OverlaySpec::new("retty-notify", (HUD_WIDTH, HUD_HEIGHT), view)
         .edge(ScreenEdge::Top)
         .align(Align::End)
-        .margin(12.0)
+        .margin(initial_top_margin())
         .inset(4.0)
         .interactive(true)
         .suspend_during_file_dialog(true)
         .options(OverlayOptions {
-            level: OverlayLevel::AboveStatus,
+            // On macOS, stay at NSStatusWindowLevel (25) below the menu bar rather
+            // than level 26 above it, and keep a fixed transparent canvas (empty
+            // areas pass through via `OverlayInput::Regions`) to avoid Rune's
+            // retained-panel `fit_content_height` stale-swapchain clipping bug.
+            level: if cfg!(target_os = "macos") {
+                OverlayLevel::Status
+            } else {
+                OverlayLevel::AboveStatus
+            },
             keys: KeyPolicy::None,
             input: OverlayInput::Regions,
             ..Default::default()
-        })
-        .fit_content_height()
+        });
+    #[cfg(target_os = "macos")]
+    {
+        spec
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        spec.fit_content_height()
+    }
 }
 
 fn view(state: &HudState, cx: &mut Cx<HudState>) -> El {
@@ -576,5 +668,19 @@ mod tests {
             pill[1] + pill[3] <= HUD_HEIGHT - 16.0,
             "overflow pill clipped or lacks shadow room: rect={pill:?} height={HUD_HEIGHT}"
         );
+    }
+
+    #[test]
+    fn macos_top_margin_clears_standard_notched_and_autohide_menu_bars() {
+        // Standard 25 pt macOS menu bar -> margin 31 pt (+ 6 pt stack pad = 37 pt, 12 pt below bar).
+        assert_eq!(top_margin_for_menu_bar(25.0), 31.0);
+        // Notched MacBook 37 pt menu bar -> margin 43 pt (+ 6 pt stack pad = 49 pt, 12 pt below bar).
+        assert_eq!(top_margin_for_menu_bar(37.0), 43.0);
+        // Auto-hidden menu bar (0 pt) or invalid values fall back to default 12 pt margin.
+        assert_eq!(top_margin_for_menu_bar(0.0), DEFAULT_TOP_MARGIN);
+        assert_eq!(top_margin_for_menu_bar(-4.0), DEFAULT_TOP_MARGIN);
+        assert_eq!(top_margin_for_menu_bar(f32::NAN), DEFAULT_TOP_MARGIN);
+        // Fallback margin before displays are enumerated clears notch bars cleanly.
+        const { assert!(MACOS_FALLBACK_TOP_MARGIN >= 38.0 + MACOS_MENU_BAR_GAP) };
     }
 }

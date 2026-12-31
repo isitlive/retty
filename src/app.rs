@@ -969,30 +969,16 @@ impl AppState {
         }
     }
 
-    pub fn toggle_vertical_tab_collapsed(&mut self) {
-        self.config.vertical_tab_collapsed = !self.config.vertical_tab_collapsed;
-        self.vertical_tab_drag = None;
-        self.vertical_tab_at_limit = false;
-        self.save();
-    }
-
-    /// Safe `(min_width, max_width)` bounds for the expanded left vertical tab card.
+    /// Safe `(min_width, max_width)` bounds for the left vertical tab card.
     pub fn vertical_tab_bounds(window_width: f32, chrome_leading: f32) -> (f32, f32) {
         use crate::config::{MAX_VERTICAL_TAB_WIDTH, MIN_VERTICAL_TAB_WIDTH};
-        let min_w = MIN_VERTICAL_TAB_WIDTH.max(chrome_leading + 96.0);
-        let max_by_window = (window_width - 360.0).max(min_w);
+        let narrow_cap = (window_width - 280.0).max(168.0);
+        let min_w = MIN_VERTICAL_TAB_WIDTH
+            .min(narrow_cap)
+            .max(chrome_leading + 88.0);
+        let max_by_window = (window_width - 360.0).min(window_width * 0.42).max(min_w);
         let max_w = MAX_VERTICAL_TAB_WIDTH.min(max_by_window).max(min_w);
         (min_w, max_w)
-    }
-
-    /// Compact width for the collapsed left status-icon rail.
-    /// Encloses top-left native traffic lights cleanly when present.
-    pub fn vertical_tab_collapsed_width(chrome_leading: f32) -> f32 {
-        if chrome_leading > 0.0 {
-            (chrome_leading + 8.0).max(52.0)
-        } else {
-            52.0
-        }
     }
 
     /// Structured daemon protocol and upgrade state for the local machine or a connected remote host.
