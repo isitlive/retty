@@ -2057,6 +2057,14 @@ impl AppState {
             self.config.line_height.to_bits(),
         );
         if self.last_fit_key.as_ref() != Some(&fit_key) {
+            // A tab or notification jump can remove the captured divider
+            // before pointer-up. Divider paths are local to one split tree.
+            if let Some((_, previous, ..)) = &self.last_fit_key
+                && *previous != fit_key.1
+            {
+                self.tree_divider_start = None;
+                self.divider_start = None;
+            }
             self.reapply_terminal_metrics();
             self.last_fit_key = Some(fit_key);
         }

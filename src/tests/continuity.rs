@@ -73,6 +73,49 @@ fn only_notification_departures_are_remembered_between_manual_switches() {
 
 #[cfg(unix)]
 #[test]
+fn jumping_away_during_a_resize_releases_the_old_divider() {
+    let mut rt = runtime(desktop());
+    rt.frame(0.);
+    let (x, y) = rt.find("divider").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(0.02);
+    assert!(rt.state.tree_divider_start.is_some());
+    rt.update(|s, _| s.activate_notification(2));
+    rt.frame(0.02);
+    assert!(rt.state.tree_divider_start.is_none());
+    rt.cancel_pointer();
+    rt.frame(0.02);
+    assert!(rt.state.return_from_attention());
+    rt.frame(0.2);
+    assert!(rt.find("divider").is_some());
+    assert!(rt.state.stuck_drag_state().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn narrow_workspace_settings_keep_the_full_environment_label() {
+    let mut state = desktop();
+    state.config.appearance.language = i18n::Language::English;
+    state.config.reduce_motion = true;
+    let page = state.active_page_id();
+    let mut rt = runtime(state);
+    let size = (780., 560.);
+    rt.set_viewport(size, 1.25);
+    rt.update(|s, _| s.inspect_page_in_overview(&page));
+    rt.frame(0.2);
+    let elements = rt.elements();
+    assert!(
+        elements
+            .iter()
+            .any(|el| el.text.as_deref().is_some_and(|t| t.contains("KEY=VALUE")))
+    );
+    let issues = super::layout_audit::layout_violations(&elements, size);
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
 fn hovering_back_highlights_only_the_next_live_pane_without_stealing_input() {
     let mut state = desktop();
     let tabs = state.active_view().tabs;

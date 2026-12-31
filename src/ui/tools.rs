@@ -1580,7 +1580,9 @@ fn inspector_labeled_field(ui: &Ui, label: &str, input: El) -> El {
         .child(
             text(label.to_owned())
                 .font(label_font(12.5, 580.))
-                .color(ui.body),
+                .color(ui.body)
+                .w_full()
+                .wrap_anywhere(),
         )
         .child(input)
 }
