@@ -1,6 +1,6 @@
 # Retty 实现与验证
 
-当前实现（`v2.7.0`，Daemon 协议 `21`，Net-Helper 协议 `2`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
+当前实现（`v2.8.0`，Daemon 协议 `21`，Net-Helper 协议 `2`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
 
 ---
 
@@ -25,16 +25,16 @@
 ## 2. 自动化验证矩阵
 
 ### 日常与 CI 统一入口（`./scripts/check.sh`）
-单条命令串联以下全部门禁（`v2.7.0` 全绿）：
+单条命令串联以下全部门禁（`v2.8.0` 全绿）：
 1. `cargo fmt --all -- --check`
 2. `python3 -I -m unittest discover -s scripts -p 'test_*.py' -v`（12 项脚本单测：版本门禁、Homebrew Cask 渲染、Rune 上游同步与二分）
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 4. `cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl`
-5. `cargo test --workspace --locked`（24 组测试，**749 passed / 0 failed / 19 ignored**，含 `retty-core` 契约、`retty-vt` 状态机/重排/图形/TUI 回放、`retty-net` 代理/转发/脱敏/Relay、`retty-net-helper` 确定性 eBPF 编译与热重载、`retty-daemon` 验收、`retty` 无窗口布局审计/图标轮廓覆盖/随机猴测试）
+5. `cargo test --workspace --locked`（24 组测试，**774 passed / 0 failed / 19 ignored**，含 `retty-core` 契约、`retty-vt` 状态机/重排/图形/TUI 回放、`retty-net` 代理/转发/脱敏/Relay、`retty-net-helper` 确定性 eBPF 编译与热重载、`retty-daemon` 验收、`retty` 无窗口布局审计/图标轮廓覆盖/随机猴测试）
 6. `python3 -I scripts/check_skill_version.py --cargo-check-cli`（验证 workspace 版本、`SKILL.md` frontmatter、`docs/`、`website/` 与实测 CLI JSON 输出完全一致）
 
 ### 真实接缝与平台回归套件
-- **回环 OpenSSH 端到端套件（`sh scripts/test-ssh.sh`）**：启动隔离临时 `sshd`，执行 **17 项**真实 SSH 集成测试（`v2.7.0` 实测 **17 passed / 0 failed**），覆盖自动部署、连接复用、Blind Relay / 多路路由无感切换、端口占用自动回退、弱网断点续传、协议 21 终端协商、`retty-net-helper` 探测与暂存、远端组件巡检 + `--ensure --restart` 进程替换 + 卸载等全链路。
+- **回环 OpenSSH 端到端套件（`sh scripts/test-ssh.sh`）**：启动隔离临时 `sshd`，执行 **17 项**真实 SSH 集成测试（`v2.8.0` 实测 **17 passed / 0 failed**），覆盖自动部署、连接复用、Blind Relay / 多路路由无感切换、端口占用自动回退、弱网断点续传、协议 21 终端协商、`retty-net-helper` 探测与暂存、远端组件巡检 + `--ensure --restart` 进程替换 + 卸载等全链路。
 - **弱网限速回环（`RETTY_TEST_SLOW_LINK=1 sh scripts/test-ssh.sh`）**：验证 64 MiB 传输中断重连期间交互输入不被阻塞。
 - **Xvfb 原生桌面与终端图形/按键接缝**：`scripts/test-desktop.py`、`scripts/test-keys.py`、`scripts/test-terminal.py`、`scripts/test-terminal-graphics.py`、`scripts/test-terminal-tui.py`。
 - **深度随机化与 `cargo-fuzz`**（Nightly 流水线）：`vt_parser`、`proxy_and_relay`、`daemon_protocol_and_graphics` 与高步数 `headless_ui_randomized_monkey_invariants`。
