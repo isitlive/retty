@@ -1,12 +1,12 @@
 # Remote Sessions & Updates
 
-Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 21**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
+Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 22**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
 
 ---
 
 ## Zero-Config Remote Deployment
 
-macOS and Linux desktop builds bundle both `x86_64` and `aarch64` Linux static musl `retty-daemon` (and optional `retty-net-helper`) binaries. On SSH connect:
+macOS and Linux desktop builds bundle both `x86_64` and `aarch64` Linux static musl `retty-daemon` binaries. On SSH connect:
 
 1. Retty probes the remote architecture and `~/.retty/remote/` status over the existing SSH connection.
 2. Upload happens only when the daemon is missing or its cross-arch deterministic `build_id` fingerprint (protocol version + daemon source/lockfile hash) has changed.
@@ -23,13 +23,13 @@ Because `retty-daemon` splits the **public control core** from **`pty-holder` ch
 | Missing or stale socket | Upload matching static musl daemon, verify SHA-256, install atomically, and start |
 | Current build running | Reuse directly with zero upload |
 | Older build idle (no active terminals/transfers) | Atomically replace and switch cleanly |
-| Protocol 7–21 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new process while existing tabs stay alive on their original `pty-holder`** |
+| Protocol 7–22 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new process while existing tabs stay alive on their original `pty-holder`** |
 | Manual **Reinstall daemon** action | Verify & overwrite binary, then run `retty-daemon --ensure --restart <sock>` to replace the public core in place while keeping active `pty-holder` sessions running |
 | Incompatible protocol with active tasks | Keep the running daemon and warn rather than killing user tasks |
 
-After every upgrade or route switch, `HostLifecycleCore` advances `HostGeneration`, restarts Outbox/Inbox subscriptions, and re-applies network share settings. If `retty-net-helper` restarts or the SSH tunnel reconnects, active `pty-holder` sessions also auto-reattach transparent networking.
+After every upgrade or route switch, `HostLifecycleCore` advances `HostGeneration`, restarts Outbox/Inbox subscriptions, and syncs reverse network-sharing state.
 
-In Control Mode **Overview → Machine Inspector**, the **Remote components** card shows live status and protocol capabilities for both `retty-daemon` and `retty-net-helper` with reinstall and uninstall controls.
+In Control Mode **Overview → Machine Inspector**, expand **Details** to inspect the **Remote components** card for `retty-daemon` with live protocol capabilities, reinstall, and removal controls.
 
 ---
 
@@ -69,11 +69,12 @@ Observation uses credit-paced frame streaming (at most 2 frames in flight), ensu
 
 ---
 
-## Protocol 21 Features
+## Protocol 22 Features
 
 Control frames use a `1-byte version + 4-byte big-endian length + payload` envelope (version `1` for UTF-8 JSON with a 300 KiB max request; version `0x82` for binary `Input` frames carrying a 16-byte `SessionId` plus up to 64 KiB of raw bytes; 16 MiB max response):
 
-- **Configurable scrollback & capability probing (Protocol 21)**: `create` accepts optional `scrollback` (`500–100,000` lines, automatically omitted for older peers); `probe_helper` reports capability-based `retty-net-helper` metadata (`helper_running`, `ebpf_ready`, `ipv6_ready`, `binary_lookup`, `hot_reload`).
+- **Workspace Blackboard (Protocol 22+)**: built-in `board_*` RPCs (`show`, `read`, `search`, `pin`, `post`, `wait`, `control`) persisted by a single writer under `.boards/<id>/board.json` with reserved anchors, free pins, full-board search, zero-polling wakeups, immutable archives, and Markdown export.
+- **Configurable scrollback (Protocol 21+)**: `create` accepts optional `scrollback` (`500–100,000` lines, automatically omitted for older peers).
 - **Multiplexing & zero-drop handoff**: `HostMux` keeps 1 socket and 2 threads per remote host, and `SCM_RIGHTS` FD handoff keeps active `pty-holder` sessions alive across daemon restarts and upgrades.
 - **Binary dirty-row grid codec & throttling**: initial `attach` sends a full snapshot; subsequent updates coalesce at `16 ms` in foreground and throttle up to `5 s` in background tabs using compact `ViewportGrid` dirty-row frames.
 - **Incremental diffs & read-only directory browsing**: supports `observe { id, delta: true }` incremental row-diff frames, read-only `ListDir` browsing RPCs (dirs-first, scanning up to 4,096 entries and truncating to 512), and zero-copy `pty-holder` forwarding.

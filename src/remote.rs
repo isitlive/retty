@@ -605,10 +605,6 @@ impl DaemonSession {
         self.network.as_ref()
     }
 
-    pub fn set_network(&mut self, network: Option<retty_daemon::SessionNetworkInfo>) {
-        self.network = network;
-    }
-
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {
         if self.capabilities.palette && self.palette.as_deref() != Some(&colors) {
             self.palette = Some(Box::new(colors));

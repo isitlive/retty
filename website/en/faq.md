@@ -26,7 +26,7 @@ Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH, BSP spl
 
 ### Will updating Retty kill my running background shells?
 
-No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves local `retty --daemon` and remote `~/.retty/remote/daemon` processes running. On reconnect, Protocol `7–21` daemons with active terminals swap the public control core cleanly while keeping existing shells alive inside their `pty-holder` processes.
+No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves local `retty --daemon` and remote `~/.retty/remote/daemon` processes running. On reconnect, Protocol `7–22` daemons with active terminals swap the public control core cleanly while keeping existing shells alive inside their `pty-holder` processes.
 
 ---
 
@@ -36,11 +36,11 @@ No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves 
 
 No. macOS and Linux desktop builds embed static musl `retty-daemon` binaries for Linux `x86_64` and `aarch64`. On first SSH connect, Retty detects the architecture, verifies SHA-256, and installs atomically under `~/.retty/remote/` without touching system directories or shell rc files.
 
-### How do I manually reinstall or uninstall remote `retty-daemon` / `retty-net-helper`?
+### How do I manually reinstall or uninstall remote `retty-daemon`?
 
-Open Control Mode **Overview** (`⌘ K` / `Ctrl Shift K`) and select the remote machine card to open the right-side inspector (or press `⌘ Shift B` / `Ctrl Alt B` directly from Work Mode). The **Remote components** card shows live status and protocol capabilities:
-- **Reinstall daemon** verifies and overwrites the binary, then runs `--ensure --restart` to replace the public daemon core in place without killing live terminals;
-- **Install / Upgrade / Uninstall helper** stages the binary over SSH and opens a visible terminal with the exact `sudo` command for your review.
+Open Control Mode **Overview** (`⌘ K` / `Ctrl Shift K`), select the remote machine card to open the right-side inspector (or press `⌘ Shift B` / `Ctrl Alt B` directly from Work Mode), and expand **Details** to view the **Remote components** card for `retty-daemon`:
+- **Reinstall** verifies and overwrites the binary, then runs `--ensure --restart` to replace the public daemon core in place without killing live terminals;
+- **Remove** asks for confirmation, stops the remote daemon, and cleans up `~/.retty/remote` while preserving your local server settings.
 
 ### Why did automatic reconnect stop for a server?
 
@@ -67,37 +67,10 @@ Check two things:
 
 ### Why do some tools ignore "Share local network"?
 
-Unprivileged `Env` mode sets `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...`, which only applies to proxy-aware tools (and requires `AllowTcpForwarding` in `sshd_config`).
+Retty's local network sharing runs an unprivileged SSH `-R` reverse mixed proxy (HTTP / `CONNECT`, SOCKS5, SOCKS4a) and injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...` and `NO_PROXY` into new terminals (requiring `AllowTcpForwarding` in `sshd_config`).
 
-On Linux servers, install the isolated cgroup v2 eBPF helper from the machine inspector component card or manually via:
-
-```bash
-sudo retty-net-helper install
-```
-
-- Scoped solely to Retty session cgroups—never modifies global `iptables` or `/etc/resolv.conf`;
-- Re-running `sudo retty-net-helper install` on an active service performs a **zero-downtime in-place hot reload** via the `Reload` RPC while preserving the listener socket and pinned BPF maps;
-- Remove anytime from the component card or via `sudo retty-net-helper uninstall`.
-
-### `sudo retty-net-helper install` fails with `missing prerequisites for eBPF helper: bpftool`?
-
-`retty-net-helper` never invokes system package managers automatically. Install the prerequisites for your distro first:
-
-```bash
-# Ubuntu (install linux-tools-$(uname -r) too)
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
-
-# Debian 12+
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
-
-# Fedora / RHEL / Rocky / Alma
-sudo dnf install -y clang kernel-headers bpftool
-
-# Arch Linux
-sudo pacman -S clang linux-api-headers bpf
-```
-
-If `bpftool` is outside standard system bin directories, symlink it: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for the full list.
+- Existing terminals opened before sharing was enabled keep their original environment—open a new terminal to pick up the proxy variables;
+- Only tools that honor standard proxy environment variables route through the shared proxy (for example, Node.js built-in `fetch` requires `NODE_USE_ENV_PROXY=1`).
 
 ---
 

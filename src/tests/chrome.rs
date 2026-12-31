@@ -149,7 +149,6 @@ fn work_mode_card_geometry_and_readonly_machine_status_stay_pure() {
     let mut cfg = local_config();
     let mut remote = config::Machine::ssh("GPU", "gpu.example.invalid");
     remote.share_network = true;
-    remote.network_share_mode = config::NetworkShareMode::Env;
     let host = remote.id.clone();
     let page = config::WorkPage::new("train", &remote);
     let page_id = page.id.clone();
@@ -421,4 +420,212 @@ fn tooltip_governance_rules_hold_across_work_and_control_views() {
             }
         }
     }
+}
+
+#[test]
+fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_overview() {
+    let mut cfg = local_config();
+    let mut remote = config::Machine::ssh("prod-gpu", "prod-gpu.invalid");
+    remote.share_network = false;
+    let host = remote.id.clone();
+    let page = config::WorkPage::new("eval", &remote);
+    let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
+    cfg.upsert_machine(remote);
+    cfg.pages.push(page);
+    let mut state = AppState::with_config(cfg);
+    state.config.reduce_motion = true;
+    let s1 =
+        terminal::TerminalSession::pending(1, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    let s2 =
+        terminal::TerminalSession::pending(2, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    state.sessions.push(s1);
+    state.sessions.push(s2);
+    state.next_id = 3;
+    let view = state.pages.entry(page_id).or_default();
+    view.tabs = vec![1, 2];
+    view.active = Some(1);
+    #[cfg(unix)]
+    state.hosts.preview_connected(&host);
+    let endpoint = state
+        .connection_endpoint(state.config.machine(&host).unwrap())
+        .unwrap();
+    state.probes.insert_for_test(
+        endpoint,
+        latency::Service::Ssh,
+        vec![latency::Observation {
+            at: std::time::Instant::now(),
+            reading: latency::Reading::Timed(Duration::from_millis(12)),
+        }],
+    );
+
+    let mut rt = runtime(state);
+    let lights = ui::CHROME.traffic_light_rects().unwrap();
+    let inset = ui::CHROME.titlebar_inset();
+    rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.set_titlebar_inset(inset);
+    rt.frame(0.1);
+
+    // Switch to Vertical Tabs from General Settings.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.2);
+    rt.update(|_, tx| tx.scroll_into_view("setting-tab-layout-vertical"));
+    rt.frame(0.1);
+    press_button(&mut rt, "setting-tab-layout-vertical");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.config.tab_bar_layout,
+        config::TabBarLayout::Vertical
+    );
+    rt.update(|s, _| s.close_panel());
+
+    for (width, height, scale) in [(1280.0, 800.0, 2.0), (520.0, 360.0, 1.0)] {
+        rt.set_viewport((width, height), scale);
+        rt.set_titlebar_inset(inset);
+        rt.frame(0.3);
+        check_controls(&rt, width, inset + 4.0, 0.0);
+
+        let (rail, _) = rt.presented("vertical-tab-rail").unwrap();
+        let (divider, _) = rt.presented("vertical-tab-divider").unwrap();
+        let (stage, _) = rt.presented("work-stage").unwrap();
+        assert!(
+            (rail[1] - stage[1]).abs() <= 1.0 && (rail[3] - stage[3]).abs() <= 1.0,
+            "left rail and terminal card must form two equal-height cards: rail={rail:?} stage={stage:?}"
+        );
+        assert!(
+            rail[0] + rail[2] <= divider[0] + 0.5 && divider[0] + divider[2] <= stage[0] + 0.5,
+            "divider must sit cleanly between rail and stage: rail={rail:?} div={divider:?} stage={stage:?}"
+        );
+
+        let (qs_x, qs_y) = rt.find("quick-switch").unwrap();
+        assert!(
+            qs_x > inset && (qs_y - (lights[0][1] + lights[0][3] / 2.0)).abs() <= 1.5,
+            "overview button must align with traffic lights on the right: qs=({qs_x},{qs_y}) inset={inset}"
+        );
+
+        let (status, _) = rt.presented("work-machine-status").unwrap();
+        let (net_chip, _) = rt.presented("work-status-net-chip").unwrap();
+        let (lat_chip, _) = rt.presented("work-status-latency-chip").unwrap();
+        let (tab1, _) = rt.presented("terminal-tab-1").unwrap();
+        let (tab2, _) = rt.presented("terminal-tab-2").unwrap();
+        assert!(
+            status[1] >= qs_y && tab1[1] >= status[1] + status[3] - 0.5 && tab2[1] > tab1[1],
+            "vertical stack order must be overview -> proxy/latency -> vertical tabs: qs_y={qs_y} status={status:?} tab1={tab1:?} tab2={tab2:?}"
+        );
+        assert!(
+            (net_chip[1] - lat_chip[1]).abs() <= 2.0 && net_chip[0] < lat_chip[0],
+            "proxy status and latency sit on the same row: net={net_chip:?} lat={lat_chip:?}"
+        );
+
+        let issues = super::layout_audit::layout_violations(&rt.elements(), (width, height));
+        assert!(
+            issues.is_empty(),
+            "vertical tabs layout audit failed at ({width}x{height}):\n{}",
+            issues.join("\n")
+        );
+    }
+}
+
+#[test]
+fn vertical_tab_divider_resizes_clamps_with_red_limit_and_collapses_to_status_rail() {
+    let mut state = state_with_terminal();
+    state.config.reduce_motion = true;
+    state.config.tab_bar_layout = config::TabBarLayout::Vertical;
+    let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+
+    let mut rt = runtime(state);
+    let inset = ui::CHROME.titlebar_inset();
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.set_titlebar_inset(inset);
+    rt.frame(0.2);
+
+    let (initial_rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    let (div_x, div_y) = rt.find("vertical-tab-divider").unwrap();
+
+    // Drag mid-seam divider slightly right -> expands smoothly within bounds without red stop.
+    rt.pointer_move(div_x, div_y);
+    rt.pointer_down(div_x, div_y);
+    rt.pointer_move(div_x + 40.0, div_y);
+    rt.frame(0.25);
+    assert!(!rt.state.vertical_tab_at_limit);
+    let (mid_rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    assert!(
+        mid_rail[2] > initial_rail[2] + 30.0,
+        "rail should grow on drag: before={initial_rail:?} mid={mid_rail:?}"
+    );
+
+    // Drag far right past hard maximum -> clamps at max width and activates red limit flag.
+    rt.pointer_move(div_x + 400.0, div_y);
+    rt.frame(0.3);
+    assert!(
+        rt.state.vertical_tab_at_limit,
+        "dragging past max right limit must trigger red limit feedback"
+    );
+    let (clamped_rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    assert!(
+        (clamped_rail[2] - config::MAX_VERTICAL_TAB_WIDTH).abs() <= 1.0,
+        "rail must clamp strictly at MAX_VERTICAL_TAB_WIDTH: {clamped_rail:?}"
+    );
+
+    // Release clears limit highlight cleanly.
+    rt.pointer_up(div_x + 400.0, div_y);
+    rt.frame(0.35);
+    assert!(!rt.state.vertical_tab_at_limit);
+    assert!(rt.state.vertical_tab_drag.is_none());
+
+    // Collapse to status-icon rail and verify traffic-light clearance + status icon presence.
+    press_button(&mut rt, "vertical-rail-toggle");
+    rt.frame(0.4);
+    assert!(rt.state.config.vertical_tab_collapsed);
+    check_controls(&rt, 1280.0, inset + 4.0, 0.0);
+    let (collapsed_rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    assert!(
+        collapsed_rail[2] < 100.0,
+        "collapsed rail should shrink to compact icon rail: {collapsed_rail:?}"
+    );
+    assert!(rt.find(&format!("tab-label-{first}")).is_none());
+    assert!(rt.find(&format!("tab-leading-{first}")).is_some());
+    assert!(rt.find(&format!("tab-leading-{second}")).is_some());
+
+    // Clicking the status icon in collapsed rail switches focus cleanly.
+    press_button(&mut rt, &format!("terminal-tab-{first}"));
+    rt.frame(0.45);
+    assert_eq!(rt.state.focused_id(), Some(first));
+
+    // Expand back and reorder tabs vertically by dragging downward.
+    press_button(&mut rt, "vertical-rail-toggle");
+    rt.frame(0.5);
+    assert!(!rt.state.config.vertical_tab_collapsed);
+    let (t1_x, t1_y) = rt.find(&format!("terminal-tab-{first}")).unwrap();
+    let (_, t2_y) = rt.find(&format!("terminal-tab-{second}")).unwrap();
+    assert!(t1_y < t2_y);
+    rt.pointer_move(t1_x, t1_y);
+    rt.pointer_down(t1_x, t1_y);
+    rt.pointer_move(t1_x, t1_y + 42.0);
+    rt.frame(0.55);
+    rt.pointer_up(t1_x, t1_y + 42.0);
+    rt.frame(0.6);
+    assert_eq!(
+        rt.state.current_view().unwrap().tabs,
+        vec![second, first],
+        "vertical drag should reorder tabs cleanly"
+    );
+
+    // Switch back to Horizontal Tabs from General Settings and verify top bar returns.
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.65);
+    rt.update(|_, tx| tx.scroll_into_view("setting-tab-layout-horizontal"));
+    rt.frame(0.7);
+    press_button(&mut rt, "setting-tab-layout-horizontal");
+    rt.frame(0.75);
+    rt.update(|s, _| s.close_panel());
+    rt.frame(0.8);
+    assert_eq!(
+        rt.state.config.tab_bar_layout,
+        config::TabBarLayout::Horizontal
+    );
+    assert!(rt.find("vertical-tab-rail").is_none());
+    assert!(rt.find("terminal-tabs").is_some());
 }

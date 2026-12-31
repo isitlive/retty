@@ -5,6 +5,8 @@
 
 #[macro_use]
 mod protocol;
+pub mod board;
+mod board_cli;
 pub mod cache;
 mod cli;
 mod client;
@@ -18,7 +20,6 @@ mod holder;
 pub mod hyperlinks;
 pub mod locale;
 mod mesh;
-pub mod net_driver;
 pub mod program;
 pub mod queries;
 mod relay_host;
@@ -28,6 +29,13 @@ pub mod shell;
 pub mod skill;
 mod transfer;
 
+pub use board::{
+    ANCHOR_GOAL, ANCHOR_RULES, BoardControlAction, BoardControlOp, BoardControlResult,
+    BoardExportMode, BoardLifecycle, BoardMessage, BoardMessageHit, BoardMessageView, BoardPin,
+    BoardPinHit, BoardPinOp, BoardPinResult, BoardPostRequest, BoardPostedResult, BoardReadQuery,
+    BoardReadResult, BoardSearchQuery, BoardSearchResult, BoardSearchScope, BoardSnapshot,
+    BoardWaitReason, BoardWaitRequest, BoardWaitResult, MessageKind, render_board_markdown,
+};
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{
@@ -36,10 +44,10 @@ pub use client::{
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
-    ActualNetDriver, DaemonInfo, DirEntryInfo, DirListing, Frame, HelperProbeInfo,
-    PROTOCOL_VERSION, RequestedNetMode, SessionCapabilities, SessionId, SessionInfo,
-    SessionNetCapability, SessionNetHealth, SessionNetworkInfo, SessionSignal, Size, Status,
-    TextRange, build_id, fuzz_wire_frame, short_build_id,
+    ActualNetDriver, DaemonInfo, DirEntryInfo, DirListing, Frame, PROTOCOL_VERSION,
+    RequestedNetMode, SessionCapabilities, SessionId, SessionInfo, SessionNetCapability,
+    SessionNetHealth, SessionNetworkInfo, SessionSignal, Size, Status, TextRange, build_id,
+    fuzz_wire_frame, short_build_id,
 };
 pub use relay_host::{RelayAgentStatus, RelayStatus};
 pub use server::serve;

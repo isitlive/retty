@@ -889,13 +889,6 @@ impl TerminalSession {
         }
     }
 
-    #[cfg(unix)]
-    pub(crate) fn set_daemon_network(&mut self, network: retty_daemon::SessionNetworkInfo) {
-        if let Backend::Daemon(session) = &mut self.backend {
-            session.set_network(Some(network));
-        }
-    }
-
     /// The daemon's identifier for this session, when it lives there.
     #[cfg(unix)]
     pub fn daemon_id(&self) -> Option<retty_daemon::SessionId> {

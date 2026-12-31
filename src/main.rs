@@ -4,6 +4,7 @@
 mod i18n;
 mod app;
 mod appearance;
+mod board;
 mod command_blocks;
 mod config;
 mod debug_log;

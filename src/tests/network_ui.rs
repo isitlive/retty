@@ -1,23 +1,20 @@
 //! Headless Rune UI & layout integration tests for first-principles network state UX:
-//! - Healthy, unshared, and Auto-Env-fallback remote panes render zero permanent bottom safe-area.
+//! - Healthy and unshared remote panes render zero permanent bottom safe-area.
 //! - Same-port reconnect restores Working automatically without forcing a new terminal.
 //! - Truly stale proxy bindings show a dismissible floating banner with concrete actions,
 //!   without polluting `attention_summary()` / `top-attention-jump` or background tab icons.
-//! - Connections & Ports hides the stale-terminals card unless a terminal is genuinely stale,
-//!   and shows the optional eBPF helper card directly when sharing is enabled.
+//! - Connections & Ports hides the stale-terminals card unless a terminal is genuinely stale.
 
 use super::*;
-use crate::config::NetworkShareMode;
 use crate::network_state::{
-    CachedTerminalNet, HelperDeployStatus, StaleReason, TerminalNetCapability, TerminalNetDriver,
-    TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo,
+    CachedTerminalNet, StaleReason, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
+    TerminalNetRequested, TerminalNetworkInfo,
 };
 
 fn remote_state_with_two_terminals() -> (AppState, String, String, usize, usize) {
     let mut cfg = local_config();
     let mut machine = config::Machine::ssh("gpu-box", "gpu-box.invalid");
     machine.share_network = true;
-    machine.network_share_mode = NetworkShareMode::Auto;
     let host = machine.id.clone();
     let page = config::WorkPage::new("work", &machine);
     let page_id = page.id.clone();
@@ -51,23 +48,21 @@ fn network_labels_follow_the_focused_driver_not_the_machine_preference() {
     state.hosts.set_shared_port_for_test(&host, 21000, true);
     let meta = |actual_driver, health, upstream_port| CachedTerminalNet {
         info: TerminalNetworkInfo {
-            requested: TerminalNetRequested::Auto,
+            requested: TerminalNetRequested::EnvOnly,
             actual_driver,
             health,
             upstream_port,
             ..Default::default()
         },
-        helper_generation: 0,
     };
     state
         .net_ui
         .session_meta
-        .insert(sibling, meta(Driver::Env, Health::Working, Some(21000)));
+        .insert(sibling, meta(Driver::None, Health::NotShared, None));
     let mut rt = runtime(state);
     let msgs = rt.state.appearance().language.messages();
     let direct = tr!(@get msgs, "control.netModeDirect");
     let env = tr!(@get msgs, "control.netModeEnv");
-    let transparent = tr!(@get msgs, "control.netModeTransparent");
     let stale = tr!(@get msgs, "tabs.staleProxy");
     let failed = tr!(@get msgs, "netState.failed");
     let unknown = tr!(@get msgs, "netState.unknown");
@@ -76,8 +71,8 @@ fn network_labels_follow_the_focused_driver_not_the_machine_preference() {
         (Driver::None, Health::NotShared, None, direct),
         (Driver::Env, Health::Degraded, Some(21000), env),
         (Driver::None, Health::Degraded, Some(21000), failed),
-        (Driver::Ebpf, Health::Working, Some(21001), stale),
-        (Driver::Ebpf, Health::Working, Some(21000), transparent),
+        (Driver::Env, Health::Working, Some(21001), stale),
+        (Driver::Env, Health::Working, Some(21000), env),
     ] {
         rt.update(|s, _| {
             s.net_ui.session_meta.insert(id, meta(driver, health, port));
@@ -104,7 +99,7 @@ fn network_labels_follow_the_focused_driver_not_the_machine_preference() {
             assert!(!tip.contains("21000"), "{tip}");
         }
     }
-    // The second terminal still uses Env. The machine has no single active driver.
+    // The second terminal uses Direct while the focused one uses Env -> machine shows Mixed.
     rt.update(|s, _| s.open_switcher());
     rt.frame(0.2);
     let key = format!("overview-network-{host}");
@@ -145,26 +140,19 @@ fn network_legend_keeps_full_size_glyphs_in_both_column_layouts() {
             assert_eq!(&icon.visible[2..], &[20., 20.], "{lang:?} {key}");
             icon.rect
         };
-        let [
-            direct,
-            env,
-            transparent,
-            stale,
-            forward,
-            relay,
-            disconnected,
-        ] = [
-            "direct",
-            "env",
-            "transparent",
-            "stale",
-            "forward",
-            "relay",
-            "disconnected",
-        ]
-        .map(rect);
+        let [direct, env, stale, forward, relay, disconnected] =
+            ["direct", "env", "stale", "forward", "relay", "disconnected"].map(rect);
+        for removed in ["transparent", "mixed", "failed"] {
+            let key = format!("help-legend-{removed}");
+            assert!(
+                elements
+                    .iter()
+                    .all(|e| e.exiting || e.key.as_deref() != Some(&key)),
+                "trimmed help legend should not render {key} ({lang:?})"
+            );
+        }
         assert_eq!(direct[0] == env[0], width < 600.);
-        assert!(transparent[1] < stale[1] && stale[1] < forward[1]);
+        assert!(env[1] < stale[1] && stale[1] < forward[1]);
         assert!(forward[1] <= relay[1] && relay[1] < disconnected[1]);
     }
 }
@@ -181,35 +169,30 @@ fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() 
             reason: None,
             upstream_port: None,
             upstream_generation: 0,
-            cgroup_id: None,
         },
-        helper_generation: 0,
     };
-    let env_fallback = CachedTerminalNet {
+    let env_working = CachedTerminalNet {
         info: TerminalNetworkInfo {
-            requested: TerminalNetRequested::Auto,
+            requested: TerminalNetRequested::EnvOnly,
             actual_driver: TerminalNetDriver::Env,
-            health: TerminalNetHealth::Degraded,
+            health: TerminalNetHealth::Working,
             capability: TerminalNetCapability::DualStack,
-            reason: Some("helper missing".into()),
+            reason: None,
             upstream_port: Some(21000),
             upstream_generation: 1,
-            cgroup_id: None,
         },
-        helper_generation: 0,
     };
     state.net_ui.session_meta.insert(id1, unshared);
     #[cfg(unix)]
     {
-        state.net_ui.session_meta.insert(id2, env_fallback);
+        state.net_ui.session_meta.insert(id2, env_working);
         // Simulate an active reverse share on port 21000 and verify reconnecting on
         // the exact same port (even with a newer generation) keeps the terminal healthy.
         state.hosts.set_shared_port_for_test(&host, 21000, true);
         assert!(state.stale_proxy_banner(id2).is_none());
     }
     #[cfg(not(unix))]
-    let _ = (id2, env_fallback);
-    state.net_ui.helper.entry(host).or_default().status = HelperDeployStatus::Missing;
+    let _ = (host, id2, env_working);
 
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -220,19 +203,16 @@ fn healthy_and_unshared_remote_panes_render_no_bottom_badge_or_drawer_clutter() 
     assert!(rt.find("pane-net-badge-0").is_none());
     assert!(rt.find("session-net-stale-0").is_none());
 
-    // Opening Connections detail panel omits the helper card while offline,
-    // exposes the unified 3-state network mode segmented control, and omits
-    // an empty/healthy per-terminal stale-proxy card.
+    // Opening Connections detail panel exposes the clean network sharing toggle + hosting summary,
+    // and omits an empty/healthy per-terminal stale-proxy card.
     rt.update(|s, _| s.open_network_details_for_pane(id1));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.connections_open());
     assert!(rt.find("overview-machine-detail").is_some());
-    assert!(rt.find("tools-net-helper-card").is_none());
     #[cfg(unix)]
     {
-        assert!(rt.find("detail-net-off").is_some());
-        assert!(rt.find("detail-net-env").is_some());
-        assert!(rt.find("detail-net-auto").is_some());
+        assert!(rt.find("detail-net-share").is_some());
+        assert!(rt.find("tools-remote-hosting").is_some());
     }
     assert!(rt.find("tools-net-scope-notice").is_none());
 }
@@ -251,9 +231,7 @@ fn link_preview_pill_renders_at_bottom_without_network_footer_gap() {
                 reason: None,
                 upstream_port: None,
                 upstream_generation: 0,
-                cgroup_id: None,
             },
-            helper_generation: 0,
         },
     );
     let mut rt = runtime(state);
@@ -300,9 +278,7 @@ fn stale_proxy_shows_dismissible_banner_and_drawer_card_without_polluting_attent
                 reason: None,
                 upstream_port: None,
                 upstream_generation: 0,
-                cgroup_id: None,
             },
-            helper_generation: 0,
         },
     );
     state.net_ui.session_meta.insert(
@@ -316,12 +292,9 @@ fn stale_proxy_shows_dismissible_banner_and_drawer_card_without_polluting_attent
                 reason: None,
                 upstream_port: Some(21000),
                 upstream_generation: 1,
-                cgroup_id: None,
             },
-            helper_generation: 0,
         },
     );
-    state.net_ui.helper.entry(host.clone()).or_default().status = HelperDeployStatus::Missing;
 
     // Stale proxy must NOT enter top-bar attention queue.
     assert!(state.attention_summary().is_none());
@@ -542,41 +515,9 @@ fn connection_details_traffic_card_renders_without_truncation_or_layout_violatio
 
 #[cfg(unix)]
 #[test]
-fn switching_auto_to_env_hides_helper_hint_and_persists_through_config_repair() {
-    let (mut state, host, _page_id, _id1, _id2) = remote_state_with_two_terminals();
-    state.hosts.preview_connected(&host);
-    state.net_ui.helper.entry(host.clone()).or_default().status = HelperDeployStatus::Missing;
-
-    let mut rt = runtime(state);
-    rt.set_viewport((1280.0, 800.0), 1.0);
-    rt.update(|s, _| s.inspect_machine_in_overview(&host));
-    rt.frame(0.2);
-
-    // Online remote in Auto mode with missing helper displays the helper card inside right-side machine control card.
-    assert!(rt.find("tools-net-helper-card").is_some());
-    assert!(rt.find("tools-net-helper-install").is_some());
-
-    // One-click downgrade to Env immediately hides the helper card, resets helper state to Idle,
-    // and survives AppConfig::repair() without reverting back to Auto.
-    press_button(&mut rt, "detail-net-env");
-    rt.frame(0.2);
-    assert_eq!(rt.state.helper_status(&host), HelperDeployStatus::Idle);
-    assert!(rt.find("tools-net-helper-card").is_none());
-    let mut repaired = rt.state.config.clone();
-    repaired.repair();
-    assert_eq!(
-        repaired.machine(&host).unwrap().network_share_mode,
-        NetworkShareMode::Env
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn machine_card_renders_remote_components_report_actions_and_confirmations() {
     use crate::i18n::Language;
-    use crate::network_state::{
-        HelperCapabilityRelation, RemoteComponentsReport, RemoteHelperReport, RemoteRelayReport,
-    };
+    use crate::network_state::{RemoteComponentsReport, RemoteRelayReport};
 
     for lang in [Language::Chinese, Language::English] {
         let (mut state, host, _page_id, _id1, _id2) = remote_state_with_two_terminals();
@@ -594,24 +535,10 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
                 connection_revision: 0,
                 daemon_busy: false,
                 uninstalling_daemon: false,
-                installing_helper: false,
-                uninstalling_helper: false,
                 platform_os: Some("linux".into()),
                 cli_ready: true,
                 skill_ready: true,
                 sessions_count: Some(2),
-                helper: Some(RemoteHelperReport {
-                    installed: true,
-                    helper_running: true,
-                    ebpf_ready: true,
-                    ipv6_ready: true,
-                    binary_lookup: true,
-                    hot_reload: true,
-                    staged_exists: false,
-                    protocol: Some(2),
-                    relation: Some(HelperCapabilityRelation::Match),
-                    reason: None,
-                }),
                 relay: Some(RemoteRelayReport {
                     server_listen: Some("0.0.0.0:7443".into()),
                     agents_connected: 1,
@@ -628,23 +555,34 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
         rt.frame(0.1);
         rt.frame(0.1);
 
+        // Main card shows minimalist session summary (and active relay) while hiding raw technical components until Details is opened.
+        assert!(rt.find("tools-remote-hosting").is_some(), "{lang:?}");
+        assert!(rt.find("tools-hosting-relay").is_some(), "{lang:?}");
+        assert!(rt.find("tools-remote-components").is_none(), "{lang:?}");
+        let hosting_title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tools-remote-hosting-title"))
+            .and_then(|e| e.text)
+            .unwrap_or_default();
+        assert!(
+            hosting_title.contains('2') && !hosting_title.contains("PID"),
+            "minimalist summary should highlight session count without PID/platform noise: {hosting_title}"
+        );
+
+        // Expanding Details reveals full remote component diagnostics & maintenance actions.
+        press_button(&mut rt, "network-details");
+        rt.frame(0.1);
+        rt.frame(0.1);
+
         assert!(rt.find("tools-remote-components").is_some(), "{lang:?}");
         assert!(rt.find("tools-component-daemon").is_some(), "{lang:?}");
-        assert!(rt.find("tools-component-helper").is_some(), "{lang:?}");
         assert!(
             rt.find("tools-component-daemon-reinstall").is_some(),
             "{lang:?}"
         );
         assert!(
             rt.find("tools-component-daemon-delete").is_some(),
-            "{lang:?}"
-        );
-        assert!(
-            rt.find("tools-component-helper-install").is_some(),
-            "{lang:?}"
-        );
-        assert!(
-            rt.find("tools-component-helper-delete").is_some(),
             "{lang:?}"
         );
 
@@ -675,7 +613,6 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
         };
         let daemon_line0 = text_for("tools-component-daemon-line-0");
         let daemon_line1 = text_for("tools-component-daemon-line-1");
-        let helper_line0 = text_for("tools-component-helper-line-0");
         let expected_proto = format!("p{}", retty_daemon::PROTOCOL_VERSION);
         assert!(
             daemon_line0.contains(&expected_proto),
@@ -689,10 +626,6 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
             daemon_line1.contains("PTY"),
             "daemon extras should report capabilities: {daemon_line1}"
         );
-        assert!(
-            helper_line0.contains("p2") && !helper_line0.contains("2.4.0"),
-            "helper report must describe protocol and capabilities rather than software version: {helper_line0}"
-        );
 
         let issues = super::layout_audit::layout_violations(&elements, (960.0, 720.0));
         assert!(
@@ -701,43 +634,14 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
             issues.join("\n")
         );
 
-        // Clicking delete on either component opens explicit confirmation (and Escape cancels cleanly).
+        // Clicking delete on daemon opens explicit confirmation (and Escape cancels cleanly).
+        rt.update(|_, tx| tx.scroll_into_view("tools-component-daemon-delete"));
+        rt.frame(0.1);
         press_button(&mut rt, "tools-component-daemon-delete");
         rt.frame(0.05);
         assert!(rt.find("remove-prompt").is_some(), "{lang:?}");
         rt.key(rune::KeyEvent::from(rune::Key::Escape));
         rt.frame(0.05);
         assert!(rt.find("remove-prompt").is_none(), "{lang:?}");
-
-        press_button(&mut rt, "tools-component-helper-delete");
-        rt.frame(0.05);
-        assert!(rt.find("remove-prompt").is_some(), "{lang:?}");
-        rt.key(rune::KeyEvent::from(rune::Key::Escape));
-        rt.frame(0.05);
-        assert!(rt.find("remove-prompt").is_none(), "{lang:?}");
-
-        // Newer incompatible helper must never expose an Install/Reinstall downgrade button,
-        // even if ebpf_ready is false.
-        rt.update(|s, _| {
-            if let Some(h) = s
-                .net_ui
-                .component_reports
-                .get_mut(&host)
-                .and_then(|r| r.helper.as_mut())
-            {
-                h.ebpf_ready = false;
-                h.protocol = Some(9);
-                h.relation = Some(HelperCapabilityRelation::NewerIncompatible);
-            }
-        });
-        rt.frame(0.05);
-        assert!(
-            rt.find("tools-component-helper-install").is_none(),
-            "newer helper must never offer a downgrade/reinstall button ({lang:?})"
-        );
-        assert!(
-            rt.find("tools-component-helper-delete").is_some(),
-            "{lang:?}"
-        );
     }
 }

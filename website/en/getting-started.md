@@ -4,8 +4,8 @@
 
 | Platform | Architectures | Recommended install | Capabilities |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | Homebrew Cask / one-line script / DMG | Full suite (local & remote daemons, BSP splits, file transfers, forwarding/sharing/eBPF management, Mesh) |
-| **Linux** | `x86_64` / `arm64` | `.deb` package / `.tar.gz` archive | Full suite (`.deb` bundles `retty`, `retty-daemon`, and `retty-net-helper`) |
+| **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | Homebrew Cask / one-line script / DMG | Full suite (local & remote daemons, BSP splits, file transfers, forwarding/network sharing, Mesh) |
+| **Linux** | `x86_64` / `arm64` | `.deb` package / `.tar.gz` archive | Full suite (`.deb` bundles `retty` and `retty-daemon`) |
 | **Windows** | `x86_64` | Per-user `.msi` / portable `.zip` | Native ConPTY (PowerShell / `cmd.exe`) + system OpenSSH; hosted daemon, file transfers, and reverse sharing are Unix desktop only |
 
 ---
@@ -71,7 +71,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux (DEB & Portable Archive)
 
-Download the package and its matching `.sha256` file from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). The `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon`, `/usr/bin/retty-net-helper` and desktop integration.
+Download the package and its matching `.sha256` file from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). The `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon` and desktop integration.
 
 The commands below are for x86-64. If `uname -m` prints `aarch64`, replace `amd64` with `arm64` in the DEB filenames or `x86_64` with `aarch64` in the portable archive filenames.
 
@@ -110,9 +110,9 @@ retty --debug            # enable redacted disk logs (logs/retty.log), equivalen
 
 1. **Start straight in Work Mode**: launch opens a full-width local terminal immediately.
 2. **Connect a remote server**: press `⌘ Shift O` (`Ctrl Shift O` on Linux/Windows) or open Control Mode Overview with `⌘ K` (`Ctrl Shift K`) → **+ Connect machine**, or batch-import aliases from `~/.ssh/config` (including `Include`) under **Settings → Servers**.
-3. **Auto-deploy & inspect components**: on first Linux SSH connect, Retty verifies and deploys its embedded static musl `retty-daemon`. Select a remote machine card in Overview to view live latency, port forwards, network sharing, and remote component status in the right-side inspector.
-4. **Split panes freely**: press `⌘ D` / `⌘ Shift D` (`Ctrl Shift D` / `Ctrl Alt D`) to split right or down, or open the top-bar Split Composer to apply one of 6 layout presets.
-5. **Transfer files & use CLI commands**: press `⌘ Shift I` (`Ctrl Shift I`) to browse remote directories and send/receive files, or run `retty send ./report.pdf` and `retty context --json` right inside any managed terminal.
+3. **Auto-deploy & machine controls**: on first Linux SSH connect, Retty verifies and deploys its embedded static musl `retty-daemon` (Protocol `22`). Select a remote machine card in Overview to view live latency, port forwards, and the local network sharing switch (expand **Details** for remote component diagnostics, reinstall, or removal); select a workspace card for settings and its shared **Blackboard**.
+4. **Split panes & tab layout**: press `⌘ D` / `⌘ Shift D` (`Ctrl Shift D` / `Ctrl Alt D`) to split right or down, or open the Split Composer for 6 presets; switch between horizontal top tabs and a collapsible vertical left sidebar card under **Settings → Appearance**.
+5. **Transfer files & use CLI commands**: press `⌘ Shift I` (`Ctrl Shift I`) to browse remote directories and send/receive files, or run `retty board show`, `retty send ./report.pdf`, and `retty context --json` right inside any managed terminal.
 
 ---
 

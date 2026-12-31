@@ -1,11 +1,10 @@
-//! Cross-platform per-terminal network sharing state, helper deployment status,
-//! and low-frequency UI traffic sampling (#39, #35, #40).
+//! Cross-platform per-terminal network sharing state and low-frequency UI
+//! traffic sampling (#39, #40).
 //!
-//! Keeps pure state resolution and version comparison independent of Unix-only
-//! daemon/SSH code so Linux, macOS, and Windows compile cleanly with one model.
+//! Keeps pure state resolution independent of Unix-only daemon/SSH code so
+//! Linux, macOS, and Windows compile cleanly with one model.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use retty_net::{TrafficRateTracker, TrafficRates, TrafficSnapshot, TrafficSource};
@@ -17,8 +16,6 @@ pub enum TerminalNetRequested {
     #[default]
     Off,
     EnvOnly,
-    Auto,
-    Tun,
 }
 
 /// Actual network driver applied when a terminal was spawned.
@@ -26,7 +23,6 @@ pub enum TerminalNetRequested {
 pub enum TerminalNetDriver {
     None,
     Env,
-    Ebpf,
     #[default]
     Unknown,
 }
@@ -61,7 +57,6 @@ pub struct TerminalNetworkInfo {
     pub reason: Option<String>,
     pub upstream_port: Option<u16>,
     pub upstream_generation: u64,
-    pub cgroup_id: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -74,13 +69,10 @@ impl From<&retty_daemon::SessionNetworkInfo> for TerminalNetworkInfo {
             requested: match info.requested {
                 RequestedNetMode::Off => TerminalNetRequested::Off,
                 RequestedNetMode::EnvOnly => TerminalNetRequested::EnvOnly,
-                RequestedNetMode::Auto => TerminalNetRequested::Auto,
-                RequestedNetMode::Tun => TerminalNetRequested::Tun,
             },
             actual_driver: match info.actual_driver {
                 ActualNetDriver::None => TerminalNetDriver::None,
                 ActualNetDriver::Env => TerminalNetDriver::Env,
-                ActualNetDriver::Ebpf => TerminalNetDriver::Ebpf,
                 ActualNetDriver::Unknown => TerminalNetDriver::Unknown,
             },
             health: match info.health {
@@ -98,15 +90,13 @@ impl From<&retty_daemon::SessionNetworkInfo> for TerminalNetworkInfo {
             reason: info.reason.clone(),
             upstream_port: info.upstream_port,
             upstream_generation: info.upstream_generation,
-            cgroup_id: info.cgroup_id,
         }
     }
 }
 
-/// Compact visual classification used by the Pane floating pill (#40) and tabs (#39).
+/// Compact visual classification used by tabs and machine summaries (#39).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetBadgeKind {
-    EbpfWorking,
     EnvWorking,
     NotShared,
     EnvDegraded,
@@ -119,11 +109,10 @@ pub enum NetBadgeKind {
 pub enum StaleReason {
     TunnelClosed,
     UpstreamChanged,
-    HelperRestarted,
 }
 
 /// Resolved effective state of a single terminal after combining its spawn-time
-/// binding with the host's live reverse-share port/generation and helper lifecycle.
+/// binding with the host's live reverse-share port.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTerminalNetwork {
     pub info: TerminalNetworkInfo,
@@ -150,7 +139,6 @@ impl ResolvedTerminalNetwork {
                 reason: None,
                 upstream_port: None,
                 upstream_generation: 0,
-                cgroup_id: None,
             },
             stale_reason: None,
             is_local: true,
@@ -168,14 +156,11 @@ impl ResolvedTerminalNetwork {
     pub fn badge_kind(&self) -> NetBadgeKind {
         match (self.actual_driver, self.health) {
             (_, TerminalNetHealth::StaleUpstream) => NetBadgeKind::StaleUpstream,
-            (TerminalNetDriver::Ebpf, TerminalNetHealth::Working) => NetBadgeKind::EbpfWorking,
             (TerminalNetDriver::Env, TerminalNetHealth::Working | TerminalNetHealth::Degraded) => {
                 NetBadgeKind::EnvWorking
             }
             (TerminalNetDriver::None, TerminalNetHealth::NotShared) => NetBadgeKind::NotShared,
-            (TerminalNetDriver::None | TerminalNetDriver::Ebpf, TerminalNetHealth::Degraded) => {
-                NetBadgeKind::EnvDegraded
-            }
+            (TerminalNetDriver::None, TerminalNetHealth::Degraded) => NetBadgeKind::EnvDegraded,
             _ => NetBadgeKind::Unknown,
         }
     }
@@ -187,14 +172,12 @@ impl ResolvedTerminalNetwork {
 }
 
 /// Combines one terminal's immutable spawn-time [`TerminalNetworkInfo`] with the host's
-/// live upstream port and helper restart generation (#39).
+/// live upstream port (#39).
 pub fn resolve_terminal_network(
     raw: Option<&TerminalNetworkInfo>,
     is_local: bool,
     live_shared_port: Option<u16>,
     _live_share_generation: u64,
-    helper_restart_generation: u64,
-    session_helper_generation: u64,
 ) -> ResolvedTerminalNetwork {
     if is_local {
         return ResolvedTerminalNetwork::local();
@@ -215,17 +198,13 @@ pub fn resolve_terminal_network(
         return resolved;
     }
 
-    // eBPF attach failure recorded at spawn stays Degraded (never promoted to Working).
     if resolved.actual_driver == TerminalNetDriver::None
         && resolved.health == TerminalNetHealth::Degraded
     {
         return resolved;
     }
 
-    if matches!(
-        resolved.actual_driver,
-        TerminalNetDriver::Env | TerminalNetDriver::Ebpf
-    ) {
+    if resolved.actual_driver == TerminalNetDriver::Env {
         let port_missing = live_shared_port.is_none();
         let port_changed = match (resolved.upstream_port, live_shared_port) {
             (Some(bound), Some(live)) => bound != live,
@@ -249,17 +228,6 @@ pub fn resolve_terminal_network(
             });
             return resolved;
         }
-
-        if resolved.actual_driver == TerminalNetDriver::Ebpf
-            && helper_restart_generation > session_helper_generation
-        {
-            resolved.info.health = TerminalNetHealth::StaleUpstream;
-            resolved.stale_reason = Some(StaleReason::HelperRestarted);
-            resolved.info.reason = Some(
-                "retty-net-helper was restarted or updated; open a new terminal for eBPF".into(),
-            );
-            return resolved;
-        }
     }
 
     resolved
@@ -268,7 +236,6 @@ pub fn resolve_terminal_network(
 /// Summary of every terminal belonging to a host, shown in Connections & Ports (#39).
 #[derive(Clone, Debug, Default)]
 pub struct HostNetworkSummary {
-    pub ebpf_working: usize,
     pub env_working: usize,
     pub env_degraded: usize,
     pub not_shared: usize,
@@ -289,7 +256,6 @@ pub struct TerminalNetEntry {
 impl HostNetworkSummary {
     pub fn push(&mut self, entry: TerminalNetEntry) {
         match entry.resolved.badge_kind() {
-            NetBadgeKind::EbpfWorking => self.ebpf_working += 1,
             NetBadgeKind::EnvWorking => self.env_working += 1,
             NetBadgeKind::EnvDegraded => self.env_degraded += 1,
             NetBadgeKind::NotShared => self.not_shared += 1,
@@ -305,162 +271,6 @@ impl HostNetworkSummary {
 #[derive(Clone, Debug)]
 pub struct CachedTerminalNet {
     pub info: TerminalNetworkInfo,
-    pub helper_generation: u64,
-}
-
-/// Protocol compatibility between a remote running helper and this desktop's expected capability set (#35).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub enum HelperCapabilityRelation {
-    Match,
-    Outdated,
-    NewerIncompatible,
-}
-
-/// Parses `MAJOR.MINOR.PATCH` prefix from a version string (ignoring `-pre` / `+build`).
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn parse_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.split(['+', '-']).next()?.trim();
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch))
-}
-
-/// Parses numeric helper protocol generation `N` from `<semver>+helper.<N>[+<hash>]`.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn helper_protocol_version(build: &str) -> Option<u32> {
-    let tail = build.split_once("+helper.")?.1;
-    let num = tail.split(['+', '.', '-']).next()?;
-    (!num.is_empty()).then(|| num.parse::<u32>().ok()).flatten()
-}
-
-/// Resolves the remote helper's protocol generation from an explicit `protocol`
-/// field first, falling back to `+helper.<N>` in a legacy `build` tag.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn resolve_helper_protocol(explicit: Option<u32>, build: Option<&str>) -> Option<u32> {
-    explicit.or_else(|| build.and_then(helper_protocol_version))
-}
-
-/// Compares a remote helper's protocol generation against this desktop's expected
-/// protocol generation (`p<N>`), ignoring software release versions and hashes (#35).
-///
-/// - Matching protocol generation -> [`HelperCapabilityRelation::Match`]
-///   (no reinstall or helper restart needed)
-/// - Older or unversioned protocol generation -> [`HelperCapabilityRelation::Outdated`]
-///   (direct upgrade, never stepping through intermediate releases!)
-/// - Strictly newer protocol generation -> [`HelperCapabilityRelation::NewerIncompatible`]
-///   (never auto-downgrade; prompt user to update desktop!)
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn compare_helper_protocols(
-    running_protocol: Option<u32>,
-    running_build: Option<&str>,
-    expected_protocol: u32,
-) -> HelperCapabilityRelation {
-    match resolve_helper_protocol(running_protocol, running_build) {
-        Some(running_proto) => match running_proto.cmp(&expected_protocol) {
-            std::cmp::Ordering::Equal => HelperCapabilityRelation::Match,
-            std::cmp::Ordering::Less => HelperCapabilityRelation::Outdated,
-            std::cmp::Ordering::Greater => HelperCapabilityRelation::NewerIncompatible,
-        },
-        None => HelperCapabilityRelation::Outdated,
-    }
-}
-
-/// UI-visible lifecycle of `retty-net-helper` for one hosted Linux machine (#35).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub enum HelperDeployStatus {
-    #[default]
-    Idle,
-    UnsupportedPlatform,
-    Probing,
-    Missing,
-    Outdated {
-        running_protocol: Option<u32>,
-    },
-    NewerIncompatible {
-        running_protocol: u32,
-    },
-    Staging,
-    AwaitingSudo {
-        terminal_id: usize,
-        staged_path: PathBuf,
-    },
-    Verifying,
-    Healthy {
-        ipv6_ready: bool,
-        protocol: u32,
-    },
-    Failed {
-        reason: String,
-    },
-}
-
-/// Whether the current helper terminal runs `install` or `uninstall`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub enum HelperOpKind {
-    #[default]
-    Install,
-    Uninstall,
-}
-
-/// Origin of a helper lifecycle operation so Auto-mode prompt gating remains isolated
-/// from explicit Machine Card component management.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub enum HelperOpSource {
-    #[default]
-    AutoPrompt,
-    ComponentCard,
-}
-
-/// Per-host helper deployment state fenced by monotonic `operation_id` and
-/// `connection_revision` (#35).
-#[derive(Clone, Debug, Default)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub struct HelperHostState {
-    pub operation_id: u64,
-    pub connection_revision: u64,
-    pub status: HelperDeployStatus,
-    pub op_kind: HelperOpKind,
-    pub op_source: HelperOpSource,
-    pub helper_restart_generation: u64,
-    pub was_installed_before_install: bool,
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-impl HelperHostState {
-    pub fn next_operation(&mut self, connection_revision: u64) -> u64 {
-        self.operation_id = self.operation_id.wrapping_add(1).max(1);
-        self.connection_revision = connection_revision;
-        self.operation_id
-    }
-
-    pub fn invalidate(&mut self) {
-        self.operation_id = self.operation_id.wrapping_add(1).max(1);
-        self.status = HelperDeployStatus::Idle;
-        self.op_kind = HelperOpKind::Install;
-        self.op_source = HelperOpSource::AutoPrompt;
-    }
-}
-
-/// Live probe report for `retty-net-helper` on a remote host (capability & protocol only).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub struct RemoteHelperReport {
-    pub installed: bool,
-    pub helper_running: bool,
-    pub ebpf_ready: bool,
-    pub ipv6_ready: bool,
-    pub binary_lookup: bool,
-    pub hot_reload: bool,
-    pub staged_exists: bool,
-    pub protocol: Option<u32>,
-    pub relation: Option<HelperCapabilityRelation>,
-    pub reason: Option<String>,
 }
 
 /// Live probe report for Mesh / Relay hosting inside a remote daemon.
@@ -483,13 +293,10 @@ pub struct RemoteComponentsReport {
     pub connection_revision: u64,
     pub daemon_busy: bool,
     pub uninstalling_daemon: bool,
-    pub installing_helper: bool,
-    pub uninstalling_helper: bool,
     pub platform_os: Option<String>,
     pub cli_ready: bool,
     pub skill_ready: bool,
     pub sessions_count: Option<usize>,
-    pub helper: Option<RemoteHelperReport>,
     pub relay: Option<RemoteRelayReport>,
     pub error: Option<String>,
 }
@@ -578,7 +385,6 @@ pub struct AppNetworkState {
     #[cfg(all(test, unix))]
     pub preview_daemon_payload: Option<bool>,
     pub session_meta: HashMap<usize, CachedTerminalNet>,
-    pub helper: HashMap<String, HelperHostState>,
     pub component_reports: HashMap<String, RemoteComponentsReport>,
     pub traffic: HashMap<String, HostTrafficSampler>,
     pub dismissed_stale_net: HashMap<usize, StaleReason>,
@@ -607,28 +413,16 @@ impl AppNetworkState {
     }
 
     pub fn invalidate_host(&mut self, host: &str) {
-        if let Some(entry) = self.helper.get_mut(host) {
-            entry.invalidate();
-        }
         if let Some(report) = self.component_reports.get_mut(host) {
             report.operation_id = report.operation_id.wrapping_add(1);
             report.probing = false;
             report.probed = false;
             report.daemon_busy = false;
             report.uninstalling_daemon = false;
-            report.installing_helper = false;
-            report.uninstalling_helper = false;
-            report.helper = None;
         }
         if let Some(sampler) = self.traffic.get_mut(host) {
             sampler.clear();
         }
-    }
-
-    pub fn helper_restart_generation(&self, host: &str) -> u64 {
-        self.helper
-            .get(host)
-            .map_or(0, |h| h.helper_restart_generation)
     }
 }
 
@@ -658,7 +452,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn issue_39_terminal_state_distinguishes_unshared_stale_degraded_ebpf_and_unknown() {
+    fn issue_39_terminal_state_distinguishes_unshared_stale_degraded_and_unknown() {
         // 1. Terminal opened before sharing stays NotShared even when share turns ON or OFF.
         let unshared = TerminalNetworkInfo {
             requested: TerminalNetRequested::Off,
@@ -668,12 +462,11 @@ mod tests {
             reason: None,
             upstream_port: None,
             upstream_generation: 0,
-            cgroup_id: None,
         };
-        let r_unshared_on = resolve_terminal_network(Some(&unshared), false, Some(21000), 1, 0, 0);
+        let r_unshared_on = resolve_terminal_network(Some(&unshared), false, Some(21000), 1);
         assert_eq!(r_unshared_on.badge_kind(), NetBadgeKind::NotShared);
         assert!(!r_unshared_on.is_stale_proxy());
-        let r_unshared_off = resolve_terminal_network(Some(&unshared), false, None, 0, 0, 0);
+        let r_unshared_off = resolve_terminal_network(Some(&unshared), false, None, 0);
         assert_eq!(r_unshared_off.badge_kind(), NetBadgeKind::NotShared);
 
         // 2. Env terminal becomes StaleUpstream when share closes, NOT NotShared!
@@ -685,115 +478,41 @@ mod tests {
             reason: None,
             upstream_port: Some(21000),
             upstream_generation: 1,
-            cgroup_id: None,
         };
-        let r_env_working = resolve_terminal_network(Some(&env_term), false, Some(21000), 1, 0, 0);
+        let r_env_working = resolve_terminal_network(Some(&env_term), false, Some(21000), 1);
         assert_eq!(r_env_working.badge_kind(), NetBadgeKind::EnvWorking);
-        let r_env_closed = resolve_terminal_network(Some(&env_term), false, None, 1, 0, 0);
+        let r_env_closed = resolve_terminal_network(Some(&env_term), false, None, 1);
         assert_eq!(r_env_closed.badge_kind(), NetBadgeKind::StaleUpstream);
         assert!(r_env_closed.is_stale_proxy());
 
         // 3. Reopening share on a new port marks StaleUpstream, while reconnecting on
         //    the exact same deterministic port restores Working cleanly even with a new generation.
-        let r_new_port = resolve_terminal_network(Some(&env_term), false, Some(21005), 2, 0, 0);
+        let r_new_port = resolve_terminal_network(Some(&env_term), false, Some(21005), 2);
         assert_eq!(r_new_port.badge_kind(), NetBadgeKind::StaleUpstream);
         let r_same_port_reconnected =
-            resolve_terminal_network(Some(&env_term), false, Some(21000), 2, 0, 0);
+            resolve_terminal_network(Some(&env_term), false, Some(21000), 2);
         assert_eq!(
             r_same_port_reconnected.badge_kind(),
             NetBadgeKind::EnvWorking
         );
         assert!(!r_same_port_reconnected.is_stale_proxy());
 
-        // 4. Auto using working Env fallback is normal EnvWorking (never an anomaly).
-        let fallback_env = TerminalNetworkInfo {
-            requested: TerminalNetRequested::Auto,
-            actual_driver: TerminalNetDriver::Env,
-            health: TerminalNetHealth::Degraded,
-            capability: TerminalNetCapability::DualStack,
-            reason: Some("helper missing".into()),
-            upstream_port: Some(21000),
-            upstream_generation: 1,
-            cgroup_id: None,
-        };
-        let r_deg = resolve_terminal_network(Some(&fallback_env), false, Some(21000), 1, 0, 0);
-        assert_eq!(r_deg.badge_kind(), NetBadgeKind::EnvWorking);
-        assert!(!r_deg.is_stale_proxy());
-        assert_eq!(r_deg.reason.as_deref(), Some("helper missing"));
-
-        // 5. eBPF attach failure NEVER displays EbpfWorking.
-        let attach_failed = TerminalNetworkInfo {
-            requested: TerminalNetRequested::Auto,
+        // 4. Degraded without active driver surfaces EnvDegraded.
+        let failed = TerminalNetworkInfo {
+            requested: TerminalNetRequested::EnvOnly,
             actual_driver: TerminalNetDriver::None,
             health: TerminalNetHealth::Degraded,
             capability: TerminalNetCapability::None,
-            reason: Some("eBPF cgroup attach failed: EPERM".into()),
+            reason: Some("reverse forward failed".into()),
             upstream_port: Some(21000),
             upstream_generation: 1,
-            cgroup_id: None,
         };
-        let r_fail = resolve_terminal_network(Some(&attach_failed), false, Some(21000), 1, 0, 0);
+        let r_fail = resolve_terminal_network(Some(&failed), false, Some(21000), 1);
         assert_eq!(r_fail.badge_kind(), NetBadgeKind::EnvDegraded);
-        assert_ne!(r_fail.badge_kind(), NetBadgeKind::EbpfWorking);
 
-        // 6. eBPF session marks StaleUpstream when helper is restarted/upgraded after spawn.
-        let ebpf_term = TerminalNetworkInfo {
-            requested: TerminalNetRequested::Auto,
-            actual_driver: TerminalNetDriver::Ebpf,
-            health: TerminalNetHealth::Working,
-            capability: TerminalNetCapability::DualStack,
-            reason: None,
-            upstream_port: Some(21000),
-            upstream_generation: 1,
-            cgroup_id: Some(42),
-        };
-        assert_eq!(
-            resolve_terminal_network(Some(&ebpf_term), false, Some(21000), 1, 0, 0).badge_kind(),
-            NetBadgeKind::EbpfWorking
-        );
-        assert_eq!(
-            resolve_terminal_network(Some(&ebpf_term), false, Some(21000), 1, 1, 0).badge_kind(),
-            NetBadgeKind::StaleUpstream
-        );
-
-        // 7. Missing metadata from older daemon -> Unknown (never guessed Working).
-        let r_old_daemon = resolve_terminal_network(None, false, Some(21000), 1, 0, 0);
+        // 5. Missing metadata from older daemon -> Unknown (never guessed Working).
+        let r_old_daemon = resolve_terminal_network(None, false, Some(21000), 1);
         assert_eq!(r_old_daemon.badge_kind(), NetBadgeKind::Unknown);
-    }
-
-    #[test]
-    fn issue_35_helper_protocol_comparison_handles_legacy_and_newer() {
-        let expected_proto = 2;
-
-        // Explicit matching protocol stays compatible regardless of build string.
-        assert_eq!(
-            compare_helper_protocols(Some(2), Some("1.0.0+helper.2+aaaa"), expected_proto),
-            HelperCapabilityRelation::Match
-        );
-        // Legacy helper without explicit `protocol` field resolves `+helper.<N>` from build tag.
-        assert_eq!(
-            compare_helper_protocols(None, Some("2.4.0+helper.2+bbbb"), expected_proto),
-            HelperCapabilityRelation::Match
-        );
-        assert_eq!(
-            compare_helper_protocols(None, Some("1.4.0+helper.2+99191cc3"), expected_proto),
-            HelperCapabilityRelation::Match
-        );
-        // Direct jump from older protocol generation -> Outdated.
-        assert_eq!(
-            compare_helper_protocols(None, Some("1.0.1+helper.1+0000"), expected_proto),
-            HelperCapabilityRelation::Outdated
-        );
-        // Unversioned/unknown protocol -> Outdated.
-        assert_eq!(
-            compare_helper_protocols(None, None, expected_proto),
-            HelperCapabilityRelation::Outdated
-        );
-        // Newer helper protocol than desktop -> NewerIncompatible (do NOT auto-downgrade!).
-        assert_eq!(
-            compare_helper_protocols(Some(9), Some("99.0.0+helper.9"), expected_proto),
-            HelperCapabilityRelation::NewerIncompatible
-        );
     }
 
     #[test]
@@ -802,28 +521,7 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
         assert_eq!(format_rate(2048), "2.0 KB/s");
-    }
-
-    #[test]
-    fn traffic_sampler_ignores_idle_for_only_changes() {
-        let mut sampler = HostTrafficSampler::default();
-        let t0 = Instant::now();
-        let mut snap = TrafficSnapshot::empty(TrafficSource::ReverseShare);
-        snap.total_conns = 1;
-        snap.tx_bytes = 128;
-        snap.idle_for = Some(Duration::from_secs(1));
-        assert!(sampler.update(snap, t0));
-
-        // Advancing idle_for with identical counters & zero rate must not trigger redraws.
-        snap.idle_for = Some(Duration::from_secs(2));
-        assert!(!sampler.update(snap, t0 + Duration::from_secs(1)));
-
-        // Real counter progress returns true.
-        snap.tx_bytes = 256;
-        assert!(sampler.update(snap, t0 + Duration::from_secs(2)));
-
-        assert!(sampler.clear());
-        assert!(!sampler.clear());
     }
 }

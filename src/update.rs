@@ -60,10 +60,13 @@ impl Version {
             Some(_) => return None,
             None => (without_build, None),
         };
-        if core.split('.').count() != 3 {
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
             return None;
         }
-        let (major, minor, patch) = crate::network_state::parse_semver_triple(core)?;
         Some(Self {
             major,
             minor,

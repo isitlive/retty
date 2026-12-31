@@ -188,12 +188,15 @@ fn page_env_and_init_apply_to_new_terminals_and_restart_reuses_the_tab() {
     state.add_terminal();
     let mut runtime = runtime(state);
     runtime.frame(0.0);
-    type_text(&mut runtime, "echo \"V=$RETTY_PAGE_VAR I=$PAGE_INIT\"");
+    type_text(
+        &mut runtime,
+        "echo \"V=$RETTY_PAGE_VAR I=$PAGE_INIT W=$RETTY_WORKSPACE_ID\"",
+    );
     runtime.key(KeyEvent::from(Key::Enter));
     assert!(
         wait(&mut runtime, |state| has_result_line(
             &screen(state),
-            "V=from-page I=21"
+            "V=from-page I=21 W=page-1"
         )),
         "{}",
         screen(&runtime.state)
@@ -372,7 +375,7 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
             .find(&format!("forward-close-{}", mapping.id))
             .is_some()
     );
-    assert_eq!(window.find("detail-net-auto").is_some(), cfg!(unix));
+    assert_eq!(window.find("detail-net-share").is_some(), cfg!(unix));
 
     let mappings = window.state.forwards.list();
     for (index, mapping) in mappings.iter().enumerate() {

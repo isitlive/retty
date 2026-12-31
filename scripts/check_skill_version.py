@@ -4,7 +4,7 @@
 Compatible with macOS system Python 3.9+ (stdlib only; no tomllib dependency).
 Checks:
   1. Root Cargo.toml `[workspace.package] version` is valid SemVer.
-  2. Root and all 5 member crates inherit `version.workspace = true` (or match exactly).
+  2. Root and all 4 member crates inherit `version.workspace = true` (or match exactly).
   3. `daemon/src/skill.rs` binds `env!("CARGO_PKG_VERSION")`, `retty_version`, `protocol`,
      and repository URL in `SKILL_MD` frontmatter.
   4. Docs/website version references agree with Cargo.toml.
@@ -30,7 +30,6 @@ MEMBER_CARGO_TOMLS = (
     "core/Cargo.toml",
     "daemon/Cargo.toml",
     "net/Cargo.toml",
-    "net-helper/Cargo.toml",
     "vt/Cargo.toml",
 )
 

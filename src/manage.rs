@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use rune::{TextEdit, Tx};
 
 use crate::app::{AppState, ControlModal, OverviewInspector, OverviewTab, Panel};
-use crate::config::NetworkShareMode;
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_proxy_jump, valid_user};
 
@@ -43,6 +42,7 @@ pub struct SettingsForm {
     pub link_open_with_modifier: bool,
     pub reduce_motion: bool,
     pub show_tray: bool,
+    pub tab_bar_layout: crate::config::TabBarLayout,
     pub notify_hud: bool,
     pub notify_sound: bool,
     pub notify_focused_sound: bool,
@@ -74,8 +74,6 @@ pub enum DeleteTarget {
     KillHost(String),
     #[cfg_attr(not(unix), allow(dead_code))]
     UninstallRemoteDaemon(String),
-    #[cfg_attr(not(unix), allow(dead_code))]
-    UninstallNetHelper(String),
 }
 
 impl DeleteTarget {
@@ -122,22 +120,6 @@ impl DeleteTarget {
                         .config
                         .machine(id)
                         .is_some_and(|m| !m.is_local() && m.remote_daemon)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = id;
-                    false
-                }
-            }
-            Self::UninstallNetHelper(id) => {
-                #[cfg(unix)]
-                {
-                    state
-                        .config
-                        .machine(id)
-                        .is_some_and(|m| !m.is_local() && m.remote_daemon)
-                        && state.machine_active(id)
-                        && state.hosts.platform_os(id) == Some("linux")
                 }
                 #[cfg(not(unix))]
                 {
@@ -276,7 +258,6 @@ pub struct MachineForm {
     pub advanced: bool,
     pub remote_daemon: bool,
     pub share_network: bool,
-    pub network_share_mode: NetworkShareMode,
     pub error: Option<String>,
 }
 
@@ -423,8 +404,10 @@ impl AppState {
                 inspector: None,
             };
         } else {
+            let preserve_details = self.net_ui.details_open;
             self.key_picker_id = self.key_picker_id.wrapping_add(1);
             self.clear_transient_overlays();
+            self.net_ui.details_open = preserve_details;
             self.renaming = None;
             self.cancel_ime();
             self.focus_requested = false;
@@ -695,13 +678,6 @@ impl AppState {
                 let _ = id;
                 self.refocus_overview_graph();
             }
-            DeleteTarget::UninstallNetHelper(id) => {
-                #[cfg(unix)]
-                self.uninstall_component_net_helper(&id);
-                #[cfg(not(unix))]
-                let _ = id;
-                self.refocus_overview_graph();
-            }
         }
     }
 
@@ -863,9 +839,6 @@ impl AppState {
                 self.net_ui.close_controls();
             }
             self.focus_form = tab == OverviewTab::Graph;
-            if tab == OverviewTab::Graph {
-                self.probe_online_helpers();
-            }
             return;
         }
         self.begin_panel();
@@ -876,9 +849,6 @@ impl AppState {
             last_child: HashMap::new(),
             inspector: None,
         };
-        if tab == OverviewTab::Graph {
-            self.probe_online_helpers();
-        }
     }
 
     pub fn switch_control_tab(&mut self, tab: OverviewTab) {
@@ -906,31 +876,6 @@ impl AppState {
 
     pub fn open_switcher(&mut self) {
         self.open_control_tab(OverviewTab::Graph);
-    }
-
-    pub(crate) fn probe_online_helpers(&mut self) {
-        #[cfg(unix)]
-        {
-            let candidates: Vec<String> = self
-                .config
-                .machines
-                .iter()
-                .filter(|m| {
-                    !m.is_local()
-                        && m.remote_daemon
-                        && m.share_network
-                        && m.network_share_mode == NetworkShareMode::Auto
-                        && self.machine_active(&m.id)
-                        && self.net_ui.helper.get(&m.id).is_none_or(|h| {
-                            h.status == crate::network_state::HelperDeployStatus::Idle
-                        })
-                })
-                .map(|m| m.id.clone())
-                .collect();
-            for host in candidates {
-                self.probe_net_helper(&host);
-            }
-        }
     }
 
     pub fn inspect_machine_in_overview(&mut self, id: &str) {
@@ -994,6 +939,7 @@ impl AppState {
             *inspector = Some(OverviewInspector::Page(Box::new(form)));
         }
         self.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(page_id.to_owned()));
+        self.reset_board_inspector(&page.id, &page.machine_id);
         self.focus_form = true;
         self.net_ui.close_controls();
     }
@@ -1164,6 +1110,7 @@ impl AppState {
         }
         self.overview_detail_drag = None;
         self.overview_detail_at_limit = false;
+        self.overview_page_drag = None;
         self.net_ui.close_controls();
         self.refocus_overview_graph();
     }
@@ -1305,6 +1252,7 @@ impl AppState {
             link_open_with_modifier: self.config.link_open_with_modifier,
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
+            tab_bar_layout: self.config.tab_bar_layout,
             notify_hud: self.config.notify_hud,
             notify_sound: self.config.notify_sound,
             notify_focused_sound: self.config.notify_focused_sound,
@@ -1657,6 +1605,12 @@ impl AppState {
             self.config.show_tray = form.show_tray;
             changed = true;
         }
+        if self.config.tab_bar_layout != form.tab_bar_layout {
+            self.config.tab_bar_layout = form.tab_bar_layout;
+            self.vertical_tab_drag = None;
+            self.vertical_tab_at_limit = false;
+            changed = true;
+        }
         let mut notify_changed = false;
         if self.config.notify_hud != form.notify_hud {
             self.config.notify_hud = form.notify_hud;
@@ -1930,7 +1884,6 @@ impl AppState {
                 advanced: true,
                 remote_daemon: m.remote_daemon,
                 share_network: m.share_network,
-                network_share_mode: m.network_share_mode,
                 error: None,
             },
             None => MachineForm {
@@ -1943,7 +1896,6 @@ impl AppState {
                 advanced: false,
                 remote_daemon: cfg!(unix),
                 share_network: false,
-                network_share_mode: NetworkShareMode::Auto,
                 error: None,
             },
         }
@@ -2446,7 +2398,6 @@ impl AppState {
             machine.route_policy = form.route_policy;
             machine.remote_daemon = form.remote_daemon;
             machine.share_network = form.share_network;
-            machine.network_share_mode = form.network_share_mode;
         }
         machine.cwd = optional(value(5)).map(PathBuf::from);
         if is_local {
@@ -2498,11 +2449,12 @@ impl AppState {
             return false;
         }
         #[cfg(unix)]
-        if self
+        let share_changed = self
             .config
             .machine(&id)
-            .is_some_and(|m| m.share_network != machine.share_network)
-        {
+            .is_some_and(|m| m.share_network != machine.share_network);
+        #[cfg(unix)]
+        if share_changed {
             self.retry_share(&id);
             if machine.remote_daemon {
                 self.hosts.share(&machine, self.wake.clone());
@@ -2525,6 +2477,10 @@ impl AppState {
             }
         }
         self.config.upsert_machine(machine);
+        #[cfg(unix)]
+        if share_changed {
+            self.on_network_setting_changed(&id);
+        }
         if changed_endpoint {
             #[cfg(unix)]
             self.detach_host(&id);
@@ -2603,8 +2559,7 @@ impl AppState {
             return;
         };
         let next = !machine.share_network;
-        let mode = machine.network_share_mode;
-        self.set_machine_network_mode(machine_id, next, mode);
+        self.set_machine_share_network(machine_id, next);
     }
 
     // ---- pages ---------------------------------------------------------------------------
@@ -2743,12 +2698,6 @@ impl AppState {
         self.save();
         self.acknowledge(tr!("form.saved"));
         true
-    }
-
-    pub fn move_page(&mut self, page_id: &str, delta: isize) {
-        if self.config.move_page(page_id, delta) {
-            self.save();
-        }
     }
 
     pub fn rename_field(&mut self) -> &mut TextEdit {

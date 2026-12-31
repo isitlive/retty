@@ -416,17 +416,12 @@ fn remote_net_summary(state: &AppState, machine: &crate::config::Machine) -> Opt
         return Some(ProxyIcon::Failed);
     }
     let sharing = machine.share_network || state.shared_port(&machine.id).is_some();
-    match (
-        summary.not_shared,
-        summary.env_working,
-        summary.ebpf_working,
-    ) {
-        (_, 0, 0) if !sharing => None,
-        (0, 0, 0) if summary.unknown == 0 => Some(ProxyIcon::preference(machine)),
-        (_, 0, 0) | (0, _, 0) | (0, 0, _) if summary.unknown > 0 => Some(ProxyIcon::Unknown),
-        (_, 0, 0) => Some(ProxyIcon::Direct),
-        (0, _, 0) => Some(ProxyIcon::Env),
-        (0, 0, _) => Some(ProxyIcon::Transparent),
+    match (summary.not_shared, summary.env_working) {
+        (_, 0) if !sharing => None,
+        (0, 0) if summary.unknown == 0 => Some(ProxyIcon::preference(machine)),
+        (_, 0) | (0, _) if summary.unknown > 0 => Some(ProxyIcon::Unknown),
+        (_, 0) => Some(ProxyIcon::Direct),
+        (0, _) => Some(ProxyIcon::Env),
         _ => Some(ProxyIcon::Mixed),
     }
 }
@@ -676,15 +671,13 @@ struct NodeSurfaceStyle {
     border: rune::Color,
     border_width: f32,
     hover_border: rune::Color,
-    glow: Option<rune::Shadow>,
 }
 
-/// Visual hierarchy for Overview graph cards:
-/// 1. Keyboard selection (`selected`) is always the unmistakable focal point
-///    (strong 2px accent border, accent-tinted surface, outer focus glow, left rail).
-/// 2. Open right-side inspector (`inspected`) keeps a soft secondary accent tint.
+/// Calm monochrome elevation hierarchy for Overview graph cards:
+/// 1. Keyboard selection (`selected`) lifts cleanly with a crisp soft neutral border.
+/// 2. Open right-side inspector (`inspected`) keeps a subtle elevated neutral border.
 /// 3. Active Work Mode origin (`in_focus_chain`) stays calmly recognizable as an
-///    anchor without competing against the live keyboard cursor.
+///    anchor without introducing loud accent washes—leaving color strictly for live signals.
 fn node_surface(
     ui: &Ui,
     in_focus_chain: bool,
@@ -693,40 +686,26 @@ fn node_surface(
 ) -> NodeSurfaceStyle {
     if selected {
         return NodeSurfaceStyle {
-            fill: ui.accent.alpha(if inspected {
-                if ui.dark { 0.21 } else { 0.15 }
-            } else if ui.dark {
-                0.17
-            } else {
-                0.115
-            }),
-            border: ui.accent,
-            border_width: 2.0,
-            hover_border: ui.accent,
-            glow: Some(rune::Shadow {
-                blur: 14.0,
-                spread: 0.5,
-                color: ui.accent.alpha(if ui.dark { 0.36 } else { 0.24 }),
-                ..Default::default()
-            }),
+            fill: ui.raised,
+            border: ui.foreground.alpha(if ui.dark { 0.34 } else { 0.30 }),
+            border_width: 1.25,
+            hover_border: ui.foreground.alpha(if ui.dark { 0.44 } else { 0.38 }),
         };
     }
     if inspected {
         return NodeSurfaceStyle {
-            fill: ui.accent.alpha(if ui.dark { 0.095 } else { 0.065 }),
-            border: ui.accent.alpha(if ui.dark { 0.58 } else { 0.54 }),
+            fill: ui.raised,
+            border: ui.foreground.alpha(if ui.dark { 0.24 } else { 0.22 }),
             border_width: 1.25,
-            hover_border: ui.accent.alpha(if ui.dark { 0.78 } else { 0.72 }),
-            glow: None,
+            hover_border: ui.foreground.alpha(if ui.dark { 0.34 } else { 0.30 }),
         };
     }
     if in_focus_chain {
         return NodeSurfaceStyle {
-            fill: ui.raised,
-            border: ui.accent.alpha(if ui.dark { 0.30 } else { 0.34 }),
+            fill: ui.raised.alpha(if ui.dark { 0.78 } else { 0.98 }),
+            border: ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }),
             border_width: 1.0,
-            hover_border: ui.accent.alpha(if ui.dark { 0.52 } else { 0.54 }),
-            glow: None,
+            hover_border: ui.foreground.alpha(0.24),
         };
     }
     NodeSurfaceStyle {
@@ -734,30 +713,14 @@ fn node_surface(
         border: ui.foreground.alpha(if ui.dark { 0.07 } else { 0.09 }),
         border_width: 1.0,
         hover_border: ui.foreground.alpha(if ui.dark { 0.16 } else { 0.18 }),
-        glow: None,
     }
-}
-
-fn selected_rail(ui: &Ui, key: String) -> El {
-    el().key(key)
-        .inert()
-        .absolute(0., 0.)
-        .w(3.5)
-        .h_full()
-        .fill(ui.accent)
 }
 
 fn apply_card_surface(node: El, style: NodeSurfaceStyle, hover_fill: rune::Color) -> El {
-    let node = node
-        .fill(style.fill)
+    node.fill(style.fill)
         .border(style.border_width, style.border)
         .hover(hover_fill)
-        .hover_border(style.hover_border);
-    if let Some(shadow) = style.glow {
-        node.box_shadow(shadow)
-    } else {
-        node
-    }
+        .hover_border(style.hover_border)
 }
 
 /// Unified single-source read-only latency readout for a remote machine card.
@@ -1023,12 +986,6 @@ fn machine_card(
         .radius(10.)
         .clip_rounded(10.);
     card = apply_card_surface(card, style, ui.foreground.alpha(0.035));
-    if selected {
-        card = card.child(selected_rail(
-            ui,
-            format!("overview-selected-rail-machine-{}", branch.id),
-        ));
-    }
     card.child(open_area).child(card_add_button(
         ui,
         format!("overview-machine-add-page-{}", branch.id),
@@ -1110,12 +1067,31 @@ fn page_card(
     let style = node_surface(ui, page.in_focus_chain, selected, page.inspected);
     let nav_idx = page.nav_idx;
     let add_term_id = page.id.clone();
+    let can_drag = state.config.page(&page.id).is_some_and(|p| {
+        !p.is_root()
+            && state
+                .config
+                .pages_of(&p.machine_id)
+                .filter(|s| !s.is_root())
+                .count()
+                > 1
+    });
+    let is_dragging = state
+        .overview_page_drag
+        .as_ref()
+        .is_some_and(|d| d.page_id == page.id);
     let page_tip = tooltip::lines([
         page.title.as_str(),
         page.cwd.as_str(),
         page.counts.summary_tooltip(ui).as_str(),
+        if can_drag {
+            tr!(ui, "workspace.dragReorderHint")
+        } else {
+            ""
+        },
     ]);
-    let open_area = row()
+    let target_press = target.clone();
+    let mut open_area = row()
         .key(item_key(state, page.nav_idx))
         .role("button")
         .checked(page.inspected)
@@ -1127,18 +1103,81 @@ fn page_card(
         .gap(8.)
         .center_y()
         .preserve_focus_on_press(true)
-        .cursor(rune::Cursor::Pointer)
+        .cursor(if is_dragging {
+            rune::Cursor::Grabbing
+        } else if can_drag {
+            rune::Cursor::Grab
+        } else {
+            rune::Cursor::Pointer
+        })
         .on_press(move |s: &mut AppState, _: &mut Tx| {
-            if s.renaming.is_none() {
+            if s.renaming.is_none() && s.overview_page_drag.is_none() {
                 s.overview_select_hint = None;
                 if let Panel::Overview { selected, .. } = &mut s.panel {
                     *selected = Some(nav_idx);
                 }
-                target.open(s);
+                target_press.open(s);
             }
-        })
-        .child(page_status_signal(ui, page))
-        .child(info);
+        });
+    if can_drag {
+        let drag_page_id = page.id.clone();
+        open_area = open_area.on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            const PAGE_REORDER_STEP: f32 = 44.;
+            if s.renaming.is_some() {
+                if matches!(drag.phase, Phase::Up) {
+                    s.overview_page_drag = None;
+                }
+                return;
+            }
+            let [_, window_y] = drag.window_point();
+            match drag.phase {
+                Phase::Down => {
+                    s.overview_page_drag = Some(crate::app::OverviewPageDrag {
+                        page_id: drag_page_id.clone(),
+                        anchor_y: window_y,
+                        reordered: false,
+                    });
+                }
+                Phase::Move => {
+                    let mut step = 0isize;
+                    if let Some(d) = s.overview_page_drag.as_mut()
+                        && d.page_id == drag_page_id
+                    {
+                        let dy = window_y - d.anchor_y;
+                        if dy >= PAGE_REORDER_STEP {
+                            step = 1;
+                        } else if dy <= -PAGE_REORDER_STEP {
+                            step = -1;
+                        }
+                    }
+                    if step != 0 && s.config.move_page(&drag_page_id, step) {
+                        tx.animated();
+                        s.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(
+                            drag_page_id.clone(),
+                        ));
+                        if let Some(d) = s.overview_page_drag.as_mut() {
+                            d.anchor_y = window_y;
+                            d.reordered = true;
+                        }
+                    }
+                }
+                Phase::Up => {
+                    let dropped = s.overview_page_drag.take();
+                    if dropped.as_ref().is_some_and(|d| d.reordered) {
+                        tx.animated();
+                        s.save();
+                    } else if !drag.cancelled() && drag.dx.abs() < 4. && drag.dy.abs() < 4. {
+                        s.overview_select_hint = None;
+                        if let Panel::Overview { selected, .. } = &mut s.panel {
+                            *selected = Some(nav_idx);
+                        }
+                        target.open(s);
+                    }
+                }
+            }
+        });
+    }
+    open_area = open_area.child(page_status_signal(ui, page)).child(info);
     let mut card = row()
         .key(format!("overview-page-card-{}", page.id))
         .w_full()
@@ -1150,11 +1189,11 @@ fn page_card(
         .radius(9.)
         .clip_rounded(9.);
     card = apply_card_surface(card, style, ui.foreground.alpha(0.04));
-    if selected {
-        card = card.child(selected_rail(
-            ui,
-            format!("overview-selected-rail-page-{}", page.id),
-        ));
+    if is_dragging {
+        card = card
+            .fill(ui.raised)
+            .border(1.5, ui.foreground.alpha(if ui.dark { 0.44 } else { 0.38 }))
+            .motion(Spring::NONE);
     }
     card.child(open_area).child(card_add_button(
         ui,
@@ -1290,38 +1329,17 @@ fn terminal_card(
         .shrink_by(0.)
         .group_opacity(0., 1.),
     );
-    if renaming_field.is_none() {
-        if selected {
-            trailing = trailing.child(
-                row()
-                    .key(format!("overview-term-enter-{sid}"))
-                    .inert()
-                    .absolute(0., 1.)
-                    .size(22., 20.)
-                    .center()
-                    .radius(5.)
-                    .fill(ui.accent.alpha(if ui.dark { 0.24 } else { 0.16 }))
-                    .border(1., ui.accent.alpha(if ui.dark { 0.55 } else { 0.45 }))
-                    .group_opacity(1., 0.)
-                    .child(
-                        text("↵")
-                            .font(label_font(12., 680.))
-                            .color(ui.accent)
-                            .nowrap(),
-                    ),
-            );
-        } else if leaf.focused {
-            trailing = trailing.child(
-                row()
-                    .key(format!("overview-term-origin-{sid}"))
-                    .inert()
-                    .absolute(0., 0.)
-                    .size(22., 22.)
-                    .center()
-                    .group_opacity(1., 0.)
-                    .child(dot(ui.accent.alpha(if ui.dark { 0.72 } else { 0.78 }))),
-            );
-        }
+    if renaming_field.is_none() && !selected && leaf.focused {
+        trailing = trailing.child(
+            row()
+                .key(format!("overview-term-origin-{sid}"))
+                .inert()
+                .absolute(0., 0.)
+                .size(22., 22.)
+                .center()
+                .group_opacity(1., 0.)
+                .child(dot(ui.foreground.alpha(if ui.dark { 0.42 } else { 0.38 }))),
+        );
     }
 
     let mut card = row()
@@ -1336,12 +1354,6 @@ fn terminal_card(
         .clip_rounded(8.5)
         .hover_group();
     card = apply_card_surface(card, style, ui.foreground.alpha(0.04));
-    if selected {
-        card = card.child(selected_rail(
-            ui,
-            format!("overview-selected-rail-term-{sid}"),
-        ));
-    }
     card.child(open_area).child(trailing)
 }
 
@@ -1832,7 +1844,7 @@ pub(super) fn canvas(
     );
 
     let base_color = ui.foreground.alpha(if ui.dark { 0.095 } else { 0.12 });
-    let origin_color = ui.accent.alpha(if ui.dark { 0.30 } else { 0.34 });
+    let origin_color = ui.foreground.alpha(if ui.dark { 0.22 } else { 0.24 });
     let mut base_edges = Vec::with_capacity(edges_meta.len());
     let mut focus_edges = Vec::new();
     let mut flow_edges: Vec<([f32; 2], [f32; 2], bool)> = Vec::new();
@@ -1848,15 +1860,15 @@ pub(super) fn canvas(
             } else {
                 base_color
             },
-            width: if is_origin && !is_selected { 1.4 } else { 1.2 },
+            width: if is_origin && !is_selected { 1.3 } else { 1.2 },
             draw_ports: false,
         });
         if is_selected {
             focus_edges.push(CurveEdge {
                 from,
                 to,
-                color: ui.accent.alpha(if ui.dark { 0.90 } else { 0.84 }),
-                width: 2.0,
+                color: ui.foreground.alpha(if ui.dark { 0.46 } else { 0.42 }),
+                width: 1.5,
                 draw_ports: true,
             });
         }

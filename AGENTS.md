@@ -6,10 +6,9 @@
 
 - `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`）。
 - `src/`（`retty`）：Rune 桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，持有 `retty-vt` 与 GPU 渲染数据面）。
-- `daemon/`（`retty-daemon`）：协议 21 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir`）、`pty-holder`、`outbox` / `cache` / `inbox`、Mesh Relay、`net_driver` 与 CLI。
+- `daemon/`（`retty-daemon`）：协议 22 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace Blackboard）、`pty-holder`、`outbox` / `boards` / `cache` / `inbox`、Mesh Relay 与 CLI。
 - `vt/`（`retty-vt`）：零 UI 依赖 VT100/ANSI/OSC 解析器与软折行重排（算子层）。
-- `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享、Fake-IP DNS / 透明桥接与 Mesh Relay（算子层）。
-- `net-helper/`（`retty-net-helper`）：可选、独立隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（仅由用户显式 `sudo retty-net-helper install` 安装，`SO_PEERCRED` 鉴权，不修改全局 `iptables` / `/etc/resolv.conf`）。
+- `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享与 Mesh Relay（算子层）。
 - `fuzz/`：`cargo-fuzz` 持续模糊测试目标（VT 解析、代理/Relay、协议帧解码与内联图形解析）。
 - `scripts/`：跨平台构建/打包、隔离回环 SSH / Xvfb / Win32 接缝测试与版本一致性门禁脚本。
 
@@ -20,7 +19,7 @@
    - 派生状态一律现场计算，不存第二份可变副本。
 2. **高危核心显式状态、版本栅栏、单写者与损坏免疫**
    - 异步/定时回调必带不可变版本栅栏（`PasteGuard` / `HostGeneration` / `probe_id`），过期回调静默丢弃。
-   - 持久文件（DeskDB：`config.json` / `state.json` / `sent.json` / `receipt.json` / `logs/retty.log`；DaemonDB：`transfer.json` / `relay.json` / `SKILL.md`）只允许唯一写者通过「唯一临时文件 → `fsync` → 原子改名 → 父目录 `fsync`」写入（滚动日志采用受控单写者追加）；读到损坏文件必须拒绝静默覆写原字节。
+   - 持久文件（DeskDB：`config.json` / `state.json` / `sent.json` / `receipt.json` / `logs/retty.log`；DaemonDB：`transfer.json` / `board.json` / `relay.json` / `SKILL.md`）只允许唯一写者通过「唯一临时文件 → `fsync` → 原子改名 → 父目录 `fsync`」写入（滚动日志采用受控单写者追加）；读到损坏文件必须拒绝静默覆写原字节。
    - 零厂商硬编码：严禁在 `daemon/src/` 硬编码第三方 Agent 私有环境变量、路径或 transcript 启发式规则，严禁修改第三方 Agent 私有配置。
 3. **机械门禁与人审红线**
    - 架构纯度、单写者、零厂商硬编码与 Skill 版本一致全部由测试与 CI 机械守护。
@@ -50,8 +49,8 @@ cargo test --locked -p retty-core
 # 3. 全工作区测试（并行）
 cargo test --workspace --locked
 
-# 4. 静态 musl daemon 与 net-helper 交叉检查
-cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl
+# 4. 静态 musl daemon 交叉检查
+cargo check -p retty-daemon --locked --target x86_64-unknown-linux-musl
 
 # 5. 脚本自测与 Skill/版本一致性门禁
 python3 -I -m unittest discover -s scripts -p 'test_*.py' -v

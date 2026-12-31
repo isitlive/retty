@@ -1,10 +1,10 @@
 //! Lock-free, sanitized data-plane traffic counters shared across Retty's
-//! network components (`MixedProxy`, `TransparentBridge`, `ForwardManager`).
+//! network components (`MixedProxy`, `ForwardManager`).
 //!
 //! Design invariants (#40):
 //! - Counts only bytes and connections actually handled by Retty's data plane.
-//! - Uses explicit [`TrafficSource`] tags so reverse share, transparent bridge,
-//!   and port-forwarding counters are never merged or double-counted.
+//! - Uses explicit [`TrafficSource`] tags so reverse share and port-forwarding
+//!   counters are never merged or double-counted.
 //! - Stores zero URLs, DNS queries, hostnames, IP addresses, or payload bytes;
 //!   errors are reduced to a small sanitized [`TrafficErrorKind`] enum.
 //! - Never persists metadata to disk and never emits per-packet IPC; UI polls
@@ -22,8 +22,6 @@ use std::time::{Duration, Instant};
 pub enum TrafficSource {
     /// Desktop-side `MixedProxy` serving a host's reverse network share.
     ReverseShare,
-    /// Remote-side `TransparentBridge` relaying eBPF-redirected TCP streams.
-    TransparentBridge,
     /// One local-to-remote port-forwarding mapping in `ForwardManager`.
     PortForward,
 }
@@ -490,7 +488,7 @@ mod tests {
 
     #[test]
     fn copy_counted_tracks_tx_and_rx_precisely() {
-        let c = TrafficCounters::new(TrafficSource::TransparentBridge);
+        let c = TrafficCounters::new(TrafficSource::ReverseShare);
         let mut src_tx = io::Cursor::new(vec![0x41u8; 40_000]);
         let mut dst_tx = Vec::new();
         let n_tx = copy_counted(&mut src_tx, &mut dst_tx, Some(&c), true).unwrap();

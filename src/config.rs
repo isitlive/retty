@@ -14,24 +14,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
 
-/// User-configured network sharing driver preference for a remote machine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Tab bar placement in Work Mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NetworkShareMode {
-    /// Prefer transparent Linux cgroup v2 eBPF when `retty-net-helper` is
-    /// installed and healthy, otherwise degrade cleanly to unprivileged `Env` proxy vars.
+pub enum TabBarLayout {
+    /// Traditional top horizontal tab strip (default).
     #[default]
-    Auto,
-    /// Explicit rootless `userns+netns` virtual NIC mode (reserved).
-    Tun,
-    /// Unprivileged environment-variable proxy injection only.
-    Env,
+    Horizontal,
+    /// Left vertical sidebar card forming a two-card layout with the terminal card.
+    Vertical,
 }
 
-impl NetworkShareMode {
+impl TabBarLayout {
     pub fn is_default(&self) -> bool {
-        *self == Self::Auto
+        *self == Self::Horizontal
     }
+}
+
+pub const DEFAULT_VERTICAL_TAB_WIDTH: f32 = 224.0;
+pub const MIN_VERTICAL_TAB_WIDTH: f32 = 180.0;
+pub const MAX_VERTICAL_TAB_WIDTH: f32 = 320.0;
+
+fn default_vertical_tab_width() -> f32 {
+    DEFAULT_VERTICAL_TAB_WIDTH
+}
+
+fn is_default_vertical_tab_width(width: &f32) -> bool {
+    (*width - DEFAULT_VERTICAL_TAB_WIDTH).abs() < 0.5
 }
 
 pub const PRIMARY_ROUTE_ID: &str = "primary";
@@ -241,10 +250,6 @@ pub struct Machine {
     /// Let remote programs reach the network through this computer (reverse SOCKS over SSH).
     #[serde(default)]
     pub share_network: bool,
-    /// Transparent network driver mode when `share_network` is enabled (`auto`: Linux cgroup v2
-    /// eBPF -> env fallback; `env`: env proxy vars only; `tun`: explicit Phase-2 rootless TUN).
-    #[serde(default, skip_serializing_if = "NetworkShareMode::is_default")]
-    pub network_share_mode: NetworkShareMode,
     /// Older configurations used ordinary SSH. Only newly added hosts opt into installation.
     #[serde(default)]
     pub remote_daemon: bool,
@@ -271,7 +276,6 @@ impl Machine {
             shell: None,
             cwd: None,
             share_network: false,
-            network_share_mode: NetworkShareMode::Auto,
             remote_daemon: false,
         }
     }
@@ -531,12 +535,7 @@ impl Machine {
         }
         let share = NetworkShare::new(remote_port);
         let mut env = share.env();
-        let mode = match self.network_share_mode {
-            NetworkShareMode::Auto => "auto",
-            NetworkShareMode::Tun => "tun",
-            NetworkShareMode::Env => "env",
-        };
-        env.push(("RETTY_NET_MODE".into(), mode.into()));
+        env.push(("RETTY_NET_MODE".into(), "env".into()));
         env.push(("RETTY_NET_UPSTREAM".into(), share.listen_spec()));
         if generation > 0 {
             env.push(("RETTY_NET_GENERATION".into(), generation.to_string()));
@@ -702,6 +701,15 @@ pub struct AppConfig {
     pub forward_idle_minutes: u64,
     pub reduce_motion: bool,
     pub show_tray: bool,
+    #[serde(default, skip_serializing_if = "TabBarLayout::is_default")]
+    pub tab_bar_layout: TabBarLayout,
+    #[serde(
+        default = "default_vertical_tab_width",
+        skip_serializing_if = "is_default_vertical_tab_width"
+    )]
+    pub vertical_tab_width: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertical_tab_collapsed: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -820,6 +828,9 @@ impl Default for AppConfig {
             forward_idle_minutes: 15,
             reduce_motion: false,
             show_tray: cfg!(target_os = "macos"),
+            tab_bar_layout: TabBarLayout::Horizontal,
+            vertical_tab_width: DEFAULT_VERTICAL_TAB_WIDTH,
+            vertical_tab_collapsed: false,
             notify_hud: true,
             notify_sound: true,
             notify_focused_sound: false,
@@ -885,9 +896,6 @@ impl AppConfig {
             if machine.unified_routes && machine.routes.is_empty() {
                 machine.unified_routes = false;
             }
-            if machine.network_share_mode == NetworkShareMode::Tun {
-                machine.network_share_mode = NetworkShareMode::Auto;
-            }
         }
         let machines = &self.machines;
         self.pages
@@ -913,6 +921,13 @@ impl AppConfig {
             }
         }
         self.appearance.fonts.repair();
+        if !self.vertical_tab_width.is_finite() {
+            self.vertical_tab_width = DEFAULT_VERTICAL_TAB_WIDTH;
+        } else {
+            self.vertical_tab_width = self
+                .vertical_tab_width
+                .clamp(MIN_VERTICAL_TAB_WIDTH, MAX_VERTICAL_TAB_WIDTH);
+        }
         if !(8.0..=32.0).contains(&self.font_size) {
             self.font_size = DEFAULT_FONT_SIZE;
         }
@@ -1602,19 +1617,15 @@ mod tests {
     }
 
     #[test]
-    fn network_share_mode_defaults_to_auto_and_populates_daemon_env() {
+    fn network_share_populates_daemon_env_and_ignores_legacy_mode_field() {
         let mut machine = Machine::ssh("GPU", "gpu.example.com");
-        assert_eq!(machine.network_share_mode, NetworkShareMode::Auto);
         assert!(machine.network_share_env().is_empty());
 
         machine.share_network = true;
         #[cfg(unix)]
         {
             let env = machine.network_share_env();
-            assert!(
-                env.iter()
-                    .any(|(k, v)| k == "RETTY_NET_MODE" && v == "auto")
-            );
+            assert!(env.iter().any(|(k, v)| k == "RETTY_NET_MODE" && v == "env"));
             assert!(
                 env.iter()
                     .any(|(k, v)| k == "RETTY_NET_UPSTREAM" && v.starts_with("127.0.0.1:"))
@@ -1622,22 +1633,11 @@ mod tests {
             assert!(env.iter().any(|(k, _)| k == "HTTP_PROXY"));
         }
 
-        // Default `Auto` is skipped on serialization for backward compatibility; explicit `Env` persists.
-        let json_auto = serde_json::to_string(&machine).unwrap();
-        assert!(!json_auto.contains("network_share_mode"));
-        let decoded_auto: Machine = serde_json::from_str(&json_auto).unwrap();
-        assert_eq!(decoded_auto.network_share_mode, NetworkShareMode::Auto);
-
-        machine.network_share_mode = NetworkShareMode::Env;
-        let json_env = serde_json::to_string(&machine).unwrap();
-        assert!(json_env.contains(r#""network_share_mode":"env""#));
-        let decoded_env: Machine = serde_json::from_str(&json_env).unwrap();
-        assert_eq!(decoded_env.network_share_mode, NetworkShareMode::Env);
-        #[cfg(unix)]
-        {
-            let env = decoded_env.network_share_env();
-            assert!(env.iter().any(|(k, v)| k == "RETTY_NET_MODE" && v == "env"));
-        }
+        // Legacy configs carrying removed `network_share_mode` deserialize cleanly.
+        let mut raw: serde_json::Value = serde_json::to_value(&machine).unwrap();
+        raw["network_share_mode"] = serde_json::json!("auto");
+        let decoded: Machine = serde_json::from_value(raw).unwrap();
+        assert!(decoded.share_network);
     }
 
     #[test]
@@ -1706,7 +1706,6 @@ mod tests {
     fn network_share_env_for_port_uses_negotiated_fallback_port() {
         let mut machine = Machine::ssh("lager", "lager.example");
         machine.share_network = true;
-        machine.network_share_mode = NetworkShareMode::Auto;
         let env = machine.network_share_env_for_port(25432, 3);
         let lookup = |k: &str| {
             env.iter()

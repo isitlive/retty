@@ -2,7 +2,7 @@
 //! A port mapping and a relay are independent of the terminal's outbound mode.
 
 use super::{ALERT, Color, El, GLOBE, Icon, symbol};
-use crate::config::{Machine, NetworkShareMode};
+use crate::config::Machine;
 use crate::network_state::NetBadgeKind;
 use crate::ui::Ui;
 
@@ -13,10 +13,6 @@ line!(
 line!(
     NET_PROXY_ENV,
     r#"<path d="M15 4H5a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10M6.5 8.5 10 12l-3.5 3.5M14 12h8m-4-4 4 4-4 4"/>"#
-);
-line!(
-    NET_PROXY_TRANSPARENT,
-    r#"<path d="M2 12h20m-4-4 4 4-4 4M15 4a9 9 0 0 0-11.5 3M15 20a9 9 0 0 1-11.5-3"/>"#
 );
 line!(
     NET_PROXY_STALE,
@@ -35,9 +31,6 @@ line!(
 pub(in crate::ui) enum ProxyIcon {
     Direct,
     Env,
-    /// A preference for new terminals, never evidence of a working driver.
-    Auto,
-    Transparent,
     Stale,
     Failed,
     Unknown,
@@ -46,12 +39,10 @@ pub(in crate::ui) enum ProxyIcon {
 
 impl ProxyIcon {
     pub fn preference(machine: &Machine) -> Self {
-        if !machine.share_network {
-            Self::Direct
-        } else if machine.network_share_mode == NetworkShareMode::Env {
+        if machine.share_network {
             Self::Env
         } else {
-            Self::Auto
+            Self::Direct
         }
     }
 
@@ -59,10 +50,7 @@ impl ProxyIcon {
         match badge {
             NetBadgeKind::NotShared => Self::Direct,
             NetBadgeKind::EnvWorking => Self::Env,
-            NetBadgeKind::EbpfWorking => Self::Transparent,
             NetBadgeKind::StaleUpstream => Self::Stale,
-            // A successful fallback has driver Env and maps to EnvWorking.
-            // An attach failure with no driver must not claim a working proxy.
             NetBadgeKind::EnvDegraded => Self::Failed,
             NetBadgeKind::Unknown => Self::Unknown,
         }
@@ -76,7 +64,6 @@ impl ProxyIcon {
         match self {
             Self::Direct => &NET_DIRECT,
             Self::Env => &NET_PROXY_ENV,
-            Self::Auto | Self::Transparent => &NET_PROXY_TRANSPARENT,
             Self::Stale => &NET_PROXY_STALE,
             Self::Failed => &ALERT,
             Self::Unknown | Self::Mixed => &GLOBE,
@@ -87,7 +74,6 @@ impl ProxyIcon {
         match self {
             Self::Direct | Self::Unknown | Self::Mixed => ui.muted,
             Self::Env => ui.online,
-            Self::Auto | Self::Transparent => ui.accent,
             Self::Stale | Self::Failed => ui.danger,
         }
     }
@@ -100,8 +86,6 @@ impl ProxyIcon {
         match self {
             Self::Direct => tr!(ui, "control.netModeDirect"),
             Self::Env => tr!(ui, "control.netModeEnv"),
-            Self::Auto => tr!(ui, "control.netModeAuto"),
-            Self::Transparent => tr!(ui, "control.netModeTransparent"),
             Self::Stale => tr!(ui, "tabs.staleProxy"),
             Self::Failed => tr!(ui, "netState.failed"),
             Self::Unknown => tr!(ui, "netState.unknown"),
@@ -121,7 +105,6 @@ mod tests {
         let glyphs = [
             ProxyIcon::Direct.glyph(),
             ProxyIcon::Env.glyph(),
-            ProxyIcon::Transparent.glyph(),
             ProxyIcon::Stale.glyph(),
             &PORT_FORWARD,
             &BLIND_RELAY,

@@ -382,14 +382,13 @@ pub fn format_diagnostic_report(state: &crate::app::AppState) -> String {
     for m in &state.config.machines {
         let online = state.machine_active(&m.id);
         let shared_port = state.shared_port(&m.id);
-        let helper = state.helper_status(&m.id);
         #[cfg(unix)]
         let phase = format!("{:?}", state.host_phase(&m.id));
         #[cfg(not(unix))]
         let phase = if online { "Active" } else { "Local" }.to_owned();
         let _ = writeln!(
             out,
-            "- {} (id={}, local={}, online={}, phase={}, daemon={}, share={}, mode={:?}, shared_port={:?}, helper={:?})",
+            "- {} (id={}, local={}, online={}, phase={}, daemon={}, share={}, shared_port={:?})",
             redact_text(&m.name),
             m.id,
             m.is_local(),
@@ -397,9 +396,7 @@ pub fn format_diagnostic_report(state: &crate::app::AppState) -> String {
             phase,
             m.remote_daemon,
             m.share_network,
-            m.network_share_mode,
-            shared_port,
-            helper
+            shared_port
         );
     }
 

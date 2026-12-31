@@ -6,20 +6,60 @@ Retty 为脚本与任意 CLI Agent 提供零绑定、无状态的伴生命令行
 
 ## 环境探测与版本绑定 Skill
 
-在 macOS 或 Linux 的 **Retty 托管终端**中，系统会自动注入 `RETTY_SOCKET`、`RETTY_CLI`，并将 `~/.retty/remote/bin` 置于 `PATH` 前部：
+在 macOS 或 Linux 的 **Retty 托管终端**中，系统会自动注入 `RETTY_SOCKET`、`RETTY_CLI`、`RETTY_WORKSPACE_ID`，并将 `~/.retty/remote/bin` 置于 `PATH` 前部：
 
 ```sh
-# 探测当前是否在 Retty 中运行、daemon 协议版本、会话 ID 与网络驱动状态
+# 探测当前是否在 Retty 中运行、daemon 协议版本、工作区 ID 与网络代理状态
 retty context --json
 
-# 查看或导出与当前版本严格绑定的 SKILL.md
+# 查看、校验或原子同步与当前版本严格绑定的 SKILL.md
 retty skill
 retty skill --json
 retty skill --path
 retty skill --output ./SKILL.md
+retty skill --check "$TERM_PROGRAM_VERSION"  # 版本一致退出 0，不一致退出 2
+retty skill --sync ./SKILL.md        # 原子覆盖更新本地 Skill 副本
 ```
 
 若外部进程脱离托管 Shell 运行，也可直接调用 `~/.retty/remote/daemon <子命令>`，或通过 `--socket PATH` / `RETTY_SOCKET` 指定目标守护进程。
+
+---
+
+## Workspace 共享黑板（`retty board`）
+
+同一工作区下的多个终端（可同时运行不同的 CLI Agent）共享一块由 `retty-daemon` 单写者托管的 **Workspace 黑板**（默认绑定 `$RETTY_WORKSPACE_ID`，也可用 `--board ID` 显式指定）。在控制模态 **总览** 中选中对应工作区，切换到右侧 **黑板** 标签即可直接查看 Markdown 渲染内容、编辑置顶区、以 `human` 身份参与讨论、归档清版或导出 Markdown。
+
+- **顶部置顶区**：包含 `goal`（总目标）与 `rules`（整体命令、验收标准与分工规则）两个固定锚点，以及最多 8 张支持乐观锁（`--expect-rev`）与防改锁定（`--lock`）的自由 Markdown 置顶卡（如 `tasks`、`decisions`、`repro`）。
+- **扁平有序消息流与按需爬楼**：消息严格按 `#seq` 递增并支持可选 `--reply-to SEQ` 因果链，配合 6 个精简可组合子命令实现低上下文成本协作：
+
+```sh
+# 1. 低开销总览（置顶区 + 最近消息一行索引）
+retty board show --json
+
+# 2. 全库检索置顶卡与历史消息
+retty board search "regression" --kind review --json
+
+# 3. 按需爬楼、分页或展开某条因果回复链
+retty board read 10..20 --json
+retty board read --chain 18 --json
+
+# 4. 维护目标、规则或自定义置顶卡
+retty board pin goal "完成 PR 审查并全部通过 ./scripts/check.sh" --lock
+retty board pin tasks --expect-rev 1 "- [x] 审查 daemon\n- [ ] 审查 ui"
+
+# 5. 发送交接、评审、提问或拍板结论（支持 --ref 指向代码行）
+retty board post --from codex --to claude --kind handoff \
+  --ref daemon/src/board.rs:120 --summary "已完成修复，请交叉验证" \
+  --body "已补齐边界单测，check.sh 全绿。"
+
+# 6. 零轮询阻塞等待发给自己的新消息、goal/rules 变更或暂停/完结信号
+retty board wait --for claude --after 12 --timeout 60 --json
+
+# 7. 急停、归档并清版、只读查看归档与导出 Markdown（支持仅导出拍板结论）
+retty board pause --reason "等待人工确认"
+retty board archive --label review-round-1 --keep-locked
+retty board export --archive review-round-1 --decisions-only -o decisions.md
+```
 
 ---
 

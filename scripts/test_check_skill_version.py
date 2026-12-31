@@ -21,11 +21,11 @@ import check_skill_version as csv_gate
 def write_fixture_repo(root: Path, version: str = "1.7.0") -> None:
     (root / "Cargo.toml").write_text(
         f'[package]\nname = "retty"\nversion.workspace = true\n\n'
-        f'[workspace]\nmembers = [".", "core", "daemon", "net", "net-helper", "vt"]\n\n'
+        f'[workspace]\nmembers = [".", "core", "daemon", "net", "vt"]\n\n'
         f'[workspace.package]\nversion = "{version}"\n',
         encoding="utf-8",
     )
-    for crate in ("core", "daemon", "net", "net-helper", "vt"):
+    for crate in ("core", "daemon", "net", "vt"):
         d = root / crate
         d.mkdir(parents=True, exist_ok=True)
         (d / "Cargo.toml").write_text(

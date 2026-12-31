@@ -7,12 +7,10 @@ use std::time::Instant;
 use retty_net::{TrafficRates, TrafficSnapshot};
 
 use super::AppState;
-#[cfg(unix)]
-use crate::config::NetworkShareMode;
 use crate::config::{Machine, WorkPage};
 use crate::network_state::{
-    CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ResolvedTerminalNetwork,
-    StaleReason, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry, TerminalNetHealth,
+    CachedTerminalNet, HostNetworkSummary, ResolvedTerminalNetwork, StaleReason,
+    TerminalNetCapability, TerminalNetDriver, TerminalNetEntry, TerminalNetHealth,
     TerminalNetRequested, TerminalNetworkInfo, resolve_terminal_network,
 };
 
@@ -58,43 +56,19 @@ impl AppState {
         let host = &machine.id;
         let live_port = self.shared_port(host);
         let live_gen = self.share_generation(host);
-        let helper_gen = self.net_ui.helper_restart_generation(host);
 
         #[cfg(unix)]
-        let (raw, session_helper_gen) = if let Some(daemon) = session.daemon() {
-            let cached_helper_gen = self
-                .net_ui
-                .session_meta
-                .get(&id)
-                .map_or(helper_gen, |c| c.helper_generation);
+        let raw = if let Some(daemon) = session.daemon() {
             // Live daemon session: authoritative source is `daemon.network()`.
             // `None` means an older daemon/holder -> strictly resolve as `Unknown`.
-            (
-                daemon.network().map(TerminalNetworkInfo::from),
-                cached_helper_gen,
-            )
-        } else if let Some(cached) = self.net_ui.session_meta.get(&id) {
-            (Some(cached.info.clone()), cached.helper_generation)
+            daemon.network().map(TerminalNetworkInfo::from)
         } else {
-            (None, helper_gen)
+            self.net_ui.session_meta.get(&id).map(|c| c.info.clone())
         };
         #[cfg(not(unix))]
-        let (raw, session_helper_gen) = self
-            .net_ui
-            .session_meta
-            .get(&id)
-            .map_or((None, helper_gen), |c| {
-                (Some(c.info.clone()), c.helper_generation)
-            });
+        let raw = self.net_ui.session_meta.get(&id).map(|c| c.info.clone());
 
-        resolve_terminal_network(
-            raw.as_ref(),
-            false,
-            live_port,
-            live_gen,
-            helper_gen,
-            session_helper_gen,
-        )
+        resolve_terminal_network(raw.as_ref(), false, live_port, live_gen)
     }
 
     /// Computes a complete per-terminal summary across all pages belonging to `host` (#39).
@@ -169,7 +143,6 @@ impl AppState {
                 reason: None,
                 upstream_port: Some(share.remote_port),
                 upstream_generation: self.share_generation(&machine.id),
-                cgroup_id: None,
             }
         } else {
             TerminalNetworkInfo {
@@ -180,17 +153,11 @@ impl AppState {
                 reason: None,
                 upstream_port: None,
                 upstream_generation: 0,
-                cgroup_id: None,
             }
         };
-        let helper_gen = self.net_ui.helper_restart_generation(&machine.id);
-        self.net_ui.session_meta.insert(
-            id,
-            CachedTerminalNet {
-                info,
-                helper_generation: helper_gen,
-            },
-        );
+        self.net_ui
+            .session_meta
+            .insert(id, CachedTerminalNet { info });
     }
 
     /// Returns `(machine_id, stale_reason)` when terminal `id` has an undismissed stale proxy.
@@ -225,35 +192,22 @@ impl AppState {
         self.tick_network_ui();
     }
 
-    /// Sets the machine's 3-state network sharing mode (`Off` / `Env` / `Auto`) and
-    /// immediately reconfigures the remote daemon without triggering redundant helper probes.
+    /// Enables or disables local network sharing on `host`.
     #[cfg(unix)]
-    pub fn set_machine_network_mode(&mut self, host: &str, share: bool, mode: NetworkShareMode) {
+    pub fn set_machine_share_network(&mut self, host: &str, share: bool) {
         let Some(mut machine) = self.config.machine(host).cloned() else {
             return;
         };
-        if machine.is_local() {
+        if machine.is_local() || machine.share_network == share {
             return;
         }
-        let target_mode = if share {
-            mode
-        } else {
-            machine.network_share_mode
-        };
-        if machine.share_network == share && machine.network_share_mode == target_mode {
-            return;
-        }
-        let was_shared = machine.share_network;
         machine.share_network = share;
-        machine.network_share_mode = target_mode;
         crate::debug_log::log(
             retty_net::diag::LogLevel::Info,
             "network",
-            format!("[host={host}] set_machine_network_mode share={share} mode={target_mode:?}"),
+            format!("[host={host}] set_machine_share_network share={share}"),
         );
-        if was_shared != share {
-            self.retry_share(host);
-        }
+        self.retry_share(host);
         if machine.remote_daemon {
             self.hosts.share(&machine, self.wake.clone());
         }
@@ -288,14 +242,6 @@ impl AppState {
         self.add_terminal();
     }
 
-    /// Current helper deployment status for `host` (#35).
-    pub fn helper_status(&self, host: &str) -> HelperDeployStatus {
-        self.net_ui
-            .helper
-            .get(host)
-            .map_or(HelperDeployStatus::Idle, |h| h.status.clone())
-    }
-
     /// Snapshot of all remote component statuses for `host` inside the Machine Card.
     pub fn remote_components_report(
         &self,
@@ -316,7 +262,7 @@ impl AppState {
         let _ = host;
     }
 
-    /// Called whenever `share_network` or `network_share_mode` changes on `host` (#39/#35).
+    /// Called whenever `share_network` changes on `host` (#39).
     #[cfg(unix)]
     pub(crate) fn on_network_setting_changed(&mut self, host: &str) {
         let Some(machine) = self.config.machine(host).cloned() else {
@@ -331,33 +277,11 @@ impl AppState {
                 .and_then(|s| config.page(&s.page_id))
                 .is_none_or(|p| p.machine_id != host)
         });
-        if !machine.share_network {
-            if let Some(entry) = self.net_ui.helper.get_mut(host)
-                && entry.op_source == crate::network_state::HelperOpSource::AutoPrompt
-            {
-                entry.invalidate();
-                if let Some(report) = self.net_ui.component_reports.get_mut(host) {
-                    report.installing_helper = false;
-                    report.uninstalling_helper = false;
-                }
-            }
-            if let Some(sampler) = self.net_ui.traffic.get_mut(host) {
-                sampler.clear();
-            }
-        } else if machine.network_share_mode != NetworkShareMode::Auto {
-            if let Some(entry) = self.net_ui.helper.get_mut(host)
-                && entry.op_source == crate::network_state::HelperOpSource::AutoPrompt
-            {
-                entry.invalidate();
-                if let Some(report) = self.net_ui.component_reports.get_mut(host) {
-                    report.installing_helper = false;
-                    report.uninstalling_helper = false;
-                }
-            }
-        } else {
-            self.probe_net_helper(host);
+        if !machine.share_network
+            && let Some(sampler) = self.net_ui.traffic.get_mut(host)
+        {
+            sampler.clear();
         }
-        self.reconfigure_host_network(host);
     }
 
     /// Low-frequency (~1 Hz) sampling of data-plane traffic counters while a machine's

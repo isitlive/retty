@@ -1,197 +1,23 @@
 //! Connections & Ports drawer sections for:
-//! - #35: Bundled `retty-net-helper` Auto status card, one-click SSH upload + explicit
-//!   visible sudo install, retry, and health/build verification feedback.
-//! - #39: Per-terminal real proxy state breakdown, mode-switch notice ("only applies to
-//!   new terminals"), "New terminal" CTA, and the 8 standard proxy env var explanation.
-//! - #40: Low-frequency host-aggregate shared network traffic counters and floating badge toggle.
+//! - #39: Per-terminal real proxy state breakdown, stale-proxy notice, and "New terminal" CTA.
+//! - #40: Low-frequency host-aggregate shared network traffic counters.
 
 use super::*;
 use crate::config::Machine;
 use crate::network_state::{
-    HelperCapabilityRelation, HelperDeployStatus, NetBadgeKind, StaleReason, TerminalNetCapability,
-    TerminalNetEntry, format_bytes, format_rate,
+    NetBadgeKind, StaleReason, TerminalNetCapability, TerminalNetEntry, format_bytes, format_rate,
 };
-
-/// Optional enhancement card shown ONLY when the remote host has an actionable
-/// or in-progress transparent-proxy helper state (hidden when healthy or unsupported).
-#[cfg(unix)]
-pub(super) fn helper_status_card(
-    ui: &Ui,
-    state: &AppState,
-    machine: &Machine,
-    online: bool,
-) -> Option<El> {
-    if !online || !machine.remote_daemon {
-        return None;
-    }
-    let host = machine.id.clone();
-    if state
-        .net_ui
-        .helper
-        .get(&host)
-        .is_some_and(|h| h.op_kind == crate::network_state::HelperOpKind::Uninstall)
-    {
-        return None;
-    }
-    let status = state.helper_status(&host);
-    match &status {
-        HelperDeployStatus::Idle
-        | HelperDeployStatus::Probing
-        | HelperDeployStatus::UnsupportedPlatform
-        | HelperDeployStatus::Healthy { .. } => return None,
-        _ => {}
-    }
-    let mut card = col()
-        .key("tools-net-helper-card")
-        .w_full()
-        .px(12.)
-        .py(10.)
-        .gap(7.)
-        .radius(9.)
-        .fill(ui.raised)
-        .border(1., ui.border);
-
-    let (status_color, status_text, show_spinner, action_kind) = match &status {
-        HelperDeployStatus::Missing => (
-            ui.muted,
-            tr!(ui, "netHelper.missing").to_owned(),
-            false,
-            Some("install"),
-        ),
-        HelperDeployStatus::Outdated { running_protocol } => {
-            let mut msg = tr!(ui, "netHelper.outdated").to_owned();
-            if let Some(p) = running_protocol {
-                msg.push_str(&format!(" (p{p})"));
-            }
-            (ui.warning, msg, false, Some("install"))
-        }
-        HelperDeployStatus::NewerIncompatible { running_protocol } => (
-            ui.warning,
-            tr!(
-                ui,
-                "netHelper.newer",
-                protocol = format!("p{running_protocol}")
-            ),
-            false,
-            Some("recheck"),
-        ),
-        HelperDeployStatus::Staging => (
-            ui.accent,
-            tr!(ui, "netHelper.staging").to_owned(),
-            true,
-            None,
-        ),
-        HelperDeployStatus::AwaitingSudo { .. } => (
-            ui.accent,
-            tr!(ui, "netHelper.awaitingSudo").to_owned(),
-            true,
-            None,
-        ),
-        HelperDeployStatus::Verifying => (
-            ui.accent,
-            tr!(ui, "netHelper.verifying").to_owned(),
-            true,
-            None,
-        ),
-        HelperDeployStatus::Failed { reason } => (ui.danger, reason.clone(), false, Some("retry")),
-        _ => unreachable!(),
-    };
-
-    let mut head = row()
-        .w_full()
-        .min_w(0.)
-        .flex_wrap()
-        .center_y()
-        .gap(6.)
-        .child(if show_spinner {
-            spinner(ui, 12., ui.accent)
-        } else {
-            dot(status_color)
-        })
-        .child(
-            text(tr!(ui, "netHelper.title"))
-                .font(label_font(12.5, 600.))
-                .color(ui.foreground)
-                .min_w(0.)
-                .shrink()
-                .grow(1.)
-                .wrap_anywhere(),
-        );
-
-    match action_kind {
-        Some("install") => {
-            let h = host.clone();
-            head = head.child(
-                text_button(
-                    ui,
-                    "tools-net-helper-install",
-                    tr!(ui, "netHelper.installBtn"),
-                    true,
-                    move |s, _| s.install_or_update_net_helper(&h),
-                )
-                .h(28.)
-                .px(10.),
-            );
-        }
-        Some("retry") => {
-            let h = host.clone();
-            head = head.child(
-                text_button(
-                    ui,
-                    "tools-net-helper-retry",
-                    tr!(ui, "netHelper.retryBtn"),
-                    true,
-                    move |s, _| s.install_or_update_net_helper(&h),
-                )
-                .h(28.)
-                .px(10.),
-            );
-        }
-        Some("recheck") => {
-            let h = host.clone();
-            head = head.child(
-                text_button(
-                    ui,
-                    "tools-net-helper-recheck",
-                    tr!(ui, "netHelper.recheckBtn"),
-                    false,
-                    move |s, _| s.probe_net_helper(&h),
-                )
-                .h(28.)
-                .px(10.),
-            );
-        }
-        _ => {}
-    }
-
-    card = card.child(head).child(
-        text(status_text)
-            .key("tools-net-helper-status")
-            .font(label_font(12., 450.))
-            .color(status_color)
-            .w_full()
-            .wrap_anywhere(),
-    );
-    Some(card)
-}
 
 fn compact_terminal_row(ui: &Ui, entry: &TerminalNetEntry, show_inline_reason: bool) -> El {
     let proxy = ProxyIcon::from_badge(entry.resolved.badge_kind());
     let is_error = proxy.is_error();
     let color = proxy.color(ui);
-    let label = if proxy == ProxyIcon::Transparent
-        && entry.resolved.capability == TerminalNetCapability::Ipv4Only
-    {
-        tr!(ui, "netState.ebpfWorkingV4")
-    } else {
-        proxy.label(ui)
-    };
+    let label = proxy.label(ui);
     let mut help_lines = vec![format!("{} · {}", entry.page_name, entry.title)];
     if !entry.detail.is_empty() {
         help_lines.push(entry.detail.clone());
     }
     let detail = match proxy {
-        ProxyIcon::Transparent => tr!(ui, "netState.ebpfWorking"),
         ProxyIcon::Env => tr!(ui, "netState.envWorking"),
         ProxyIcon::Direct => tr!(ui, "netState.notShared"),
         _ => label,
@@ -288,7 +114,6 @@ pub(super) fn terminals_network_section(
         .unwrap_or(StaleReason::UpstreamChanged);
     let hint_text = match stale_kind {
         StaleReason::TunnelClosed => tr!(ui, "netState.staleClosed"),
-        StaleReason::HelperRestarted => tr!(ui, "netState.staleHelper"),
         StaleReason::UpstreamChanged => tr!(ui, "netState.staleUpstreamChanged"),
     };
     let manually_expanded = state.net_ui.terminals_expanded.contains(&host);
@@ -694,9 +519,222 @@ fn component_card(
     card
 }
 
-/// Live cloud components report and lifecycle controls inside the Machine Card:
-/// shows `retty-daemon` (with CLI/Skill/Relay) and Linux `retty-net-helper`, supporting
-/// status reporting, reinstall/update, and confirmed uninstall/removal.
+/// Minimalist session-centered remote hosting summary for the main Machine Card:
+/// shows hosting state & active session count (plus active relay or upgrade CTA only when relevant).
+/// Low-level protocol/PID/platform/PTY/CLI diagnostics and reinstall/remove controls live in Details.
+pub(super) fn remote_hosting_summary(
+    ui: &Ui,
+    state: &AppState,
+    machine: &Machine,
+    online: bool,
+) -> El {
+    let host = machine.id.clone();
+    let report = state.remote_components_report(&host);
+    let summary = state.daemon_summary(&host);
+    #[cfg(unix)]
+    let detached = state.host_phase(&host) == crate::core::host_lifecycle::HostPhase::Detached;
+    #[cfg(not(unix))]
+    let detached = false;
+
+    let (title, status_label, status_color, busy, upgrade_cta, extra_hint) =
+        if !machine.remote_daemon {
+            (
+                tr!(ui, "hosting.plainSsh").to_owned(),
+                tr!(ui, "components.statusPlainSsh"),
+                ui.muted,
+                false,
+                false,
+                None,
+            )
+        } else if report.uninstalling_daemon {
+            (
+                tr!(ui, "hosting.removing").to_owned(),
+                tr!(ui, "components.statusRemoving"),
+                ui.accent,
+                true,
+                false,
+                None,
+            )
+        } else if let Some(s) = summary.as_ref() {
+            let sessions = report.sessions_count.unwrap_or(s.sessions);
+            let daemon_busy = s.upgrading || report.daemon_busy;
+            let no_payload = (!s.up_to_date && !s.has_payload)
+                .then(|| tr!(ui, "daemon.noPayload", platform = s.platform));
+            let title = tr!(ui, "hosting.sessions", count = sessions);
+            if daemon_busy {
+                (
+                    title,
+                    tr!(ui, "components.statusReinstalling"),
+                    ui.accent,
+                    true,
+                    false,
+                    no_payload,
+                )
+            } else if s.up_to_date {
+                (
+                    title,
+                    tr!(ui, "components.statusRunning"),
+                    ui.online,
+                    false,
+                    false,
+                    no_payload,
+                )
+            } else {
+                (
+                    title,
+                    tr!(ui, "components.statusOutdated"),
+                    ui.warning,
+                    false,
+                    s.has_payload,
+                    no_payload,
+                )
+            }
+        } else if detached {
+            (
+                tr!(ui, "hosting.detached").to_owned(),
+                tr!(ui, "components.statusDetached"),
+                ui.accent,
+                false,
+                false,
+                Some(tr!(ui, "components.detachedHint").to_owned()),
+            )
+        } else {
+            (
+                tr!(ui, "hosting.offline").to_owned(),
+                tr!(ui, "components.statusDisconnected"),
+                ui.faint,
+                false,
+                false,
+                None,
+            )
+        };
+
+    let mut head = row()
+        .w_full()
+        .min_w(0.)
+        .center_y()
+        .gap(7.)
+        .child(if busy {
+            spinner(ui, 12., status_color)
+        } else {
+            dot(status_color)
+        })
+        .child(
+            text(title)
+                .key("tools-remote-hosting-title")
+                .font(label_font(13., 610.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        );
+
+    #[cfg(unix)]
+    if upgrade_cta {
+        let h = host.clone();
+        head = head.child(
+            text_button(
+                ui,
+                "tools-hosting-upgrade",
+                tr!(ui, "daemon.upgradeNow"),
+                true,
+                move |s, _| s.upgrade_daemon(&h),
+            )
+            .h(26.)
+            .px(9.),
+        );
+    } else {
+        head = head.child(
+            text(status_label)
+                .font(label_font(11.5, 560.))
+                .color(status_color)
+                .nowrap(),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = upgrade_cta;
+        head = head.child(
+            text(status_label)
+                .font(label_font(11.5, 560.))
+                .color(status_color)
+                .nowrap(),
+        );
+    }
+
+    let mut card = col()
+        .key("tools-remote-hosting")
+        .w_full()
+        .px(11.)
+        .py(9.)
+        .gap(6.)
+        .radius(9.)
+        .fill(ui.raised)
+        .border(1., ui.border)
+        .child(head);
+
+    // Only surface active Relay — hide idle/disabled capabilities.
+    if online
+        && machine.remote_daemon
+        && let Some(relay) = &report.relay
+    {
+        let relay_text = if relay.server_listen.is_some() {
+            Some(tr!(ui, "hosting.relayHub", peers = relay.online_peers))
+        } else if relay.agents_total > 0 {
+            Some(tr!(
+                ui,
+                "hosting.relayAgents",
+                connected = relay.agents_connected,
+                total = relay.agents_total
+            ))
+        } else {
+            None
+        };
+        if let Some(label) = relay_text {
+            card = card.child(
+                row()
+                    .key("tools-hosting-relay")
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(symbol(&BLIND_RELAY, icon_size::INLINE, ui.accent).shrink_by(0.))
+                    .child(
+                        text(label)
+                            .font(label_font(11.8, 500.))
+                            .color(ui.muted)
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate_fade(),
+                    ),
+            );
+        }
+    }
+
+    if let Some(hint) = extra_hint {
+        card = card.child(
+            text(hint)
+                .font(label_font(11.5, 450.))
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+
+    if let Some(error) = &report.error {
+        card = card.child(super::error_strip::inline(
+            ui,
+            "tools-hosting-error",
+            error,
+            Some("tools-hosting-error-copy".to_owned()),
+        ));
+    }
+
+    card
+}
+
+/// Live cloud components report and lifecycle controls inside the Machine Card Details drawer:
+/// shows `retty-daemon` (with protocol/PID/platform/PTY/CLI/Skill/Relay),
+/// supporting status reporting, reinstall/update, and confirmed uninstall/removal.
 pub(super) fn remote_components_section(
     ui: &Ui,
     state: &AppState,
@@ -912,220 +950,12 @@ pub(super) fn remote_components_section(
         )
     };
 
-    let helper_card = {
-        let buttons = Vec::new();
-        #[cfg(unix)]
-        let mut buttons = buttons;
-        let live_helper_status = state.helper_status(&host);
-        #[cfg(unix)]
-        let known_os = report
-            .platform_os
-            .as_deref()
-            .or_else(|| state.hosts.platform_os(&host));
-        #[cfg(not(unix))]
-        let known_os = report.platform_os.as_deref();
-
-        let (status_label, status_color, busy, lines) = if !machine.remote_daemon {
-            (
-                tr!(ui, "components.statusDisabled"),
-                ui.muted,
-                false,
-                vec![tr!(ui, "components.helperNeedsDaemon").to_owned()],
-            )
-        } else if !online {
-            (
-                tr!(ui, "components.statusDisconnected"),
-                ui.faint,
-                false,
-                vec![tr!(ui, "components.offlineHint").to_owned()],
-            )
-        } else if let Some(os) = known_os.filter(|os| *os != "linux") {
-            (
-                tr!(ui, "components.statusUnsupported"),
-                ui.muted,
-                false,
-                vec![tr!(ui, "components.helperLinuxOnly", os = os)],
-            )
-        } else if report.uninstalling_helper {
-            (
-                tr!(ui, "components.statusRemoving"),
-                ui.accent,
-                true,
-                Vec::new(),
-            )
-        } else if report.installing_helper
-            || matches!(
-                live_helper_status,
-                HelperDeployStatus::Staging
-                    | HelperDeployStatus::AwaitingSudo { .. }
-                    | HelperDeployStatus::Verifying
-            )
-        {
-            let label = match live_helper_status {
-                HelperDeployStatus::AwaitingSudo { .. } => tr!(ui, "netHelper.awaitingSudo"),
-                HelperDeployStatus::Verifying => tr!(ui, "netHelper.verifying"),
-                _ => tr!(ui, "netHelper.staging"),
-            };
-            (label, ui.accent, true, Vec::new())
-        } else if let Some(h) = &report.helper {
-            #[cfg(unix)]
-            let push_install = |buttons: &mut Vec<El>, label: &'static str, primary: bool| {
-                let host_id = host.clone();
-                buttons.push(
-                    text_button(
-                        ui,
-                        "tools-component-helper-install",
-                        label,
-                        primary,
-                        move |s, _| s.install_or_reinstall_component_helper(&host_id),
-                    )
-                    .h(26.)
-                    .px(9.),
-                );
-            };
-            #[cfg(unix)]
-            let push_delete = |buttons: &mut Vec<El>| {
-                let host_id = host.clone();
-                buttons.push(component_delete_button(
-                    ui,
-                    "tools-component-helper-delete",
-                    tr!(ui, "components.delete"),
-                    move |s| s.request_uninstall_net_helper(&host_id),
-                ));
-            };
-
-            if h.helper_running && h.relation == Some(HelperCapabilityRelation::NewerIncompatible) {
-                let proto = h
-                    .protocol
-                    .map(|p| format!("p{p}"))
-                    .unwrap_or_else(|| "unknown".into());
-                let lines = vec![tr!(ui, "netHelper.newer", protocol = proto)];
-                #[cfg(unix)]
-                push_delete(&mut buttons);
-                (tr!(ui, "components.statusNewer"), ui.warning, false, lines)
-            } else if h.helper_running && h.relation == Some(HelperCapabilityRelation::Outdated) {
-                let mut msg = tr!(ui, "netHelper.outdated").to_owned();
-                if let Some(p) = h.protocol {
-                    msg.push_str(&format!(" (p{p})"));
-                }
-                let lines = vec![msg];
-                #[cfg(unix)]
-                {
-                    push_install(&mut buttons, tr!(ui, "daemon.upgradeNow"), true);
-                    push_delete(&mut buttons);
-                }
-                (
-                    tr!(ui, "components.statusOutdated"),
-                    ui.warning,
-                    false,
-                    lines,
-                )
-            } else if h.helper_running && h.ebpf_ready {
-                let proto = h
-                    .protocol
-                    .map(|p| format!("p{p}"))
-                    .unwrap_or_else(|| "unknown".into());
-                let mut caps = vec![
-                    tr!(ui, "components.capEbpfProxy"),
-                    if h.ipv6_ready {
-                        tr!(ui, "components.helperStackDual")
-                    } else {
-                        tr!(ui, "components.helperStackV4")
-                    },
-                ];
-                if h.binary_lookup {
-                    caps.push(tr!(ui, "components.capBinaryLookup"));
-                }
-                if h.hot_reload {
-                    caps.push(tr!(ui, "components.capHotReload"));
-                }
-                let lines = vec![tr!(
-                    ui,
-                    "components.helperReportReady",
-                    protocol = proto,
-                    caps = caps.join(" · ")
-                )];
-                #[cfg(unix)]
-                {
-                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
-                    push_delete(&mut buttons);
-                }
-                (tr!(ui, "components.statusRunning"), ui.online, false, lines)
-            } else if h.helper_running {
-                let lines = h.reason.clone().into_iter().collect();
-                #[cfg(unix)]
-                {
-                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
-                    push_delete(&mut buttons);
-                }
-                (
-                    tr!(ui, "components.statusNotReady"),
-                    ui.danger,
-                    false,
-                    lines,
-                )
-            } else if h.installed {
-                #[cfg(unix)]
-                {
-                    push_install(&mut buttons, tr!(ui, "components.reinstall"), false);
-                    push_delete(&mut buttons);
-                }
-                (
-                    tr!(ui, "components.statusStopped"),
-                    ui.warning,
-                    false,
-                    vec![tr!(ui, "components.helperStoppedHint").to_owned()],
-                )
-            } else {
-                #[cfg(unix)]
-                {
-                    push_install(&mut buttons, tr!(ui, "components.install"), false);
-                    if h.staged_exists {
-                        push_delete(&mut buttons);
-                    }
-                }
-                (
-                    tr!(ui, "components.statusMissing"),
-                    ui.muted,
-                    false,
-                    vec![tr!(ui, "components.helperMissingHint").to_owned()],
-                )
-            }
-        } else if report.probing || !report.probed {
-            (
-                tr!(ui, "components.statusProbing"),
-                if report.probing { ui.accent } else { ui.muted },
-                report.probing,
-                Vec::new(),
-            )
-        } else {
-            let lines = report.error.clone().into_iter().collect();
-            (
-                tr!(ui, "components.statusNotReady"),
-                ui.danger,
-                false,
-                lines,
-            )
-        };
-        component_card(
-            ui,
-            "tools-component-helper",
-            tr!(ui, "components.helperName"),
-            status_label,
-            status_color,
-            busy,
-            lines,
-            buttons,
-        )
-    };
-
     let mut section = col()
         .key("tools-remote-components")
         .w_full()
         .gap(8.)
         .child(head)
-        .child(daemon_card)
-        .child(helper_card);
+        .child(daemon_card);
 
     if let Some(error) = &report.error {
         section = section.child(super::error_strip::inline(

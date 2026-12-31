@@ -167,7 +167,6 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
     let mut remote = config::Machine::ssh("Lab with a very long server name", "lab.invalid");
     remote.remote_daemon = true;
     remote.share_network = true;
-    remote.network_share_mode = config::NetworkShareMode::Auto;
     let id = remote.id.clone();
     state.config.upsert_machine(remote);
     state.hosts.preview_connected(&id);
@@ -209,25 +208,20 @@ fn control_mode_machine_card_exposes_three_state_network_details_and_flat_files(
         rt.frame(0.3);
         assert!(rt.state.connections_open());
         assert!(rt.find("overview-machine-detail").is_some());
-        assert!(rt.find("detail-net-off").is_some());
-        assert!(rt.find("detail-net-env").is_some());
-        assert!(rt.find("detail-net-auto").is_some());
+        assert!(rt.find("detail-net-share").is_some());
+        assert!(rt.find("tools-remote-hosting").is_some());
         assert!(rt.find("tools-disconnect").is_some());
         assert!(rt.find("latency-history").is_some());
         assert_eq!(rt.state.inspected_machine(), Some(id.as_str()));
 
-        // 3-state network mode segmented control in right-side card switches Auto -> Env -> Off -> Auto in 1 click.
-        press_button(&mut rt, "detail-net-env");
-        rt.frame(0.2);
-        let m = rt.state.config.machine(&id).unwrap();
-        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Env);
-        press_button(&mut rt, "detail-net-off");
+        // Single network sharing switch toggles Off <-> On cleanly.
+        press_button(&mut rt, "detail-net-share");
         rt.frame(0.2);
         assert!(!rt.state.config.machine(&id).unwrap().share_network);
-        press_button(&mut rt, "detail-net-auto");
+        press_button(&mut rt, "detail-net-share");
         rt.frame(0.2);
         let m = rt.state.config.machine(&id).unwrap();
-        assert!(m.share_network && m.network_share_mode == config::NetworkShareMode::Auto);
+        assert!(m.share_network);
 
         // Top-level 3-Tab Control Mode switches cleanly between Files, Settings, and Overview.
         press_button(&mut rt, "control-tab-inbox");

@@ -74,11 +74,14 @@ impl AppState {
         let inherit = parent
             .filter(|s| s.hosted_remote)
             .and_then(TerminalSession::daemon_id);
-        let env: Vec<(String, String)> = page
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let mut env: Vec<(String, String)> = Vec::with_capacity(page.env.len() + 2);
+        env.push(("RETTY_WORKSPACE_ID".into(), page.id.clone()));
+        env.push(("RETTY_WORKSPACE_NAME".into(), page.name.clone()));
+        env.extend(
+            page.env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         let id = self.next_id;
         self.next_id += 1;
 

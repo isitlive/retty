@@ -547,16 +547,14 @@ fn overview_tree_shows_local_and_connected_machines_with_network_controls_and_no
         sid,
         CachedTerminalNet {
             info: TerminalNetworkInfo {
-                requested: TerminalNetRequested::Auto,
-                actual_driver: TerminalNetDriver::Ebpf,
+                requested: TerminalNetRequested::EnvOnly,
+                actual_driver: TerminalNetDriver::Env,
                 health: TerminalNetHealth::Working,
                 capability: TerminalNetCapability::DualStack,
                 reason: None,
                 upstream_port: Some(18432),
                 upstream_generation: 1,
-                cgroup_id: None,
             },
-            helper_generation: 0,
         },
     );
 
@@ -583,15 +581,14 @@ fn overview_tree_shows_local_and_connected_machines_with_network_controls_and_no
     assert!(rt.find("overview-status-strip").is_none());
     assert!(rt.find("overview-footer").is_none());
     assert!(rt.find("control-tab-notifications").is_none());
-    // Remote machine card is minimalist read-only; clicking opens right-side control card with 3-state segmented control.
+    // Remote machine card is minimalist read-only; clicking opens right-side control card with network toggle + session summary.
     assert!(rt.find(&format!("overview-net-{prod_id}-off")).is_none());
     rt.update(|s, _| s.inspect_machine_in_overview(&prod_id));
     rt.frame(0.2);
     #[cfg(unix)]
     {
-        assert!(rt.find("detail-net-off").is_some());
-        assert!(rt.find("detail-net-env").is_some());
-        assert!(rt.find("detail-net-auto").is_some());
+        assert!(rt.find("detail-net-share").is_some());
+        assert!(rt.find("tools-remote-hosting").is_some());
     }
     rt.update(|s, _| s.clear_inspected_machine());
     rt.frame(0.2);
@@ -2811,7 +2808,6 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
 
     let mut gpu = config::Machine::ssh("GPU-A", "ops@gpu-a.invalid");
     gpu.share_network = true;
-    gpu.network_share_mode = config::NetworkShareMode::Auto;
     let gpu_id = gpu.id.clone();
     let mut cpu = config::Machine::ssh("CPU-B", "ops@cpu-b.invalid");
     cpu.share_network = false;
@@ -2984,16 +2980,14 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
                 sid,
                 CachedTerminalNet {
                     info: TerminalNetworkInfo {
-                        requested: TerminalNetRequested::Auto,
-                        actual_driver: TerminalNetDriver::Ebpf,
+                        requested: TerminalNetRequested::EnvOnly,
+                        actual_driver: TerminalNetDriver::Env,
                         health: TerminalNetHealth::Working,
                         capability: TerminalNetCapability::DualStack,
                         reason: None,
                         upstream_port: Some(19000),
                         upstream_generation: 1,
-                        cgroup_id: None,
                     },
-                    helper_generation: 0,
                 },
             );
         }
@@ -3017,4 +3011,334 @@ fn issue_88_dual_plane_isolation_focus_invariants_resizable_card_help_and_teleme
         selected_for: String::new(),
         selected: 0,
     };
+}
+
+#[test]
+fn overview_workspace_drag_reorders_without_inspector_arrow_buttons() {
+    let mut cfg = local_config();
+    let local = cfg.machines[0].clone();
+    let alpha = crate::config::WorkPage::new("Alpha", &local);
+    let beta = crate::config::WorkPage::new("Beta", &local);
+    let alpha_id = alpha.id.clone();
+    let beta_id = beta.id.clone();
+    cfg.pages.push(alpha);
+    cfg.pages.push(beta);
+
+    let mut state = AppState::with_config(cfg);
+    state.open_switcher();
+    state.inspect_page_in_overview(&alpha_id);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    // Arrow reorder buttons are gone from the Workspace Inspector header; dual tabs are shown.
+    assert!(rt.find("inspector-page-up").is_none());
+    assert!(rt.find("inspector-page-down").is_none());
+    assert!(rt.find("workspace-tab-settings").is_some());
+    assert!(rt.find("workspace-tab-board").is_some());
+
+    // Drag Alpha downward on the left Overview Graph to swap it below Beta.
+    let order = |s: &AppState| -> Vec<String> {
+        s.config
+            .pages
+            .iter()
+            .filter(|p| !p.is_root())
+            .map(|p| p.id.clone())
+            .collect()
+    };
+    assert_eq!(order(&rt.state), vec![alpha_id.clone(), beta_id.clone()]);
+
+    let (x, y) = rt.find(&format!("overview-page-card-{alpha_id}")).unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 60.0);
+    rt.pointer_up(x, y + 60.0);
+    rt.frame(0.2);
+    assert_eq!(order(&rt.state), vec![beta_id, alpha_id]);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
+    use retty_daemon::{BoardLifecycle, BoardPinOp, BoardPostRequest, Client, MessageKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let server = thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Client::connect(&sock).is_err() {
+        assert!(std::time::Instant::now() < deadline, "daemon did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let page_id = cfg.pages[0].id.clone();
+
+    // Seed goal pin and a rich Markdown message from an agent.
+    {
+        let mut c = Client::connect(&sock).unwrap();
+        c.board_pin(
+            page_id.clone(),
+            BoardPinOp {
+                key: "goal".into(),
+                remove: false,
+                body: Some("# Ship Blackboard\n- [x] Engine\n- [ ] UI".into()),
+                actor: "human".into(),
+                session_id: None,
+                expect_rev: None,
+                lock: Some(true),
+                force: false,
+            },
+        )
+        .unwrap();
+        c.board_post(
+            page_id.clone(),
+            BoardPostRequest {
+                from: "codex".into(),
+                session_id: None,
+                to: vec!["claude".into()],
+                kind: MessageKind::Handoff,
+                reply_to: None,
+                refs: vec!["daemon/src/board.rs:42".into()],
+                summary: "Ready for cross-review".into(),
+                body: "## Findings\n> Checked lock order\n```rust\nlet ok = true;\n```".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    let connect_sock = sock.clone();
+    let state = AppState::open(dir.path().to_path_buf(), || {
+        remote::DaemonLink::connect(connect_sock.clone()).map(Some)
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|s, _| s.inspect_page_in_overview(&page_id));
+    rt.frame(0.2);
+
+    // Defaults to Settings tab with zero unsolicited background board fetch.
+    assert_eq!(
+        rt.state.board_ui.tab,
+        crate::board::WorkspaceInspectorTab::Settings
+    );
+    assert!(rt.state.board_ui.snapshot.is_none());
+
+    // Switch to Blackboard tab and wait for async snapshot load.
+    press_button(&mut rt, "workspace-tab-board");
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
+    rt.frame(0.2);
+    assert!(rt.find("board-lifecycle-badge").is_some());
+    assert!(rt.find("board-pin-card-goal").is_some());
+
+    let msg_seq = rt
+        .state
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.from == "codex")
+        .unwrap()
+        .seq;
+    assert!(rt.find(&format!("board-msg-detail-{msg_seq}")).is_none());
+
+    // Expand message card to inspect Markdown blocks and management actions.
+    press_button(&mut rt, &format!("board-msg-toggle-{msg_seq}"));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-msg-detail-{msg_seq}")).is_some());
+    assert!(rt.find(&format!("msg-{msg_seq}-md")).is_some());
+
+    // Reply as human via composer and verify persistence.
+    press_button(&mut rt, &format!("board-msg-reply-{msg_seq}"));
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.reply_to, Some(msg_seq));
+    rt.update(|s, _| {
+        s.board_composer_body_field().text = "Looks good, proceeding.".into();
+    });
+    press_button(&mut rt, "board-composer-send");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui.snapshot.as_ref().is_some_and(|snap| {
+            snap.messages
+                .iter()
+                .any(|m| m.summary == "Looks good, proceeding.")
+        })
+    }));
+
+    // Delete the original codex message cleanly.
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("board-msg-delete-{msg_seq}"));
+    assert!(wait(&mut rt, |s| {
+        s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| !snap.messages.iter().any(|m| m.seq == msg_seq))
+    }));
+
+    // Pause, then clear board via inline confirmation.
+    rt.frame(0.2);
+    press_button(&mut rt, "board-pause");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.lifecycle == BoardLifecycle::Paused)
+    }));
+
+    rt.frame(0.2);
+    press_button(&mut rt, "board-clear");
+    rt.frame(0.1);
+    press_button(&mut rt, "board-clear-confirm-btn");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.total_messages == 0 && snap.goal.is_none())
+    }));
+
+    if let Ok(mut c) = Client::connect(&sock) {
+        let _ = c.shutdown(true);
+    }
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_blackboard_archive_preview_export_and_delete() {
+    use retty_daemon::{BoardPinOp, BoardPostRequest, Client, MessageKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let server = thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Client::connect(&sock).is_err() {
+        assert!(std::time::Instant::now() < deadline, "daemon did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let page_id = cfg.pages[0].id.clone();
+    {
+        let mut c = Client::connect(&sock).unwrap();
+        c.board_pin(
+            page_id.clone(),
+            BoardPinOp {
+                key: "rules".into(),
+                remove: false,
+                body: Some("Keep locked workspace rules.".into()),
+                actor: "human".into(),
+                session_id: None,
+                expect_rev: None,
+                lock: Some(true),
+                force: false,
+            },
+        )
+        .unwrap();
+        c.board_post(
+            page_id.clone(),
+            BoardPostRequest {
+                from: "codex".into(),
+                session_id: None,
+                to: vec!["all".into()],
+                kind: MessageKind::Decision,
+                reply_to: None,
+                refs: vec!["src/board.rs:1".into()],
+                summary: "Archive and export verified".into(),
+                body: "Exported Markdown includes pins and decisions.".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    let connect_sock = sock.clone();
+    let state = AppState::open(dir.path().to_path_buf(), || {
+        remote::DaemonLink::connect(connect_sock.clone()).map(Some)
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|s, _| s.inspect_page_in_overview(&page_id));
+    rt.frame(0.2);
+
+    press_button(&mut rt, "workspace-tab-board");
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
+    rt.frame(0.2);
+
+    // Archive with optional label + keep_locked enabled.
+    press_button(&mut rt, "board-archive");
+    rt.frame(0.1);
+    rt.update(|s, _| {
+        s.board_archive_label_field().text = "sprint-a".into();
+    });
+    press_button(&mut rt, "board-archive-keep-locked");
+    rt.frame(0.1);
+    press_button(&mut rt, "board-archive-confirm-btn");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui.snapshot.as_ref().is_some_and(|snap| {
+            snap.total_messages == 0
+                && snap.rules.as_ref().is_some_and(|p| p.locked)
+                && snap.archives.len() == 1
+        })
+    }));
+    let archive_id = rt.state.board_ui.snapshot.as_ref().unwrap().archives[0].clone();
+    assert!(archive_id.contains("sprint-a"));
+
+    // Open archive read-only preview from the Archives list.
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("board-archive-open-{archive_id}"));
+    assert!(wait(&mut rt, |s| {
+        s.board_ui.viewing_archive.as_deref() == Some(archive_id.as_str())
+            && s.board_ui
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.total_messages >= 1)
+    }));
+    rt.frame(0.2);
+    assert!(rt.find("board-archive-banner").is_some());
+    assert!(rt.find("board-composer").is_none());
+
+    // Export archived snapshot directly to a Markdown file.
+    let export_path = dir.path().join("exported-board.md");
+    let export_clone = export_path.clone();
+    let arch_for_export = archive_id.clone();
+    rt.update(|s, _| {
+        s.board_export_markdown(export_clone.clone(), Some(arch_for_export.clone()), false);
+    });
+    assert!(wait(&mut rt, |_| export_path.exists()));
+    let md = std::fs::read_to_string(&export_path).unwrap();
+    assert!(md.contains("Archive and export verified"));
+    assert!(md.contains("## Decisions"));
+    assert!(md.contains("Keep locked workspace rules."));
+
+    // Return to live board and delete the archive cleanly.
+    press_button(&mut rt, "board-archive-back");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui.viewing_archive.is_none()
+            && s.board_ui
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.archives.len() == 1)
+    }));
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("board-archive-delete-{archive_id}"));
+    assert!(wait(&mut rt, |s| {
+        s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.archives.is_empty())
+    }));
+
+    if let Ok(mut c) = Client::connect(&sock) {
+        let _ = c.shutdown(true);
+    }
+    let _ = server.join();
 }

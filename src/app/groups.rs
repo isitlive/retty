@@ -329,7 +329,7 @@ impl AppState {
             (p.source_id, p.window_x, p.window_y, true)
         } else {
             let d = self.tab_drag.as_ref()?;
-            if d.reordered || d.dy <= crate::ui::TAB_DROP_DISTANCE {
+            if d.reordered || d.split_pull() <= crate::ui::TAB_DROP_DISTANCE {
                 return None;
             }
             if !view.tabs.contains(&d.terminal) || view.group_of(d.terminal).is_some() {

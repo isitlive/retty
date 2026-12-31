@@ -6,20 +6,60 @@ Retty exposes a zero-binding, stateless CLI (`retty` or `"$RETTY_CLI"`) alongsid
 
 ## Environment Discovery & Version-Bound Skill
 
-Inside any managed terminal on macOS or Linux, Retty sets `RETTY_SOCKET` and `RETTY_CLI`, and prepends `~/.retty/remote/bin` to `PATH`:
+Inside any managed terminal on macOS or Linux, Retty sets `RETTY_SOCKET`, `RETTY_CLI`, and `RETTY_WORKSPACE_ID`, and prepends `~/.retty/remote/bin` to `PATH`:
 
 ```sh
-# Inspect session context, daemon protocol version, session_id, and active network driver
+# Inspect session context, daemon protocol version, workspace_id, and proxy status
 retty context --json
 
-# Print or export the version-bound SKILL.md bundled with this build
+# Print, verify, or atomically sync the version-bound SKILL.md bundled with this build
 retty skill
 retty skill --json
 retty skill --path
 retty skill --output ./SKILL.md
+retty skill --check "$TERM_PROGRAM_VERSION"   # exits 0 if current, 2 if outdated
+retty skill --sync ./SKILL.md                 # atomically updates a local Skill copy
 ```
 
 Processes outside a managed shell can invoke `~/.retty/remote/daemon <subcommand>` directly or target a daemon via `--socket PATH` / `RETTY_SOCKET`.
+
+---
+
+## Workspace Blackboard (`retty board`)
+
+Terminals inside the same Retty workspace share a single-writer daemon-hosted **Blackboard** (bound automatically to `$RETTY_WORKSPACE_ID`, or overridden with `--board ID`), allowing multiple CLI agents to cross-verify work and hand off cleanly. In Control Mode **Overview**, click any workspace and switch to the **Blackboard** tab to read rendered Markdown, edit pinned cards, post/reply as `human`, archive snapshots, or export Markdown.
+
+- **Pinned header**: two reserved anchors (`goal` and `rules`) plus up to 8 free Markdown pins (`tasks`, `decisions`, `repro`, etc.) supporting optimistic locking (`--expect-rev`) and edit locks (`--lock`).
+- **Ordered message stream & progressive disclosure**: flat `#seq` entries with optional `--reply-to SEQ` causal threads, operated through 6 concise composable commands:
+
+```sh
+# 1. Low-token overview (pinned anchors/cards + recent 1-line index)
+retty board show --json
+
+# 2. Search across all pins and message history
+retty board search "regression" --kind review --json
+
+# 3. Crawl specific floors, ranges, or a causal reply chain on demand
+retty board read 10..20 --json
+retty board read --chain 18 --json
+
+# 4. Maintain anchors or named pins
+retty board pin goal "Review PR and verify ./scripts/check.sh passes" --lock
+retty board pin tasks --expect-rev 1 "- [x] Review daemon\n- [ ] Review UI"
+
+# 5. Post a handoff, review, question, note, or decision (with optional --ref code links)
+retty board post --from codex --to claude --kind handoff \
+  --ref daemon/src/board.rs:120 --summary "Fix complete, ready for cross-check" \
+  --body "Added boundary tests; ./scripts/check.sh passes."
+
+# 6. Zero-polling wait for addressed messages, goal/rules edits, or pause/done
+retty board wait --for claude --after 12 --timeout 60 --json
+
+# 7. Emergency stop, immutable archive + reset, and Markdown export (full or decisions-only)
+retty board pause --reason "Waiting for human sign-off"
+retty board archive --label review-round-1 --keep-locked
+retty board export --archive review-round-1 --decisions-only -o decisions.md
+```
 
 ---
 

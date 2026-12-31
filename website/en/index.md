@@ -18,15 +18,15 @@ hero:
 
 features:
   - title: Survive disconnects and live upgrades
-    details: Automatically deploys an embedded static musl daemon (Protocol 21) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
+    details: Automatically deploys an embedded static musl daemon (Protocol 22) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
     link: /en/guide/remote-daemon
     linkText: Remote sessions
-  - title: Dual-plane workspace & BSP splits
-    details: Full-width Work Mode with arbitrary recursive BSP splits and 6 visual presets. Press ⌘K to open Control Mode for Overview, Files, Settings, and redacted Debug Logs.
+  - title: Dual-plane workspace, vertical tabs & blackboard
+    details: Switch between a full-width top bar or a collapsible left vertical sidebar card with recursive BSP splits. Press ⌘K for Overview, Workspace Blackboard, Files, and Settings.
     link: /en/guide/workspace
     linkText: Organize your workspace
-  - title: Forwarding, transparent proxy & Mesh
-    details: Click remote localhost links to open auto-reaping tunnels; share your local network via Env or optional hot-reloading cgroup v2 eBPF, and connect via Blind Relay.
+  - title: Forwarding, network sharing & Mesh
+    details: Click remote localhost links to open auto-reaping tunnels; share your local network via an unprivileged reverse mixed proxy (env vars chaining system proxies) and connect via Blind Relay.
     link: /en/guide/networking
     linkText: Configure networking
 ---
@@ -44,8 +44,12 @@ features:
 Inside any managed terminal on macOS or Linux, scripts and CLI agents can use Retty's built-in commands without plugins or private config edits:
 
 ```sh
-# Inspect session environment, daemon protocol, and active network driver
+# Inspect session environment, daemon protocol, and proxy status
 retty context --json
+
+# Collaborate across agents in the same workspace via the shared Blackboard
+retty board show
+retty board post --from codex --to claude --kind handoff --summary "Fix ready for review"
 
 # Queue files to the desktop inbox (offline-safe, SHA-256 verified resume)
 retty send ./report.pdf

@@ -1,6 +1,7 @@
 //! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
 //! changes terminal geometry or interrupts a program.
 
+mod board;
 mod chrome;
 mod commands;
 mod confirm;
@@ -11,6 +12,7 @@ mod home;
 pub(crate) mod icons;
 #[cfg(unix)]
 mod inbox;
+mod markdown;
 mod panes;
 mod switcher;
 mod tabs;
@@ -563,7 +565,7 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
         && state
             .tab_drag
             .as_ref()
-            .is_some_and(|d| !d.reordered && d.dy > TAB_DROP_DISTANCE);
+            .is_some_and(|d| !d.reordered && d.split_pull() > TAB_DROP_DISTANCE);
     let viewing_logs_tab = matches!(
         &state.panel,
         Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Logs
@@ -590,8 +592,14 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
         return None;
     }
 
+    let vertical_tabs = state.tab_bar_layout() == crate::config::TabBarLayout::Vertical;
     let max_card_w = (ui.panel.width - 36.).clamp(1., 448.);
-    let top_anchor_y = ui.panel.chrome.top + TITLEBAR_HEIGHT + 8.;
+    let top_anchor_y = ui.panel.chrome.top
+        + if vertical_tabs {
+            CARD_PAD_TOP + 10.
+        } else {
+            TITLEBAR_HEIGHT + 8.
+        };
     let safe_bottom = ui.panel.height + ui.panel.chrome.top - 16.;
     let available_h = (safe_bottom - top_anchor_y).max(48.);
 
@@ -706,47 +714,103 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     });
     let modal_layer = modal_layer.map(|el| if has_confirm { el.inert() } else { el });
     let mut overlays = Vec::new();
-    let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
-    let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
-    let panes = panes::workspace(ui, state, inner_w, inner_h);
-    let main_content = col()
-        .key("main")
-        .grow(1.)
-        .min_h(0.)
-        .min_w(0.)
-        .w_full()
-        .motion(Spring::NONE)
-        .child(panes)
-        .children(link_preview(ui, state))
-        .children(search_bar(ui, state, inner_w));
-    // Returning restores contrast in place. Never translate, resize or snapshot a live VT.
-    let main_content = if ui.reduce_motion {
-        main_content
+    let vertical_tabs = state.tab_bar_layout() == crate::config::TabBarLayout::Vertical;
+    let workspace = if vertical_tabs {
+        let top_pad = if chrome.trailing > 0.0 {
+            TITLEBAR_HEIGHT
+        } else {
+            CARD_PAD_TOP
+        };
+        let rail_w = if state.config.vertical_tab_collapsed {
+            AppState::vertical_tab_collapsed_width(chrome.leading)
+        } else {
+            let (min_w, max_w) = AppState::vertical_tab_bounds(bar_width, chrome.leading);
+            state.config.vertical_tab_width.clamp(min_w, max_w)
+        };
+        let inner_w = (bar_width - CARD_PAD_X * 2. - rail_w - DOCK_GAP).max(0.);
+        let inner_h = (ui.panel.height - top_pad - CARD_PAD_BOTTOM).max(0.);
+        let panes = panes::workspace(ui, state, inner_w, inner_h);
+        let main_content = col()
+            .key("main")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .w_full()
+            .motion(Spring::NONE)
+            .child(panes)
+            .children(link_preview(ui, state, inner_h))
+            .children(search_bar(ui, state, inner_w));
+        let main_content = if ui.reduce_motion {
+            main_content
+        } else {
+            main_content
+                .opacity(if state.in_control_mode() { 0.68 } else { 1. })
+                .opacity_motion(rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+        };
+        let main = col()
+            .key("work-stage")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .h_full()
+            .motion(Spring::NONE)
+            .child(main_content);
+        row()
+            .key("workspace")
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .px(CARD_PAD_X)
+            .pt(top_pad)
+            .pb(CARD_PAD_BOTTOM)
+            .fill(ui.bg)
+            .motion(Spring::NONE)
+            .child(tabs::vertical_tab_rail(ui, state, rail_w))
+            .child(tabs::vertical_tab_divider(ui, state))
+            .child(main)
     } else {
-        main_content
-            .opacity(if state.in_control_mode() { 0.68 } else { 1. })
-            .opacity_motion(rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+        let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
+        let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
+        let panes = panes::workspace(ui, state, inner_w, inner_h);
+        let main_content = col()
+            .key("main")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .w_full()
+            .motion(Spring::NONE)
+            .child(panes)
+            .children(link_preview(ui, state, inner_h))
+            .children(search_bar(ui, state, inner_w));
+        // Returning restores contrast in place. Never translate, resize or snapshot a live VT.
+        let main_content = if ui.reduce_motion {
+            main_content
+        } else {
+            main_content
+                .opacity(if state.in_control_mode() { 0.68 } else { 1. })
+                .opacity_motion(rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+        };
+        let main = col()
+            .key("work-stage")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .w_full()
+            .px(CARD_PAD_X)
+            .pt(CARD_PAD_TOP)
+            .pb(CARD_PAD_BOTTOM)
+            .fill(ui.bg)
+            .motion(Spring::NONE)
+            .child(main_content);
+        col()
+            .key("workspace")
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .motion(Spring::NONE)
+            .child(tab_bar(ui, state))
+            .child(main)
     };
-    let main = col()
-        .key("work-stage")
-        .grow(1.)
-        .min_h(0.)
-        .min_w(0.)
-        .w_full()
-        .px(CARD_PAD_X)
-        .pt(CARD_PAD_TOP)
-        .pb(CARD_PAD_BOTTOM)
-        .fill(ui.bg)
-        .motion(Spring::NONE)
-        .child(main_content);
-    let workspace = col()
-        .key("workspace")
-        .min_w(0.)
-        .grow(1.)
-        .h_full()
-        .motion(Spring::NONE)
-        .child(tab_bar(ui, state))
-        .child(main);
     let layout = row()
         .key("layout")
         .w_full()

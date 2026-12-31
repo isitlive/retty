@@ -113,11 +113,6 @@ if [ "$os" = linux ]; then
     test -f "$work/install/usr/share/icons/hicolor/scalable/apps/retty.svg"
     check_cli "$work/install/usr/bin"
     test "$("$root/daemons/retty-daemon-linux-$cpu" --version)" = "$("$root/retty-daemon" --version)"
-    helper_ver=$("$root/retty-net-helper" --version)
-    test "$helper_ver" = "retty-net-helper $version ($version+helper.2)"
-    test "$("$root/helpers/retty-net-helper-linux-$cpu" --version)" = "$helper_ver"
-    test "$("$work/install/usr/bin/retty-net-helper" --version)" = "$helper_ver"
-    test "$("$work/install/usr/lib/retty/helpers/retty-net-helper-linux-$cpu" --version)" = "$helper_ver"
     packaged="$work/install/usr/lib/retty/retty"
 else
     codesign --verify --deep --strict "$root/Retty.app"
@@ -142,21 +137,20 @@ else
     packaged="$app/Contents/MacOS/retty"
     lipo "$packaged" -verify_arch "$mac"
 fi
-python3 - "$packaged" "$root/daemons" "$root/helpers" <<'PY'
+python3 - "$packaged" "$root/daemons" <<'PY'
 from pathlib import Path
 import stat
 import sys
 
 client = Path(sys.argv[1]).read_bytes()
 for arch in ('x86_64', 'aarch64'):
-    for directory, prefix in ((sys.argv[2], 'retty-daemon-linux'), (sys.argv[3], 'retty-net-helper-linux')):
-        path = Path(directory) / f'{prefix}-{arch}'
-        if not path.is_file():
-            raise SystemExit(f"Missing packaged payload: {path}")
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if (mode & 0o555) != 0o555:
-            raise SystemExit(f"Payload lacks world-executable bits (0755 expected): {path} ({oct(mode)})")
-        data = path.read_bytes()
-        if not data.startswith(b'\x7fELF') or data not in client:
-            raise SystemExit(f"Missing or stale embedded payload: {path.name}")
+    path = Path(sys.argv[2]) / f'retty-daemon-linux-{arch}'
+    if not path.is_file():
+        raise SystemExit(f"Missing packaged payload: {path}")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if (mode & 0o555) != 0o555:
+        raise SystemExit(f"Payload lacks world-executable bits (0755 expected): {path} ({oct(mode)})")
+    data = path.read_bytes()
+    if not data.startswith(b'\x7fELF') or data not in client:
+        raise SystemExit(f"Missing or stale embedded payload: {path.name}")
 PY

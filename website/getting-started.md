@@ -4,8 +4,8 @@
 
 | 平台 | 架构 | 推荐方式 | 完整功能范围 |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | Homebrew Cask / 一键脚本 / DMG | 完整功能（本机与远端托管、BSP 多页分屏、文件收发、转发/共享/eBPF 管理与 Mesh） |
-| **Linux** | `x86_64` / `arm64` | `.deb` 安装包 / `.tar.gz` 便携包 | 完整功能（`.deb` 同时安装 `retty`、`retty-daemon` 与 `retty-net-helper`） |
+| **macOS** | Apple Silicon (`arm64`) / Intel (`x86_64`) | Homebrew Cask / 一键脚本 / DMG | 完整功能（本机与远端托管、BSP 多页分屏、文件收发、转发/网络共享与 Mesh） |
+| **Linux** | `x86_64` / `arm64` | `.deb` 安装包 / `.tar.gz` 便携包 | 完整功能（`.deb` 同时安装 `retty` 与 `retty-daemon`） |
 | **Windows** | `x86_64` | 当前用户 `.msi` / 便携 `.zip` | 原生 ConPTY（PowerShell / `cmd.exe`）+ 系统 OpenSSH；托管 daemon、文件收发与反向网络共享仅限 Unix 桌面端 |
 
 ---
@@ -71,7 +71,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux（DEB 与便携包）
 
-从 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载安装包和同名的 `.sha256` 文件。`.deb` 包含 `/usr/bin/retty`、`/usr/bin/retty-daemon`、`/usr/bin/retty-net-helper` 与桌面入口。
+从 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载安装包和同名的 `.sha256` 文件。`.deb` 包含 `/usr/bin/retty`、`/usr/bin/retty-daemon` 与桌面入口。
 
 以下命令适用于 x86-64。如果 `uname -m` 输出 `aarch64`，请把 DEB 文件名中的 `amd64` 换成 `arm64`，便携包文件名中的 `x86_64` 换成 `aarch64`。
 
@@ -116,9 +116,9 @@ retty --debug            # 开启文件级脱敏诊断日志（logs/retty.log）
 
 1. **打开即进入工作模态**：首次启动自动打开本机终端，独享 100% 窗口宽度。
 2. **连接远端服务器**：按 `⌘ Shift O`（Linux / Windows `Ctrl Shift O`）或按 `⌘ K`（`Ctrl Shift K`）进入控制模态「总览」，点击 **+ 连接机器**，或在 **设置 → 服务器** 从 `~/.ssh/config`（自动解析 `Include`）批量导入。
-3. **自动部署与组件巡检**：首次连接 Linux 服务器时，Retty 自动校验并上传内嵌的静态 musl `retty-daemon`。在总览中选中远端机器卡即可在右侧查看延迟曲线、端口转发、网络共享开关与远端组件状态。
-4. **打开终端与自由分屏**：在工作模态中按 `⌘ D` / `⌘ Shift D`（Linux / Windows `Ctrl Shift D` / `Ctrl Alt D`）向右或向下直接分屏，或使用顶栏分屏编排器一键应用预设布局。
-5. **双向文件传输与 CLI 协作**：按 `⌘ Shift I`（Linux `Ctrl Shift I`）打开控制模态「文件传输」浏览远端目录或上传下载；远端脚本可直接运行 `retty send ./report.pdf` 或 `retty context --json`。
+3. **自动部署与机器控制**：首次连接 Linux 服务器时，Retty 自动校验并上传内嵌的静态 musl `retty-daemon`（协议 `22`）。在总览中选中远端机器卡即可管理延迟曲线、端口转发与网络共享开关（展开 **连接详情** 可查看和重装/卸载远端组件）；选中工作区卡可查看配置与 **工作区黑板**。
+4. **自由分屏与双模式标签栏**：在工作模态中按 `⌘ D` / `⌘ Shift D`（Linux / Windows `Ctrl Shift D` / `Ctrl Alt D`）向右或向下直接分屏，或使用分屏编排器一键应用预设布局；在 **设置 → 外观** 中可随时切换横向顶栏或左侧竖向双卡片侧栏。
+5. **双向文件传输与 CLI 协作**：按 `⌘ Shift I`（Linux `Ctrl Shift I`）打开控制模态「文件传输」浏览远端目录或上传下载；远端脚本与 Agent 可直接运行 `retty board show`、`retty send ./report.pdf` 或 `retty context --json`。
 
 ---
 

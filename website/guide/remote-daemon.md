@@ -1,12 +1,12 @@
 # 远端托管、重连与升级
 
-Retty 解决远程开发「一断网就丢现场」的核心部件是 **`retty-daemon`**（当前协议版本 **`21`**）。本机桌面通过 `retty --daemon` 在后台运行本机守护进程，远端 Linux 服务器则自动部署单文件静态 musl 二进制 `~/.retty/remote/daemon`。
+Retty 解决远程开发「一断网就丢现场」的核心部件是 **`retty-daemon`**（当前协议版本 **`22`**）。本机桌面通过 `retty --daemon` 在后台运行本机守护进程，远端 Linux 服务器则自动部署单文件静态 musl 二进制 `~/.retty/remote/daemon`。
 
 ---
 
 ## 零配置自动部署流程
 
-macOS 与 Linux 桌面安装包已内嵌 Linux `x86_64` 与 `aarch64` 双架构静态 musl `retty-daemon`（及可选 `retty-net-helper`）。首次通过 SSH 连接服务器时：
+macOS 与 Linux 桌面安装包已内嵌 Linux `x86_64` 与 `aarch64` 双架构静态 musl `retty-daemon`。首次通过 SSH 连接服务器时：
 
 1. 桌面端复用现有 SSH 连接探测远端 CPU 架构与 `~/.retty/remote/` 运行状态；
 2. 仅当远端缺失或跨架构确定性构建指纹（`build_id`，由协议版本与源码/锁文件哈希生成）变化时，才上传匹配架构的静态二进制；
@@ -23,13 +23,13 @@ Retty 采用**公开主控进程 + `pty-holder` 进程池**双进程架构，因
 | 未安装或 socket 失效 | 上传匹配架构的静态 daemon，校验 SHA-256 后原子安装并启动 |
 | 当前构建已在运行 | 直接复用现有进程，零上传开销 |
 | 旧构建空闲（无活跃终端与文件传输） | 原子替换后平滑切换为新进程 |
-| 协议 7–21 旧构建仍有活跃终端、传输空闲 | 立即退役并替换主控核心进程；**新开标签使用新版进程，旧标签继续由原 `pty-holder` 承载，完全保留现场** |
+| 协议 7–22 旧构建仍有活跃终端、传输空闲 | 立即退役并替换主控核心进程；**新开标签使用新版进程，旧标签继续由原 `pty-holder` 承载，完全保留现场** |
 | 手动点击「重装 Daemon」 | 强制校验并覆盖磁盘二进制，通过 `retty-daemon --ensure --restart <sock>` 原地重启主控进程，保留活跃 `pty-holder` 会话 |
 | 协议不兼容且仍有活跃任务 | 保持原进程并给出明确提示，绝不强杀用户任务 |
 
-升级或路由切换完成后，`HostLifecycleCore` 会推进主机代际（`HostGeneration`），自动重启 Outbox/Inbox 订阅并重新下发网络共享配置；若远端 `retty-net-helper` 重启或 SSH 隧道恢复，活跃 `pty-holder` 也会自动重新挂接透明网络配置。
+升级或路由切换完成后，`HostLifecycleCore` 会推进主机代际（`HostGeneration`），自动重启 Outbox/Inbox 订阅并同步共享网络通道状态。
 
-在总览的**远端机器控制卡**中，可随时查看 `retty-daemon` 与 `retty-net-helper` 的在线状态、协议版本与能力标签，执行重装或卸载。
+在总览的**远端机器控制卡**中展开 **连接详情**，可随时查看 `retty-daemon` 的在线状态、协议版本与 CLI/Skill/Relay 能力标签，执行重装或卸载。
 
 ---
 
@@ -72,11 +72,12 @@ retty observe <会话ID>
 
 ---
 
-## 协议 21 的主要能力
+## 协议 22 的主要能力
 
 每条控制消息采用 `1 字节帧版本 + 4 字节大端长度 + 消息体` 封装（JSON 控制帧版本为 `1`，请求上限 `300 KiB`；二进制 `Input` 帧版本为 `0x82`，承载 `16 字节 SessionId + 最多 64 KiB` 原始输入字节；响应上限 `16 MiB`）：
 
-- **可配置滚回与能力探测（协议 21）**：`create` 请求携带可选 `scrollback`（`500–100,000` 行，低协议 peer 自动省略以保持兼容）；`probe_helper` 返回面向协议能力的结构化状态（`helper_running`、`ebpf_ready`、`ipv6_ready`、`binary_lookup`、`hot_reload`）。
+- **Workspace 共享黑板（协议 22+）**：内置 `board_*` 控制面 RPC（`show`、`read`、`search`、`pin`、`post`、`wait`、`control`），在 `.boards/<id>/board.json` 单写者持久化，支持锚点/置顶卡、爬楼检索、零轮询事件唤醒、不可变归档与 Markdown 导出。
+- **可配置滚回（协议 21+）**：`create` 请求携带可选 `scrollback`（`500–100,000` 行，低协议 peer 自动省略以保持兼容）。
 - **单连接多路复用与无损热接管**：`HostMux` 每台远程主机仅维护 1 条连接与 2 个线程，配合 `SCM_RIGHTS` FD 移交使 `pty-holder` 上的活跃会话跨重启/升级不断连。
 - **二进制脏行帧与节流**：`attach` 首帧返回完整快照，后续按 `min_interval`（前台 `16 ms`、后台动态放宽至最高 `5 s`）通过 `ViewportGrid` 二进制脏行帧合并发送。
 - **增量差分与只读目录浏览**：支持 `observe { id, delta: true }` 增量行级差分帧、只读 `ListDir` 目录浏览（目录优先、最多扫描 4,096 项后截断为 512 项）以及 `pty-holder` 零拷贝转发。

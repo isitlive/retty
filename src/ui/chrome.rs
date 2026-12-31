@@ -281,6 +281,74 @@ fn context_button(ui: &Ui, state: &AppState, bar: Bar) -> El {
     action
 }
 
+pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, icon_only: bool) -> El {
+    let machine = state
+        .config
+        .machine(state.current_machine_id())
+        .map(|m| m.display_name(ui.messages))
+        .unwrap_or_else(|| tr!(ui, "machine.local"));
+    let page = state.config.active_page().display_name(ui.messages);
+    let context = if state.machine_home.is_some() {
+        machine.to_owned()
+    } else {
+        page.to_owned()
+    };
+    let title = tr!(ui, "control.tabGraph");
+    let summary = attention_summary(ui, true, true);
+    let mut label = format!("{title} · {machine} · {page}");
+    let mut lines = vec![
+        tooltip::action_for(title, state, ShortcutAction::QuickSwitch),
+        format!("{machine} · {page}"),
+    ];
+    if !summary.is_empty() {
+        label = tooltip::lines([label, summary.clone()]);
+        lines.push(summary);
+    }
+    if terminal_mark(ui).is_some() {
+        lines.push(tooltip::action_for(
+            tr!(ui, "control.nextAttention"),
+            state,
+            ShortcutAction::NextAttention,
+        ));
+    }
+    #[cfg(unix)]
+    if file_mark(ui).is_some() {
+        lines.push(tooltip::action_for(
+            tr!(ui, "control.tabInbox"),
+            state,
+            ShortcutAction::OpenInbox,
+        ));
+    }
+    let marker = terminal_mark(ui)
+        .or_else(|| file_mark(ui))
+        .map(|tone| ("control-attention-dot", tone));
+    let mut btn = button(ui, row())
+        .key("quick-switch")
+        .role("button")
+        .label(label)
+        .help(tooltip::lines(lines))
+        .h(30.)
+        .center_y()
+        .radius(7.)
+        .hover(ui.foreground.alpha(0.055))
+        .on_press(|s: &mut AppState| s.open_switcher())
+        .child(marked_icon(ui, &GRID, ui.muted, marker));
+    if icon_only {
+        btn = btn.size(30., 30.).center().shrink_by(0.);
+    } else {
+        btn = btn.px(6.).gap(6.).min_w(0.).grow(1.).child(
+            text(context)
+                .key("work-context-label")
+                .font(label_font(12.5, 590.))
+                .color(ui.foreground)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_middle(),
+        );
+    }
+    btn
+}
+
 pub(super) fn title_bar(ui: &Ui, state: &AppState, bar: Bar) -> El {
     let chrome = ui.panel.chrome;
     row()

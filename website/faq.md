@@ -26,7 +26,7 @@ Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远�
 
 ### 更新 Retty 会杀掉我后台正在运行的 Shell 吗？
 
-不会。关闭桌面窗口更新 `Retty.app` 或 Linux `.deb` 时，后台的 `retty --daemon` 与远端 `~/.retty/remote/daemon` 继续保持所有 Shell 运行。新版启动重连后，若旧 daemon 为协议 `7–21` 且仍有活跃终端，Retty 会平滑替换主控核心进程，原有活跃终端继续留在 `pty-holder` 上完全不断线。
+不会。关闭桌面窗口更新 `Retty.app` 或 Linux `.deb` 时，后台的 `retty --daemon` 与远端 `~/.retty/remote/daemon` 继续保持所有 Shell 运行。新版启动重连后，若旧 daemon 为协议 `7–22` 且仍有活跃终端，Retty 会平滑替换主控核心进程，原有活跃终端继续留在 `pty-holder` 上完全不断线。
 
 ---
 
@@ -36,11 +36,11 @@ Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远�
 
 均不需要。macOS 与 Linux 桌面包已内嵌 Linux `x86_64` 与 `aarch64` 双架构静态 musl `retty-daemon`，首次 SSH 连接时自动识别架构、校验 SHA-256 并原子安装到 `~/.retty/remote/`，不写全局目录，也不修改 `.bashrc` / `.zshrc`。
 
-### 如何手动重装或卸载远端 `retty-daemon` / `retty-net-helper`？
+### 如何手动重装或卸载远端 `retty-daemon`？
 
-按 `⌘ K`（Linux `Ctrl Shift K`）打开控制模态 **总览**，点击目标远端机器卡打开右侧控制卡（或在工作模态直接按 `⌘ Shift B` / `Ctrl Alt B`）。底部的 **远端组件** 卡片实时展示 `retty-daemon` 与 `retty-net-helper` 的运行状态与协议能力：
-- 点击 **重装 Daemon** 会校验覆盖远端二进制并执行 `--ensure --restart`，原地替换主控进程而不杀死活跃终端；
-- 点击 **安装 / 升级 / 卸载 Helper** 会自动暂存二进制并在可见终端给出明文 `sudo` 命令，由你审阅确认后执行。
+按 `⌘ K`（Linux `Ctrl Shift K`）打开控制模态 **总览**，点击目标远端机器卡打开右侧控制卡（或在工作模态直接按 `⌘ Shift B` / `Ctrl Alt B`），展开 **连接详情** 即可查看 **远端组件** 卡片中 `retty-daemon` 的运行状态与协议能力：
+- 点击 **重装** 会校验覆盖远端二进制并执行 `--ensure --restart`，原地替换主控进程而不杀死活跃终端；
+- 点击 **删除** 会在二次确认后停止远端 daemon 并清理 `~/.retty/remote`（保留本地服务器配置）。
 
 ### 为什么某台服务器断线后没有继续自动重连？
 
@@ -67,37 +67,10 @@ Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远�
 
 ### 开启「共享本机网络」后，为什么部分程序不走代理？
 
-默认无特权 `Env` 模式通过 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...` 生效，仅对读取代理环境变量的程序有效（且服务器 `sshd_config` 需允许 `AllowTcpForwarding`）。
+Retty 的网络共享采用零 root 的 SSH `-R` 反向混合代理（HTTP / `CONNECT`、SOCKS5、SOCKS4a），通过注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY=socks5h://...` 与 `NO_PROXY` 生效，且需要服务器 `sshd_config` 允许 `AllowTcpForwarding`。
 
-在 Linux 服务器上如需让忽略代理环境变量的程序透明走本机网络，可在总览的远端机器控制卡中一键暂存，或在服务器手动执行：
-
-```bash
-sudo retty-net-helper install
-```
-
-- 组件仅挂载在 Retty 会话专属 cgroup，绝不改全局 `iptables` 或 `/etc/resolv.conf`；
-- 已运行时重新执行 `sudo retty-net-helper install` 默认走 `Reload` RPC **零中断原地热重载**，保留监听 socket 与已 pin eBPF maps；
-- 如不再需要，随时可通过机器控制卡或 `sudo retty-net-helper uninstall` 彻底卸载。
-
-### 运行 `sudo retty-net-helper install` 提示 `missing prerequisites for eBPF helper: bpftool` 怎么办？
-
-`retty-net-helper` 不会自动调用系统包管理器，需先在目标 Linux 机器上安装工具链再重试：
-
-```bash
-# Ubuntu（务必同时装 linux-tools-$(uname -r)）
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
-
-# Debian 12+
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
-
-# Fedora / RHEL / Rocky / Alma
-sudo dnf install -y clang kernel-headers bpftool
-
-# Arch Linux
-sudo pacman -S clang linux-api-headers bpf
-```
-
-如果 `bpftool` 装在非标准目录，软链到标准路径即可：`sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`。完整 6 项前置依赖见 [端口转发、网络共享与 Mesh](/guide/networking#前置系统依赖)。
+- 如果旧终端是在开启共享前打开的，请新建终端以获取最新代理环境变量；
+- 仅对遵守标准代理环境变量的程序生效（部分运行时如 Node.js `fetch` 需设置 `NODE_USE_ENV_PROXY=1` 或为该工具显式指定代理参数）。
 
 ---
 

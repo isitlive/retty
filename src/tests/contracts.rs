@@ -194,6 +194,10 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
                 !(line.contains("\"transfer.json\"") && rel != "daemon/src/transfer.rs"),
                 "[SINGLE-WRITER FAIL] {rel}:{line_no}: transfer.json outside daemon/src/transfer.rs"
             );
+            assert!(
+                !(line.contains("\"board.json\"") && rel != "daemon/src/board.rs"),
+                "[SINGLE-WRITER FAIL] {rel}:{line_no}: board.json outside daemon/src/board.rs"
+            );
         }
     }
 }

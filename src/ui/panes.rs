@@ -758,8 +758,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             crate::network_state::StaleReason::TunnelClosed => {
                 tr!(ui, "netState.staleClosedBanner")
             }
-            crate::network_state::StaleReason::UpstreamChanged
-            | crate::network_state::StaleReason::HelperRestarted => {
+            crate::network_state::StaleReason::UpstreamChanged => {
                 tr!(ui, "netState.staleChangedBanner")
             }
         };

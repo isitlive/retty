@@ -27,10 +27,6 @@ fn main() -> io::Result<()> {
     files.push(workspace.join("vt/Cargo.toml"));
     sources(&workspace.join("net/src"), &mut files)?;
     files.push(workspace.join("net/Cargo.toml"));
-    let helper_protocol = workspace.join("net-helper/src/protocol.rs");
-    if helper_protocol.is_file() {
-        files.push(helper_protocol);
-    }
     let lock = workspace.join("Cargo.lock");
     if lock.is_file() {
         files.push(lock);

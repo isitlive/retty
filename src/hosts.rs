@@ -1,13 +1,13 @@
 //! Non-blocking machine connections. A shared lock serializes bootstrap and SSH
 //! changes per machine, never on the Rune thread. No input is queued during login.
+mod components;
 mod direct;
 mod disconnect;
-mod net_helper;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
@@ -36,7 +36,6 @@ impl ShareRequest {
 struct PublishedHost {
     control: PathBuf,
     socket: PathBuf,
-    remote_helper_path: PathBuf,
     description: String,
     home: PathBuf,
     route_id: String,
@@ -55,7 +54,6 @@ impl PublishedHost {
         Self {
             control: connection.control(),
             socket: connection.socket(),
-            remote_helper_path: connection.remote_helper_path(),
             description: connection.description.clone(),
             home: connection.home.clone(),
             route_id: connection.route_id.clone(),
@@ -176,13 +174,6 @@ impl Host {
                 }
             }
             self.publish_share(conn);
-            net_helper::spawn_reconfigure_network(
-                conn.socket(),
-                machine.share_network && conn.shared_port().is_some(),
-                machine.network_share_mode,
-                conn.shared_port(),
-                self.share_generation.load(Ordering::Acquire),
-            );
         }
         let link = conn.link.clone();
         let home = conn.home.clone();
@@ -280,7 +271,7 @@ enum Event {
         requested: ShareRequest,
         error: Option<String>,
     },
-    Helper(net_helper::HelperEvent),
+    Components(components::ComponentsEvent),
 }
 
 struct Update {
@@ -343,7 +334,7 @@ impl Hosts {
 
     pub fn network(&self, host: &str) -> Option<Arc<dyn retty_net::Connector>> {
         self.entries.get(host).map(|h| {
-            Arc::new(net_helper::Network(Arc::downgrade(h))) as Arc<dyn retty_net::Connector>
+            Arc::new(components::Network(Arc::downgrade(h))) as Arc<dyn retty_net::Connector>
         })
     }
 
@@ -365,7 +356,6 @@ impl Hosts {
         *host.published.lock().unwrap() = Some(PublishedHost {
             control: PathBuf::new(),
             socket: PathBuf::new(),
-            remote_helper_path: PathBuf::new(),
             description: String::new(),
             home: "/home/alice".into(),
             route_id: crate::config::PRIMARY_ROUTE_ID.into(),
@@ -386,7 +376,6 @@ impl Hosts {
         *host.published.lock().unwrap() = Some(PublishedHost {
             control: PathBuf::new(),
             socket: PathBuf::new(),
-            remote_helper_path: PathBuf::new(),
             description: "linux · x86_64".into(),
             home: "/home/alice".into(),
             route_id: crate::config::PRIMARY_ROUTE_ID.into(),
@@ -506,10 +495,6 @@ impl Hosts {
             .map(|c| c.snapshot())
     }
 
-    pub fn platform_os(&self, host: &str) -> Option<&'static str> {
-        self.published(host, |p| Some(p.platform_os))
-    }
-
     pub fn has_connections(&self) -> bool {
         self.entries
             .values()
@@ -588,7 +573,6 @@ struct Request {
     recovering: bool,
     initialize: bool,
     inherit: Option<SessionId>,
-    custom_command: Option<(PathBuf, Vec<String>)>,
     pending: Weak<()>,
     waker: SharedWaker,
 }
@@ -645,21 +629,17 @@ impl Request {
             let cwd = inherited
                 .unwrap_or_else(|| home.join(self.cwd.strip_prefix("~").unwrap_or(&self.cwd)));
             check_pending()?;
-            let (shell, args, env) = if let Some((prog, cmd_args)) = &self.custom_command {
-                let env = vec![("TERM_PROGRAM".into(), "Retty".into())];
-                (Some(prog.clone()), cmd_args.clone(), env)
+            let live_port = source.shared_port.load(Ordering::Acquire);
+            let share_gen = source.share_generation.load(Ordering::Acquire);
+            let mut env = if live_port != 0 {
+                machine.network_share_env_for_port(live_port, share_gen)
             } else {
-                let live_port = source.shared_port.load(Ordering::Acquire);
-                let share_gen = source.share_generation.load(Ordering::Acquire);
-                let mut env = if live_port != 0 {
-                    machine.network_share_env_for_port(live_port, share_gen)
-                } else {
-                    Vec::new()
-                };
-                env.push(("TERM_PROGRAM".into(), "Retty".into()));
-                env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-                (None, Vec::new(), env)
+                Vec::new()
             };
+            env.push(("TERM_PROGRAM".into(), "Retty".into()));
+            env.push(("RETTY_WORKSPACE_ID".into(), self.page.id.clone()));
+            env.push(("RETTY_WORKSPACE_NAME".into(), self.page.name.clone()));
+            env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
             client
                 .create_with_colors(
                     CreateSpec {
@@ -668,8 +648,8 @@ impl Request {
                             rows: self.size.0.clamp(2, 200),
                             cols: self.size.1.clamp(10, 400),
                         },
-                        shell,
-                        args,
+                        shell: None,
+                        args: Vec::new(),
                         env,
                         scrollback: (link.supports_scrollback()
                             && self.scrollback_lines != crate::config::DEFAULT_SCROLLBACK_LINES)
@@ -720,19 +700,11 @@ impl AppState {
         inherit: Option<SessionId>,
         initialize: bool,
     ) {
-        self.connect_mode(id, inherit, false, initialize, None);
+        self.connect_mode(id, inherit, false, initialize);
     }
 
     pub(crate) fn recover_remote(&mut self, id: usize) {
-        self.connect_mode(id, None, true, false, None);
-    }
-
-    pub(crate) fn connect_with_custom_command(
-        &mut self,
-        id: usize,
-        command: (PathBuf, Vec<String>),
-    ) {
-        self.connect_mode(id, None, false, false, Some(command));
+        self.connect_mode(id, None, true, false);
     }
 
     fn connect_mode(
@@ -741,7 +713,6 @@ impl AppState {
         inherit: Option<SessionId>,
         recovering: bool,
         initialize: bool,
-        custom_command: Option<(PathBuf, Vec<String>)>,
     ) {
         let (page_id, size, cwd, previous) = {
             let Some(session) = self.session(id) else {
@@ -778,7 +749,6 @@ impl AppState {
             recovering,
             initialize,
             inherit,
-            custom_command,
             waker: self.wake.clone(),
         };
         self.session_mut(id)
@@ -1642,9 +1612,6 @@ impl AppState {
                         let machine_name = machine.name.clone();
                         match result {
                             Ok(socket) => {
-                                let probe_helper = machine.share_network
-                                    && machine.network_share_mode
-                                        == crate::config::NetworkShareMode::Auto;
                                 self.hosts.last_host_errors.remove(&host);
                                 self.clear_host_errors(&host, Some("host"));
                                 let identity = self.remote_host_identity(&host, socket);
@@ -1657,8 +1624,6 @@ impl AppState {
                                 );
                                 if self.inspected_machine() == Some(host.as_str()) {
                                     self.probe_remote_components(&host);
-                                } else if probe_helper {
-                                    self.probe_net_helper(&host);
                                 }
                             }
                             Err(error) => {
@@ -1672,8 +1637,8 @@ impl AppState {
                         }
                     }
                 }
-                Event::Helper(helper_event) => {
-                    self.handle_helper_event(&host, &source, helper_event);
+                Event::Components(comp_event) => {
+                    self.handle_components_event(&host, &source, comp_event);
                 }
                 Event::Share { requested, error } => {
                     let current = *source.share.lock().unwrap();
@@ -1696,7 +1661,6 @@ impl AppState {
                                 "share",
                                 format!("[host={host}] network share enabled"),
                             );
-                            self.probe_net_helper(&host);
                         }
                         _ => {}
                     }
@@ -1723,7 +1687,6 @@ impl AppState {
                                     },
                                 );
                             }
-                            self.reconfigure_host_network(&host);
                             self.probe_remote_components(&host);
                             let msg = if reinstalled {
                                 tr!("components.daemonReinstalled", protocol = protocol)
@@ -1821,7 +1784,6 @@ impl AppState {
                             self.hosts.last_host_errors.remove(&host);
                             self.clear_host_errors(&host, Some("route"));
                             self.clear_host_errors(&host, Some("host"));
-                            self.reconfigure_host_network(&host);
                             if self.inspected_machine() == Some(host.as_str()) {
                                 self.probe_remote_components(&host);
                             }
@@ -1941,13 +1903,9 @@ impl AppState {
                                 }
                             }
                             if let Some(net_info) = net_info {
-                                let helper_gen = self.net_ui.helper_restart_generation(&host);
                                 self.net_ui.session_meta.insert(
                                     id,
-                                    crate::network_state::CachedTerminalNet {
-                                        info: net_info,
-                                        helper_generation: helper_gen,
-                                    },
+                                    crate::network_state::CachedTerminalNet { info: net_info },
                                 );
                             }
                             if rebuilt {
@@ -1990,7 +1948,6 @@ impl AppState {
                                 self.auto_rebuilt_remote.remove(&id);
                                 self.notify_session_removed(id);
                                 self.reattaching_notify_seed.insert(id);
-                                self.reconfigure_host_network(&host);
                             } else if self.config.auto_resume_sessions {
                                 self.run_pending_resume(id);
                             }
@@ -2005,11 +1962,6 @@ impl AppState {
                             }
                             if self.hosts.startup_reconcile.remove(&host) {
                                 self.reconcile_connected_host(&host, source.clone());
-                            }
-                            if self.net_ui.helper.get(&host).is_none_or(|h| {
-                                h.status == crate::network_state::HelperDeployStatus::Idle
-                            }) {
-                                self.probe_net_helper(&host);
                             }
                             self.save();
                         }

@@ -9,7 +9,7 @@ description = "Native SSH terminal workspace with automatic daemon deployment, p
 repository = "https://github.com/isitlive/retty"
 
 [workspace]
-members = [".", "core", "daemon", "net", "net-helper", "vt"]
+members = [".", "core", "daemon", "net", "vt"]
 default-members = [".", "daemon"]
 exclude = ["fuzz"]
 

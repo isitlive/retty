@@ -32,7 +32,6 @@ fn main() -> io::Result<()> {
     // inside the desktop itself. A copied release executable must not lose the
     // ability to deploy merely because its former sibling directory is absent.
     println!("cargo:rerun-if-env-changed=RETTY_DAEMON_PAYLOAD_DIR");
-    println!("cargo:rerun-if-env-changed=RETTY_HELPER_PAYLOAD_DIR");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     let target =
         PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()));
@@ -46,18 +45,6 @@ fn main() -> io::Result<()> {
         &[
             ("LINUX_X86_64", "retty-daemon-linux-x86_64"),
             ("LINUX_AARCH64", "retty-daemon-linux-aarch64"),
-        ],
-    )?;
-
-    let helper_payloads = std::env::var_os("RETTY_HELPER_PAYLOAD_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| target.join("release/helpers"));
-    write_payload_table(
-        &out.join("helper_payloads.rs"),
-        &helper_payloads,
-        &[
-            ("LINUX_X86_64", "retty-net-helper-linux-x86_64"),
-            ("LINUX_AARCH64", "retty-net-helper-linux-aarch64"),
         ],
     )?;
     Ok(())

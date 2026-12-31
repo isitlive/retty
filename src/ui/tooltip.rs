@@ -109,20 +109,13 @@ pub(super) fn proxy(ui: &Ui, kind: ProxyIcon, port: Option<u16>, reason: Option<
     let summary = match kind {
         ProxyIcon::Direct => tr!(ui, "tooltip.netDirectDetail"),
         ProxyIcon::Env => tr!(ui, "tooltip.netEnvDetail"),
-        ProxyIcon::Auto => tr!(ui, "tooltip.netAutoDetail"),
-        ProxyIcon::Transparent => tr!(ui, "tooltip.netTransparentDetail"),
         ProxyIcon::Stale => tr!(ui, "tooltip.netStaleDetail"),
         ProxyIcon::Failed => tr!(ui, "tooltip.netFailedDetail"),
         ProxyIcon::Unknown => tr!(ui, "tooltip.netUnknownDetail"),
         ProxyIcon::Mixed => tr!(ui, "tooltip.netMixedDetail"),
     };
     let header = match port {
-        Some(port)
-            if matches!(
-                kind,
-                ProxyIcon::Env | ProxyIcon::Transparent | ProxyIcon::Stale
-            ) =>
-        {
+        Some(port) if matches!(kind, ProxyIcon::Env | ProxyIcon::Stale) => {
             format!("{title} · {}", tr!(ui, "sidebar.reverse", port = port))
         }
         _ => title.to_owned(),

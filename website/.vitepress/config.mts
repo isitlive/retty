@@ -54,7 +54,7 @@ export default defineConfig({
     root: {
       label: '简体中文',
       lang: 'zh-CN',
-      description: '面向本地与云服务器的原生终端工作区：零配置静态 daemon、持久会话、BSP 多页分屏、文件收发、透明代理与无状态 CLI。',
+      description: '面向本地与云服务器的原生终端工作区：零配置静态 daemon、持久会话、BSP 多页分屏、工作区黑板、文件收发、反向网络共享与无状态 CLI。',
       themeConfig: {
         nav: [
           { text: '设计理念', link: '/philosophy' },
@@ -109,7 +109,7 @@ export default defineConfig({
       lang: 'en-US',
       link: '/en/',
       description:
-        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, BSP split panes, file transfers, transparent proxy, and stateless CLI.',
+        'Native terminal workspace for local and remote machines: zero-config static daemon, persistent sessions, BSP split panes, workspace blackboard, file transfers, reverse network sharing, and stateless CLI.',
       themeConfig: {
         nav: [
           { text: 'Philosophy', link: '/en/philosophy' },

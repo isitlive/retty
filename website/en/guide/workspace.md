@@ -4,7 +4,7 @@
 
 Retty strictly separates terminal use from cross-machine management so there is no permanent sidebar eating horizontal space and no accidental focus steal:
 
-- **Work Mode (Use Plane)**: terminals occupy 100% of the window width. The 44 pt top bar holds a compact Control Mode breadcrumb `[⊞ Machine · Workspace]` (with an attention indicator dot), the current workspace's tab strip + Split Composer button, and passive right-side telemetry showing the focused terminal's **actual outbound proxy status** (`Direct` / `Env` / `Transparent` / `Stale` / `Failed` / `Unknown`) and **live RTT latency**.
+- **Work Mode (Use Plane)**: defaults to a full-width top tab bar so terminals occupy 100% of the window width, or switch under **Settings → Appearance** to a **vertical two-card sidebar** (a full-height left card holding the Overview trigger, proxy/latency status strip, vertical tab list, and New/Split footer alongside the terminal card; drag the center seam to resize with a visual max-width stop, collapse into a compact status-icon rail, drag vertically to reorder or drag right to split). A passive status chip shows the focused terminal's **actual outbound proxy status** (`Direct` / `Env proxy` / `Proxy lost`) and **live RTT latency**.
 - **Control Mode (Control Plane)**: press `⌘ K` (`Ctrl Shift K` on Linux/Windows) or click the top-left breadcrumb to open a full-screen surface with three equal top tabs: **Overview · Files · Settings**. Pressing `Esc` unwinds layers cleanly back to the exact terminal you left.
 
 ---
@@ -13,14 +13,15 @@ Retty strictly separates terminal use from cross-machine management so there is 
 
 Control Mode **Overview** displays online machines, workspaces, and terminals as a clean 3-tier tree:
 
-- The active Work Mode path (`Machine ↔ Workspace ↔ Focused Terminal`) is highlighted end-to-end;
+- The active Work Mode path (`Machine ↔ Workspace ↔ Focused Terminal`) uses calm monochrome elevation cues;
+- Workspace cards can be **dragged up or down directly to reorder**; clicking a workspace opens a dual-tab right inspector for **Settings** (name, root dir, env vars, startup commands) and **Blackboard** (Markdown rendering, pinned `goal`/`rules` & custom pins, posting/replying as `human`, archiving & resetting, read-only archive preview, and Markdown export);
 - Hovering a node reveals a `+` action to grow a workspace or terminal in place, while `+ Connect machine` and a collapsible **Offline** list sit neatly at the bottom of column 1;
-- Clicking any remote machine card (or pressing `⌘ Shift B` / `Ctrl Alt B` from Work Mode) opens a full-height, resizable **right-side machine inspector** with:
+- Clicking any remote machine card (or pressing `⌘ Shift B` / `Ctrl Alt B` from Work Mode) opens a full-height, resizable **right-side machine inspector** focused on everyday controls:
   - Live latency chart and 3-tier coloring (`< 50 ms` green / `50–120 ms` amber / `≥ 120 ms` red);
-  - 3-state local network sharing switch (**Direct / Env / Auto**) and per-terminal active driver breakdown;
+  - A single **Share local network** toggle (reverse mixed proxy + env injection) and a minimalist hosted-session summary;
   - Port forwarding list and manual `+` forward creation;
   - Multi-route / Blind Relay switching;
-  - **Remote components card**: live status and protocol capabilities for `retty-daemon` and `retty-net-helper`, with one-click daemon reinstall (`--ensure --restart`) and visible-terminal `sudo` install/upgrade/uninstall for `retty-net-helper`.
+  - Expanding **Details** reveals shared traffic metrics, per-terminal proxy states, and the **Remote components** card (`retty-daemon` protocol/PID/CLI/Skill/Relay inspection, in-place `--ensure --restart` reinstall, and confirmed removal).
 
 ---
 
@@ -80,7 +81,7 @@ Suppose you pause halfway through a command to open a deployment prompt, then op
 
 Control Mode **Settings** organizes six tabs in a left rail:
 
-1. **Appearance**: Dark / Light / Forest / System themes, accent color, bundled Manrope & JetBrainsMonoNL Nerd Font Mono, font size, **line height (`1.00–2.00`, re-measuring PTY rows immediately)**, **cursor shape & blink**, multiline paste confirmation, and a live preview. **More preferences** exposes:
+1. **Appearance**: Dark / Light / Forest / System themes, accent color, **tab bar layout (Horizontal / Vertical)**, bundled Manrope & JetBrainsMonoNL Nerd Font Mono, font size, **line height (`1.00–2.00`, re-measuring PTY rows immediately)**, **cursor shape & blink**, multiline paste confirmation, and a live preview. **More preferences** exposes:
    - **Notifications**: HUD, chime, scope (All / Important only), focused-terminal bell sound, webhook / local command hooks;
    - **Input**: OSC 52 writes, copy-on-select, **scroll speed (`1–20` lines)**, auto-save inbox directory;
    - **Terminal**: **scrollback depth (`500–100,000` lines, default `4,000`)**, `scroll_on_input`, `Option as Meta`, modifier-click for links, double-click `word_chars`;

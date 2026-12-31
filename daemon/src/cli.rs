@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "Discovery & Skill:
   retty context [--json]           inspect session environment, daemon status, and network driver
-  retty skill [--json|--path|--output FILE]
-                                   print or export version-bound SKILL.md
+  retty skill [--json|--path|--output FILE|--check VER|--sync FILE]
+                                   print, check version parity, or sync version-bound SKILL.md
 
 Sessions:
   retty sessions [--json]          list hosted terminals
   retty observe SESSION_ID         follow a read-only terminal screen (Ctrl+C to leave)
+
+Workspace Blackboard:
+  retty board <show|search|read|pin|post|wait|pause|resume|done|archive|limit|tail>
+                                   shared workspace blackboard for multi-agent handoff & review
 
 File Transfer:
   retty send [--to NODE] [--json] [--] FILE...
@@ -37,7 +41,7 @@ Use RETTY_SOCKET or `--socket PATH` before the command to select a daemon.";
 
 const SESSIONS_HELP: &str = "usage: retty sessions [--json]\n\nList hosted PTY sessions owned by the selected Retty daemon.";
 const OBSERVE_HELP: &str = "usage: retty observe SESSION_ID\n\nFollow a hosted terminal screen read-only. Press Ctrl+C to leave.";
-const SKILL_HELP: &str = "usage: retty skill [--json | --path | --output FILE]\n\nPrint the embedded version-bound SKILL.md, emit JSON metadata (--json),\nshow the synced SKILL.md path (--path), or export atomically to FILE (--output).";
+const SKILL_HELP: &str = "usage: retty skill [--json | --path | --output FILE | --check VER [--json] | --sync FILE [--json]]\n\nPrint the embedded version-bound SKILL.md, emit JSON metadata (--json),\nshow the synced SKILL.md path (--path), export atomically to FILE (--output),\nverify a loaded Skill version (--check VER; exits 2 on mismatch),\nor atomically update a local Skill copy when outdated (--sync FILE).";
 const SEND_HELP: &str = "usage: retty send [--to NODE] [--json] [--] FILE...\n\nQueue up to 256 files for the desktop inbox, or stream directly to peer NODE.\nFiles remain queued until the desktop verifies receipt and SHA-256.";
 const INBOX_HELP: &str = "usage: retty inbox [--json]\n\nList verified files received from the desktop in ~/.retty/inbox/.";
 const OUTBOX_HELP: &str = "usage: retty outbox [--json]\n\nList queued outbound files not yet acknowledged by the desktop.";
@@ -705,6 +709,8 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             let mut json = false;
             let mut show_path = false;
             let mut output: Option<PathBuf> = None;
+            let mut check_ver: Option<String> = None;
+            let mut sync_file: Option<PathBuf> = None;
             while let Some(arg) = args.next() {
                 if arg == "--json" {
                     json = true;
@@ -721,23 +727,118 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                         return Err(invalid("--output requires a destination file path"));
                     }
                     output = Some(PathBuf::from(val));
+                } else if arg == "--check" {
+                    let val = args
+                        .next()
+                        .and_then(|v| v.into_string().ok())
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or_else(|| invalid("--check requires a Skill version string"))?;
+                    check_ver = Some(val);
+                } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--check=")) {
+                    if val.trim().is_empty() {
+                        return Err(invalid("--check requires a Skill version string"));
+                    }
+                    check_ver = Some(val.to_owned());
+                } else if arg == "--sync" {
+                    let val = args
+                        .next()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| invalid("--sync requires a destination file path"))?;
+                    sync_file = Some(PathBuf::from(val));
+                } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--sync=")) {
+                    if val.is_empty() {
+                        return Err(invalid("--sync requires a destination file path"));
+                    }
+                    sync_file = Some(PathBuf::from(val));
                 } else if arg == "--help" || arg == "-h" {
                     println!("{SKILL_HELP}");
                     return Ok(true);
                 } else {
                     return Err(invalid(
-                        "usage: retty skill [--json | --path | --output FILE]",
+                        "usage: retty skill [--json | --path | --output FILE | --check VER | --sync FILE]",
                     ));
                 }
             }
-            let mode_count =
-                usize::from(json) + usize::from(show_path) + usize::from(output.is_some());
-            if mode_count > 1 {
+            let action_count = usize::from(show_path)
+                + usize::from(output.is_some())
+                + usize::from(check_ver.is_some())
+                + usize::from(sync_file.is_some());
+            if action_count > 1 || (json && (show_path || output.is_some())) {
                 return Err(invalid(
-                    "pass at most one of --json, --path, or --output FILE",
+                    "pass at most one mode (--json, --path, --output FILE, --check VER [--json], or --sync FILE [--json])",
                 ));
             }
-            if let Some(target) = output {
+            let live_skill_path = || -> Option<PathBuf> {
+                if let Some(env_path) = std::env::var_os("RETTY_SKILL").filter(|s| !s.is_empty()) {
+                    return Some(PathBuf::from(env_path));
+                }
+                resolve_socket()
+                    .ok()
+                    .and_then(|sock| crate::skill::sync_skill_file(&sock).ok())
+            };
+            if let Some(loaded_raw) = check_ver {
+                let loaded = loaded_raw
+                    .trim()
+                    .trim_start_matches('=')
+                    .trim_start_matches('v')
+                    .to_owned();
+                let current = crate::skill::VERSION;
+                let up_to_date = loaded == current;
+                let skill_path = live_skill_path().map(|p| p.display().to_string());
+                if json {
+                    let payload = serde_json::json!({
+                        "up_to_date": up_to_date,
+                        "loaded": loaded,
+                        "current": current,
+                        "protocol": crate::PROTOCOL_VERSION,
+                        "sha256": crate::skill::skill_sha256(),
+                        "skill_path": skill_path,
+                    });
+                    println!("{payload}");
+                } else if up_to_date {
+                    println!(
+                        "up-to-date (retty skill {current}, protocol {})",
+                        crate::PROTOCOL_VERSION
+                    );
+                } else {
+                    let live = skill_path.as_deref().unwrap_or("retty skill");
+                    println!(
+                        "outdated: loaded {loaded} != current {current} (protocol {}); read {live} or run: retty skill --sync <your-skill-path>",
+                        crate::PROTOCOL_VERSION
+                    );
+                }
+                if !up_to_date {
+                    std::process::exit(2);
+                }
+            } else if let Some(target) = sync_file {
+                let already_current = std::fs::read_to_string(&target)
+                    .ok()
+                    .is_some_and(|existing| existing == crate::skill::SKILL_MD);
+                let written = crate::skill::write_skill_file(&target)?;
+                if json {
+                    let payload = serde_json::json!({
+                        "updated": !already_current,
+                        "version": crate::skill::VERSION,
+                        "protocol": crate::PROTOCOL_VERSION,
+                        "sha256": crate::skill::skill_sha256(),
+                        "path": written.display().to_string(),
+                    });
+                    println!("{payload}");
+                } else if already_current {
+                    println!(
+                        "already up-to-date: {} ({})",
+                        written.display(),
+                        crate::skill::VERSION
+                    );
+                } else {
+                    println!(
+                        "synced {} to retty skill {} (protocol {})",
+                        written.display(),
+                        crate::skill::VERSION,
+                        crate::PROTOCOL_VERSION
+                    );
+                }
+            } else if let Some(target) = output {
                 let written = crate::skill::write_skill_file(&target)?;
                 println!("{}", written.display());
             } else if show_path {
@@ -760,6 +861,19 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                 println!("{payload}");
             } else {
                 print!("{}", crate::skill::SKILL_MD);
+            }
+            return Ok(true);
+        }
+        Some("board") => {
+            let path = resolve_socket()?;
+            let code = crate::board_cli::run_board_cli(args, &path, |sock| {
+                if implicit {
+                    ensure_installed(sock)?;
+                }
+                Ok(())
+            })?;
+            if code != 0 {
+                std::process::exit(code);
             }
             return Ok(true);
         }
@@ -933,6 +1047,12 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let session_id = std::env::var("RETTY_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
+    let workspace_id = std::env::var("RETTY_WORKSPACE_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let workspace_name = std::env::var("RETTY_WORKSPACE_NAME")
+        .ok()
+        .filter(|s| !s.is_empty());
     let in_retty =
         term_program.as_deref() == Some("Retty") || retty_socket.is_some() || retty_cli.is_some();
     let capabilities: Vec<String> = std::env::var("RETTY_CAPABILITIES")
@@ -959,10 +1079,6 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let net_mode = std::env::var("RETTY_NET_MODE")
         .ok()
         .filter(|s| !s.is_empty());
-    let net_reason = std::env::var("RETTY_NET_REASON")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let helper_probe = crate::net_driver::probe_helper();
     if json {
         let payload = serde_json::json!({
             "in_retty": in_retty,
@@ -972,6 +1088,8 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "skill_version": crate::skill::VERSION,
             "skill_sha256": crate::skill::skill_sha256(),
             "session_id": session_id,
+            "workspace_id": workspace_id,
+            "workspace_name": workspace_name,
             "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
             "cli": retty_cli,
             "skill": retty_skill,
@@ -983,17 +1101,6 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "network": {
                 "driver": net_driver,
                 "mode": net_mode,
-                "reason": net_reason,
-                "helper_running": helper_probe.helper_running,
-                "helper_ebpf_ready": helper_probe.ebpf_ready,
-                "helper_ready": helper_probe.helper_ready,
-                "helper_ipv6_ready": helper_probe.ipv6_ready,
-                "helper_protocol": helper_probe.running_protocol,
-                "helper_expected_protocol": helper_probe.expected_protocol,
-                "helper_protocol_matches": helper_probe.protocol_matches,
-                "helper_capabilities": helper_probe.capability_tags(),
-                "helper_socket": helper_probe.socket_path,
-                "helper_reason": helper_probe.reason,
             },
         });
         println!("{}", serde_json::to_string(&payload)?);
@@ -1001,6 +1108,12 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         println!("in_retty: {in_retty}");
         if let Some(id) = &session_id {
             println!("session_id: {id}");
+        }
+        if let Some(ws) = &workspace_id {
+            match &workspace_name {
+                Some(name) => println!("workspace: {ws} ({name})"),
+                None => println!("workspace: {ws}"),
+            }
         }
         if let Some(driver) = &net_driver {
             println!("network_driver: {driver}");

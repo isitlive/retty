@@ -195,7 +195,6 @@ impl MachineForm {
             && self.route_policy == old.route_policy
             && self.remote_daemon == old.remote_daemon
             && self.share_network == old.share_network
-            && self.network_share_mode == old.network_share_mode
             && self.routes.len() == old.routes.len()
             && self.routes.iter().zip(&old.routes).all(|(a, b)| {
                 a.id == b.id

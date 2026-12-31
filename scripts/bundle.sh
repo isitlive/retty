@@ -130,45 +130,35 @@ elif [ "$os" = linux ] && [ -n "${RETTY_LINUX_SYSROOT:-}" ]; then
     cargo rustc --locked --release -p retty-daemon --bin retty-daemon -- \
         -L "native=$root/usr/lib/$triple" -L "native=$root/lib/$triple" \
         -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
-    cargo rustc --locked --release -p retty-net-helper --bin retty-net-helper -- \
-        -L "native=$root/usr/lib/$triple" -L "native=$root/lib/$triple" \
-        -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
 else
     cargo build --locked --release -p retty-daemon
-    if [ "$os" = linux ]; then
-        cargo build --locked --release -p retty-net-helper
-    fi
 fi
-mkdir -p "$out/release/daemons" "$out/release/helpers"
+mkdir -p "$out/release/daemons"
 if [ -n "${RETTY_PREBUILT_PAYLOADS_DIR:-}" ]; then
     prebuilt=$(cd "$RETTY_PREBUILT_PAYLOADS_DIR" && pwd -P)
     for arch in x86_64 aarch64; do
         daemon_src="$prebuilt/daemons/retty-daemon-linux-$arch"
-        helper_src="$prebuilt/helpers/retty-net-helper-linux-$arch"
-        if [ ! -f "$daemon_src" ] || [ ! -f "$helper_src" ]; then
+        if [ ! -f "$daemon_src" ]; then
             echo "Missing prebuilt payload under $prebuilt for $arch." >&2
             exit 1
         fi
         cp "$daemon_src" "$out/release/daemons/retty-daemon-linux-$arch"
-        cp "$helper_src" "$out/release/helpers/retty-net-helper-linux-$arch"
-        chmod 755 "$out/release/daemons/retty-daemon-linux-$arch" "$out/release/helpers/retty-net-helper-linux-$arch"
+        chmod 755 "$out/release/daemons/retty-daemon-linux-$arch"
     done
 else
     for arch in x86_64 aarch64; do
         musl_target="$arch-unknown-linux-musl"
         linker_key=$(printf 'CARGO_TARGET_%s_LINKER' "$musl_target" | tr '[:lower:]-' '[:upper:]_')
-        env "$linker_key=$rust_lld" cargo build --locked --release -p retty-daemon -p retty-net-helper --target "$musl_target"
+        env "$linker_key=$rust_lld" cargo build --locked --release -p retty-daemon --target "$musl_target"
         cp "$out/$musl_target/release/retty-daemon" "$out/release/daemons/retty-daemon-linux-$arch"
-        cp "$out/$musl_target/release/retty-net-helper" "$out/release/helpers/retty-net-helper-linux-$arch"
-        chmod 755 "$out/release/daemons/retty-daemon-linux-$arch" "$out/release/helpers/retty-net-helper-linux-$arch"
+        chmod 755 "$out/release/daemons/retty-daemon-linux-$arch"
     done
 fi
 
 # Embed the exact payloads just built. The desktop can then deploy even when
 # copied on its own; the package also retains them as inspectable binaries.
 RETTY_DAEMON_PAYLOAD_DIR=$(cd "$out/release/daemons" && pwd -P)
-RETTY_HELPER_PAYLOAD_DIR=$(cd "$out/release/helpers" && pwd -P)
-export RETTY_DAEMON_PAYLOAD_DIR RETTY_HELPER_PAYLOAD_DIR
+export RETTY_DAEMON_PAYLOAD_DIR
 if [ -n "$target" ]; then
     cargo build --locked --release -p retty --bin retty --target "$target"
 elif [ "$os" = linux ] && [ -n "${RETTY_LINUX_SYSROOT:-}" ]; then
@@ -202,7 +192,7 @@ fi
 name="retty-$os-$cpu"
 stage=$(mktemp -d "$out/release/.bundle.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/$name/daemons" "$stage/$name/helpers" "$stage/$name/docs" "$stage/$name/daemon" "$stage/$name/net"
+mkdir -p "$stage/$name/daemons" "$stage/$name/docs" "$stage/$name/daemon" "$stage/$name/net"
 mkdir -p "$stage/$name/assets" "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono"
 cp assets/icon.svg assets/icon.png assets/brand.md assets/tray.svg assets/tray-18.png assets/tray-36.png "$stage/$name/assets/"
 cp vt/LICENSE-APACHE.txt "$stage/$name/licenses/alacritty_terminal-LICENSE-APACHE.txt"
@@ -213,14 +203,9 @@ cp -R docs/screenshots "$stage/$name/docs/"
 cp daemon/README.md "$stage/$name/daemon/"
 cp net/README.md "$stage/$name/net/"
 cp "$bin_dir/retty" "$bin_dir/retty-daemon" LICENSE README.md CONTRIBUTING.md "$stage/$name/"
-if [ "$os" = linux ]; then
-    cp "$bin_dir/retty-net-helper" "$stage/$name/"
-    chmod 755 "$stage/$name/retty-net-helper"
-fi
 for arch in x86_64 aarch64; do
     cp "$out/release/daemons/retty-daemon-linux-$arch" "$stage/$name/daemons/"
-    cp "$out/release/helpers/retty-net-helper-linux-$arch" "$stage/$name/helpers/"
-    chmod 755 "$stage/$name/daemons/retty-daemon-linux-$arch" "$stage/$name/helpers/retty-net-helper-linux-$arch"
+    chmod 755 "$stage/$name/daemons/retty-daemon-linux-$arch"
 done
 
 # A real macOS application bundle supplies the Dock icon, bundle identity and

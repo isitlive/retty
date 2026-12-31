@@ -1,6 +1,6 @@
 # Port Forwarding, Sharing & Mesh
 
-Retty's networking stack combines the `#![forbid(unsafe_code)]` pure Rust crate `retty-net` with the optional isolated Linux cgroup v2 eBPF helper `retty-net-helper` (Protocol `2`), making remote service previews, local network sharing, and Blind Relay / Mesh connectivity effortless defaults.
+Retty's networking stack is built on the `#![forbid(unsafe_code)]` pure Rust crate `retty-net`, making remote service previews, zero-root local network sharing, and Blind Relay / Mesh connectivity effortless defaults.
 
 ---
 
@@ -12,10 +12,10 @@ Work Mode always displays a passive status chip on the right side of the top bar
 | --- | --- |
 | **Direct** | Remote programs access the internet directly through the server's own network |
 | **Env proxy** | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` are active for proxy-aware tools |
-| **Transparent** | Session-scoped cgroup v2 eBPF redirects traffic transparently without proxy env vars |
-| **Proxy stale** | Previously active proxy tunnel or helper became unavailable |
-| **Proxy failed** | Network sharing was requested but could not attach (details appear in the top error strip and inspector) |
+| **Proxy lost** | Previously active proxy tunnel became unavailable (reconnect or open a new terminal) |
 | **Port forward / Blind relay** | Orthogonal to outbound proxy mode—showing active local port maps and Blind Relay hop topology |
+
+If shared network setup fails, the concrete error surfaces in the top-center error strip and machine inspector.
 
 ---
 
@@ -38,67 +38,16 @@ Press `⌘ Shift B` (`Ctrl Alt B` on Linux/Windows) or select the remote machine
 
 ---
 
-## Optional Local Network Sharing (Env & eBPF Transparent Proxy)
+## Optional Local Network Sharing (Reverse Mixed Proxy)
 
-In the remote machine inspector, pick a per-host sharing mode: **Direct / Env / Auto (Transparent first)**.
+In the remote machine inspector, toggle **Share local network** per host with zero root privileges and zero host-wide network changes:
 
-- Retty establishes a reverse mixed SOCKS5 + HTTP CONNECT proxy over SSH `-R` (default port stably mapped per machine in `127.0.0.1:20000..30000`, with automatic fallback negotiation if occupied; failures warn without disconnecting shells).
-- The active driver is chosen by `retty-daemon` based on live `retty-net-helper` capability probes:
-
-| Driver | Mechanism | Privilege | Best for |
-| --- | --- | --- | --- |
-| **`Env` (unprivileged default)** | Injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (`socks5h://127.0.0.1:<port>`), and `NO_PROXY` | Zero root | Standard Linux/macOS hosts; works with `curl`, Git, Go, Python, Node, and proxy-aware tools |
-| **`eBPF` (optional Linux transparent)** | Session-scoped cgroup v2 BPF redirect via `retty-net-helper` (Protocol `2`) + dual-stack Fake-IP DNS (`198.18.0.0/15` & `2001:2:0:7e77::/64`) + binary `LookupOrigDst` (`0xB1`) | Explicit `sudo retty-net-helper install` | Binaries, SDKs, and build tools that ignore proxy env vars—without touching other host processes |
-
-::: warning Why `Auto` never silently falls back to a global TUN
-In `Auto` mode, `retty-daemon` uses session-scoped eBPF only when a protocol-compatible `retty-net-helper` is installed and ready; otherwise it degrades gracefully to unprivileged `Env` and **never creates a host-wide TUN interface** that could break `sudo`, host loopback semantics, or existing VPNs like Tailscale.
-:::
-
-### Installing, Hot-Reloading & Managing `retty-net-helper`
-
-Desktop installers bundle static musl `retty-net-helper` binaries for Linux `x86_64` and `aarch64`:
-
-- **Machine Inspector Component Card**: view live `retty-net-helper` status, protocol version, and capabilities (`eBPF`, `IPv6`, `binary_lookup`, `hot_reload`), then stage the binary over SSH and run an explicit, visible `sudo` install, upgrade, or uninstall right in a terminal tab.
-- **Zero-downtime in-place hot reload**: upgrading a running `retty-net-helper` deterministically compiles the BPF object and uses the `Reload` RPC to hand off the listening socket FD, reuse pinned BPF maps, and drain in-flight requests **without dropping active terminal connections**. Even after a full service restart, live `pty-holder` sessions auto-reattach.
-- **Strict isolation**: never modifies global `iptables`, `nftables`, or `/etc/resolv.conf`; scoped solely to `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`; bypasses loopback, RFC1918 private ranges, link-local, and multicast; enforces kernel `SO_PEERCRED` UID checks on every RPC.
-
-#### Prerequisites
-
-`sudo retty-net-helper install` verifies six Linux prerequisites up front and never invokes a package manager automatically:
-
-| Prerequisite | Path / requirement | Purpose |
-| --- | --- | --- |
-| **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | Unified cgroup v2 hierarchy (default on modern systemd distros) |
-| **bpffs** | `/sys/fs/bpf` | Mounted BPF filesystem |
-| **`clang`** | `/usr/bin/clang` or `/usr/local/bin/clang` | Deterministic compilation of the embedded cgroup eBPF object |
-| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, `/usr/bin/bpftool`, or `/usr/local/{sbin,bin}/bpftool` | Loads and attaches cgroup BPF programs (`bpftool v5.15+`) |
-| **Linux UAPI headers** | `/usr/include/linux/bpf.h` | Kernel BPF structs and constants |
-| **systemd** | `/usr/bin/systemctl` or `/bin/systemctl` | Manages `retty-net-helper.service` |
-
-```bash
-# Ubuntu (install linux-tools-$(uname -r) as well as linux-tools-common)
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
-
-# Debian 12+
-sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
-
-# Fedora / RHEL / Rocky / Alma
-sudo dnf install -y clang kernel-headers bpftool
-
-# Arch Linux
-sudo pacman -S clang linux-api-headers bpf
-
-# Verify, install, inspect, or uninstall
-bpftool --version
-sudo retty-net-helper install
-retty-net-helper status --json
-sudo retty-net-helper uninstall
-```
-
-::: tip Custom `bpftool` paths & cloud kernels
-- `retty-net-helper` checks only standard system bin directories (never arbitrary `PATH` entries). If `bpftool` lives elsewhere, symlink it: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`.
-- On Ubuntu hosts with custom/cloud kernels missing an exact `linux-tools-$(uname -r)`, install `linux-tools-generic`, symlink `/usr/lib/linux-tools/*/bpftool` to `/usr/sbin/bpftool`, and confirm `bpftool --version` works.
-:::
+- Retty establishes a reverse mixed proxy over SSH `-R` (the desktop `MixedProxy` sniffs HTTP / `CONNECT`, SOCKS5, and SOCKS4a automatically and chains through any active local system proxy; default ports map stably per machine in `127.0.0.1:20000..30000`, negotiating a fallback port if occupied, and failures warn without disconnecting shells).
+- New remote terminals automatically receive standard proxy environment variables:
+  - `HTTP_PROXY` / `HTTPS_PROXY` (and lowercase equivalents) pointing to `http://127.0.0.1:<port>`
+  - `ALL_PROXY` (and lowercase equivalent) pointing to `socks5h://127.0.0.1:<port>`
+  - `NO_PROXY` / `no_proxy` bypassing `localhost,127.0.0.1,::1`
+- Works seamlessly with `curl`, Git, Go, Python, Node, and proxy-aware CLIs without touching host `iptables`, `/etc/resolv.conf`, or existing VPN / Tailscale routes.
 
 ---
 

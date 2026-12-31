@@ -69,22 +69,21 @@ jobs:
           key: installers-linux-payloads
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
 
-      - name: Build dual-arch static retty-daemon and retty-net-helper
+      - name: Build dual-arch static retty-daemon
         run: |
           set -euo pipefail
           host=$(rustc -vV | sed -n 's/^host: //p')
           sysroot=$(rustc --print sysroot)
           rust_lld="$sysroot/lib/rustlib/$host/bin/rust-lld"
           test -x "$rust_lld"
-          mkdir -p dist-payloads/daemons dist-payloads/helpers
+          mkdir -p dist-payloads/daemons
           for arch in x86_64 aarch64; do
             musl_target="$arch-unknown-linux-musl"
             linker_key=$(printf 'CARGO_TARGET_%s_LINKER' "$musl_target" | tr '[:lower:]-' '[:upper:]_')
             env "$linker_key=$rust_lld" cargo build --locked --release \
-              -p retty-daemon -p retty-net-helper --target "$musl_target"
+              -p retty-daemon --target "$musl_target"
             cp "$CARGO_TARGET_DIR/$musl_target/release/retty-daemon" "dist-payloads/daemons/retty-daemon-linux-$arch"
-            cp "$CARGO_TARGET_DIR/$musl_target/release/retty-net-helper" "dist-payloads/helpers/retty-net-helper-linux-$arch"
-            chmod 755 "dist-payloads/daemons/retty-daemon-linux-$arch" "dist-payloads/helpers/retty-net-helper-linux-$arch"
+            chmod 755 "dist-payloads/daemons/retty-daemon-linux-$arch"
           done
 
       - name: Verify skill and version parity against built daemon
@@ -140,6 +139,7 @@ jobs:
           cache-on-failure: "true"
 
       - name: Download shared Linux musl payloads
+        if: runner.os == 'Linux'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-musl-payloads
@@ -205,6 +205,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
 
       - name: Download shared Linux musl payloads
+        if: runner.os == 'Linux'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-musl-payloads
@@ -235,16 +236,13 @@ jobs:
           test "$(dpkg-query -W -f='${Status}' retty)" = 'install ok installed'
           test "$(/usr/bin/retty --version)" = "$(target/release/retty --version)"
           test "$(/usr/bin/retty-daemon --version)" = "$(target/release/retty-daemon --version)"
-          test "$(/usr/bin/retty-net-helper --version)" = "$(target/release/retty-net-helper --version)"
           sudo dpkg --remove retty
-          test ! -L /usr/bin/retty && test ! -L /usr/bin/retty-daemon && test ! -L /usr/bin/retty-net-helper
+          test ! -L /usr/bin/retty && test ! -L /usr/bin/retty-daemon
           test ! -f /usr/share/applications/retty.desktop
 
       - name: Build Windows MSI and portable ZIP
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          RETTY_PREBUILT_PAYLOADS_DIR: ${{ github.workspace }}\prebuilt-payloads
         run: ./scripts/build-windows.ps1
 
       - name: Test Windows installation and removal

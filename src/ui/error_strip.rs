@@ -232,7 +232,6 @@ fn format_error_title(ui: &Ui, state: &AppState, err: &ActiveError) -> String {
         "host" | "ssh" => tr!(ui, "errors.hostTitle"),
         "share" => tr!(ui, "errors.shareTitle"),
         "daemon" => tr!(ui, "errors.daemonTitle"),
-        "net_helper" => tr!(ui, "errors.helperTitle"),
         "forward" => tr!(ui, "errors.forwardTitle"),
         "route" => tr!(ui, "errors.routeTitle"),
         "relay" => tr!(ui, "errors.relayTitle"),

@@ -18,15 +18,15 @@ hero:
 
 features:
   - title: 关窗不掉线，升级不断连
-    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 21），双进程隔离保留活跃 Shell、目录与最高 10 万行滚回历史。
+    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 22），双进程隔离保留活跃 Shell、目录与最高 10 万行滚回历史。
     link: /guide/remote-daemon
     linkText: 了解远端托管
-  - title: 双模态工作区与 BSP 分屏
-    details: 工作模态独享 100% 宽度，支持任意递归分屏与 6 种预设编排；按 ⌘K 进入控制模态统一调度总览、文件传输、设置与诊断日志。
+  - title: 双模态工作区、双模式标签与黑板
+    details: 工作模态支持横向顶栏或左侧竖向双卡片侧栏、任意递归 BSP 分屏与 6 种预设；按 ⌘K 进入控制模态管理总览、工作区共享黑板、文件传输与设置。
     link: /guide/workspace
     linkText: 管理工作区
-  - title: 自动转发、透明代理与 Mesh
-    details: 点击远端 localhost 链接按需建隧道并空闲回收；支持每机三态共享本机网络、可选 cgroup v2 eBPF 热重载与 Blind Relay 互联。
+  - title: 自动转发、网络共享与 Mesh
+    details: 点击远端 localhost 链接按需建隧道并空闲回收；支持每机零 root 反向混合代理共享（环境变量注入，自动接力本机系统代理）与 Blind Relay 互联。
     link: /guide/networking
     linkText: 配置网络与转发
 ---
@@ -44,8 +44,12 @@ features:
 在 macOS 或 Linux 的托管终端中，脚本与任意 CLI Agent 可直接调用内置命令，无需注册插件或修改第三方配置：
 
 ```sh
-# 探测当前会话、daemon 协议与网络驱动
+# 探测当前会话、daemon 协议与网络代理状态
 retty context --json
+
+# 同工作区多 Agent 通过共享黑板交接、检索与阻塞等待
+retty board show
+retty board post --from codex --to claude --kind handoff --summary "完成实现，请评审"
 
 # 远端向桌面发送文件（离线自动排队，重连校验 SHA-256 续传）
 retty send ./report.pdf

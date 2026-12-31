@@ -23,13 +23,6 @@ impl AppState {
             Some(DeleteTarget::UninstallRemoteDaemon(host.to_owned())).filter(|t| t.valid(self));
     }
 
-    /// Opens confirmation before launching a visible `sudo` uninstall of `retty-net-helper`.
-    pub fn request_uninstall_net_helper(&mut self, host: &str) {
-        self.ensure_control_surface();
-        self.confirm_delete =
-            Some(DeleteTarget::UninstallNetHelper(host.to_owned())).filter(|t| t.valid(self));
-    }
-
     fn teardown_host_entry(&mut self, host: &str) -> Option<super::Shared> {
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
@@ -48,7 +41,6 @@ impl AppState {
                 DeleteTarget::KillHost(id)
                     | DeleteTarget::Machine(id)
                     | DeleteTarget::UninstallRemoteDaemon(id)
-                    | DeleteTarget::UninstallNetHelper(id)
                     if id == host
             )
         }) {

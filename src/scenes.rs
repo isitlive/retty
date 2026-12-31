@@ -682,35 +682,33 @@ mod workspace {
                 (
                     "proxy-lost",
                     if zh {
-                        "\x1b[33m[retty]\x1b[0m retty-net-helper 重启失败，当前终端的 eBPF 透明代理已脱落。\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to huggingface.co port 443\x1b[0m\r\n"
+                        "\x1b[33m[retty]\x1b[0m 共享网络反向通道已关闭，当前终端的环境变量代理已失效。\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to 127.0.0.1 port 21000\x1b[0m\r\n"
                     } else {
-                        "\x1b[33m[retty]\x1b[0m retty-net-helper restart failed; eBPF proxy detached from this terminal.\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to huggingface.co port 443\x1b[0m\r\n"
+                        "\x1b[33m[retty]\x1b[0m Shared network reverse tunnel closed; this terminal's proxy binding is stale.\r\n\x1b[90m$ curl -I https://huggingface.co\r\ncurl: (7) Failed to connect to 127.0.0.1 port 21000\x1b[0m\r\n"
                     },
                 ),
             ],
             0,
         );
-        // Simulate a genuinely detached eBPF session on GPU Lab so its tab displays the explicit
-        // proxy-lost badge (`tab-stale-proxy-{id}`) and top-right stale chip when switched to.
+        // Simulate a stale proxy session on GPU Lab so its tab displays the explicit
+        // proxy-lost badge (`tab-stale-proxy-{id}`) and stale banner when switched to.
         if let Some(&stale_tid) = s.pages[&gpu_train].tabs.get(2) {
             s.net_ui.session_meta.insert(
                 stale_tid,
                 crate::network_state::CachedTerminalNet {
                     info: crate::network_state::TerminalNetworkInfo {
-                        requested: crate::network_state::TerminalNetRequested::Auto,
-                        actual_driver: crate::network_state::TerminalNetDriver::None,
+                        requested: crate::network_state::TerminalNetRequested::EnvOnly,
+                        actual_driver: crate::network_state::TerminalNetDriver::Env,
                         health: crate::network_state::TerminalNetHealth::StaleUpstream,
-                        capability: crate::network_state::TerminalNetCapability::None,
+                        capability: crate::network_state::TerminalNetCapability::DualStack,
                         reason: Some(if zh {
-                            "retty-net-helper 重启后重挂失败，当前会话已脱离 eBPF 代理".into()
+                            "共享网络反向通道已关闭，当前终端代理已失效".into()
                         } else {
-                            "eBPF re-attach failed after retty-net-helper restart; session detached from proxy".into()
+                            "Shared network reverse tunnel closed; proxy binding is stale".into()
                         }),
                         upstream_port: Some(21000),
                         upstream_generation: 1,
-                        cgroup_id: None,
                     },
-                    helper_generation: 0,
                 },
             );
         }

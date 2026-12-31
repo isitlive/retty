@@ -311,6 +311,144 @@ impl Client {
         }
     }
 
+    pub fn board_show(
+        &mut self,
+        board: String,
+        tail: Option<usize>,
+        pin: Option<String>,
+        full: bool,
+    ) -> io::Result<crate::BoardSnapshot> {
+        self.board_show_archive(board, tail, pin, full, None)
+    }
+
+    pub fn board_show_archive(
+        &mut self,
+        board: String,
+        tail: Option<usize>,
+        pin: Option<String>,
+        full: bool,
+        archive: Option<String>,
+    ) -> io::Result<crate::BoardSnapshot> {
+        match self.call(&Request::BoardShow {
+            board,
+            tail,
+            pin,
+            full,
+            archive,
+        })? {
+            Response::BoardSnapshot(snap) => Ok(snap),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Fetches a complete board snapshot (anchors, pins, and all messages without truncation),
+    /// optionally targeting an immutable archive snapshot.
+    pub fn board_export_snapshot(
+        &mut self,
+        board: String,
+        archive: Option<String>,
+    ) -> io::Result<crate::BoardSnapshot> {
+        let mut snap =
+            self.board_show_archive(board.clone(), Some(0), None, false, archive.clone())?;
+        let mut all_messages = Vec::with_capacity(snap.total_messages);
+        let mut cursor = 0u64;
+        for _ in 0..1024 {
+            let page = self.board_read(
+                board.clone(),
+                crate::BoardReadQuery {
+                    after: Some(cursor),
+                    archive: archive.clone(),
+                    limit: Some(50),
+                    index_only: false,
+                    ..Default::default()
+                },
+            )?;
+            let last_seq = page.messages.last().map(|m| m.seq);
+            all_messages.extend(page.messages);
+            if !page.has_more {
+                break;
+            }
+            match last_seq {
+                Some(seq) if seq > cursor => cursor = seq,
+                _ => break,
+            }
+        }
+        snap.messages = all_messages;
+        Ok(snap)
+    }
+
+    pub fn board_read(
+        &mut self,
+        board: String,
+        query: crate::BoardReadQuery,
+    ) -> io::Result<crate::BoardReadResult> {
+        match self.call(&Request::BoardRead { board, query })? {
+            Response::BoardRead(res) => Ok(res),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_search(
+        &mut self,
+        board: String,
+        query: crate::BoardSearchQuery,
+    ) -> io::Result<crate::BoardSearchResult> {
+        match self.call(&Request::BoardSearch { board, query })? {
+            Response::BoardSearch(res) => Ok(res),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_pin(
+        &mut self,
+        board: String,
+        pin: crate::BoardPinOp,
+    ) -> io::Result<crate::BoardPinResult> {
+        match self.call(&Request::BoardPin { board, pin })? {
+            Response::BoardPin(res) => Ok(res),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_post(
+        &mut self,
+        board: String,
+        post: crate::BoardPostRequest,
+    ) -> io::Result<crate::BoardPostedResult> {
+        match self.call(&Request::BoardPost { board, post })? {
+            Response::BoardPosted(res) => Ok(res),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_wait(
+        &mut self,
+        board: String,
+        mut wait: crate::BoardWaitRequest,
+    ) -> io::Result<crate::BoardWaitResult> {
+        wait.timeout_secs = wait.timeout_secs.min(crate::board::MAX_WAIT_TIMEOUT_SECS);
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(
+            wait.timeout_secs.saturating_add(15),
+        )));
+        let res = self.call(&Request::BoardWait { board, wait });
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(15)));
+        match res? {
+            Response::BoardWait(out) => Ok(out),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_control(
+        &mut self,
+        board: String,
+        control: crate::BoardControlOp,
+    ) -> io::Result<crate::BoardControlResult> {
+        match self.call(&Request::BoardControl { board, control })? {
+            Response::BoardControl(res) => Ok(res),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Streams an already-open regular file directly to a peer daemon via relay hub (no SSH).
     pub fn mesh_send_file(
         path: &Path,
@@ -635,29 +773,6 @@ impl Client {
         self.ack(&Request::Received {
             id: item.id,
             sha256: item.sha256.clone(),
-        })
-    }
-
-    pub fn probe_helper(
-        &mut self,
-        staged_path: Option<std::path::PathBuf>,
-    ) -> io::Result<crate::protocol::HelperProbeInfo> {
-        match self.call(&Request::ProbeHelper { staged_path })? {
-            Response::HelperProbe(info) => Ok(info),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    pub fn reconfigure_network(
-        &mut self,
-        mode: crate::protocol::RequestedNetMode,
-        upstream: Option<String>,
-        generation: u64,
-    ) -> io::Result<()> {
-        self.ack(&Request::ReconfigureNetwork {
-            mode,
-            upstream,
-            generation,
         })
     }
 

@@ -151,6 +151,58 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .child(permissions_card(ui, state))
 }
 
+fn tab_layout_row(ui: &Ui, form: &SettingsForm) -> El {
+    use crate::config::TabBarLayout;
+    let mut bar = row()
+        .key("setting-tab-layout-group")
+        .role("radiogroup")
+        .label(tr!(ui, "settings.tabLayout"))
+        .h(32.)
+        .px(2.)
+        .gap(2.)
+        .shrink_by(0.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.hairline);
+    for (key, label, layout) in [
+        (
+            "setting-tab-layout-horizontal",
+            tr!(ui, "settings.tabLayoutHorizontal"),
+            TabBarLayout::Horizontal,
+        ),
+        (
+            "setting-tab-layout-vertical",
+            tr!(ui, "settings.tabLayoutVertical"),
+            TabBarLayout::Vertical,
+        ),
+    ] {
+        bar = bar.child(compact_pill(
+            ui,
+            key,
+            label,
+            form.tab_bar_layout == layout,
+            move |f| f.tab_bar_layout = layout,
+        ));
+    }
+    row()
+        .key("setting-tab-layout")
+        .w_full()
+        .center_y()
+        .gap(12.)
+        .py(4.)
+        .help(tr!(ui, "settings.tabLayoutHelp"))
+        .child(
+            text(tr!(ui, "settings.tabLayout"))
+                .min_w(0.)
+                .grow(1.)
+                .font(label_font(13., 600.))
+                .color(ui.foreground)
+                .wrap_anywhere(),
+        )
+        .child(bar)
+}
+
 fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
     let current = form
         .download_dir
@@ -765,6 +817,7 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .color(ui.foreground)
                 .mb(4.),
         )
+        .child(tab_layout_row(ui, form))
         .child(motion(ui, form))
         .child(divider(ui))
         .child(cursor_style_row(ui, form))

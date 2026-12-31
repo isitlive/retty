@@ -11,10 +11,10 @@
 | 文件 | 职责 |
 | --- | --- |
 | `src/lib.rs` | 公开 API、默认 socket 路径（优先 `$XDG_RUNTIME_DIR/retty/daemon.sock`，回退 `$HOME/.retty/daemon.sock`）、`run_service`（双进程）与 `run_blocking`（单进程嵌入）。 |
-| `build.rs` | 对 `daemon/` 源码、`net-helper/src/protocol.rs` 与根 `Cargo.lock` 计算跨架构确定性构建指纹 `RETTY_BUILD_FINGERPRINT`。 |
+| `build.rs` | 对 `daemon/` 源码与根 `Cargo.lock` 计算跨架构确定性构建指纹 `RETTY_BUILD_FINGERPRINT`。 |
 | `src/main.rs` | 独立进程入口：`--socket PATH`、`--ensure [--restart] PATH`、`--version`、`--help`，以及共享的 CLI 子命令与内部 `--pty-holder`。 |
-| `src/protocol.rs` | 控制面协议（当前 `PROTOCOL_VERSION = 21`）、消息编解码、帧长度上限、二进制 `Input`（`0x82`）与 `ViewportGrid` 脏行编码。 |
-| `src/server.rs` | Tokio Unix socket 服务端：请求分发、会话表、订阅节流、只读 `ListDir`、`ProbeHelper`、`ReconfigureNetwork`、`DialTcp`、优雅停服与 `retire`。 |
+| `src/protocol.rs` | 控制面协议（当前 `PROTOCOL_VERSION = 22`）、消息编解码、帧长度上限、二进制 `Input`（`0x82`）与 `ViewportGrid` 脏行编码。 |
+| `src/server.rs` | Tokio Unix socket 服务端：请求分发、会话表、订阅节流、只读 `ListDir`、`DialTcp`、优雅停服与 `retire`。 |
 | `src/holder.rs` | `pty-holder` 私有 PTY 进程管理、协议校验、`SCM_RIGHTS` 热接管与零拷贝转发。 |
 | `src/mux.rs` | `HostMux` 单连接多路复用客户端（每台主机 1 条连接 + 2 个线程承载所有终端订阅、输入与控制 RPC）。 |
 | `src/client.rs` | 仅依赖 `std` 的阻塞式客户端（供桌面端后台线程与 CLI 使用）。 |
@@ -26,31 +26,33 @@
 | `src/graphics.rs` / `kitty.rs` / `iterm.rs` / `sixel.rs` | 内联位图解码与按 serial 复用（单条控制序列 2 MiB，总缓存 32 处 / 4 MiB RGBA）。 |
 | `src/program.rs` | `OSC 7501` 程序状态合并与优先级裁决（最多 64 条）。 |
 | `src/transfer.rs` / `src/flow_control.rs` | 磁盘待发队列（`.outbox`）、限额（单文件 4 GiB / 队列 8 GiB / 256 项）、SHA-256 校验与接收端自适应额度流控。 |
+| `src/board.rs` / `src/board_cli.rs` | Workspace 共享黑板引擎（`.boards/<id>/board.json` 单写者持久化、`goal`/`rules` 锚点 + 最多 8 张自由置顶卡、全库检索/爬楼/因果链、零轮询事件推送 `wait` 与归档）及 `retty board` CLI。 |
 | `src/cache.rs` | 临时粘贴缓存（`~/.retty/cache/`，上限 8 GiB，24 小时过期清理）与桌面入站收件箱（`~/.retty/inbox/`）原子发布。 |
-| `src/net_driver.rs` | 无特权网络驱动客户端：协调反向混合代理、Fake-IP DNS、透明桥接与可选 `retty-net-helper`（协议 `2`）自动重连挂接。 |
 | `src/relay_host.rs` | 守护进程托管的 Blind Relay Hub、出站 Agent、Mesh 策略持久化（`relay.json`）与跨节点 `peers` / `exec` / `send`。 |
-| `src/cli.rs` | `retty` 与 `retty-daemon` 共享的无状态 CLI（`context`、`skill`、`sessions`、`observe`、`send`、`inbox`、`outbox`、`cancel`、`cache put`、`peers`、`exec`、`relay`）。 |
+| `src/cli.rs` | `retty` 与 `retty-daemon` 共享的无状态 CLI（`context`、`skill`、`board`、`sessions`、`observe`、`send`、`inbox`、`outbox`、`cancel`、`cache put`、`peers`、`exec`、`relay`）。 |
 | `src/skill.rs` | 内嵌版本绑定 `SKILL.md`（绑定 `CARGO_PKG_VERSION` 与 `PROTOCOL_VERSION`）。 |
 | `src/diag.rs` | 复用 `retty_net::diag` 的脱敏诊断日志与 `RETTY_LOG` 环境控制。 |
 | `tests/acceptance.rs` / `tests/contracts.rs` / `tests/fuzz_daemon.rs` | 端到端进程验收、存储与路径安全契约、协议模糊测试。 |
 
 ---
 
-## 协议（当前版本：`21`）
+## 协议（当前版本：`22`）
 
 ### 帧格式与兼容性
 - 每条帧均采用 **`1 字节帧版本 + 4 字节大端长度 + 载荷`** 封装：
   - 版本 `1`：UTF-8 JSON 控制帧（请求上限 `300 KiB`，响应上限 `16 MiB`）；
   - 版本 `0x82`：二进制 `Input` 帧（`16 字节 SessionId + 最多 64 KiB` 原始输入字节）；
   - `ViewportGrid` 二进制脏行帧用于 `HostMux` 高频低带宽画面同步。
-- 协议版本由 `hello` 返回的 `DaemonInfo.protocol`（当前 `PROTOCOL_VERSION = 21`）声明，与帧格式版本解耦。
+- 协议版本由 `hello` 返回的 `DaemonInfo.protocol`（当前 `PROTOCOL_VERSION = 22`）声明，与帧格式版本解耦。
 - `build_id()` 格式为 `"<version>+protocol.<PROTOCOL_VERSION>+<64位源码指纹>"`。任何协议结构调整都必须递增 `PROTOCOL_VERSION`。
 
 ### 协议演进要点（近期版本）
+- **协议 22**：
+  - 新增 Workspace 共享黑板 RPC（`board_show`、`board_read`、`board_search`、`board_pin`、`board_post`、`board_wait`、`board_control`），支持 2 个固定锚点（`goal`/`rules`）+ 最多 8 张带 CAS 乐观锁与可选锁定的置顶卡、渐进式爬楼/因果链/全库搜索、零轮询阻塞唤醒与归档封存。
+  - `retty skill` 新增 `--check VER`（版本不匹配退出 `2`）与 `--sync FILE`（原子同步本地 Skill 副本）。
 - **协议 21**：
   - `Request::Create` 新增可选 `scrollback: Option<usize>`（支持桌面端配置的 `500–100,000` 行滚回；旧协议 `< 21` 客户端/服务端自动省略该字段以兼容 `deny_unknown_fields`）。
-  - `HelperProbeInfo` 新增 `helper_running`、`ebpf_ready`、`ipv6_ready`、`binary_lookup`、`hot_reload`、`expected_protocol`、`running_protocol` 等能力字段，面向协议能力而非脆弱构建哈希判断兼容。
-- **协议 20**：`HostMux` 单连接多路复用、`ViewportGrid` 脏行编码、`SCM_RIGHTS` 热接管、`CachePut` 流式缓存写入、`DialTcp`、`ProbeHelper`、`ReconfigureNetwork` 与只读 `ListDir`（目录优先，最多扫描 4,096 项后截断为 512 项）。
+- **协议 20**：`HostMux` 单连接多路复用、`ViewportGrid` 脏行编码、`SCM_RIGHTS` 热接管、`CachePut` 流式缓存写入、`DialTcp` 与只读 `ListDir`（目录优先，最多扫描 4,096 项后截断为 512 项）。
 - **协议 18**：`observe { id, delta: true }` 增量行级差分帧（未变化时省略 OSC 52 剪贴板载荷）、二进制 `Input` 帧（`0x82`）与 `pty-holder` 零拷贝转发。
 
 ### 主要控制面请求
@@ -71,8 +73,9 @@
 | `offer` / `outbox { watch }` / `fetch { id, offset, paced? }` / `received { id, sha256 }` | 队列化、流控可续传、SHA-256 校验的文件交付通道 |
 | `cache_put` | 流式写入 `~/.retty/cache/`（上限 4 GiB/文件、8 GiB 总池、24h 清理） |
 | `list_dir { path? }` | 只读浏览远端目录（仅允许在公开 daemon socket 调用） |
-| `probe_helper` / `reconfigure_network` / `dial_tcp` | 探测 `retty-net-helper` 能力、下发共享代理模式或通过 daemon 拨号 |
+| `dial_tcp` | 通过 daemon 发起有界 TCP 拨号（用于端口转发或服务探测） |
 | `relay_*` / `mesh_*` | 管理内置 Blind Relay Hub、出站 Agent、在线节点列表、授权远程 `exec` 与跨机 `send` |
+| `board_*` | Workspace 黑板读写、全库检索、因果链爬楼、置顶锚点/卡片管理、事件推送 `wait` 与急停/归档控制 |
 
 ---
 
@@ -83,7 +86,8 @@
 
 ```sh
 retty context --json
-retty skill [--json | --path | --output FILE]
+retty skill [--json | --path | --output FILE | --check VER | --sync FILE]
+retty board <show|search|read|pin|post|wait|pause|resume|done|clear|archive|export|limit|tail>
 retty sessions [--json]
 retty observe <SESSION_ID>
 retty send [--to NODE] [--json] [--] FILE...
@@ -97,7 +101,7 @@ retty relay host|join|leave|policy|status
 ```
 
 ### `--ensure` 与 `--ensure --restart`
-- `retty-daemon --ensure /abs/path/daemon.sock`：若同构建已在运行则直接返回；若旧构建空闲则安全停止并拉起新进程；若兼容旧构建（协议 `7..=21`）仍有活跃会话则调用 `retire` 替换主控进程并保留 `pty-holder` 现场。
+- `retty-daemon --ensure /abs/path/daemon.sock`：若同构建已在运行则直接返回；若旧构建空闲则安全停止并拉起新进程；若兼容旧构建（协议 `7..=22`）仍有活跃会话则调用 `retire` 替换主控进程并保留 `pty-holder` 现场。
 - `retty-daemon --ensure --restart /abs/path/daemon.sock`：强制执行同构建主控进程重启（用于桌面端「重装 Daemon」操作），同样优先走 `retire` 保持活跃终端不断线。
 
 ---

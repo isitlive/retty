@@ -2126,27 +2126,6 @@ fn cache_put_streams_verifies_sha256_and_supports_cancellation() {
 }
 
 #[test]
-fn probe_helper_and_reconfigure_network_succeed_over_daemon_socket() {
-    let daemon = Daemon::start();
-    let mut client = daemon.client();
-    let probe = client.probe_helper(None).unwrap();
-    assert!(!probe.expected_build.is_empty());
-    assert!(!probe.staged_exists);
-
-    let _sess = client.create(spec(daemon._dir.path())).unwrap();
-    client
-        .reconfigure_network(
-            retty_daemon::RequestedNetMode::Auto,
-            Some("127.0.0.1:21000".into()),
-            1,
-        )
-        .unwrap();
-    client
-        .reconfigure_network(retty_daemon::RequestedNetMode::Off, None, 2)
-        .unwrap();
-}
-
-#[test]
 fn protocol_20_mux_streams_binary_grid_for_multiple_sessions_and_isolates_close() {
     use retty_daemon::MuxEvent;
     use std::num::NonZeroU16;

@@ -454,11 +454,9 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .cursor(rune::Cursor::Pointer)
         .fill(rune::Color::TRANSPARENT)
         .opacity(
-            if state
-                .tab_drag
-                .as_ref()
-                .is_some_and(|d| d.terminal == id && !d.reordered && d.dy > TAB_DROP_DISTANCE)
-            {
+            if state.tab_drag.as_ref().is_some_and(|d| {
+                d.terminal == id && !d.reordered && d.split_pull() > TAB_DROP_DISTANCE
+            }) {
                 0.55
             } else {
                 1.
@@ -479,10 +477,12 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 Phase::Down => {
                     s.tab_drag = Some(TabDrag {
                         terminal: id,
-                        anchor_x: window_x,
+                        anchor: window_x,
                         window_x,
                         window_y,
+                        dx: 0.,
                         dy: 0.,
+                        vertical: false,
                         reordered: false,
                     });
                 }
@@ -491,9 +491,10 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                     if let Some(d) = s.tab_drag.as_mut() {
                         d.window_x = window_x;
                         d.window_y = window_y;
+                        d.dx = drag.dx;
                         d.dy = drag.dy;
                         if d.dy.abs() <= TAB_DROP_DISTANCE {
-                            let dx = window_x - d.anchor_x;
+                            let dx = window_x - d.anchor;
                             if dx >= TAB_REORDER_STEP {
                                 step = 1;
                             } else if dx <= -TAB_REORDER_STEP {
@@ -505,7 +506,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                         && s.move_tab_unit(id, step)
                         && let Some(d) = s.tab_drag.as_mut()
                     {
-                        d.anchor_x = window_x;
+                        d.anchor = window_x;
                         d.reordered = true;
                     }
                 }
@@ -714,6 +715,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         .current_view()
         .and_then(|view| view.group_of(id))
         .is_some();
+    let vertical_tabs = state.tab_bar_layout() == crate::config::TabBarLayout::Vertical;
     let mut menu = col()
         .key("tab-context-menu")
         .role("menu")
@@ -734,7 +736,11 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         .gap(if ui.panel.height < 436. { 1. } else { 2. })
         .anchored_fit(
             format!("terminal-tab-{id}"),
-            rune::Side::Bottom,
+            if vertical_tabs {
+                rune::Side::Right
+            } else {
+                rune::Side::Bottom
+            },
             rune::Align::Start,
             4.,
         )
@@ -1431,6 +1437,7 @@ pub(super) fn split_composer(ui: &Ui, state: &AppState) -> Option<El> {
             )
     };
 
+    let vertical_tabs = state.tab_bar_layout() == crate::config::TabBarLayout::Vertical;
     let popover = col()
         .key("split-composer")
         .role("dialog")
@@ -1439,8 +1446,16 @@ pub(super) fn split_composer(ui: &Ui, state: &AppState) -> Option<El> {
         .max_h((ui.panel.height - TITLEBAR_HEIGHT - 16.).max(220.))
         .anchored_fit(
             "split-composer-toggle",
-            rune::Side::Bottom,
-            rune::Align::Start,
+            if vertical_tabs {
+                rune::Side::Right
+            } else {
+                rune::Side::Bottom
+            },
+            if vertical_tabs {
+                rune::Align::End
+            } else {
+                rune::Align::Start
+            },
             6.,
         )
         .modal(true, |s: &mut AppState| s.close_panel())
@@ -1460,13 +1475,16 @@ pub(super) fn split_composer(ui: &Ui, state: &AppState) -> Option<El> {
     Some(present_solid(state, floating(ui, popover, 12.), 0., -4.))
 }
 
-/// Passive, non-clickable telemetry for the active machine in Work Mode.
-/// Outbound proxy mode and numeric link latency are presented as two separate,
-/// cleanly legible chips without channel names or redundant signal bars.
-fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
-    if avail_w < 540. {
-        return None;
-    }
+struct WorkMachineTelemetry {
+    proxy: ProxyIcon,
+    proxy_label: &'static str,
+    proxy_help: String,
+    rtt: String,
+    rtt_color: rune::Color,
+    rtt_help: String,
+}
+
+fn work_machine_telemetry(ui: &Ui, state: &AppState) -> Option<WorkMachineTelemetry> {
     let host = state.current_machine_id();
     let machine = state.config.machine(host)?;
     if machine.is_local() {
@@ -1482,7 +1500,83 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     );
     let port = focused.as_ref().and_then(|r| r.upstream_port);
     let reason = focused.as_ref().and_then(|r| r.reason.as_deref());
-    let label = proxy.label(ui);
+    let proxy_label = proxy.label(ui);
+    let proxy_help = tooltip::proxy(ui, proxy, port, reason);
+
+    let endpoint = state.connection_endpoint(machine);
+    use crate::latency::Reading;
+    let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
+    let (rtt, rtt_color, tier_desc) = match snapshot.as_ref().map(|s| s.reading) {
+        Some(Reading::Timed(d)) => (
+            latency_duration(d),
+            terminal_latency_color(ui, d),
+            Some(terminal_latency_tier_desc(ui, d)),
+        ),
+        Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger, None),
+        Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger, None),
+        _ => ("…".to_owned(), ui.muted, None),
+    };
+
+    let mut latency_lines = Vec::new();
+    #[cfg(unix)]
+    if machine.all_routes().len() > 1 {
+        let active_id = state.hosts.route_id(host);
+        if let Some(rl) = machine
+            .all_routes()
+            .into_iter()
+            .find(|r| active_id.as_deref() == Some(r.id.as_str()))
+            .map(|r| r.display_label(ui.messages))
+            .filter(|l| !l.trim().is_empty())
+        {
+            latency_lines.push(format!("{}: {rl}", tr!(ui, "tools.routes")));
+        }
+    }
+    if let Some(tier) = tier_desc {
+        latency_lines.push(format!("{}: {rtt} · {tier}", tr!(ui, "latency.title")));
+    } else {
+        latency_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
+    }
+    if let Some(snap) = snapshot {
+        if let Some(jitter) = snap.statistics.jitter {
+            latency_lines.push(format!(
+                "{}: {}",
+                tr!(ui, "latency.jitter"),
+                latency_duration(jitter)
+            ));
+        }
+        if snap.statistics.sample_count > 0 {
+            let rate = snap
+                .statistics
+                .timeout_rate
+                .map_or(0., |r| (r * 100.).round());
+            latency_lines.push(format!(
+                "{}: {}% ({}/{})",
+                tr!(ui, "latency.timeoutRate"),
+                rate,
+                snap.statistics.timeout_count,
+                snap.statistics.sample_count
+            ));
+        }
+    }
+
+    Some(WorkMachineTelemetry {
+        proxy,
+        proxy_label,
+        proxy_help,
+        rtt,
+        rtt_color,
+        rtt_help: latency_lines.join("\n"),
+    })
+}
+
+/// Passive, non-clickable telemetry for the active machine in Work Mode.
+/// Outbound proxy mode and numeric link latency are presented as two separate,
+/// cleanly legible chips without channel names or redundant signal bars.
+fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
+    if avail_w < 540. {
+        return None;
+    }
+    let tel = work_machine_telemetry(ui, state)?;
     let mut badge = row()
         .key("work-status-net-chip")
         .shrink_by(0.)
@@ -1491,97 +1585,39 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
         .gap(5.)
         .center_y()
         .radius(6.)
-        .label(label)
-        .help(tooltip::proxy(ui, proxy, port, reason))
+        .label(tel.proxy_label)
+        .help(tel.proxy_help)
         .hover(ui.foreground.alpha(0.055))
         .child(
-            proxy
+            tel.proxy
                 .render(ui, icon_size::CONTROL)
                 .key("work-status-net-mode")
                 .shrink_by(0.),
         )
         .child(
-            text(label)
+            text(tel.proxy_label)
                 .key("work-status-net-label")
                 .font(label_font(12., 560.))
-                .color(if proxy.is_error() { ui.danger } else { ui.body })
+                .color(if tel.proxy.is_error() {
+                    ui.danger
+                } else {
+                    ui.body
+                })
                 .nowrap(),
         );
-    if proxy.is_error() {
+    if tel.proxy.is_error() {
         badge = badge
             .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
             .border(1., ui.danger.alpha(0.36));
     }
-    let mut telemetry = row()
+    let telemetry = row()
         .key("work-machine-status")
         .shrink_by(0.)
         .h(30.)
         .gap(4.)
         .center_y()
-        .child(badge);
-
-    let endpoint = state.connection_endpoint(machine);
-    {
-        use crate::latency::Reading;
-        let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
-        let (rtt, text_color, tier_desc) = match snapshot.as_ref().map(|s| s.reading) {
-            Some(Reading::Timed(d)) => (
-                latency_duration(d),
-                terminal_latency_color(ui, d),
-                Some(terminal_latency_tier_desc(ui, d)),
-            ),
-            Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.danger, None),
-            Some(Reading::Unreachable) => {
-                (tr!(ui, "latency.unreachable").to_owned(), ui.danger, None)
-            }
-            _ => ("…".to_owned(), ui.muted, None),
-        };
-
-        let mut latency_lines = Vec::new();
-        #[cfg(unix)]
-        if machine.all_routes().len() > 1 {
-            let active_id = state.hosts.route_id(host);
-            if let Some(rl) = machine
-                .all_routes()
-                .into_iter()
-                .find(|r| active_id.as_deref() == Some(r.id.as_str()))
-                .map(|r| r.display_label(ui.messages))
-                .filter(|l| !l.trim().is_empty())
-            {
-                latency_lines.push(format!("{}: {rl}", tr!(ui, "tools.routes")));
-            }
-        }
-        if let Some(tier) = tier_desc {
-            latency_lines.push(format!("{}: {rtt} · {tier}", tr!(ui, "latency.title")));
-        } else {
-            latency_lines.push(format!("{}: {rtt}", tr!(ui, "latency.title")));
-        }
-        if let Some(snap) = snapshot {
-            if let Some(jitter) = snap.statistics.jitter {
-                latency_lines.push(format!(
-                    "{}: {}",
-                    tr!(ui, "latency.jitter"),
-                    latency_duration(jitter)
-                ));
-            }
-            if snap.statistics.sample_count > 0 {
-                let rate = snap
-                    .statistics
-                    .timeout_rate
-                    .map_or(0., |r| (r * 100.).round());
-                latency_lines.push(format!(
-                    "{}: {}% ({}/{})",
-                    tr!(ui, "latency.timeoutRate"),
-                    rate,
-                    snap.statistics.timeout_count,
-                    snap.statistics.sample_count
-                ));
-            }
-        }
-
-        // Pure numeric RTT indicator colored by interactive SSH keystroke-echo perception:
-        // < 50 ms green (feels local), 50–120 ms amber (mild echo lag), >= 120 ms red (sluggish).
-        telemetry = telemetry.child(
+        .child(badge)
+        .child(
             row()
                 .key("work-status-latency-chip")
                 .shrink_by(0.)
@@ -1590,18 +1626,1048 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
                 .center_y()
                 .radius(6.)
                 .hover(ui.foreground.alpha(0.055))
-                .help(latency_lines.join("\n"))
+                .help(tel.rtt_help)
                 .child(
-                    text(rtt)
+                    text(tel.rtt)
                         .key("work-status-latency")
                         .font(label_font(12., 620.).mono())
-                        .color(text_color)
+                        .color(tel.rtt_color)
                         .nowrap(),
+                ),
+        );
+
+    Some(telemetry)
+}
+
+fn vertical_work_machine_status(ui: &Ui, state: &AppState, collapsed: bool) -> Option<El> {
+    let tel = work_machine_telemetry(ui, state)?;
+    if collapsed {
+        let mut badge = row()
+            .key("work-status-net-chip")
+            .size(26., 22.)
+            .center()
+            .radius(5.)
+            .label(tel.proxy_label)
+            .help(tel.proxy_help)
+            .hover(ui.foreground.alpha(0.055))
+            .child(
+                tel.proxy
+                    .render(ui, icon_size::INLINE)
+                    .key("work-status-net-mode")
+                    .shrink_by(0.),
+            );
+        if tel.proxy.is_error() {
+            badge = badge
+                .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                .border(1., ui.danger.alpha(0.36));
+        }
+        return Some(
+            col()
+                .key("work-machine-status")
+                .w_full()
+                .py(5.)
+                .px(4.)
+                .gap(2.)
+                .center()
+                .shrink_by(0.)
+                .border_sides([0., 0., 1., 0.], ui.hairline)
+                .child(badge)
+                .child(
+                    row()
+                        .key("work-status-latency-chip")
+                        .h(18.)
+                        .px(3.)
+                        .center()
+                        .radius(4.)
+                        .help(tel.rtt_help)
+                        .child(
+                            text(tel.rtt)
+                                .key("work-status-latency")
+                                .font(label_font(10.5, 620.).mono())
+                                .color(tel.rtt_color)
+                                .nowrap(),
+                        ),
                 ),
         );
     }
 
-    Some(telemetry)
+    let mut badge = row()
+        .key("work-status-net-chip")
+        .min_w(0.)
+        .shrink()
+        .h(24.)
+        .px(5.)
+        .gap(5.)
+        .center_y()
+        .radius(6.)
+        .label(tel.proxy_label)
+        .help(tel.proxy_help)
+        .hover(ui.foreground.alpha(0.055))
+        .child(
+            tel.proxy
+                .render(ui, icon_size::INLINE)
+                .key("work-status-net-mode")
+                .shrink_by(0.),
+        )
+        .child(
+            text(tel.proxy_label)
+                .key("work-status-net-label")
+                .font(label_font(12., 560.))
+                .color(if tel.proxy.is_error() {
+                    ui.danger
+                } else {
+                    ui.body
+                })
+                .min_w(0.)
+                .shrink()
+                .truncate_fade(),
+        );
+    if tel.proxy.is_error() {
+        badge = badge
+            .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+            .border(1., ui.danger.alpha(0.36));
+    }
+    Some(
+        row()
+            .key("work-machine-status")
+            .w_full()
+            .h(32.)
+            .px(8.)
+            .gap(4.)
+            .center_y()
+            .shrink_by(0.)
+            .border_sides([0., 0., 1., 0.], ui.hairline)
+            .child(badge)
+            .child(el().grow(1.))
+            .child(
+                row()
+                    .key("work-status-latency-chip")
+                    .shrink_by(0.)
+                    .h(24.)
+                    .px(6.)
+                    .center_y()
+                    .radius(6.)
+                    .hover(ui.foreground.alpha(0.055))
+                    .help(tel.rtt_help)
+                    .child(
+                        text(tel.rtt)
+                            .key("work-status-latency")
+                            .font(label_font(12., 620.).mono())
+                            .color(tel.rtt_color)
+                            .nowrap(),
+                    ),
+            ),
+    )
+}
+
+fn vertical_tab(ui: &Ui, state: &AppState, id: usize, collapsed: bool) -> Option<El> {
+    let view = state.current_view()?;
+    let session = state.session(id)?;
+    let group = view.group_of(id);
+    let members = group.map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
+    let grouped = group.is_some();
+    let active = state.focused_id() == Some(id);
+    let signal = signal_target(state, members.iter().copied());
+    let activate_id = signal
+        .filter(|(badge, _)| *badge != SignalBadge::Working)
+        .map_or(id, |(_, target)| target);
+    let first_name = ui.titles.get(&members[0])?.clone();
+    let label = if grouped && members.len() >= 2 {
+        let second = if activate_id == members[0] {
+            members[1]
+        } else {
+            activate_id
+        };
+        let second_name = ui.titles.get(&second).cloned().unwrap_or_default();
+        if second_name.is_empty() || second_name == first_name {
+            first_name.clone()
+        } else {
+            format!("{first_name} · {second_name}")
+        }
+    } else {
+        first_name.clone()
+    };
+    let help = members
+        .iter()
+        .filter_map(|id| {
+            let session = state.session(*id)?;
+            let title = ui.titles.get(id)?;
+            let full = crate::tab_title::full_title(crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &crate::config::home_dir(),
+            });
+            let name = match signal.filter(|(_, target)| target == id) {
+                Some((badge, _)) => format!("{title} · {}", signal_visuals(ui, badge).2),
+                None => title.clone(),
+            };
+            Some(format!("{name}\n{full}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let menu_only = grouped || state.tab_group_pinned(id);
+    let ended = matches!(
+        session.status(),
+        crate::terminal::SessionStatus::Lost(_)
+            | crate::terminal::SessionStatus::Exited(_)
+            | crate::terminal::SessionStatus::Missing
+    );
+    let indicator = if let Some((status, _)) = signal {
+        let prefix = if status == SignalBadge::Bell {
+            "tab-bell"
+        } else {
+            "tab-signal"
+        };
+        Some(signal_icon(ui, status, format!("{prefix}-{id}")))
+    } else if ended {
+        Some(
+            symbol(&UNPLUG, icon_size::INLINE, ui.muted)
+                .key(format!("tab-status-{id}"))
+                .label(tr!(ui, "switch.treeExited"))
+                .help(tr!(ui, "switch.treeExited")),
+        )
+    } else if matches!(
+        session.status(),
+        crate::terminal::SessionStatus::Connecting(_)
+    ) {
+        Some(
+            symbol(&PLUG, icon_size::INLINE, ui.accent)
+                .key(format!("tab-status-{id}"))
+                .label(tr!(ui, "switch.treeConnecting"))
+                .help(tr!(ui, "switch.treeConnecting")),
+        )
+    } else {
+        None
+    };
+
+    let drag_handler = move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+        const TAB_REORDER_STEP: f32 = 30.;
+        let [window_x, window_y] = drag.window_point();
+        match drag.phase {
+            Phase::Down => {
+                s.tab_drag = Some(TabDrag {
+                    terminal: id,
+                    anchor: window_y,
+                    window_x,
+                    window_y,
+                    dx: 0.,
+                    dy: 0.,
+                    vertical: true,
+                    reordered: false,
+                });
+            }
+            Phase::Move => {
+                let mut step = 0isize;
+                if let Some(d) = s.tab_drag.as_mut() {
+                    d.window_x = window_x;
+                    d.window_y = window_y;
+                    d.dx = drag.dx;
+                    d.dy = drag.dy;
+                    if d.dx.abs() <= TAB_DROP_DISTANCE {
+                        let dy = window_y - d.anchor;
+                        if dy >= TAB_REORDER_STEP {
+                            step = 1;
+                        } else if dy <= -TAB_REORDER_STEP {
+                            step = -1;
+                        }
+                    }
+                }
+                if step != 0
+                    && s.move_tab_unit(id, step)
+                    && let Some(d) = s.tab_drag.as_mut()
+                {
+                    d.anchor = window_y;
+                    d.reordered = true;
+                }
+            }
+            Phase::Up => {
+                let drop_target = s.active_split_drop_target().map(|(_, t, _)| t);
+                let dropped = s.tab_drag.take();
+                if drag.cancelled() {
+                    return;
+                }
+                if dropped.as_ref().is_some_and(|d| d.reordered) {
+                    tx.animated();
+                    s.activate_terminal(id);
+                    s.save();
+                } else if let Some(target) = drop_target {
+                    tx.animated();
+                    s.apply_split_drop(id, target);
+                } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
+                    tx.animated();
+                    s.activate_terminal(activate_id);
+                }
+            }
+        }
+    };
+
+    let dragging_to_split = state
+        .tab_drag
+        .as_ref()
+        .is_some_and(|d| d.terminal == id && !d.reordered && d.split_pull() > TAB_DROP_DISTANCE);
+
+    if collapsed {
+        let status_glyph = if let Some(ind) = indicator {
+            ind
+        } else if grouped {
+            symbol(&SPLIT, 15., if active { ui.accent } else { ui.muted })
+        } else {
+            idle_icon_sized(ui, format!("tab-idle-{id}"), 15.)
+        };
+        let mut tile = row()
+            .key(format!("terminal-tab-{id}"))
+            .role("tab")
+            .label(help.clone())
+            .help(help)
+            .w_full()
+            .h(34.)
+            .center()
+            .radius(7.)
+            .cursor(rune::Cursor::Pointer)
+            .hover(ui.foreground.alpha(0.06))
+            .fill(if active {
+                ui.foreground.alpha(0.095)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .opacity(if dragging_to_split { 0.55 } else { 1. })
+            .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
+            .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
+            .on_middle_press(move |s: &mut AppState| {
+                if !menu_only {
+                    s.request_close(id)
+                }
+            })
+            .on_drag(drag_handler)
+            .child(
+                row()
+                    .key(format!("tab-leading-{id}"))
+                    .size(20., 20.)
+                    .center()
+                    .child(status_glyph),
+            );
+        if active {
+            tile = tile.child(
+                el().key(format!("tab-active-bar-{id}"))
+                    .inert()
+                    .absolute(0., 9.)
+                    .size(3., 16.)
+                    .radius(1.5)
+                    .fill(ui.accent),
+            );
+        }
+        return Some(tile);
+    }
+
+    if let Some((renaming_id, field)) = &state.tab_renaming
+        && *renaming_id == id
+    {
+        return Some(
+            row()
+                .key(format!("terminal-tab-{id}"))
+                .role("tab")
+                .w_full()
+                .h(32.)
+                .px(6.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.raised)
+                .child(
+                    text_input(field, field_font())
+                        .key(RENAME_FIELD)
+                        .label(tr!(ui, "terminal.rename"))
+                        .single_line()
+                        .grow(1.)
+                        .h(24.)
+                        .px(6.)
+                        .py(2.)
+                        .radius(5.)
+                        .fill(ui.field_bg)
+                        .border(1., ui.accent)
+                        .color(ui.foreground)
+                        .on_edit(|s: &mut AppState| s.tab_rename_field())
+                        .on_submit(|s: &mut AppState, _: &mut Tx| {
+                            s.commit_tab_rename();
+                        })
+                        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename()),
+                ),
+        );
+    }
+
+    let program_glyph = program_icon(&label, grouped);
+    let resting_icon = if let Some(ind) = indicator {
+        ind
+    } else {
+        let color = if grouped {
+            ui.accent
+        } else if active {
+            ui.body
+        } else {
+            ui.faint
+        };
+        symbol(program_glyph, icon_size::INLINE, color)
+    };
+    let options = tr!(ui, "terminal.options");
+    let leading = row()
+        .key(format!("tab-leading-{id}"))
+        .size(20., 22.)
+        .shrink_by(0.)
+        .center();
+    let leading_slot = if active && !menu_only {
+        button(ui, leading)
+            .key(format!("tab-options-{id}"))
+            .radius(5.)
+            .role("button")
+            .label(options)
+            .help(options)
+            .hover_group()
+            .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
+            .child(resting_icon.group_opacity(1., 0.))
+            .child(
+                symbol(&MORE, 15., ui.foreground)
+                    .absolute(2.5, 3.5)
+                    .group_opacity(0., 1.),
+            )
+    } else {
+        leading.inert().child(resting_icon)
+    };
+    let trailing = button(ui, row())
+        .size(20., 20.)
+        .shrink_by(0.)
+        .center()
+        .radius(5.)
+        .role("button")
+        .group_opacity(0., 1.);
+    let trailing = if menu_only {
+        trailing
+            .key(format!("tab-options-{id}"))
+            .label(options)
+            .help(options)
+            .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
+            .child(symbol(&MORE, 14., ui.muted))
+    } else {
+        let close = tr!(ui, "terminal.close");
+        trailing
+            .key(format!("close-tab-{id}"))
+            .label(close)
+            .help(tooltip::action_for(
+                close,
+                state,
+                crate::shortcuts::ShortcutAction::CloseTerminal,
+            ))
+            .on_press(move |s: &mut AppState| s.request_close(id))
+            .child(symbol(&CLOSE, 13., ui.muted))
+    };
+
+    let mut row_el = row()
+        .key(format!("terminal-tab-{id}"))
+        .role("tab")
+        .label(help.clone())
+        .w_full()
+        .h(32.)
+        .pl(8.)
+        .pr(3.)
+        .gap(5.)
+        .center_y()
+        .radius(7.)
+        .hover_group()
+        .hover(ui.foreground.alpha(0.055))
+        .cursor(rune::Cursor::Pointer)
+        .fill(rune::Color::TRANSPARENT)
+        .opacity(if dragging_to_split { 0.55 } else { 1. })
+        .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_terminal_rename(id, tx))
+        .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
+        .on_middle_press(move |s: &mut AppState| {
+            if !menu_only {
+                s.request_close(id)
+            }
+        })
+        .on_drag(drag_handler);
+
+    if active {
+        let mut active_bg = col()
+            .key(format!("tab-active-bg-{id}"))
+            .inert()
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .radius(7.)
+            .fill(ui.foreground.alpha(0.09));
+        if !ui.reduce_motion {
+            active_bg = active_bg
+                .matched("active-tab-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.04));
+        }
+        row_el = row_el.child(active_bg);
+    }
+
+    let mut title = text(label.clone())
+        .key(format!("tab-label-{id}"))
+        .help(help)
+        .min_w(0.)
+        .grow(1.)
+        .truncate_fade()
+        .font(label_font(13., if active { 590. } else { 520. }))
+        .color(if active { ui.foreground } else { ui.muted });
+    if grouped {
+        if let Some(sep) = label.find(" · ") {
+            let sep_end = sep + " · ".len();
+            title = title.spans([rune::Span::new(sep, sep_end).color(ui.faint)]);
+        }
+    } else if let Some(sep) = label.find(" · ") {
+        let sep_end = sep + " · ".len();
+        if sep > 0 && sep_end < label.len() {
+            title = title.spans([
+                rune::Span::new(0, sep).color(if active { ui.muted } else { ui.faint }),
+                rune::Span::new(sep, sep_end).color(ui.faint),
+            ]);
+        }
+    }
+
+    row_el = row_el.child(leading_slot).child(title);
+    let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
+        let resolved = state.terminal_network_state(member);
+        resolved.is_stale_proxy().then(|| {
+            resolved
+                .reason
+                .clone()
+                .unwrap_or_else(|| tr!(ui, "netState.staleUpstream").to_owned())
+        })
+    });
+    if let Some(reason) = stale_proxy_reason {
+        let help_text = tr!(ui, "tabs.staleProxyHelp", reason = reason);
+        row_el = row_el.child(
+            row()
+                .key(format!("tab-stale-proxy-{id}"))
+                .shrink_by(0.)
+                .h(18.)
+                .px(4.5)
+                .center()
+                .radius(4.5)
+                .fill(ui.danger.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                .border(1., ui.danger.alpha(if ui.dark { 0.36 } else { 0.30 }))
+                .label(tr!(ui, "tabs.staleProxy"))
+                .help(help_text)
+                .child(ProxyIcon::Stale.render(ui, icon_size::BADGE)),
+        );
+    }
+    if state.tab_group_pinned(id) {
+        let pinned = tr!(ui, "tools.isPinned");
+        row_el = row_el.child(
+            symbol(&PIN, icon_size::BADGE, ui.accent)
+                .key(format!("tab-pin-{id}"))
+                .label(pinned)
+                .help(pinned),
+        );
+    }
+    if grouped {
+        row_el = row_el.child(
+            row()
+                .key(format!("tab-split-{id}"))
+                .shrink_by(0.)
+                .center()
+                .h(18.)
+                .min_w(18.)
+                .px(4.)
+                .radius(4.)
+                .fill(ui.foreground.alpha(0.09))
+                .child(
+                    text(members.len().to_string())
+                        .font(label_font(11.5, 550.).mono())
+                        .color(ui.muted),
+                ),
+        );
+    }
+    row_el = row_el.child(trailing);
+    if let Some(target) = ui.return_highlight
+        && members.contains(&target)
+        && !state.visible_ids().contains(&target)
+    {
+        row_el = row_el.child(return_highlight(ui, target, 7.));
+    }
+    Some(row_el)
+}
+
+/// Left sidebar card for Vertical Tabs mode (forming a two-card shell with the terminal card).
+pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
+    let chrome = ui.panel.chrome;
+    let collapsed = state.config.vertical_tab_collapsed;
+
+    let mut card = col()
+        .key("vertical-tab-rail")
+        .w(rail_w)
+        .h_full()
+        .shrink_by(0.)
+        .radius(CARD_RADIUS)
+        .fill(ui.panel_bg)
+        .border(1., ui.hairline);
+
+    if collapsed {
+        if chrome.leading > 0.0 {
+            // Clear native macOS traffic lights cleanly at top of the collapsed rail.
+            card = card
+                .child(
+                    el().key("vertical-rail-chrome-spacer")
+                        .w_full()
+                        .h(34.)
+                        .shrink_by(0.)
+                        .window_drag(),
+                )
+                .child(
+                    row()
+                        .key("vertical-rail-header")
+                        .w_full()
+                        .h(34.)
+                        .px(4.)
+                        .gap(4.)
+                        .center()
+                        .shrink_by(0.)
+                        .window_drag()
+                        .border_sides([0., 0., 1., 0.], ui.hairline)
+                        .child(chrome::vertical_context_button(ui, state, true))
+                        .child(
+                            glyph_button(
+                                ui,
+                                "vertical-rail-toggle",
+                                tr!(ui, "sidebar.expand"),
+                                &RIGHT,
+                                |s, _| s.toggle_vertical_tab_collapsed(),
+                            )
+                            .size(28., 28.),
+                        ),
+                );
+        } else {
+            card = card.child(
+                col()
+                    .key("vertical-rail-header")
+                    .w_full()
+                    .py(6.)
+                    .gap(4.)
+                    .center()
+                    .shrink_by(0.)
+                    .window_drag()
+                    .border_sides([0., 0., 1., 0.], ui.hairline)
+                    .child(
+                        glyph_button(
+                            ui,
+                            "vertical-rail-toggle",
+                            tr!(ui, "sidebar.expand"),
+                            &RIGHT,
+                            |s, _| s.toggle_vertical_tab_collapsed(),
+                        )
+                        .size(28., 28.),
+                    )
+                    .child(chrome::vertical_context_button(ui, state, true)),
+            );
+        }
+    } else {
+        // Row 1: Traffic-light safe zone on left + Overview jump button + Collapse button.
+        // Card top is CARD_PAD_TOP (5.0); header h=34.0 puts vertical center at y=22.0 (= TITLEBAR_HEIGHT/2).
+        let leading_pad = (chrome.leading - CARD_PAD_X + 6.0).max(8.0);
+        card = card.child(
+            row()
+                .key("vertical-rail-header")
+                .w_full()
+                .h(34.)
+                .pl(leading_pad)
+                .pr(6.)
+                .gap(4.)
+                .center_y()
+                .shrink_by(0.)
+                .window_drag()
+                .preserve_focus_on_press(true)
+                .border_sides([0., 0., 1., 0.], ui.hairline)
+                .child(chrome::vertical_context_button(ui, state, false))
+                .child(
+                    glyph_button(
+                        ui,
+                        "vertical-rail-toggle",
+                        tr!(ui, "sidebar.collapse"),
+                        &LEFT,
+                        |s, _| s.toggle_vertical_tab_collapsed(),
+                    )
+                    .size(26., 26.),
+                ),
+        );
+    }
+
+    // Row 2: Machine outbound proxy mode ("直连"/"环境代理") + numeric RTT ("12 ms").
+    card = card.children(vertical_work_machine_status(ui, state, collapsed));
+
+    if !collapsed && state.machine_home.is_some() {
+        let mut home_row = row()
+            .w_full()
+            .h(30.)
+            .px(8.)
+            .gap(6.)
+            .center_y()
+            .shrink_by(0.)
+            .border_sides([0., 0., 1., 0.], ui.hairline);
+        if state
+            .pages
+            .get(&state.config.active_page_id)
+            .and_then(|v| v.active)
+            .is_some()
+        {
+            home_row = home_row.child(
+                glyph_button(ui, "home-back", tr!(ui, "home.back"), &BACK, |s, _| {
+                    s.leave_machine_home()
+                })
+                .size(24., 24.),
+            );
+        }
+        home_row = home_row.child(
+            text(tr!(ui, "home.caption"))
+                .font(label_font(12., 600.))
+                .color(ui.body)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        );
+        card = card.child(home_row);
+    }
+
+    // Section 3: Vertical scrollable terminal list (full rows when expanded, status icons when collapsed).
+    let mut strip = col()
+        .key("tab-strip")
+        .scroll(rune::ScrollSpec::default())
+        .scroll_fade(rune::ScrollFade::feather(12.0))
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(if collapsed { 5. } else { 6. })
+        .py(6.)
+        .gap(if collapsed { 4. } else { 2. });
+    if let Some(view) = state.current_view() {
+        for id in view.units() {
+            if let Some(item) = vertical_tab(ui, state, id, collapsed) {
+                strip = strip.child(item);
+            }
+        }
+    }
+    card = card.child(strip);
+
+    // Section 4: Footer (transient upload/update/return cues + New Terminal & Split actions).
+    let mut footer = col()
+        .key("vertical-rail-footer")
+        .w_full()
+        .px(if collapsed { 5. } else { 6. })
+        .py(6.)
+        .gap(5.)
+        .shrink_by(0.)
+        .border_sides([1., 0., 0., 0.], ui.hairline);
+
+    #[cfg(unix)]
+    if let Some(session) = state.focused_session() {
+        if state.is_uploading(session.id) {
+            let id = session.id;
+            let cancelling = state.is_cancelling_upload(id);
+            let help = if cancelling {
+                tr!(ui, "upload.cancelling")
+            } else {
+                tr!(ui, "paste.uploading")
+            };
+            let mut progress = row()
+                .key("paste-progress")
+                .w_full()
+                .center()
+                .gap(4.)
+                .help(help)
+                .child(spinner(ui, 14., ui.accent));
+            if !cancelling && !collapsed {
+                progress = progress.child(
+                    glyph_button(
+                        ui,
+                        "cancel-upload",
+                        tr!(ui, "upload.cancel"),
+                        &CLOSE,
+                        move |s, _| s.cancel_upload(id),
+                    )
+                    .size(22., 22.),
+                );
+            }
+            footer = footer.child(progress);
+        }
+        if state.has_deferred_paste(session.id) && !collapsed {
+            let id = session.id;
+            let insert_label = tr!(ui, "paste.insert");
+            footer = footer.child(
+                button(ui, row())
+                    .key("insert-path")
+                    .role("button")
+                    .label(insert_label)
+                    .w_full()
+                    .h(26.)
+                    .px(8.)
+                    .gap(5.)
+                    .center()
+                    .radius(6.)
+                    .fill(ui.accent.alpha(0.14))
+                    .on_press(move |s: &mut AppState| s.take_deferred_paste(id))
+                    .child(symbol(&SEND, 12., ui.accent))
+                    .child(
+                        text(insert_label)
+                            .font(label_font(12., 600.))
+                            .color(ui.accent)
+                            .nowrap(),
+                    ),
+            );
+        }
+    }
+
+    if let Some(update) = state.updater.available() {
+        let label = format!("v{}", update.version);
+        let hint = tr!(ui, "update.badge", version = update.version);
+        let btn = button(ui, row())
+            .key("update-available")
+            .role("button")
+            .label(hint.clone())
+            .help(hint)
+            .w_full()
+            .h(26.)
+            .px(if collapsed { 0. } else { 8. })
+            .gap(5.)
+            .center()
+            .radius(6.)
+            .fill(ui.accent.alpha(0.14))
+            .on_press(|s: &mut AppState| s.open_update_settings())
+            .child(symbol(&IMPORT, 13., ui.accent))
+            .children((!collapsed).then(|| {
+                text(label)
+                    .font(label_font(12., 600.))
+                    .color(ui.accent)
+                    .nowrap()
+            }));
+        footer = footer.child(btn);
+    }
+
+    if state.can_return_from_attention() {
+        let label = tr!(ui, "notify.returnPrevious");
+        footer = footer.child(
+            button(ui, row())
+                .key("top-attention-return")
+                .role("button")
+                .label(tr!(ui, "notify.returnPreviousHelp"))
+                .on_hover_change(|s: &mut AppState, inside, _: &mut Tx| s.return_hovered = inside)
+                .w_full()
+                .h(28.)
+                .px(if collapsed { 0. } else { 8. })
+                .gap(5.)
+                .center()
+                .radius(6.)
+                .fill(ui.raised)
+                .border(1., ui.border)
+                .on_press(|s: &mut AppState| {
+                    s.return_from_attention();
+                })
+                .child(symbol(&BACK, icon_size::INLINE, ui.body))
+                .children((!collapsed).then(|| {
+                    text(label)
+                        .font(label_font(12., 600.))
+                        .color(ui.body)
+                        .nowrap()
+                })),
+        );
+    }
+
+    if state.machine_home.is_none() {
+        let add_label = tr!(ui, "terminal.add");
+        let add_help = tooltip::action_for(
+            add_label,
+            state,
+            crate::shortcuts::ShortcutAction::AddTerminal,
+        );
+        let grouped = state.active_group().is_some();
+        let composer_open = matches!(state.panel, Panel::SplitComposer);
+        let split_label = if grouped {
+            tr!(ui, "split.edit")
+        } else {
+            tr!(ui, "split.create")
+        };
+        let split_btn = button(ui, row())
+            .key("split-composer-toggle")
+            .role("button")
+            .checked(composer_open)
+            .label(split_label)
+            .help(tooltip::action_detail(
+                split_label,
+                tr!(ui, "tooltip.splitDetail"),
+            ))
+            .size(if collapsed { 32. } else { 28. }, 28.)
+            .center()
+            .radius(6.)
+            .shrink_by(0.)
+            .fill(if composer_open || grouped {
+                ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(|s: &mut AppState| s.toggle_split_composer())
+            .child(symbol(
+                &SPLIT,
+                15.,
+                if composer_open || grouped {
+                    ui.accent
+                } else {
+                    ui.muted
+                },
+            ));
+
+        if collapsed {
+            footer = footer.child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .center()
+                    .child(
+                        glyph_button_tip(ui, "add-terminal", add_label, add_help, &PLUS, |s, _| {
+                            s.add_terminal()
+                        })
+                        .size(32., 28.),
+                    )
+                    .child(split_btn),
+            );
+        } else {
+            footer = footer.child(
+                row()
+                    .w_full()
+                    .gap(4.)
+                    .center_y()
+                    .child(
+                        button(ui, row())
+                            .key("add-terminal")
+                            .role("button")
+                            .label(add_label)
+                            .help(add_help)
+                            .h(28.)
+                            .min_w(0.)
+                            .grow(1.)
+                            .px(8.)
+                            .gap(6.)
+                            .center_y()
+                            .radius(6.)
+                            .hover(ui.foreground.alpha(0.06))
+                            .on_press(|s: &mut AppState| s.add_terminal())
+                            .child(symbol(&PLUS, 14., ui.body).shrink_by(0.))
+                            .child(
+                                text(add_label)
+                                    .font(label_font(12.2, 560.))
+                                    .color(ui.body)
+                                    .min_w(0.)
+                                    .grow(1.)
+                                    .truncate_fade(),
+                            ),
+                    )
+                    .child(split_btn),
+            );
+        }
+    }
+
+    card.child(footer)
+}
+
+/// Resizable mid-seam divider between the left vertical tab card and the right terminal card.
+/// Highlights bright red (`ui.danger`) when dragged past the hard right width limit so the
+/// sidebar can never crowd the terminal pane.
+pub(super) fn vertical_tab_divider(ui: &Ui, state: &AppState) -> El {
+    let dragging = state.vertical_tab_drag.is_some();
+    let at_limit = dragging && state.vertical_tab_at_limit;
+    let window_w = ui.panel.width;
+    let chrome_leading = ui.panel.chrome.leading;
+    let line = if at_limit {
+        el().key("vertical-tab-divider-line")
+            .w(2.5)
+            .h_full()
+            .radius(1.25)
+            .fill(ui.danger)
+            .box_shadow(rune::Shadow {
+                blur: 8.0,
+                color: ui.danger.alpha(0.55),
+                ..Default::default()
+            })
+    } else if dragging {
+        el().key("vertical-tab-divider-line")
+            .w(2.)
+            .h_full()
+            .radius(1.)
+            .fill(ui.accent)
+    } else {
+        el().key("vertical-tab-divider-line")
+            .w(2.)
+            .h(36.)
+            .radius(1.)
+            .fill(ui.foreground.alpha(0.0))
+    };
+
+    let mut track = row()
+        .key("vertical-tab-divider")
+        .role("separator")
+        .w(DOCK_GAP)
+        .h_full()
+        .shrink_by(0.)
+        .center()
+        .radius(4.)
+        .cursor(rune::Cursor::ResizeColumn)
+        .preserve_focus_on_press(true)
+        .help(tr!(ui, "split.resize"))
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+            const COLLAPSE_SNAP_W: f32 = 120.0;
+            const EXPAND_SNAP_W: f32 = 148.0;
+            let [wx, _] = drag.window_point();
+            let (min_w, max_w) = AppState::vertical_tab_bounds(window_w, chrome_leading);
+            let collapsed_w = AppState::vertical_tab_collapsed_width(chrome_leading);
+            match drag.phase {
+                Phase::Down => {
+                    let start_w = if s.config.vertical_tab_collapsed {
+                        collapsed_w
+                    } else {
+                        s.config.vertical_tab_width.clamp(min_w, max_w)
+                    };
+                    s.vertical_tab_drag = Some((wx, start_w));
+                    s.vertical_tab_at_limit = false;
+                }
+                Phase::Move => {
+                    if let Some((start_x, start_w)) = s.vertical_tab_drag {
+                        let raw_w = start_w + (wx - start_x);
+                        if s.config.vertical_tab_collapsed {
+                            if raw_w >= EXPAND_SNAP_W {
+                                s.config.vertical_tab_collapsed = false;
+                                s.config.vertical_tab_width = raw_w.clamp(min_w, max_w);
+                                s.vertical_tab_at_limit = raw_w > max_w + 1.0;
+                            } else {
+                                s.vertical_tab_at_limit = false;
+                            }
+                        } else if raw_w < COLLAPSE_SNAP_W {
+                            s.config.vertical_tab_collapsed = true;
+                            s.vertical_tab_at_limit = false;
+                        } else {
+                            s.config.vertical_tab_width = raw_w.clamp(min_w, max_w);
+                            s.vertical_tab_at_limit = raw_w > max_w + 1.0;
+                        }
+                    }
+                }
+                Phase::Up => {
+                    let was_dragging = s.vertical_tab_drag.take().is_some();
+                    s.vertical_tab_at_limit = false;
+                    if was_dragging {
+                        s.save();
+                    }
+                }
+            }
+        });
+    if at_limit {
+        track = track.fill(ui.danger.alpha(0.14));
+    } else if dragging {
+        track = track.fill(ui.accent.alpha(0.10));
+    } else {
+        track = track
+            .hover(ui.accent.alpha(0.14))
+            .press(ui.accent.alpha(0.22));
+    }
+    track.child(line)
 }
 
 pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
@@ -1824,10 +2890,10 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
     bar
 }
 
-pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
+pub(super) fn link_preview(ui: &Ui, state: &AppState, stage_height: f32) -> Option<El> {
     let preview = state.link_preview()?;
     let max_w = (state.main_width - 24.).clamp(96., 420.);
-    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM - 34.).max(8.);
+    let bottom = (stage_height - 34.).max(8.);
     Some(
         row()
             .key("link-preview-pill")
@@ -1904,18 +2970,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stale_proxy_does_not_emit_tab_signal_badge() {
-        use crate::config::NetworkShareMode;
         use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
         use crate::network_state::{
-            CachedTerminalNet, HelperDeployStatus, TerminalNetCapability, TerminalNetDriver,
-            TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo,
+            CachedTerminalNet, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
+            TerminalNetRequested, TerminalNetworkInfo,
         };
 
         let mut cfg = crate::config::AppConfig::default();
         let mut machine = crate::config::Machine::ssh("gpu-box", "gpu-box.invalid");
         machine.share_network = true;
-        machine.network_share_mode = NetworkShareMode::Auto;
-        let host = machine.id.clone();
         let page = crate::config::WorkPage::new("work", &machine);
         let page_id = page.id.clone();
         cfg.active_page_id = page_id.clone();
@@ -1955,12 +3018,9 @@ mod tests {
                     reason: None,
                     upstream_port: Some(21000),
                     upstream_generation: 1,
-                    cgroup_id: None,
                 },
-                helper_generation: 0,
             },
         );
-        state.net_ui.helper.entry(host).or_default().status = HelperDeployStatus::Missing;
         assert_eq!(signal_badge_for(&state, [2].into_iter()), None);
 
         // Real program Error alert still surfaces cleanly on the background tab.

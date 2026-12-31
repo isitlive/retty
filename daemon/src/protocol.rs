@@ -20,7 +20,7 @@ pub(crate) const MUX_ENDED_FRAME: u8 = 0x85;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        21
+        22
     };
 }
 
@@ -163,9 +163,8 @@ impl SessionCapabilities {
 pub enum RequestedNetMode {
     #[default]
     Off,
+    #[serde(alias = "auto", alias = "tun")]
     EnvOnly,
-    Auto,
-    Tun,
 }
 
 /// Actual network driver applied when a PTY session was spawned.
@@ -174,8 +173,8 @@ pub enum RequestedNetMode {
 pub enum ActualNetDriver {
     None,
     Env,
-    Ebpf,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -215,8 +214,6 @@ pub struct SessionNetworkInfo {
     pub upstream_port: Option<u16>,
     #[serde(default)]
     pub upstream_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgroup_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -461,19 +458,6 @@ pub(crate) enum Request {
         name: String,
         bytes: u64,
     },
-    /// Probes local `retty-net-helper` state directly inside the daemon (avoids an extra SSH shell).
-    ProbeHelper {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        staged_path: Option<PathBuf>,
-    },
-    /// Dynamically attaches, re-targets, or detaches live PTY sessions on the shared network stack.
-    ReconfigureNetwork {
-        mode: RequestedNetMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        upstream: Option<String>,
-        #[serde(default)]
-        generation: u64,
-    },
     /// Streams a file directly into `~/.retty/{cache|inbox}/<uuid>/<name>` over `daemon.sock`.
     /// After `Response::Ack`, the caller streams exact `bytes` followed by a 32-byte raw SHA-256 digest.
     CachePut {
@@ -513,6 +497,48 @@ pub(crate) enum Request {
         id: SessionId,
         ms: u64,
     },
+    /// Protocol 22: returns workspace blackboard anchors, pins, and recent message index.
+    BoardShow {
+        board: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        #[serde(default)]
+        full: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<String>,
+    },
+    /// Protocol 22: reads specific messages, ranges, pagination windows, causal chains, or a pin.
+    BoardRead {
+        board: String,
+        query: crate::board::BoardReadQuery,
+    },
+    /// Protocol 22: searches pins and message history by text and structured filters.
+    BoardSearch {
+        board: String,
+        query: crate::board::BoardSearchQuery,
+    },
+    /// Protocol 22: updates or removes a pinned anchor (`goal`/`rules`) or named pin card.
+    BoardPin {
+        board: String,
+        pin: crate::board::BoardPinOp,
+    },
+    /// Protocol 22: appends a structured message with Markdown body to a workspace blackboard.
+    BoardPost {
+        board: String,
+        post: crate::board::BoardPostRequest,
+    },
+    /// Protocol 22: blocks without polling until matching board messages, anchor updates, or lifecycle stop.
+    BoardWait {
+        board: String,
+        wait: crate::board::BoardWaitRequest,
+    },
+    /// Protocol 22: pauses, resumes, marks done, configures round limit, or archives a blackboard.
+    BoardControl {
+        board: String,
+        control: crate::board::BoardControlOp,
+    },
 }
 
 /// Single directory entry returned by `Request::ListDir`.
@@ -531,33 +557,6 @@ pub struct DirListing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<PathBuf>,
     pub entries: Vec<DirEntryInfo>,
-}
-
-/// Host-side probe summary returned by `Request::ProbeHelper`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct HelperProbeInfo {
-    pub socket_path: String,
-    pub helper_running: bool,
-    pub ebpf_ready: bool,
-    pub ipv6_ready: bool,
-    #[serde(default)]
-    pub binary_lookup: bool,
-    #[serde(default)]
-    pub hot_reload: bool,
-    pub installed: bool,
-    pub is_root: bool,
-    pub staged_exists: bool,
-    #[serde(default)]
-    pub expected_protocol: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_protocol: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_build: Option<String>,
-    pub expected_build: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,9 +655,15 @@ pub(crate) enum Response {
     MeshPeers(Vec<crate::MeshPeer>),
     MeshExec(crate::MeshExecResult),
     MeshSent(crate::MeshSendResult),
-    HelperProbe(HelperProbeInfo),
     CachePath(PathBuf),
     Dir(DirListing),
+    BoardSnapshot(crate::board::BoardSnapshot),
+    BoardRead(crate::board::BoardReadResult),
+    BoardSearch(crate::board::BoardSearchResult),
+    BoardPin(crate::board::BoardPinResult),
+    BoardPosted(crate::board::BoardPostedResult),
+    BoardWait(crate::board::BoardWaitResult),
+    BoardControl(crate::board::BoardControlResult),
     Ack,
     Error { code: ErrorCode, message: String },
 }
@@ -1058,14 +1063,13 @@ mod tests {
         let mut current = serde_json::to_value(SessionInfo {
             capabilities: SessionCapabilities::CURRENT,
             network: Some(SessionNetworkInfo {
-                requested: RequestedNetMode::Auto,
-                actual_driver: ActualNetDriver::Ebpf,
+                requested: RequestedNetMode::EnvOnly,
+                actual_driver: ActualNetDriver::Env,
                 health: SessionNetHealth::Working,
                 capability: SessionNetCapability::DualStack,
                 reason: None,
                 upstream_port: Some(21000),
                 upstream_generation: 3,
-                cgroup_id: Some(99),
             }),
             ..old
         })
@@ -1082,18 +1086,31 @@ mod tests {
                 n.capability,
                 n.upstream_port,
                 n.upstream_generation,
-                n.cgroup_id
             )),
             Some((
-                RequestedNetMode::Auto,
-                ActualNetDriver::Ebpf,
+                RequestedNetMode::EnvOnly,
+                ActualNetDriver::Env,
                 SessionNetHealth::Working,
                 SessionNetCapability::DualStack,
                 Some(21000),
                 3,
-                Some(99),
             ))
         );
+
+        // Legacy holder payload containing removed `auto` / `ebpf` / `cgroup_id` decodes safely.
+        let legacy_ebpf = serde_json::json!({
+            "requested": "auto",
+            "actual_driver": "ebpf",
+            "health": "working",
+            "capability": "dual_stack",
+            "upstream_port": 21000,
+            "upstream_generation": 1,
+            "cgroup_id": 42
+        });
+        let legacy_net: SessionNetworkInfo = serde_json::from_value(legacy_ebpf).unwrap();
+        assert_eq!(legacy_net.requested, RequestedNetMode::EnvOnly);
+        assert_eq!(legacy_net.actual_driver, ActualNetDriver::Unknown);
+        assert_eq!(legacy_net.upstream_port, Some(21000));
     }
 
     #[test]
@@ -1129,14 +1146,6 @@ mod tests {
         );
 
         let wave2_reqs = [
-            Request::ProbeHelper {
-                staged_path: Some(PathBuf::from("/tmp/net-helper")),
-            },
-            Request::ReconfigureNetwork {
-                mode: RequestedNetMode::Auto,
-                upstream: Some("127.0.0.1:21000".into()),
-                generation: 3,
-            },
             Request::CachePut {
                 name: "report.pdf".into(),
                 bytes: 128,

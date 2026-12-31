@@ -754,16 +754,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "retty-net-helper"
-version = "2.8.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "retty-vt"
 version = "2.8.0"
 dependencies = [

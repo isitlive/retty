@@ -58,7 +58,6 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                         .config
                         .page(&s.page_id)
                         .is_some_and(|p| p.machine_id == *machine_id),
-                    crate::manage::DeleteTarget::UninstallNetHelper(_) => false,
                 }
         })
         .count();
@@ -100,18 +99,6 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                     name = host.display_name(ui.messages)
                 ),
                 message: tr!(ui, "components.daemonUninstallPrompt", count = count),
-                action: tr!(ui, "components.uninstallConfirm"),
-            })
-        }
-        crate::manage::DeleteTarget::UninstallNetHelper(id) => {
-            let host = state.config.machine(id)?;
-            Some(Prompt {
-                title: tr!(
-                    ui,
-                    "components.helperUninstallTitle",
-                    name = host.display_name(ui.messages)
-                ),
-                message: tr!(ui, "components.helperUninstallPrompt").into(),
                 action: tr!(ui, "components.uninstallConfirm"),
             })
         }

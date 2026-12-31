@@ -228,24 +228,9 @@ pub(super) fn view(ui: &Ui) -> El {
             tr!(ui, "help.legendNetEnvDesc"),
         ),
         proxy_entry(
-            "help-legend-transparent",
-            ProxyIcon::Transparent,
-            tr!(ui, "help.legendNetTransparentDesc"),
-        ),
-        proxy_entry(
-            "help-legend-mixed",
-            ProxyIcon::Mixed,
-            tr!(ui, "tooltip.netMixedDetail"),
-        ),
-        proxy_entry(
             "help-legend-stale",
             ProxyIcon::Stale,
             tr!(ui, "help.legendNetStaleDesc"),
-        ),
-        proxy_entry(
-            "help-legend-failed",
-            ProxyIcon::Failed,
-            tr!(ui, "tooltip.netFailedDetail"),
         ),
     ];
 

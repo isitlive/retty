@@ -42,7 +42,7 @@
 - **Linux（Debian / Ubuntu 示例）**：
   ```sh
   sudo apt-get install -y --no-install-recommends \
-    pkg-config clang binutils linux-libc-dev \
+    pkg-config \
     libxkbcommon-dev libwayland-dev libfontconfig1-dev \
     libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
   ```
@@ -70,10 +70,9 @@ cargo check --workspace --locked
 | --- | --- |
 | `core/`（`retty-core`） | 纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`） |
 | `src/`（`retty`） | Rune 原生桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，承载 `retty-vt` 与 GPU 渲染数据面） |
-| `daemon/`（`retty-daemon`） | 单机/远端守护进程（`HostMux` / `pty-holder` / `outbox` / `cache` / `inbox` / Mesh Relay / CLI 与 `retty skill`） |
+| `daemon/`（`retty-daemon`） | 协议 22 单机/远端守护进程（`HostMux` / `pty-holder` / Workspace 黑板 `boards` / `outbox` / `cache` / `inbox` / Mesh Relay / CLI 与 `retty skill`） |
 | `vt/`（`retty-vt`） | 零 UI 依赖的 VT100/ANSI/OSC 解析器与软折行重排 |
-| `net/`（`retty-net`） | `#![forbid(unsafe_code)]` 链接识别、端口转发、反向混合代理、Fake-IP DNS、透明桥接与 Blind Relay |
-| `net-helper/`（`retty-net-helper`） | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（仅由用户显式 `sudo` 安装） |
+| `net/`（`retty-net`） | `#![forbid(unsafe_code)]` 链接识别、端口转发、反向混合代理与 Blind Relay |
 | `i18n/app/` | 桌面端中英文案（`zh-CN.json`、`en.json`，`build.rs` 编译期校验键集一致） |
 | `fuzz/` | `cargo-fuzz` 模糊测试目标 |
 | `website/` | VitePress 中英双语文档站 |
@@ -103,7 +102,7 @@ cargo check --workspace --locked
 1. `cargo fmt --all -- --check`
 2. `python3 -I -m unittest discover -s scripts -p 'test_*.py' -v`
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-4. `cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl`
+4. `cargo check -p retty-daemon --locked --target x86_64-unknown-linux-musl`
 5. `cargo test --workspace --locked`
 6. `python3 -I scripts/check_skill_version.py --cargo-check-cli`
 

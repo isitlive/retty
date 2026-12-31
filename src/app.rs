@@ -280,6 +280,14 @@ pub struct AppState {
     pub(crate) overview_detail_at_limit: bool,
     /// Measured outer width of the Overview Graph + Inspector split container.
     pub(crate) overview_split_width: f32,
+    /// Active drag anchor `(start_window_x, start_width)` for the vertical tab rail seam divider.
+    pub(crate) vertical_tab_drag: Option<(f32, f32)>,
+    /// True while the vertical tab rail divider is actively dragged past its hard stop limit.
+    pub(crate) vertical_tab_at_limit: bool,
+    /// Active drag state when reordering workspace cards directly in Overview Graph.
+    pub(crate) overview_page_drag: Option<OverviewPageDrag>,
+    /// On-demand Workspace Blackboard inspector state (never polled in the background).
+    pub(crate) board_ui: crate::board::BoardPanelState,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
     pub(crate) control_tab_dir: i8,
     /// Optional semantic target to highlight on the next Overview render (e.g. after spawning a node
@@ -430,11 +438,21 @@ pub struct PaneDrag {
 
 pub struct TabDrag {
     pub terminal: usize,
-    pub anchor_x: f32,
+    /// Primary reorder-axis anchor (`window_x` in horizontal mode, `window_y` in vertical mode).
+    pub anchor: f32,
     pub window_x: f32,
     pub window_y: f32,
+    pub dx: f32,
     pub dy: f32,
+    pub vertical: bool,
     pub reordered: bool,
+}
+
+impl TabDrag {
+    /// Perpendicular pull distance out of the tab strip toward the terminal panes to initiate a split.
+    pub fn split_pull(&self) -> f32 {
+        if self.vertical { self.dx } else { self.dy }
+    }
 }
 
 /// A machine can have a control link, terminal sessions, or both.
@@ -451,6 +469,14 @@ pub enum OverviewTab {
     Graph,
     #[cfg(unix)]
     Inbox,
+}
+
+/// Active drag state for reordering sibling workspaces on the left Overview Graph.
+#[derive(Clone, Debug)]
+pub(crate) struct OverviewPageDrag {
+    pub page_id: String,
+    pub anchor_y: f32,
+    pub reordered: bool,
 }
 
 /// Semantic node identity used to synchronize Overview keyboard selection across
@@ -757,6 +783,10 @@ impl AppState {
             overview_detail_drag: None,
             overview_detail_at_limit: false,
             overview_split_width: 0.0,
+            vertical_tab_drag: None,
+            vertical_tab_at_limit: false,
+            overview_page_drag: None,
+            board_ui: crate::board::BoardPanelState::default(),
             control_tab_dir: 0,
             overview_select_hint: None,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
@@ -928,6 +958,40 @@ impl AppState {
         #[cfg(not(unix))]
         {
             false
+        }
+    }
+
+    pub fn tab_bar_layout(&self) -> crate::config::TabBarLayout {
+        if let Panel::Settings(form) = &self.panel {
+            form.tab_bar_layout
+        } else {
+            self.config.tab_bar_layout
+        }
+    }
+
+    pub fn toggle_vertical_tab_collapsed(&mut self) {
+        self.config.vertical_tab_collapsed = !self.config.vertical_tab_collapsed;
+        self.vertical_tab_drag = None;
+        self.vertical_tab_at_limit = false;
+        self.save();
+    }
+
+    /// Safe `(min_width, max_width)` bounds for the expanded left vertical tab card.
+    pub fn vertical_tab_bounds(window_width: f32, chrome_leading: f32) -> (f32, f32) {
+        use crate::config::{MAX_VERTICAL_TAB_WIDTH, MIN_VERTICAL_TAB_WIDTH};
+        let min_w = MIN_VERTICAL_TAB_WIDTH.max(chrome_leading + 96.0);
+        let max_by_window = (window_width - 360.0).max(min_w);
+        let max_w = MAX_VERTICAL_TAB_WIDTH.min(max_by_window).max(min_w);
+        (min_w, max_w)
+    }
+
+    /// Compact width for the collapsed left status-icon rail.
+    /// Encloses top-left native traffic lights cleanly when present.
+    pub fn vertical_tab_collapsed_width(chrome_leading: f32) -> f32 {
+        if chrome_leading > 0.0 {
+            (chrome_leading + 8.0).max(52.0)
+        } else {
+            52.0
         }
     }
 
@@ -1656,7 +1720,6 @@ impl AppState {
         changed |= self.poll_latency(clock, tx);
         #[cfg(unix)]
         {
-            changed |= self.poll_net_helper_exits();
             while let Ok(done) = self.file_send_rx.try_recv() {
                 changed = true;
                 if let Some(id) = done.pull_id {
@@ -1750,6 +1813,7 @@ impl AppState {
         }
         changed |= self.poll_settings_live();
         changed |= self.poll_permissions();
+        changed |= self.poll_board(tx);
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
             changed = true;

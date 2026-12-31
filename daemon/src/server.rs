@@ -20,18 +20,6 @@ use tokio::time::{Instant, sleep, sleep_until};
 /// How long teardown waits for hung-up shells before killing them.
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NetReconfigTarget {
-    mode: crate::protocol::RequestedNetMode,
-    upstream: Option<std::net::SocketAddr>,
-    generation: u64,
-}
-
-struct LegacySessionNet {
-    active: Option<crate::net_driver::ActiveSessionNetwork>,
-    info: crate::protocol::SessionNetworkInfo,
-}
-
 struct Shared {
     holder: Option<Arc<crate::holder::Pool>>,
     private: bool,
@@ -39,12 +27,8 @@ struct Shared {
     skill_path: Option<std::path::PathBuf>,
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
+    boards: crate::board::BoardStore,
     relay: crate::relay_host::RelayHost,
-    net_runtime: Arc<crate::net_driver::SharedNetRuntime>,
-    last_net_config: Mutex<Option<NetReconfigTarget>>,
-    /// Live eBPF attachments owned by public `retty-daemon` on behalf of sessions
-    /// hosted inside older-build (`pool.previous()`) PTY holders.
-    legacy_net: Mutex<HashMap<SessionId, LegacySessionNet>>,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     /// Signalled after a `shutdown` request was acknowledged.
@@ -124,20 +108,20 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         } else {
             crate::transfer::Outbox::open(path)
         },
+        boards: if private {
+            crate::board::BoardStore::disabled()
+        } else {
+            crate::board::BoardStore::open(path)
+        },
         relay: if private {
             crate::relay_host::RelayHost::disabled()
         } else {
             crate::relay_host::RelayHost::open(path)
         },
-        net_runtime: Arc::new(crate::net_driver::SharedNetRuntime::new()),
-        last_net_config: Mutex::default(),
-        legacy_net: Mutex::default(),
         socket: abs_public,
         sessions: Mutex::default(),
         shutdown: Notify::new(),
     });
-    let mut helper_watch_inode: Option<(u64, u64)> = state.net_runtime.helper_socket_identity();
-    let mut helper_watch_ready = state.net_runtime.is_helper_ready();
     let uid = nix::unistd::Uid::effective().as_raw();
     loop {
         tokio::select! {
@@ -153,10 +137,6 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
             // orphaning PTYs after cleanup of an isolated runtime.
             _ = sleep(Duration::from_secs(2)), if private => {
                 if !path.exists() { break; }
-                poll_helper_reattach(&state, &mut helper_watch_inode, &mut helper_watch_ready).await;
-            }
-            _ = sleep(Duration::from_secs(2)), if !private && state.holder.as_ref().is_some_and(|p| p.has_previous()) => {
-                poll_helper_reattach(&state, &mut helper_watch_inode, &mut helper_watch_ready).await;
             }
             finished = watchers.join_next(), if !watchers.is_empty() => {
                 // An intentional shutdown sends the client its ACK first.
@@ -196,231 +176,6 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     let _ = std::fs::remove_file(path);
     close_all(&state).await;
     Ok(())
-}
-
-fn overlay_legacy_network(state: &Shared, sessions: &mut [crate::protocol::SessionInfo]) {
-    let legacy = state.legacy_net.lock().unwrap();
-    if legacy.is_empty() {
-        return;
-    }
-    for session in sessions {
-        if let Some(entry) = legacy.get(&session.id) {
-            session.network = Some(entry.info.clone());
-        }
-    }
-}
-
-async fn reconfigure_previous_holders(
-    state: &State,
-    pool: &crate::holder::Pool,
-    mode: crate::protocol::RequestedNetMode,
-    upstream: Option<std::net::SocketAddr>,
-    generation: u64,
-) {
-    use crate::protocol::{
-        ActualNetDriver, RequestedNetMode, SessionNetCapability, SessionNetHealth,
-        SessionNetworkInfo,
-    };
-
-    let previous = pool.previous();
-    if previous.is_empty() {
-        state.legacy_net.lock().unwrap().clear();
-        return;
-    }
-
-    let mut running: Vec<(SessionId, u32)> = Vec::new();
-    for h in previous {
-        if let Ok(mut stream) = UnixStream::connect(&h.path).await
-            && let Ok(Response::Sessions(list)) =
-                crate::holder::request(&mut stream, &Request::List).await
-        {
-            for s in list {
-                if s.status == Status::Running && s.pid > 0 {
-                    running.push((s.id, s.pid));
-                }
-            }
-        }
-    }
-
-    let state = Arc::clone(state);
-    let _ = blocking(move || {
-        if mode != RequestedNetMode::Auto || upstream.is_none() {
-            state.net_runtime.clear_upstream();
-        }
-        let live_ids: std::collections::HashSet<SessionId> =
-            running.iter().map(|(id, _)| *id).collect();
-        state
-            .legacy_net
-            .lock()
-            .unwrap()
-            .retain(|id, _| live_ids.contains(id));
-
-        match (mode, upstream) {
-            (RequestedNetMode::Off, _) => {
-                // Explicit opt-out: drop handles so helper detaches cgroups cleanly.
-                state.legacy_net.lock().unwrap().clear();
-            }
-            (RequestedNetMode::Auto, None) => {
-                // Tunnel transiently unavailable: keep cgroups armed (fail-closed via
-                // cleared bridge upstream) and mark sessions StaleUpstream.
-                let mut map = state.legacy_net.lock().unwrap();
-                for entry in map.values_mut() {
-                    entry.info.health = SessionNetHealth::StaleUpstream;
-                    entry.info.upstream_port = None;
-                    entry.info.upstream_generation = generation;
-                    entry.info.reason = Some(
-                        "shared network reverse tunnel unavailable; waiting to reconnect".into(),
-                    );
-                }
-            }
-            (RequestedNetMode::Auto, Some(addr)) => {
-                for (id, pid) in running {
-                    let (active, info) =
-                        state.net_runtime.attach_session(id, pid, addr, generation);
-                    let mut map = state.legacy_net.lock().unwrap();
-                    if active.is_some() {
-                        if let Some(prev) = map.get(&id).and_then(|e| e.active.as_ref()) {
-                            prev.disarm();
-                        }
-                        map.insert(id, LegacySessionNet { active, info });
-                    } else {
-                        if let Some(prev) = map.get(&id).and_then(|e| e.active.as_ref()) {
-                            prev.disarm();
-                        }
-                        map.insert(
-                            id,
-                            LegacySessionNet {
-                                active: None,
-                                info: SessionNetworkInfo {
-                                    requested: RequestedNetMode::Auto,
-                                    actual_driver: ActualNetDriver::None,
-                                    health: SessionNetHealth::StaleUpstream,
-                                    capability: SessionNetCapability::None,
-                                    reason: info.reason,
-                                    upstream_port: Some(addr.port()),
-                                    upstream_generation: generation,
-                                    cgroup_id: None,
-                                },
-                            },
-                        );
-                    }
-                }
-            }
-            (RequestedNetMode::EnvOnly | RequestedNetMode::Tun, _) => {
-                let mut map = state.legacy_net.lock().unwrap();
-                for entry in map.values_mut() {
-                    entry.active = None;
-                    entry.info = SessionNetworkInfo {
-                        requested: mode,
-                        actual_driver: ActualNetDriver::None,
-                        health: SessionNetHealth::StaleUpstream,
-                        capability: SessionNetCapability::None,
-                        reason: Some(
-                            "detached from eBPF; open a new terminal to apply env proxy".into(),
-                        ),
-                        upstream_port: upstream.map(|a| a.port()),
-                        upstream_generation: generation,
-                        cgroup_id: None,
-                    };
-                }
-            }
-        }
-        Ok(())
-    })
-    .await;
-}
-
-/// Watches `retty-net-helper` socket identity and health so a helper restart or
-/// recovery automatically re-attaches all running sessions across current and legacy
-/// holders, while a helper crash immediately marks live sessions `StaleUpstream`.
-async fn poll_helper_reattach(
-    state: &State,
-    last_inode: &mut Option<(u64, u64)>,
-    last_ready: &mut bool,
-) {
-    let target = *state.last_net_config.lock().unwrap();
-    let Some(NetReconfigTarget {
-        mode: crate::protocol::RequestedNetMode::Auto,
-        upstream: Some(addr),
-        generation,
-    }) = target
-    else {
-        return;
-    };
-    let cur_inode = state.net_runtime.helper_socket_identity();
-    let needs_recovery = if state.private {
-        let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
-        sessions.iter().any(|s| s.needs_ebpf_reattach())
-    } else {
-        let legacy = state.legacy_net.lock().unwrap();
-        legacy.values().any(|e| {
-            e.active.is_none() || e.info.health != crate::protocol::SessionNetHealth::Working
-        })
-    };
-    if cur_inode == *last_inode && *last_ready && !needs_recovery {
-        return;
-    }
-
-    let rt_check = Arc::clone(&state.net_runtime);
-    let now_ready = blocking(move || Ok(rt_check.is_helper_ready()))
-        .await
-        .unwrap_or(false);
-
-    if now_ready && (cur_inode != *last_inode || !*last_ready || needs_recovery) {
-        state.net_runtime.reset_helper_connection();
-        if state.private {
-            let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
-            let runtime = Arc::clone(&state.net_runtime);
-            let _ = blocking(move || {
-                for session in sessions {
-                    session.reconfigure_network(
-                        &runtime,
-                        crate::protocol::RequestedNetMode::Auto,
-                        Some(addr),
-                        generation,
-                    );
-                }
-                Ok(())
-            })
-            .await;
-        } else if let Some(pool) = state.holder.as_ref() {
-            reconfigure_previous_holders(
-                state,
-                pool,
-                crate::protocol::RequestedNetMode::Auto,
-                Some(addr),
-                generation,
-            )
-            .await;
-        }
-    } else if !now_ready && *last_ready {
-        let reason = "retty-net-helper unavailable; session detached from eBPF".to_owned();
-        if state.private {
-            let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
-            let _ = blocking(move || {
-                for session in sessions {
-                    session.mark_ebpf_detached(reason.clone());
-                }
-                Ok(())
-            })
-            .await;
-        } else {
-            let mut map = state.legacy_net.lock().unwrap();
-            for entry in map.values_mut() {
-                if let Some(prev) = entry.active.take() {
-                    prev.disarm();
-                }
-                entry.info.actual_driver = crate::protocol::ActualNetDriver::None;
-                entry.info.health = crate::protocol::SessionNetHealth::StaleUpstream;
-                entry.info.capability = crate::protocol::SessionNetCapability::None;
-                entry.info.cgroup_id = None;
-                entry.info.reason = Some(reason.clone());
-            }
-        }
-    }
-
-    *last_inode = cur_inode;
-    *last_ready = now_ready;
 }
 
 /// Hangs up every shell, waits briefly for them to exit and kills the rest.
@@ -660,36 +415,8 @@ async fn handle_with_first(
                     };
                     sessions.extend(list);
                 }
-                overlay_legacy_network(&state, &mut sessions);
                 sessions.sort_by_key(|s| s.pid);
                 Ok(Response::Sessions(sessions))
-            }
-            Ok(
-                ref req @ Request::ReconfigureNetwork {
-                    mode,
-                    ref upstream,
-                    generation,
-                },
-            ) if state.holder.is_some() => {
-                let parsed_upstream = upstream
-                    .as_deref()
-                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-                    .filter(|a| a.ip().is_loopback());
-                *state.last_net_config.lock().unwrap() = Some(NetReconfigTarget {
-                    mode,
-                    upstream: parsed_upstream,
-                    generation,
-                });
-                let pool = state.holder.as_ref().unwrap();
-                // Current holder runs this exact build: forward ReconfigureNetwork directly.
-                if let Ok(mut stream) = UnixStream::connect(&pool.current.path).await {
-                    let _ = crate::holder::request(&mut stream, req).await;
-                }
-                // Previous-generation holders may lack ReconfigureNetwork or carry legacy
-                // drop-detaches: re-attach their running PIDs directly via public daemon's
-                // SharedNetRuntime so live shells never silently fall into `detached`.
-                reconfigure_previous_holders(&state, pool, mode, parsed_upstream, generation).await;
-                Ok(Response::Ack)
             }
             Ok(Request::CachePut { name, bytes, inbox }) => {
                 if state.private {
@@ -811,33 +538,15 @@ async fn handle_with_first(
                 }
                 if h.protocol >= 9 {
                     upstream.write_all(&raw).await?;
-                    let mut raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
+                    let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
                         .await?
                         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-                    if let Request::Inspect { id } = &req
-                        && let Some(override_net) = state
-                            .legacy_net
-                            .lock()
-                            .unwrap()
-                            .get(id)
-                            .map(|entry| entry.info.clone())
-                        && let Ok(Response::Created(mut info)) =
-                            protocol::decode::<Response>(&raw_resp[5..])
-                    {
-                        info.network = Some(override_net);
-                        if let Ok(encoded) =
-                            protocol::encode(&Response::Created(info), RESPONSE_LIMIT)
-                        {
-                            raw_resp = encoded;
-                        }
-                    }
                     if let Request::Close { id } = &req
                         && matches!(
                             protocol::decode::<Response>(&raw_resp[5..]),
                             Ok(Response::Ack)
                         )
                     {
-                        state.legacy_net.lock().unwrap().remove(id);
                         let pool = Arc::clone(pool);
                         let id = *id;
                         tokio::task::spawn_blocking(move || pool.closed(id));
@@ -845,22 +554,10 @@ async fn handle_with_first(
                     writer.write_all(&raw_resp).await?;
                     continue;
                 }
-                let mut response = crate::holder::request(upstream, &req).await?;
-                if let Request::Inspect { id } = &req
-                    && let Response::Created(ref mut info) = response
-                    && let Some(override_net) = state
-                        .legacy_net
-                        .lock()
-                        .unwrap()
-                        .get(id)
-                        .map(|entry| entry.info.clone())
-                {
-                    info.network = Some(override_net);
-                }
+                let response = crate::holder::request(upstream, &req).await?;
                 if let Request::Close { id } = &req
                     && matches!(response, Response::Ack)
                 {
-                    state.legacy_net.lock().unwrap().remove(id);
                     reclaim = Some((Arc::clone(pool), *id));
                 }
                 Ok(response)
@@ -891,6 +588,16 @@ async fn handle_with_first(
                         _ = reader.read_u8() => return Ok(()),
                         _ = updates.changed() => {}
                     }
+                }
+            }
+            Ok(Request::BoardWait { board, wait }) => {
+                match wait_for_board(&state, &board, wait, &mut reader).await {
+                    Ok(Some(resp)) => {
+                        write_response(&mut writer, &resp).await?;
+                        continue;
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(error) => Err(error),
                 }
             }
             Ok(req @ (Request::Attach { id, .. } | Request::Observe { id, .. })) => {
@@ -999,69 +706,50 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             },
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
+        Request::BoardShow {
+            board,
+            tail,
+            pin,
+            full,
+            archive,
+        } => {
+            let state = state.clone();
+            let snapshot = blocking(move || {
+                state
+                    .boards
+                    .show(&board, tail, pin.as_deref(), full, archive.as_deref())
+            })
+            .await?;
+            Response::BoardSnapshot(snapshot)
+        }
+        Request::BoardRead { board, query } => {
+            let state = state.clone();
+            let result = blocking(move || state.boards.read(&board, &query)).await?;
+            Response::BoardRead(result)
+        }
+        Request::BoardSearch { board, query } => {
+            let state = state.clone();
+            let result = blocking(move || state.boards.search(&board, &query)).await?;
+            Response::BoardSearch(result)
+        }
+        Request::BoardPin { board, pin } => {
+            let state = state.clone();
+            let result = blocking(move || state.boards.pin(&board, pin)).await?;
+            Response::BoardPin(result)
+        }
+        Request::BoardPost { board, post } => {
+            let state = state.clone();
+            let result = blocking(move || state.boards.post(&board, post)).await?;
+            Response::BoardPosted(result)
+        }
+        Request::BoardControl { board, control } => {
+            let state = state.clone();
+            let result = blocking(move || state.boards.control(&board, control)).await?;
+            Response::BoardControl(result)
+        }
         Request::ListDir { path } => {
             let listing = blocking(move || list_dir_blocking(path)).await?;
             Response::Dir(listing)
-        }
-        Request::ProbeHelper { staged_path } => {
-            let info = blocking(move || {
-                let probe = crate::net_driver::probe_helper();
-                let is_exec = |p: &Path| {
-                    use std::os::unix::fs::PermissionsExt;
-                    p.is_file()
-                        && p.metadata()
-                            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-                };
-                let staged_exists = staged_path.as_deref().is_some_and(is_exec);
-                let installed = is_exec(Path::new("/usr/local/bin/retty-net-helper"));
-                Ok(crate::protocol::HelperProbeInfo {
-                    socket_path: probe.socket_path,
-                    helper_running: probe.helper_running,
-                    ebpf_ready: probe.ebpf_ready,
-                    ipv6_ready: probe.ipv6_ready,
-                    binary_lookup: probe.binary_lookup,
-                    hot_reload: probe.hot_reload,
-                    installed,
-                    is_root: nix::unistd::Uid::effective().is_root(),
-                    staged_exists,
-                    expected_protocol: probe.expected_protocol,
-                    running_protocol: probe.running_protocol,
-                    running_version: probe.running_version,
-                    running_build: probe.running_build,
-                    expected_build: probe.expected_build,
-                    reason: probe.reason,
-                })
-            })
-            .await?;
-            Response::HelperProbe(info)
-        }
-        Request::ReconfigureNetwork {
-            mode,
-            upstream,
-            generation,
-        } => {
-            let parsed_upstream = upstream
-                .as_deref()
-                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-                .filter(|a| a.ip().is_loopback());
-            *state.last_net_config.lock().unwrap() = Some(NetReconfigTarget {
-                mode,
-                upstream: parsed_upstream,
-                generation,
-            });
-            if mode != crate::protocol::RequestedNetMode::Auto || parsed_upstream.is_none() {
-                state.net_runtime.clear_upstream();
-            }
-            let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
-            let runtime = Arc::clone(&state.net_runtime);
-            blocking(move || {
-                for session in sessions {
-                    session.reconfigure_network(&runtime, mode, parsed_upstream, generation);
-                }
-                Ok(())
-            })
-            .await?;
-            Response::Ack
         }
         Request::Received { id, sha256 } => {
             let state = state.clone();
@@ -1180,9 +868,8 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                     }
                 }
             }
-            let net_runtime = Arc::clone(&state.net_runtime);
             let session = blocking(move || {
-                Session::spawn_with_colors_and_net(
+                Session::spawn_with_colors(
                     CreateSpec {
                         cwd,
                         size,
@@ -1192,7 +879,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                         scrollback,
                     },
                     colors,
-                    net_runtime,
                 )
             })
             .await?;
@@ -1268,10 +954,73 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::MuxUnsubscribe { .. }
         | Request::MuxCredit { .. }
         | Request::MuxInterval { .. }
+        | Request::BoardWait { .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }
     })
+}
+
+async fn wait_for_board(
+    state: &State,
+    board: &str,
+    mut wait: crate::board::BoardWaitRequest,
+    reader: &mut OwnedReadHalf,
+) -> io::Result<Option<Response>> {
+    wait.timeout_secs = wait.timeout_secs.min(crate::board::MAX_WAIT_TIMEOUT_SECS);
+    let board_owned = board.to_owned();
+    let (baseline, baseline_epoch, mut updates) = {
+        let st = Arc::clone(state);
+        let b = board_owned.clone();
+        let w = wait.clone();
+        blocking(move || st.boards.subscribe_wait(&b, &w)).await?
+    };
+    let deadline = Instant::now() + Duration::from_secs(wait.timeout_secs);
+    loop {
+        let polled = {
+            let st = Arc::clone(state);
+            let b = board_owned.clone();
+            let w = wait.clone();
+            blocking(move || st.boards.poll_wait(&b, &w, baseline, baseline_epoch)).await?
+        };
+        if let Some(res) = polled {
+            return Ok(Some(Response::BoardWait(res)));
+        }
+        if wait.timeout_secs == 0 {
+            let st = Arc::clone(state);
+            let b = board_owned.clone();
+            let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+            return Ok(Some(Response::BoardWait(res)));
+        }
+        tokio::select! {
+            biased;
+            _ = reader.read_u8() => return Ok(None),
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    let st = Arc::clone(state);
+                    let b = board_owned.clone();
+                    let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+                    return Ok(Some(Response::BoardWait(res)));
+                }
+            }
+            _ = sleep_until(deadline) => {
+                // Re-check once at the deadline so messages landing on the boundary are never skipped.
+                let final_poll = {
+                    let st = Arc::clone(state);
+                    let b = board_owned.clone();
+                    let w = wait.clone();
+                    blocking(move || st.boards.poll_wait(&b, &w, baseline, baseline_epoch)).await?
+                };
+                if let Some(res) = final_poll {
+                    return Ok(Some(Response::BoardWait(res)));
+                }
+                let st = Arc::clone(state);
+                let b = board_owned.clone();
+                let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+                return Ok(Some(Response::BoardWait(res)));
+            }
+        }
+    }
 }
 
 fn list_dir_blocking(path: Option<PathBuf>) -> io::Result<crate::DirListing> {

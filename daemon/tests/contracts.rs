@@ -3,9 +3,14 @@
 //! Exercises the real Unix-socket daemon and real `retty-daemon` CLI binary across:
 //! 1. Outbox path-traversal safety, SHA-256 integrity, and sibling transfer isolation.
 
-use retty_daemon::{Client, CreateSpec, SessionId, Size};
+use retty_daemon::{
+    BoardControlAction, BoardControlOp, BoardLifecycle, BoardPinOp, BoardPostRequest,
+    BoardWaitReason, BoardWaitRequest, Client, CreateSpec, MessageKind, SessionId, Size,
+};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -139,4 +144,552 @@ fn daemon_outbox_path_safety_integrity_and_sibling_isolation() {
     client.received(&t_b).unwrap();
     assert!(client.outbox().unwrap().is_empty());
     client.close(s2).unwrap();
+}
+
+fn cli_cmd(daemon: &Daemon) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_retty-daemon"));
+    for key in [
+        "RETTY_SOCKET",
+        "RETTY_CLI",
+        "RETTY_SKILL",
+        "RETTY_SESSION_ID",
+        "RETTY_CAPABILITIES",
+        "RETTY_WORKSPACE_ID",
+        "RETTY_WORKSPACE_NAME",
+        "RETTY_AGENT_NAME",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.arg("--socket").arg(&daemon.socket);
+    cmd
+}
+
+#[test]
+fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
+    let daemon = Daemon::start();
+
+    // 1. Unsafe board ids / pin keys / actor names are rejected without writing to disk.
+    let mut client = daemon.client();
+    for bad_board in ["../escape", "a/b", ".hidden", "..", "", "bad\0id"] {
+        assert!(
+            client
+                .board_show(bad_board.into(), None, None, false)
+                .is_err(),
+            "unsafe board id must be rejected: {bad_board:?}"
+        );
+    }
+    for bad_key in ["../x", "-lead", "UPPER", "", "has space"] {
+        assert!(
+            client
+                .board_pin(
+                    "ws-safe".into(),
+                    BoardPinOp {
+                        key: bad_key.into(),
+                        remove: false,
+                        body: Some("x".into()),
+                        actor: "codex".into(),
+                        session_id: None,
+                        expect_rev: None,
+                        lock: None,
+                        force: false,
+                    }
+                )
+                .is_err(),
+            "unsafe pin key must be rejected: {bad_key:?}"
+        );
+    }
+
+    // 2. Corrupted board.json MUST stay completely untouched and block all mutations.
+    let corrupt_dir = daemon
+        .socket
+        .with_added_extension("boards")
+        .join("ws-corrupt");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    let corrupt_path = corrupt_dir.join("board.json");
+    let corrupt_bytes = b"{ broken json bytes that must never be overwritten";
+    fs::write(&corrupt_path, corrupt_bytes).unwrap();
+    assert!(
+        client
+            .board_show("ws-corrupt".into(), None, None, false)
+            .is_err()
+    );
+    assert!(
+        client
+            .board_post(
+                "ws-corrupt".into(),
+                BoardPostRequest {
+                    from: "codex".into(),
+                    session_id: None,
+                    to: vec!["claude".into()],
+                    kind: MessageKind::Note,
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "must fail".into(),
+                    body: String::new(),
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+    // 3. Sibling workspace boards stay isolated; event-driven wait wakes without polling,
+    //    never self-wakes, and wakes on anchor updates and lifecycle pause/done.
+    let wait_sock = daemon.socket.clone();
+    let waiter = thread::spawn(move || {
+        let mut c = Client::connect(&wait_sock).unwrap();
+        c.board_wait(
+            "ws-alpha".into(),
+            BoardWaitRequest {
+                recipient: "claude".into(),
+                after: Some(0),
+                timeout_secs: 10,
+                include_pins: false,
+            },
+        )
+        .unwrap()
+    });
+    thread::sleep(Duration::from_millis(80));
+
+    // Post on sibling board and self-post for claude must NOT wake ws-alpha's claude waiter.
+    client
+        .board_post(
+            "ws-beta".into(),
+            BoardPostRequest {
+                from: "codex".into(),
+                session_id: None,
+                to: vec!["claude".into()],
+                kind: MessageKind::Handoff,
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "sibling board post".into(),
+                body: String::new(),
+            },
+        )
+        .unwrap();
+    client
+        .board_post(
+            "ws-alpha".into(),
+            BoardPostRequest {
+                from: "claude".into(),
+                session_id: None,
+                to: vec!["claude".into()],
+                kind: MessageKind::Note,
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "self note must not wake self".into(),
+                body: String::new(),
+            },
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !waiter.is_finished(),
+        "sibling or self post must not wake waiter"
+    );
+
+    // Targeted handoff wakes waiter immediately.
+    let sent = client
+        .board_post(
+            "ws-alpha".into(),
+            BoardPostRequest {
+                from: "codex".into(),
+                session_id: Some("sess-codex".into()),
+                to: vec!["claude".into()],
+                kind: MessageKind::Handoff,
+                reply_to: None,
+                refs: vec!["src/auth.rs:10-40".into()],
+                summary: "Please cross-check auth lock".into(),
+                body: "Verified unit tests pass.".into(),
+            },
+        )
+        .unwrap();
+    let woken = waiter.join().unwrap();
+    assert_eq!(woken.reason, BoardWaitReason::Messages);
+    assert_eq!(woken.messages.len(), 1);
+    assert_eq!(woken.messages[0].seq, sent.message.seq);
+    assert_eq!(woken.messages[0].body, "Verified unit tests pass.");
+
+    // Anchor (`goal`) update wakes waiting agents immediately.
+    let cursor = woken.latest_seq;
+    let wait_sock = daemon.socket.clone();
+    let anchor_waiter = thread::spawn(move || {
+        let mut c = Client::connect(&wait_sock).unwrap();
+        c.board_wait(
+            "ws-alpha".into(),
+            BoardWaitRequest {
+                recipient: "codex".into(),
+                after: Some(cursor),
+                timeout_secs: 10,
+                include_pins: false,
+            },
+        )
+        .unwrap()
+    });
+    thread::sleep(Duration::from_millis(80));
+    client
+        .board_pin(
+            "ws-alpha".into(),
+            BoardPinOp {
+                key: "goal".into(),
+                remove: false,
+                body: Some("Tighten auth concurrency with zero regressions".into()),
+                actor: "human".into(),
+                session_id: None,
+                expect_rev: Some(0),
+                lock: Some(true),
+                force: false,
+            },
+        )
+        .unwrap();
+    let anchor_res = anchor_waiter.join().unwrap();
+    assert_eq!(anchor_res.reason, BoardWaitReason::Messages);
+    assert!(anchor_res.pins_changed.iter().any(|k| k == "goal"));
+
+    // Pause immediately wakes blocked waiters with LifecycleChanged.
+    let cursor2 = anchor_res.latest_seq;
+    let wait_sock = daemon.socket.clone();
+    let pause_waiter = thread::spawn(move || {
+        let mut c = Client::connect(&wait_sock).unwrap();
+        c.board_wait(
+            "ws-alpha".into(),
+            BoardWaitRequest {
+                recipient: "claude".into(),
+                after: Some(cursor2),
+                timeout_secs: 10,
+                include_pins: false,
+            },
+        )
+        .unwrap()
+    });
+    thread::sleep(Duration::from_millis(80));
+    client
+        .board_control(
+            "ws-alpha".into(),
+            BoardControlOp {
+                action: BoardControlAction::Pause,
+                actor: "human".into(),
+                session_id: None,
+                reason: Some("human review".into()),
+            },
+        )
+        .unwrap();
+    let paused = pause_waiter.join().unwrap();
+    assert_eq!(paused.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(paused.lifecycle, BoardLifecycle::Paused);
+
+    // Sibling board stays unaffected and active.
+    let beta = client
+        .board_show("ws-beta".into(), None, None, false)
+        .unwrap();
+    assert_eq!(beta.lifecycle, BoardLifecycle::Active);
+    assert_eq!(beta.total_messages, 1);
+}
+
+#[test]
+fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
+    let daemon = Daemon::start();
+
+    // 1. CLI `board pin`, `post` (stdin Markdown), `show`, `search`, `read` (range/chain/index),
+    //    `wait` (timeout exit 124), and `archive` via RETTY_WORKSPACE_ID.
+    let mut pin_child = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "pin", "goal", "--lock", "--from=human", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Ship cross-verified auth refactor\n")
+        .unwrap();
+    let pin_out = pin_child.wait_with_output().unwrap();
+    assert!(
+        pin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pin_out.stderr)
+    );
+
+    let mut post1 = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .env("RETTY_AGENT_NAME", "codex")
+        .args([
+            "board",
+            "post",
+            "--to=claude",
+            "--kind=handoff",
+            "--ref",
+            "src/auth.rs:42-88",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    post1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"## Refactored refresh_token\nAdded unit test coverage.\n")
+        .unwrap();
+    let post1_out = post1.wait_with_output().unwrap();
+    assert!(
+        post1_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&post1_out.stderr)
+    );
+    let p1_json: serde_json::Value = serde_json::from_slice(&post1_out.stdout).unwrap();
+    let p1_seq = p1_json["message"]["seq"].as_u64().unwrap();
+    assert_eq!(p1_json["message"]["summary"], "Refactored refresh_token");
+
+    let post2_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "post",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--kind",
+            "review",
+            "--reply-to",
+            &p1_seq.to_string(),
+            "--ref",
+            "src/auth.rs:70",
+            "--summary",
+            "Cancel path leaks lock",
+            "--body",
+            "Guard drop happens after await point.",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        post2_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&post2_out.stderr)
+    );
+    let p2_json: serde_json::Value = serde_json::from_slice(&post2_out.stdout).unwrap();
+    let p2_seq = p2_json["message"]["seq"].as_u64().unwrap();
+
+    // `board search` finds exact hit by text + --ref without dumping full bodies.
+    let search_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "search",
+            "await",
+            "--ref",
+            "src/auth.rs",
+            "--kind",
+            "review",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(search_out.status.success());
+    let search_json: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert_eq!(search_json["total_hits"], 1);
+    assert_eq!(search_json["message_hits"][0]["seq"], p2_seq);
+
+    // `board read --chain` pulls both posts in causal order.
+    let chain_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "read", "--chain", &p2_seq.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(chain_out.status.success());
+    let chain_json: serde_json::Value = serde_json::from_slice(&chain_out.stdout).unwrap();
+    let msgs = chain_json["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["seq"], p1_seq);
+    assert_eq!(msgs[1]["seq"], p2_seq);
+
+    // `board wait --timeout 1` exits cleanly with code 124 on timeout.
+    let wait_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "wait",
+            "--for",
+            "kimi",
+            "--after",
+            &p2_seq.to_string(),
+            "--timeout",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wait_out.status.code(), Some(124));
+    let wait_json: serde_json::Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_json["reason"], "timeout");
+
+    // `board archive` snapshots old board and resets active board; old history stays readable.
+    let arch_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "archive", "--label", "round-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(arch_out.status.success());
+    let arch_json: serde_json::Value = serde_json::from_slice(&arch_out.stdout).unwrap();
+    let archive_id = arch_json["archived_id"].as_str().unwrap().to_owned();
+    assert_eq!(arch_json["latest_seq"], 0);
+
+    let archived_read = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "read",
+            &p2_seq.to_string(),
+            "--archive",
+            &archive_id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(archived_read.status.success());
+    let archived_json: serde_json::Value = serde_json::from_slice(&archived_read.stdout).unwrap();
+    assert_eq!(
+        archived_json["messages"][0]["summary"],
+        "Cancel path leaks lock"
+    );
+
+    // `board show --archive`, `board archives`, `board export` (md/json), and `board archive --delete`.
+    let arch_show = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "show", "--archive", &archive_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(arch_show.status.success());
+    let arch_show_json: serde_json::Value = serde_json::from_slice(&arch_show.stdout).unwrap();
+    assert_eq!(arch_show_json["archive"], archive_id);
+    assert_eq!(arch_show_json["goal"]["key"], "goal");
+
+    let arch_list = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "archives", "--json"])
+        .output()
+        .unwrap();
+    assert!(arch_list.status.success());
+    let arch_list_json: serde_json::Value = serde_json::from_slice(&arch_list.stdout).unwrap();
+    assert_eq!(arch_list_json.as_array().unwrap().len(), 1);
+
+    let export_dir = tempfile::tempdir().unwrap();
+    let export_md_path = export_dir.path().join("exported.md");
+    let export_out = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "export",
+            "--archive",
+            &archive_id,
+            "-o",
+            export_md_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+    let exported_md = fs::read_to_string(&export_md_path).unwrap();
+    assert!(exported_md.contains("# Blackboard Archive: page-cli-1"));
+    assert!(exported_md.contains("Cancel path leaks lock"));
+    assert!(exported_md.contains("## Timeline"));
+
+    let export_dec = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args([
+            "board",
+            "export",
+            "--archive",
+            &archive_id,
+            "--decisions-only",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(export_dec.status.success());
+    let export_dec_json: serde_json::Value = serde_json::from_slice(&export_dec.stdout).unwrap();
+    assert_eq!(export_dec_json["archive"], archive_id);
+    assert_eq!(export_dec_json["messages"].as_array().unwrap().len(), 0);
+
+    let arch_del = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "archive", "--delete", &archive_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(arch_del.status.success());
+    let arch_list_after = cli_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .args(["board", "archives", "--json"])
+        .output()
+        .unwrap();
+    assert!(arch_list_after.status.success());
+    let arch_list_after_json: serde_json::Value =
+        serde_json::from_slice(&arch_list_after.stdout).unwrap();
+    assert!(arch_list_after_json.as_array().unwrap().is_empty());
+
+    // 2. `retty skill --check` / `--sync` version parity & self-update loop.
+    let ok_check = cli_cmd(&daemon)
+        .args(["skill", "--check", retty_daemon::skill::VERSION, "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_check.status.success());
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_check.stdout).unwrap();
+    assert_eq!(ok_json["up_to_date"], true);
+
+    let stale_check = cli_cmd(&daemon)
+        .args(["skill", "--check", "0.0.1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(stale_check.status.code(), Some(2));
+    let stale_json: serde_json::Value = serde_json::from_slice(&stale_check.stdout).unwrap();
+    assert_eq!(stale_json["up_to_date"], false);
+    assert_eq!(stale_json["current"], retty_daemon::skill::VERSION);
+
+    let skill_dir = tempfile::tempdir().unwrap();
+    let agent_skill = skill_dir.path().join("SKILL.md");
+    fs::write(&agent_skill, "---\nversion: 0.0.1\n---\nold").unwrap();
+
+    let sync1 = cli_cmd(&daemon)
+        .args(["skill", "--sync", agent_skill.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(sync1.status.success());
+    let sync1_json: serde_json::Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    assert_eq!(sync1_json["updated"], true);
+    assert_eq!(
+        fs::read_to_string(&agent_skill).unwrap(),
+        retty_daemon::skill::SKILL_MD
+    );
+
+    let sync2 = cli_cmd(&daemon)
+        .args(["skill", "--sync", agent_skill.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(sync2.status.success());
+    let sync2_json: serde_json::Value = serde_json::from_slice(&sync2.stdout).unwrap();
+    assert_eq!(sync2_json["updated"], false);
+
+    // 3. `retty context --json` exposes workspace identity and board capability.
+    let ctx_out = cli_cmd(&daemon)
+        .env("TERM_PROGRAM", "Retty")
+        .env("RETTY_WORKSPACE_ID", "page-cli-1")
+        .env("RETTY_WORKSPACE_NAME", "Auth Refactor")
+        .args(["context", "--json"])
+        .output()
+        .unwrap();
+    assert!(ctx_out.status.success());
+    let ctx: serde_json::Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    assert_eq!(ctx["workspace_id"], "page-cli-1");
+    assert_eq!(ctx["workspace_name"], "Auth Refactor");
+    assert!(
+        ctx["capabilities"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c == "board"))
+    );
 }

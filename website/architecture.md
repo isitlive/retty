@@ -10,10 +10,9 @@ Retty 将重连、粘贴保护、通知、权限引导与主机代际决策集�
 | --- | --- | --- |
 | `core/`（`retty-core`） | 5 大纯同步控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`） | 全平台；**零 I/O、零线程、零墙钟（`Instant::now`/`SystemTime::now`）、零 UI/daemon 依赖** |
 | `src/`（`retty`） | Rune 双模态桌面客户端、Shell 适配器、BSP 分屏、文件收发箱、统一报错条与脱敏诊断日志、自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH） |
-| `daemon/`（`retty-daemon`） | 协议 `21`（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / 可配置滚回）、`pty-holder`、`outbox` / `cache` / `inbox`、Mesh Relay 与 CLI | Unix 主机，内嵌静态 musl 部署至 Linux 服务器 |
+| `daemon/`（`retty-daemon`） | 协议 `22`（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace 共享黑板 / 可配置滚回）、`pty-holder`、`boards` / `outbox` / `cache` / `inbox`、Mesh Relay 与 CLI | Unix 主机，内嵌静态 musl 部署至 Linux 服务器 |
 | `vt/`（`retty-vt`） | VT100/ANSI/OSC 解析器、软折行重排、DEC 2026/2027 | 全平台；零 UI 依赖 |
-| `net/`（`retty-net`） | URL 识别与重写、按需端口转发、反向混合代理、双栈 Fake-IP DNS / 透明桥接、Blind Relay 与脱敏诊断日志 | 全平台；**`#![forbid(unsafe_code)]`** |
-| `net-helper/`（`retty-net-helper`） | 可选隔离 Linux cgroup v2 eBPF 透明网络辅助进程（协议 `2`、`SO_PEERCRED` 鉴权、原地热重载） | Linux（显式 `sudo retty-net-helper install`） |
+| `net/`（`retty-net`） | URL 识别与重写、按需端口转发、反向混合代理、Blind Relay 与脱敏诊断日志 | 全平台；**`#![forbid(unsafe_code)]`** |
 
 ---
 
@@ -29,8 +28,8 @@ Retty 将重连、粘贴保护、通知、权限引导与主机代际决策集�
    - **`RecoveryCore`**：指数退避重连（`1/2/5/10/30/60s`）、休眠偏斜探活（`probe_id`）与认证失败熔断。
    - **`PermissionsCore`**：系统受保护目录权限首次引导与后台静默探查。
 3. **Desktop Shell（`src/app.rs`、`manage.rs`、`hosts.rs`、`debug_log.rs` 等）**：执行 `Effect`、维护 `retty-vt` 与 `DrainBudget` 数据面、管理顶部统一报错条（`active_errors`）与脱敏诊断日志。
-4. **Retty Daemon（`daemon/`）**：`pty-holder` 双进程会话隔离、流控文件队列、Mesh Relay、无特权网络驱动与无状态 CLI。
-5. **外部程序**：通过 `retty context` / `skill` / `sessions` / `observe` / `send` / `inbox` / `peers` / `exec` / `relay` 与标准 OSC 控制序列交互，不接触内部存储。
+4. **Retty Daemon（`daemon/`）**：`pty-holder` 双进程会话隔离、Workspace 共享黑板（`board.json`）、流控文件队列、Mesh Relay 与无状态 CLI。
+5. **外部程序**：通过 `retty context` / `skill` / `board` / `sessions` / `observe` / `send` / `inbox` / `peers` / `exec` / `relay` 与标准 OSC 控制序列交互，不接触内部存储。
 
 ---
 
@@ -43,7 +42,7 @@ Retty 将重连、粘贴保护、通知、权限引导与主机代际决策集�
 | `config.json` / `state.json` | 桌面配置目录 | `src/storage.rs` | 读到损坏文件切入临时工作区并拒绝静默覆写原字节 |
 | `inbox/<id>/receipt.json`、`sent.json` | 桌面收发目录 | `src/inbox/disk.rs` / `changes.rs` | SHA-256 校验；`sent.json` 损坏时标阻塞禁止覆盖 |
 | `logs/retty.log`（可选） | 桌面配置目录 | `src/debug_log.rs` | 强制 `redact_text` 脱敏，2 MiB 滚动保留 1 份备份 |
-| `outbox/`、`cache/`、`inbox/`、`relay.json`、`SKILL.md` | 各机 Daemon 目录 | `daemon/src/{transfer,cache,relay_host,skill}.rs` | 路径穿越拦截、体积限额、`relay.json` 损坏拒绝覆写 |
+| `boards/<id>/board.json`、`outbox/`、`cache/`、`inbox/`、`relay.json`、`SKILL.md` | 各机 Daemon 目录 | `daemon/src/{board,transfer,cache,relay_host,skill}.rs` | 路径穿越拦截、体积限额、`board.json` 与 `relay.json` 损坏拒绝覆写 |
 
 ---
 
@@ -51,5 +50,5 @@ Retty 将重连、粘贴保护、通知、权限引导与主机代际决策集�
 
 - **认证不落盘**：SSH 密钥认证、口令与 2FA 始终交给系统 OpenSSH，Retty 不保存密码或私钥内容；请勿在工作区环境变量或初始化命令中写入明文密钥。
 - **日志自动脱敏**：内存日志、可选文件日志与 **设置 → 诊断日志 → 复制诊断报告** 统一经过 `retty_net::diag::redact_text`，自动抹除 `Authorization`、`Cookie`、`token=`、`password=`、`secret=` 及 URL 中的凭据字段。
-- **最小权限网络隔离**：`retty-daemon` 仅使用用户私有 `0600` Unix socket；可选 `retty-net-helper` 仅由用户显式 `sudo` 安装、通过内核 `SO_PEERCRED` 校验 UID、作用域严格限定在 Retty 会话 cgroup，绝不篡改宿主机全局防火墙或 `/etc/resolv.conf`。
+- **最小权限网络隔离**：`retty-daemon` 仅使用用户私有 `0600` Unix socket，反向网络共享全程零 root、通过 SSH `-R` 与代理环境变量实现，绝不篡改宿主机全局防火墙、内核网络栈或 `/etc/resolv.conf`。
 - **机械门禁守护**：零 I/O 边界、单写者、零第三方厂商硬编码与版本/Skill 一致性均由 `core/src/contracts.rs`、`src/tests/contracts.rs`、`daemon/tests/contracts.rs` 与 `./scripts/check.sh` 持续校验。
