@@ -35,12 +35,9 @@ Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/s
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-The script:
-1. Detects `arm64` / `x86_64` and resolves the latest GitHub Release;
-2. Downloads `Retty-<version>-macos-<arch>.tar.gz` and its `.sha256` checksum;
-3. Verifies integrity with `shasum -a 256` (aborting on mismatch);
-4. Atomically installs `/Applications/Retty.app` (falling back to `~/Applications/Retty.app`) and clears browser quarantine;
-5. Symlinks `Retty.app/Contents/MacOS/retty` to `/usr/local/bin/retty` (falling back to `~/.local/bin/retty`).
+The script downloads `Retty-<version>-<arch>.dmg` and its `.dmg.sha256` checksum file from the latest stable release. It selects `arm64` for Apple silicon or `x86_64` for Intel. If the SHA-256 check fails, it stops before mounting the disk image.
+
+After verification, the script installs `Retty.app` in `/Applications`, clears the quarantine attribute and creates a `retty` symlink in `/usr/local/bin`. If either directory is read-only, it uses `~/Applications` or `~/.local/bin`, respectively.
 
 ### Useful options
 
@@ -57,10 +54,16 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --unin
 
 ### Manual DMG install
 
-Download the matching `.dmg` and `.sha256` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest), verify the checksum, copy `Retty.app` to `/Applications`, and clear quarantine if prompted:
+Download the matching `.dmg` and `.dmg.sha256` files from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). Save them in the same directory and run the command for your Mac from that directory.
+
+| Mac | Verification command |
+| --- | --- |
+| Apple silicon | `shasum -a 256 -c Retty-2.8.0-arm64.dmg.sha256` |
+| Intel | `shasum -a 256 -c Retty-2.8.0-x86_64.dmg.sha256` |
+
+Once the check prints `OK`, open the disk image and drag `Retty.app` into Applications. This build uses an ad hoc signature and has not been notarized by Apple. If macOS prompts you about an unidentified developer, confirm the source and checksum before running the following command.
 
 ```bash
-shasum -a 256 -c Retty-*-arm64.dmg.sha256
 xattr -dr com.apple.quarantine /Applications/Retty.app
 ```
 
@@ -68,7 +71,9 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux (DEB & Portable Archive)
 
-Download from [GitHub Releases](https://github.com/isitlive/retty/releases/latest) (the `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon`, `/usr/bin/retty-net-helper`, and desktop integration):
+Download the package and its matching `.sha256` file from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). The `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon`, `/usr/bin/retty-net-helper` and desktop integration.
+
+The commands below are for x86-64. If `uname -m` prints `aarch64`, replace `amd64` with `arm64` in the DEB filenames or `x86_64` with `aarch64` in the portable archive filenames.
 
 ```bash
 # Debian / Ubuntu
@@ -84,7 +89,7 @@ tar -xzf retty-linux-x86_64.tar.gz
 
 ## Windows (MSI & Portable ZIP)
 
-Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upgrade/uninstall) or `Retty-<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest):
+Download `Retty-<version>-windows-x86_64.msi` (per-user installer) or `Retty-<version>-windows-x86_64.zip` (portable) from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). Before installing, compare the SHA-256 hash from PowerShell with the value in the matching `.sha256` file.
 
 ```powershell
 Get-FileHash .\Retty-2.8.0-windows-x86_64.msi -Algorithm SHA256

@@ -35,12 +35,9 @@ brew uninstall --cask retty
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-脚本会完成：
-1. 自动识别 `arm64` / `x86_64` 并解析最新 GitHub Release；
-2. 下载 `Retty-<version>-macos-<arch>.tar.gz` 与 `.sha256` 校验文件；
-3. 使用 `shasum -a 256` 强制校验完整性（不匹配立即中止）；
-4. 原子安装到 `/Applications/Retty.app`（无权限时回退 `~/Applications/Retty.app`）并清除浏览器隔离属性；
-5. 自动将 `Retty.app/Contents/MacOS/retty` 软链到 `/usr/local/bin/retty`（不可写时回退 `~/.local/bin/retty`）。
+脚本会从最新正式版下载适合这台 Mac 的 `Retty-<version>-<arch>.dmg` 和对应的 `.dmg.sha256` 校验文件。Apple 芯片对应 `arm64`，Intel 对应 `x86_64`。如果 SHA-256 校验失败，脚本会在挂载磁盘映像前停止。
+
+校验通过后，脚本将 `Retty.app` 安装到 `/Applications`，清除隔离属性，并在 `/usr/local/bin` 中创建 `retty` 命令的符号链接。目录不可写时，分别改用 `~/Applications` 和 `~/.local/bin`。
 
 ### 常用脚本参数
 
@@ -57,10 +54,16 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --unin
 
 ### 手动下载 DMG
 
-前往 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载对应架构的 `.dmg` 与 `.sha256`，校验通过并拖入「应用程序」后，若首次打开提示无法验证开发者，执行：
+从 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载匹配的 `.dmg` 和 `.dmg.sha256`，放在同一目录。进入该目录后运行对应的校验命令。
+
+| Mac | 校验命令 |
+| --- | --- |
+| Apple 芯片 | `shasum -a 256 -c Retty-2.8.0-arm64.dmg.sha256` |
+| Intel | `shasum -a 256 -c Retty-2.8.0-x86_64.dmg.sha256` |
+
+确认输出为 `OK` 后，打开磁盘映像，将 `Retty.app` 拖入「应用程序」。当前版本使用本地签名，未经过 Apple 公证。如果首次打开提示无法验证开发者，请先确认下载来源和校验结果，再运行以下命令。
 
 ```bash
-shasum -a 256 -c Retty-*-arm64.dmg.sha256
 xattr -dr com.apple.quarantine /Applications/Retty.app
 ```
 
@@ -68,7 +71,9 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux（DEB 与便携包）
 
-前往 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载对应架构包（`.deb` 同时包含 `/usr/bin/retty`、`/usr/bin/retty-daemon`、`/usr/bin/retty-net-helper` 与桌面入口）：
+从 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载安装包和同名的 `.sha256` 文件。`.deb` 包含 `/usr/bin/retty`、`/usr/bin/retty-daemon`、`/usr/bin/retty-net-helper` 与桌面入口。
+
+以下命令适用于 x86-64。如果 `uname -m` 输出 `aarch64`，请把 DEB 文件名中的 `amd64` 换成 `arm64`，便携包文件名中的 `x86_64` 换成 `aarch64`。
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
@@ -90,7 +95,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 - **当前用户 MSI 安装包（推荐）**：`Retty-<version>-windows-x86_64.msi`，支持覆盖升级与系统「已安装的应用」干净卸载。
 - **便携 ZIP 包**：`Retty-<version>-windows-x86_64.zip`，解压后直接运行 `retty.exe`。
 
-PowerShell 校验 SHA-256：
+在 PowerShell 中计算安装包的 SHA-256 值，与同名 `.sha256` 文件中的值核对。两者一致后再安装。
 
 ```powershell
 Get-FileHash .\Retty-2.8.0-windows-x86_64.msi -Algorithm SHA256
