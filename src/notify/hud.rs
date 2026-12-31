@@ -320,6 +320,10 @@ fn card_el(state: &HudState, card: &HudCard) -> El {
                 .key(format!("hud-status-{id}"))
                 .font(label_font(12., 590.))
                 .color(if important { tone } else { p.body })
+                // Reserve three em for the shortest status even with narrow
+                // fallback glyphs. Longer labels keep their natural width.
+                .min_w(36.)
+                .align(Align::End)
                 .nowrap()
                 .shrink_by(0.),
         );
@@ -492,6 +496,8 @@ mod tests {
                         scale: 2.,
                     },
                 );
+                // Standalone HUD runtimes do not inherit the app's fonts.
+                rt.update(|_, tx| crate::appearance::Fonts::default().apply(tx, true));
                 rt.frame(0.);
                 for id in 1..=3 {
                     let rect = |name: &str| rt.presented(&format!("hud-{name}-{id}")).unwrap().0;
@@ -500,14 +506,20 @@ mod tests {
                     let close = rect("dismiss");
                     let card = rect("card");
                     assert!(title[2] > 80. && title[0] + title[2] < status[0]);
-                    assert!(status[2] > 24. && status[0] + status[2] < close[0]);
+                    assert!(
+                        status[2] > 24. && status[0] + status[2] < close[0],
+                        "{lang:?} {theme:?} card {id}: title={title:?} status={status:?} dismiss={close:?}"
+                    );
                     assert!(close[2] >= 28. && close[0] + close[2] < card[0] + card[2]);
                     for segment in 0..2 {
                         let path = rt
                             .presented(&format!("hud-context-{id}-{segment}"))
                             .unwrap()
                             .0;
-                        assert!(path[2] > 12. && path[0] + path[2] < close[0]);
+                        assert!(
+                            path[2] > 12. && path[0] + path[2] < close[0],
+                            "{lang:?} {theme:?} card {id} context {segment}: path={path:?} dismiss={close:?}"
+                        );
                     }
                 }
                 let (x, y) = rt.find("hud-dismiss-2").unwrap();
