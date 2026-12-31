@@ -574,6 +574,9 @@ impl HostTrafficSampler {
 /// Aggregated desktop-side network UI state stored as one field inside `AppState`.
 #[derive(Default)]
 pub struct AppNetworkState {
+    /// Simulated installer availability for a preview window without a packaged daemon.
+    #[cfg(all(test, unix))]
+    pub preview_daemon_payload: Option<bool>,
     pub session_meta: HashMap<usize, CachedTerminalNet>,
     pub helper: HashMap<String, HelperHostState>,
     pub component_reports: HashMap<String, RemoteComponentsReport>,

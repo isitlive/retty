@@ -583,6 +583,8 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
         state.config.appearance.language = lang;
         state.config.reduce_motion = true;
         state.hosts.preview_connected_daemon(&host);
+        // A clean macOS checkout does not have a Linux installer next to its test binary.
+        state.net_ui.preview_daemon_payload = Some(true);
         state.net_ui.component_reports.insert(
             host.clone(),
             RemoteComponentsReport {
@@ -643,6 +645,23 @@ fn machine_card_renders_remote_components_report_actions_and_confirmations() {
         );
         assert!(
             rt.find("tools-component-helper-delete").is_some(),
+            "{lang:?}"
+        );
+
+        rt.update(|s, _| s.net_ui.preview_daemon_payload = Some(false));
+        rt.frame(0.05);
+        assert!(
+            rt.find("tools-component-daemon-reinstall").is_none(),
+            "{lang:?}"
+        );
+        assert!(
+            rt.find("tools-component-daemon-delete").is_some(),
+            "{lang:?}"
+        );
+        rt.update(|s, _| s.net_ui.preview_daemon_payload = Some(true));
+        rt.frame(0.05);
+        assert!(
+            rt.find("tools-component-daemon-reinstall").is_some(),
             "{lang:?}"
         );
 

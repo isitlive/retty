@@ -953,6 +953,8 @@ impl AppState {
             let (protocol, pid, sessions, os, arch) = self.hosts.daemon_summary_raw(machine_id)?;
             let up_to_date = protocol == expected_protocol;
             let has_payload = crate::deploy::has_payload_for(os, arch);
+            #[cfg(test)]
+            let has_payload = self.net_ui.preview_daemon_payload.unwrap_or(has_payload);
             let upgrading = self.hosts.is_upgrading(machine_id);
             Some(DaemonSummary {
                 protocol,
