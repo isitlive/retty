@@ -532,7 +532,7 @@ pub fn cells_text(cells: &[CellText], from: u16, to: u16) -> String {
 
 impl TerminalSession {
     /// Starts `target` in a PTY owned by this process with the default scrollback capacity.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn spawn(
         id: usize,
         page_id: String,

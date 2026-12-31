@@ -964,10 +964,9 @@ impl AppState {
         self.refocus_overview_graph();
         if is_local {
             self.net_ui.close_controls();
-            return;
         }
         #[cfg(unix)]
-        if machine.remote_daemon && self.machine_active(id) {
+        if !is_local && machine.remote_daemon && self.machine_active(id) {
             self.probe_remote_components(id);
         }
     }
@@ -2598,6 +2597,7 @@ impl AppState {
     }
 
     /// Turns network sharing on or off for a machine. Applies to terminals opened afterwards.
+    #[cfg(unix)]
     pub fn toggle_share(&mut self, machine_id: &str) {
         let Some(machine) = self.config.machine(machine_id) else {
             return;

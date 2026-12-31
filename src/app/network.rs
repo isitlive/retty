@@ -1,13 +1,15 @@
 //! Desktop network state queries, helper deploy actions, and low-frequency traffic
 //! sampling attached to [`AppState`] (#39, #35, #40).
 
-#[cfg(unix)]
+#[cfg(any(unix, test, feature = "tooling"))]
 use std::time::Instant;
 
 use retty_net::{TrafficRates, TrafficSnapshot};
 
 use super::AppState;
-use crate::config::{Machine, NetworkShareMode, WorkPage};
+#[cfg(unix)]
+use crate::config::NetworkShareMode;
+use crate::config::{Machine, WorkPage};
 use crate::network_state::{
     CachedTerminalNet, HelperDeployStatus, HostNetworkSummary, ResolvedTerminalNetwork,
     StaleReason, TerminalNetCapability, TerminalNetDriver, TerminalNetEntry, TerminalNetHealth,
@@ -225,6 +227,7 @@ impl AppState {
 
     /// Sets the machine's 3-state network sharing mode (`Off` / `Env` / `Auto`) and
     /// immediately reconfigures the remote daemon without triggering redundant helper probes.
+    #[cfg(unix)]
     pub fn set_machine_network_mode(&mut self, host: &str, share: bool, mode: NetworkShareMode) {
         let Some(mut machine) = self.config.machine(host).cloned() else {
             return;
@@ -248,17 +251,12 @@ impl AppState {
             "network",
             format!("[host={host}] set_machine_network_mode share={share} mode={target_mode:?}"),
         );
-        #[cfg(unix)]
-        {
-            if was_shared != share {
-                self.retry_share(host);
-            }
-            if machine.remote_daemon {
-                self.hosts.share(&machine, self.wake.clone());
-            }
+        if was_shared != share {
+            self.retry_share(host);
         }
-        #[cfg(not(unix))]
-        let _ = was_shared;
+        if machine.remote_daemon {
+            self.hosts.share(&machine, self.wake.clone());
+        }
         self.config.upsert_machine(machine);
         self.on_network_setting_changed(host);
         self.save();
@@ -319,6 +317,7 @@ impl AppState {
     }
 
     /// Called whenever `share_network` or `network_share_mode` changes on `host` (#39/#35).
+    #[cfg(unix)]
     pub(crate) fn on_network_setting_changed(&mut self, host: &str) {
         let Some(machine) = self.config.machine(host).cloned() else {
             return;
@@ -356,10 +355,8 @@ impl AppState {
                 }
             }
         } else {
-            #[cfg(unix)]
             self.probe_net_helper(host);
         }
-        #[cfg(unix)]
         self.reconfigure_host_network(host);
     }
 

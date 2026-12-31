@@ -40,6 +40,7 @@ pub(crate) struct UiTheme {
     pub body: Color,
     pub accent_text: Color,
     pub hairline: Color,
+    #[cfg(unix)]
     pub selected_bg: Color,
     pub field_bg: Color,
     pub border: Color,
@@ -113,6 +114,7 @@ impl UiTheme {
             dark,
             reduce_motion,
             bg: color(0x14161c, 0xf0f1f5, 0x181e1a),
+            #[cfg(unix)]
             selected_bg: color(0x2b303d, 0xdcdde5, 0x313d36),
             panel_bg: color(0x1e212a, 0xfafafc, 0x232b26),
             raised: color(0x262a35, 0xffffff, 0x2c3630),

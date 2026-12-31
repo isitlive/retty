@@ -975,65 +975,61 @@ impl AppState {
 
     /// Triggers a non-destructive daemon upgrade (`retire()` + restart) for the local machine
     /// or a connected remote host, keeping existing PTYs alive.
+    #[cfg(unix)]
     pub fn upgrade_daemon(&mut self, machine_id: &str) {
         self.deploy_daemon_action(machine_id, false);
     }
 
     /// Reinstalls the daemon (re-uploading even when the remote file matches) and refreshes
     /// the public daemon without terminating active PTYs.
+    #[cfg(unix)]
     pub fn reinstall_daemon(&mut self, machine_id: &str) {
         self.deploy_daemon_action(machine_id, true);
     }
 
+    #[cfg(unix)]
     fn deploy_daemon_action(&mut self, machine_id: &str, force_upload: bool) {
-        #[cfg(unix)]
-        {
-            let Some(machine) = self.config.machine(machine_id) else {
-                return;
-            };
-            if machine.is_local() {
-                match DaemonLink::connect_or_start() {
-                    Ok(link) => {
-                        let protocol = format!(
-                            "p{}",
-                            link.info
-                                .as_ref()
-                                .map(|i| i.protocol)
-                                .unwrap_or(retty_daemon::PROTOCOL_VERSION)
+        let Some(machine) = self.config.machine(machine_id) else {
+            return;
+        };
+        if machine.is_local() {
+            match DaemonLink::connect_or_start() {
+                Ok(link) => {
+                    let protocol = format!(
+                        "p{}",
+                        link.info
+                            .as_ref()
+                            .map(|i| i.protocol)
+                            .unwrap_or(retty_daemon::PROTOCOL_VERSION)
+                    );
+                    let identity = crate::core::host_lifecycle::HostIdentity {
+                        socket: link.socket.clone(),
+                        daemon_pid: link.info.as_ref().map(|i| i.pid),
+                        daemon_protocol: link.info.as_ref().map(|i| i.protocol),
+                        daemon_build: link.info.as_ref().map(|i| i.build.clone()),
+                    };
+                    self.daemon = Some(link);
+                    if let Some(local) = self.config.machines.iter().find(|m| m.is_local()) {
+                        let host = local.id.clone();
+                        let machine_name = local.name.clone();
+                        self.apply_host_lifecycle(
+                            crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
+                                host,
+                                machine_name,
+                                identity,
+                            },
                         );
-                        let identity = crate::core::host_lifecycle::HostIdentity {
-                            socket: link.socket.clone(),
-                            daemon_pid: link.info.as_ref().map(|i| i.pid),
-                            daemon_protocol: link.info.as_ref().map(|i| i.protocol),
-                            daemon_build: link.info.as_ref().map(|i| i.build.clone()),
-                        };
-                        self.daemon = Some(link);
-                        if let Some(local) = self.config.machines.iter().find(|m| m.is_local()) {
-                            let host = local.id.clone();
-                            let machine_name = local.name.clone();
-                            self.apply_host_lifecycle(
-                                crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
-                                    host,
-                                    machine_name,
-                                    identity,
-                                },
-                            );
-                        }
-                        self.acknowledge(tr!("daemon.upgraded", protocol = protocol));
                     }
-                    Err(error) => self.warn(error),
+                    self.acknowledge(tr!("daemon.upgraded", protocol = protocol));
                 }
-                return;
+                Err(error) => self.warn(error),
             }
-            if force_upload {
-                self.reinstall_remote_daemon(machine_id);
-            } else {
-                self.upgrade_remote_daemon(machine_id);
-            }
+            return;
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (machine_id, force_upload);
+        if force_upload {
+            self.reinstall_remote_daemon(machine_id);
+        } else {
+            self.upgrade_remote_daemon(machine_id);
         }
     }
 
@@ -1428,6 +1424,7 @@ impl AppState {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn clear_host_errors(&mut self, host: &str, source: Option<&str>) {
         let mut removed_msgs = Vec::new();
         self.active_errors.retain(|err| {

@@ -2008,13 +2008,14 @@ pub(super) fn inspector_panel(
             let presence = state.machine_presence(machine_id);
             let online = is_local || presence.connected;
 
-            let mut identity_help = destination;
+            let identity_help = destination;
+            #[cfg(unix)]
+            let mut identity_help = identity_help;
+            #[cfg(unix)]
             if !is_local {
-                #[cfg(unix)]
                 if let Some(status) = state.hosts.label(machine_id) {
                     identity_help.push_str(&format!("\n{status}"));
                 }
-                #[cfg(unix)]
                 if let Some(route) = state.hosts.route_label(machine_id)
                     && !route.is_empty()
                 {

@@ -103,6 +103,7 @@ pub(super) fn inline_validation(
 }
 
 /// Renders an inline contextual error strip with an explicit title and dismiss action.
+#[cfg(unix)]
 pub(super) fn inline_dismissible(
     ui: &Ui,
     key: impl Into<String>,

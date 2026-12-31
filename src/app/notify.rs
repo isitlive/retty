@@ -504,9 +504,8 @@ impl AppState {
         false
     }
 
-    /// Unified count shown on the Work Mode top-left Control Mode switch badge:
-    /// unfocused terminals needing attention plus unread/pending/failed file transfers.
-    #[cfg(test)]
+    /// Aggregate used by integration tests for terminals and file transfers.
+    #[cfg(all(test, unix))]
     pub(crate) fn notification_bell_count(&self) -> usize {
         let focused = self.visible_terminal_id();
         let mut seen = std::collections::HashSet::new();
@@ -522,11 +521,7 @@ impl AppState {
                 terminal += 1;
             }
         }
-        #[cfg(unix)]
-        let files = self.inbox.notification_summary().total();
-        #[cfg(not(unix))]
-        let files = 0;
-        terminal + files
+        terminal + self.inbox.notification_summary().total()
     }
 
     /// Actionable-only indicator for the Work Mode top-left Control Mode switch.

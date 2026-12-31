@@ -14,6 +14,7 @@ use crate::network_state::{
 
 /// Optional enhancement card shown ONLY when the remote host has an actionable
 /// or in-progress transparent-proxy helper state (hidden when healthy or unsupported).
+#[cfg(unix)]
 pub(super) fn helper_status_card(
     ui: &Ui,
     state: &AppState,
@@ -96,7 +97,6 @@ pub(super) fn helper_status_card(
         _ => unreachable!(),
     };
 
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut head = row()
         .w_full()
         .min_w(0.)
@@ -118,7 +118,6 @@ pub(super) fn helper_status_card(
                 .wrap_anywhere(),
         );
 
-    #[cfg(unix)]
     match action_kind {
         Some("install") => {
             let h = host.clone();
@@ -164,8 +163,6 @@ pub(super) fn helper_status_card(
         }
         _ => {}
     }
-    #[cfg(not(unix))]
-    let _ = action_kind;
 
     card = card.child(head).child(
         text(status_text)
@@ -596,6 +593,7 @@ pub(super) fn traffic_section(ui: &Ui, state: &AppState, machine_id: &str) -> El
     card
 }
 
+#[cfg(unix)]
 fn component_delete_button(
     ui: &Ui,
     key: &'static str,
@@ -740,7 +738,9 @@ pub(super) fn remote_components_section(
     }
 
     let daemon_card = {
-        let mut buttons = Vec::new();
+        let buttons = Vec::new();
+        #[cfg(unix)]
+        let mut buttons = buttons;
         let (status_label, status_color, busy, lines) = if !machine.remote_daemon {
             (
                 tr!(ui, "components.statusPlainSsh"),
@@ -913,7 +913,9 @@ pub(super) fn remote_components_section(
     };
 
     let helper_card = {
-        let mut buttons = Vec::new();
+        let buttons = Vec::new();
+        #[cfg(unix)]
+        let mut buttons = buttons;
         let live_helper_status = state.helper_status(&host);
         #[cfg(unix)]
         let known_os = report

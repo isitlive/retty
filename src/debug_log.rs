@@ -18,8 +18,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use retty_net::diag::{
-    LogLevel, RollingFileWriter, format_timestamp_utc_ms, parse_env_level, read_tail_lines,
-    redact_text, set_sink,
+    LogLevel, RollingFileWriter, format_timestamp_utc_ms, parse_env_level, redact_text, set_sink,
 };
 
 pub const RING_CAPACITY: usize = 600;
@@ -438,7 +437,7 @@ pub fn format_diagnostic_report(state: &crate::app::AppState) -> String {
     #[cfg(unix)]
     if let Ok(sock) = retty_daemon::socket_path() {
         let daemon_log = sock.with_file_name("daemon.log");
-        let tail = read_tail_lines(&daemon_log, 40);
+        let tail = retty_net::diag::read_tail_lines(&daemon_log, 40);
         if !tail.is_empty() {
             let _ = writeln!(
                 out,

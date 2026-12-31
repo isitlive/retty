@@ -172,6 +172,7 @@ fn drag_divider(rt: &mut Runtime<AppState>, dx: f32) {
     rt.frame(1.0 / 60.0);
 }
 
+#[cfg(unix)]
 fn secondary_click(rt: &mut Runtime<AppState>, key: &str) {
     let (x, y) = rt
         .find(key)
