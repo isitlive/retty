@@ -65,6 +65,30 @@ pub(super) const SCENES: &[Scene] = &[
         workspace::desktop(s, i18n::Language::Chinese)
     }),
     #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("notice-zh", |s| {
+        workspace::desktop(s, i18n::Language::Chinese);
+        let id = s
+            .config
+            .machines
+            .iter()
+            .find(|m| m.name == "Build 01")
+            .expect("preview build machine")
+            .id
+            .clone();
+        s.warn_for(
+            Some(&id),
+            "share",
+            "代理连接超时，请检查本机代理是否正在运行。",
+        );
+        for _ in 0..3 {
+            s.warn_for(
+                Some(&id),
+                "forward",
+                "本地端口 8080 已被占用。请关闭占用该端口的进程，或选择其他端口。",
+            );
+        }
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
     ("overview-en", |s| {
         workspace::desktop(s, i18n::Language::English);
         s.open_switcher();

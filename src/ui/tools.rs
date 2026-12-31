@@ -996,6 +996,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
             }
             connection = connection.child(
                 row()
+                    .key("tools-latency-heading")
                     .center_y()
                     .w_full()
                     .gap(6.)
@@ -1030,7 +1031,7 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         {
             connection = connection
                 .child(history)
-                .child(latency_summary_row(ui, &snap.history));
+                .child(latency_summary_row(ui, &snap.history).key("tools-latency-summary"));
         }
         if let Some((_, color, _, Some(warning))) = &badge {
             connection = connection.child(
@@ -1939,14 +1940,7 @@ fn page_inspector_content(
                 .px(16.)
                 .border_sides([1., 0., 0., 0.], ui.hairline),
         );
-    if ui.reduce_motion {
-        inner
-    } else {
-        inner.transition(Transition::offset(0., 8.).springs(SpringPair::new(
-            Spring::snappy(0.22, 0.04),
-            Spring::smooth(0.14, 0.0),
-        )))
-    }
+    reveal_content(ui, inner, 0., 4.)
 }
 
 /// Equal-height resizable right-side inspector card rendered beside Overview Graph.
@@ -2119,14 +2113,7 @@ pub(super) fn inspector_panel(
                 .grow(1.)
                 .child(header)
                 .child(body);
-            if ui.reduce_motion {
-                wrap
-            } else {
-                wrap.transition(Transition::offset(0., 8.).springs(SpringPair::new(
-                    Spring::snappy(0.22, 0.04),
-                    Spring::smooth(0.14, 0.0),
-                )))
-            }
+            reveal_content(ui, wrap, 0., 4.)
         }
     };
 
@@ -2145,14 +2132,10 @@ pub(super) fn inspector_panel(
         panel = panel.w(width).shrink_by(0.);
     }
     if state.overview_detail_drag.is_some() {
-        panel = panel.motion(Spring::NONE);
-    } else if !ui.reduce_motion {
-        panel = panel.transition(Transition::offset(24., 0.).springs(SpringPair::new(
-            Spring::snappy(0.26, 0.06),
-            Spring::smooth(0.16, 0.0),
-        )));
+        panel.motion(Spring::NONE)
+    } else {
+        reveal_content(ui, panel, 12., 0.)
     }
-    panel
 }
 
 #[cfg(test)]

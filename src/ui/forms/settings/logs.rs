@@ -127,7 +127,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .child(action_btn(
                     ui,
                     "logs-dismiss-all".into(),
-                    tr!(ui, "errors.dismissAll", count = state.active_errors.len()),
+                    tr!(ui, "errors.dismissAll").to_owned(),
                     None,
                     |s, _| s.dismiss_all_errors(),
                 )),

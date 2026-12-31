@@ -7,6 +7,7 @@ pub(crate) enum ServerExit {
     Close,
     Enter(String),
     ControlTab(crate::app::OverviewTab),
+    Attention(crate::app::AttentionRequest),
 }
 
 #[derive(Default)]

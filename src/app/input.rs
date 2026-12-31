@@ -585,6 +585,56 @@ impl AppState {
         true
     }
 
+    /// Handles keyboard switching between the peer Control Mode tabs (`Overview` / `Files` / `Settings`):
+    /// - `Cmd+1/2/3` on macOS, `Ctrl+1/2/3` (or `Ctrl+Shift+1/2/3`) on Linux/Windows
+    /// - `Ctrl+Tab` / `Ctrl+Shift+Tab`
+    /// - `PrevTerminal` / `NextTerminal` (`Cmd+[`/`]` or `Ctrl+Shift+[`/`]`)
+    fn control_tab_shortcut(&mut self, event: &KeyEvent) -> bool {
+        use crate::shortcuts::ShortcutAction;
+        let ctrl_tab = event.key == Key::Tab
+            && event.mods.ctrl
+            && !event.mods.alt
+            && (!cfg!(target_os = "macos") || !event.mods.cmd);
+        if ctrl_tab {
+            self.cycle_control_tab(if event.mods.shift { -1 } else { 1 });
+            return true;
+        }
+        if let Some(action) = crate::shortcuts::match_action(
+            &self.config.shortcuts,
+            event,
+            &[ShortcutAction::PrevTerminal, ShortcutAction::NextTerminal],
+        ) {
+            self.cycle_control_tab(if action == ShortcutAction::PrevTerminal {
+                -1
+            } else {
+                1
+            });
+            return true;
+        }
+        let digit = match &event.key {
+            Key::Command(ch @ ('1'..='3' | '!' | '@' | '#')) if !event.mods.alt => Some(*ch),
+            Key::Text(s) if !event.mods.alt && (event.mods.cmd || event.mods.ctrl) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch @ ('1'..='3' | '!' | '@' | '#')), None) => Some(ch),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(ch) = digit {
+            let idx = match ch {
+                '1' | '!' => 0,
+                '2' | '@' => 1,
+                '3' | '#' => 2,
+                _ => return false,
+            };
+            self.switch_control_tab_index(idx);
+            return true;
+        }
+        false
+    }
+
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.paste_key(event) {
@@ -632,6 +682,14 @@ impl AppState {
                 )
             {
                 self.dismiss_control_modal();
+            } else if matches!(self.control_modal, Some(ControlModal::ConnectPicker { .. }))
+                && crate::shortcuts::matches_action(
+                    &self.config.shortcuts,
+                    crate::shortcuts::ShortcutAction::QuickSwitch,
+                    event,
+                )
+            {
+                self.close_control_plane();
             } else if event.key == Key::Escape || event.is_command('w') {
                 self.back();
             } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
@@ -643,7 +701,7 @@ impl AppState {
         }
         if matches!(self.panel, Panel::Overview { .. }) {
             use crate::shortcuts::ShortcutAction;
-            if self.renaming.is_some() {
+            if self.renaming.is_some() || self.tab_renaming.is_some() {
                 return false;
             }
             if event.key == Key::Escape || event.is_command('w') {
@@ -664,17 +722,24 @@ impl AppState {
                 ],
             ) {
                 match action {
-                    ShortcutAction::QuickSwitch if self.overview_graph_open() => {
-                        self.close_panel();
+                    ShortcutAction::QuickSwitch => {
+                        self.close_control_plane();
                         return true;
                     }
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox if self.inbox_open() => {
-                        self.close_panel();
+                        self.close_control_plane();
+                        return true;
+                    }
+                    ShortcutAction::OpenSettings => {
+                        self.open_settings();
                         return true;
                     }
                     _ => return self.dispatch_shortcut(action, tx),
                 }
+            }
+            if self.control_tab_shortcut(event) {
+                return true;
             }
             #[cfg(unix)]
             if self.inbox_open()
@@ -700,43 +765,53 @@ impl AppState {
             return true;
         }
         if !matches!(self.panel, Panel::None) {
-            if matches!(self.panel, Panel::Settings(_))
-                && !tx.text_focused()
-                && let Some(action) = crate::shortcuts::match_action(
+            if matches!(self.panel, Panel::Settings(_)) {
+                use crate::shortcuts::ShortcutAction;
+                if let Some(action) = crate::shortcuts::match_action(
                     &self.config.shortcuts,
                     event,
                     &[
-                        crate::shortcuts::ShortcutAction::QuickSwitch,
+                        ShortcutAction::QuickSwitch,
+                        ShortcutAction::OpenSettings,
                         #[cfg(unix)]
-                        crate::shortcuts::ShortcutAction::OpenInbox,
-                        crate::shortcuts::ShortcutAction::ToggleTools,
-                        crate::shortcuts::ShortcutAction::ConnectMachine,
+                        ShortcutAction::OpenInbox,
+                        ShortcutAction::ToggleTools,
+                        ShortcutAction::ConnectMachine,
+                        ShortcutAction::NextAttention,
                     ],
-                )
-            {
-                match action {
-                    crate::shortcuts::ShortcutAction::QuickSwitch => {
-                        self.switch_control_tab(OverviewTab::Graph);
-                    }
-                    #[cfg(unix)]
-                    crate::shortcuts::ShortcutAction::OpenInbox => {
-                        self.switch_control_tab(OverviewTab::Inbox);
-                    }
-                    crate::shortcuts::ShortcutAction::ToggleTools => {
-                        self.switch_control_tab(OverviewTab::Graph);
-                        if self.overview_graph_open() {
-                            let host = self.current_machine_id().to_owned();
-                            if self.config.machine(&host).is_some() {
-                                self.inspect_machine_in_overview(&host);
+                ) {
+                    match action {
+                        ShortcutAction::QuickSwitch | ShortcutAction::OpenSettings => {
+                            self.close_control_plane();
+                        }
+                        #[cfg(unix)]
+                        ShortcutAction::OpenInbox => {
+                            self.switch_control_tab(OverviewTab::Inbox);
+                        }
+                        ShortcutAction::ToggleTools => {
+                            self.switch_control_tab(OverviewTab::Graph);
+                            if self.overview_graph_open() {
+                                let host = self.current_machine_id().to_owned();
+                                if self.config.machine(&host).is_some() {
+                                    self.inspect_machine_in_overview(&host);
+                                }
                             }
                         }
+                        ShortcutAction::ConnectMachine => {
+                            self.open_connection_picker();
+                        }
+                        ShortcutAction::NextAttention => {
+                            self.jump_next_attention();
+                        }
+                        _ => {}
                     }
-                    crate::shortcuts::ShortcutAction::ConnectMachine => {
-                        self.open_connection_picker();
-                    }
-                    _ => {}
+                    return true;
                 }
-            } else if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
+                if self.control_tab_shortcut(event) {
+                    return true;
+                }
+            }
+            if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
                 self.dismiss_panel();
             } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
                 self.submit_form();
@@ -888,7 +963,7 @@ impl AppState {
                         s.screen().mouse_protocol_mode() != retty_vt::MouseProtocolMode::None
                     }) =>
                 {
-                    self.acknowledge(tr!("terminal.mouseCopyHint"));
+                    self.inform(tr!("terminal.mouseCopyHint"));
                 }
                 _ => return false,
             }

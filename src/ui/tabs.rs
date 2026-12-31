@@ -9,7 +9,7 @@ pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, Strin
     page_titles(state, &state.config.active_page_id)
 }
 
-fn dedup_remote_program<'a>(
+pub(super) fn dedup_remote_program<'a>(
     program: Option<&'a str>,
     machine: Option<&crate::config::Machine>,
 ) -> Option<&'a str> {
@@ -151,11 +151,36 @@ pub(super) fn page_titles(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SignalBadge {
     Working,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    Bell,
     Done,
     Error,
-    #[cfg_attr(not(unix), allow(dead_code))]
     Blocked,
+}
+
+impl SignalBadge {
+    pub(super) fn for_session(
+        state: &AppState,
+        session: &crate::terminal::TerminalSession,
+    ) -> Option<Self> {
+        use crate::core::notify::{AlertKind, SessionActivity};
+        use crate::terminal::SessionStatus;
+        if matches!(
+            session.status(),
+            SessionStatus::Lost(_) | SessionStatus::Exited(_) | SessionStatus::Missing
+        ) {
+            return None;
+        }
+        match state.terminal_alert(session) {
+            Some(AlertKind::Blocked) => Some(Self::Blocked),
+            Some(AlertKind::Error) => Some(Self::Error),
+            Some(AlertKind::Done) => Some(Self::Done),
+            Some(AlertKind::Bell) => Some(Self::Bell),
+            None if state.session_activity(session.id) == SessionActivity::Working => {
+                Some(Self::Working)
+            }
+            None => None,
+        }
+    }
 }
 
 pub(crate) fn signal_badge_for(
@@ -169,44 +194,20 @@ fn signal_target(
     state: &AppState,
     ids: impl Iterator<Item = usize>,
 ) -> Option<(SignalBadge, usize)> {
-    ids.filter_map(|id| {
-        let mut best: Option<SignalBadge> = None;
-        #[cfg(unix)]
-        if let Some((seq, status)) = state.session(id)?.program_signal() {
-            use retty_daemon::program::State;
-            let seen = state.signals_seen.get(&id) == Some(&seq);
-            let badge = match status {
-                State::Done if seen => None,
-                State::Error if seen => None,
-                State::Working => Some(SignalBadge::Working),
-                State::Done => Some(SignalBadge::Done),
-                State::Error => Some(SignalBadge::Error),
-                State::Blocked => Some(SignalBadge::Blocked),
-            };
-            best = best.max(badge);
-        }
-        if state.focused_id() != Some(id)
-            && state
-                .notify_core
-                .active_alerts()
-                .iter()
-                .any(|a| a.session_id == id && a.kind == crate::core::notify::AlertKind::Error)
-        {
-            best = best.max(Some(SignalBadge::Error));
-        }
-        best.map(|badge| (badge, id))
-    })
-    .max_by_key(|(badge, _)| *badge)
+    ids.filter_map(|id| Some((SignalBadge::for_session(state, state.session(id)?)?, id)))
+        .max_by_key(|(badge, _)| *badge)
 }
 
-fn signal_visuals(
+pub(super) fn signal_visuals(
     ui: &Ui,
     status: SignalBadge,
 ) -> (&'static rune::Icon, rune::Color, &'static str) {
+    use crate::core::notify::AlertKind;
     match status {
-        SignalBadge::Blocked => (&CIRCLE_HELP, ui.warning, tr!(ui, "program.blocked")),
-        SignalBadge::Error => (&ALERT, ui.danger, tr!(ui, "program.error")),
-        SignalBadge::Done => (&CHECK_CIRCLE, ui.online, tr!(ui, "program.done")),
+        SignalBadge::Blocked => ui.alert_visual(AlertKind::Blocked),
+        SignalBadge::Error => ui.alert_visual(AlertKind::Error),
+        SignalBadge::Done => ui.alert_visual(AlertKind::Done),
+        SignalBadge::Bell => ui.alert_visual(AlertKind::Bell),
         SignalBadge::Working => (&ACTIVITY, working_color(ui), tr!(ui, "program.working")),
     }
 }
@@ -253,29 +254,9 @@ pub(super) fn signal_icon(ui: &Ui, status: SignalBadge, key: String) -> El {
     signal_icon_sized(ui, status, key, icon_size::INLINE)
 }
 
-// Motion reinforces the glyph. A paused cue must still identify the event.
-fn attention_mark(ui: &Ui, mark: El) -> El {
-    if ui.reduce_motion {
-        mark
-    } else {
-        mark.cycle(rune::Cycle {
-            period: 2.8,
-            stops: &[(0., 1.), (0.5, 0.7), (1., 1.)],
-            ..BREATHE_CYCLE
-        })
-    }
-}
-
-pub(super) fn bell_icon(ui: &Ui, size: f32) -> El {
-    attention_mark(ui, symbol(&BELL, size, ui.accent))
-        .label(tr!(ui, "notify.bell"))
-        .help(tr!(ui, "notify.bell"))
-}
-
 pub(super) fn signal_icon_sized(ui: &Ui, status: SignalBadge, key: String, size: f32) -> El {
     let (icon, color, label) = signal_visuals(ui, status);
     let inner = match status {
-        SignalBadge::Blocked => attention_mark(ui, symbol(icon, size, color)),
         SignalBadge::Working if !ui.reduce_motion => working_indicator(ui, size),
         _ => symbol(icon, size, color),
     };
@@ -315,10 +296,23 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let members = group.map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
     let grouped = group.is_some();
     let active = state.focused_id() == Some(id);
+    let signal = signal_target(state, members.iter().copied());
+    // A running sibling must not steal the last focused pane. An actual
+    // notification targets the same member named on the tab and in its help.
+    let activate_id = signal
+        .filter(|(badge, _)| *badge != SignalBadge::Working)
+        .map_or(id, |(_, target)| target);
     let first_name = ui.titles.get(&members[0])?.clone();
     let label = if grouped && members.len() >= 2 {
-        let second_name = ui.titles.get(&members[1]).cloned().unwrap_or_default();
-        if second_name.is_empty() {
+        let second = if activate_id == members[0] {
+            members[1]
+        } else {
+            activate_id
+        };
+        let second_name = ui.titles.get(&second).cloned().unwrap_or_default();
+        // Renaming a group gives its panes one shared title. The split badge
+        // already shows how many panes there are, even when their names match.
+        if second_name.is_empty() || second_name == first_name {
             first_name.clone()
         } else {
             format!("{first_name} · {second_name}")
@@ -337,54 +331,51 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 cwd: session.display_cwd(),
                 home: &crate::config::home_dir(),
             });
-            Some(format!("{title}\n{full}"))
+            let name = match signal.filter(|(_, target)| target == id) {
+                Some((badge, _)) => format!("{title} · {}", signal_visuals(ui, badge).2),
+                None => title.clone(),
+            };
+            Some(format!("{name}\n{full}"))
         })
         .collect::<Vec<_>>()
         .join("\n");
     let menu_only = grouped || state.tab_group_pinned(id);
     let program_icon = program_icon(&label, grouped);
-    let signal = signal_target(state, members.iter().copied());
-    let bell = members
-        .iter()
-        .copied()
-        .find(|&member| state.tab_has_bell(member));
-    let ended = !session.alive()
-        && !matches!(
-            session.status(),
-            crate::terminal::SessionStatus::Connecting(_)
-        );
-    let indicator = if let Some((status, member)) = signal {
-        Some((signal_icon(ui, status, format!("tab-signal-{id}")), member))
-    } else if let Some(member) = bell {
-        Some((
-            bell_icon(ui, icon_size::INLINE).key(format!("tab-bell-{id}")),
-            member,
-        ))
+    let ended = matches!(
+        session.status(),
+        crate::terminal::SessionStatus::Lost(_)
+            | crate::terminal::SessionStatus::Exited(_)
+            | crate::terminal::SessionStatus::Missing
+    );
+    let indicator = if let Some((status, _)) = signal {
+        let prefix = if status == SignalBadge::Bell {
+            "tab-bell"
+        } else {
+            "tab-signal"
+        };
+        Some(signal_icon(ui, status, format!("{prefix}-{id}")))
     } else if ended {
-        Some((
+        Some(
             symbol(&UNPLUG, icon_size::INLINE, ui.muted)
                 .key(format!("tab-status-{id}"))
                 .label(tr!(ui, "switch.treeExited"))
                 .help(tr!(ui, "switch.treeExited")),
-            id,
-        ))
+        )
     } else if matches!(
         session.status(),
         crate::terminal::SessionStatus::Connecting(_)
     ) {
-        Some((
-            spinner(ui, icon_size::INLINE, ui.accent)
+        Some(
+            symbol(&PLUG, icon_size::INLINE, ui.accent)
                 .key(format!("tab-status-{id}"))
                 .label(tr!(ui, "switch.treeConnecting"))
                 .help(tr!(ui, "switch.treeConnecting")),
-            id,
-        ))
+        )
     } else {
         None
     };
     let options = tr!(ui, "terminal.options");
-    let activate_id = indicator.as_ref().map_or(id, |(_, target)| *target);
-    let resting_icon = if let Some((indicator, _)) = indicator {
+    let resting_icon = if let Some(indicator) = indicator {
         indicator
     } else {
         let color = if grouped {
@@ -533,7 +524,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                         s.apply_split_drop(id, target);
                     } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
                         tx.animated();
-                        s.activate_terminal(id)
+                        s.activate_terminal(activate_id)
                     }
                 }
             }
@@ -654,19 +645,25 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             row()
                 .key(format!("tab-split-{id}"))
                 .center()
-                .h(16.)
-                .min_w(16.)
-                .px(3.)
+                .h(18.)
+                .min_w(18.)
+                .px(4.)
                 .radius(4.)
                 .fill(ui.foreground.alpha(0.09))
                 .child(
                     text(members.len().to_string())
-                        .font(label_font(10.5, 550.))
+                        .font(label_font(12., 550.).mono())
                         .color(ui.muted),
                 ),
         );
     }
     tab = tab.child(trailing);
+    if let Some(target) = ui.return_highlight
+        && members.contains(&target)
+        && !state.visible_ids().contains(&target)
+    {
+        tab = tab.child(return_highlight(ui, target, 7.));
+    }
     Some(tab)
 }
 
@@ -1463,101 +1460,6 @@ pub(super) fn split_composer(ui: &Ui, state: &AppState) -> Option<El> {
     Some(present_solid(state, floating(ui, popover, 12.), 0., -4.))
 }
 
-fn control_mode_switch(ui: &Ui, state: &AppState, avail_w: f32) -> El {
-    let attention = state.control_switch_attention();
-    let title = tr!(ui, "control.modeTitle");
-    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch);
-    let page = state.config.active_page();
-    let machine_name = state
-        .config
-        .machine(state.current_machine_id())
-        .map(|m| m.display_name(ui.messages))
-        .unwrap_or_else(|| tr!(ui, "machine.local"));
-    let (context, machine_sep) = if state.machine_home.is_some() {
-        (machine_name.to_owned(), None)
-    } else if avail_w >= 720. {
-        let full = format!("{machine_name} · {}", page.display_name(ui.messages));
-        (full, Some((machine_name.len(), " · ".len())))
-    } else {
-        (page.display_name(ui.messages).to_owned(), None)
-    };
-    let show_context = avail_w >= 460.;
-    let mut help_lines = vec![tooltip::action_shortcut(title, &shortcut)];
-    if let Some(attn) = attention {
-        if attn.blocked > 0 {
-            help_lines.push(tr!(ui, "control.attnBlocked", count = attn.blocked));
-        }
-        if attn.error > 0 {
-            help_lines.push(tr!(ui, "control.attnError", count = attn.error));
-        }
-        let files = attn.pending_files + attn.failed_files;
-        if files > 0 {
-            help_lines.push(tr!(ui, "control.attnFiles", count = files));
-        }
-    }
-    let label = format!("{title} · {context}");
-    let mut btn = button(ui, row())
-        .key("quick-switch")
-        .role("button")
-        .label(label)
-        .help(tooltip::lines(&help_lines))
-        .h(30.)
-        .px(if show_context || attention.is_some() {
-            8.
-        } else {
-            6.
-        })
-        .gap(6.)
-        .shrink_by(0.)
-        .center_y()
-        .radius(7.)
-        .fill(rune::Color::TRANSPARENT)
-        .hover(ui.foreground.alpha(0.055))
-        .on_press(|s: &mut AppState| s.open_switcher())
-        .child(symbol(&GRID, icon_size::CONTROL, ui.muted).shrink_by(0.));
-    if show_context {
-        let mut ctx_el = text(context)
-            .key("work-context-label")
-            .font(label_font(12.5, 590.))
-            .color(ui.foreground)
-            .max_w(if avail_w >= 840. { 172. } else { 104. })
-            .min_w(0.)
-            .shrink()
-            .truncate_fade();
-        if let Some((prefix_len, sep_len)) = machine_sep {
-            ctx_el = ctx_el.spans([
-                rune::Span::new(0, prefix_len).color(ui.muted),
-                rune::Span::new(prefix_len, prefix_len + sep_len).color(ui.faint),
-            ]);
-        }
-        btn = btn.child(ctx_el);
-    }
-    if let Some(attn) = attention {
-        let (dot_color, breathe) = if attn.error > 0 || attn.failed_files > 0 {
-            (ui.danger, false)
-        } else if attn.blocked > 0 {
-            (ui.warning, true)
-        } else {
-            (ui.accent, false)
-        };
-        let mut marker = el()
-            .key("control-attention-dot")
-            .inert()
-            .size(6., 6.)
-            .radius(3.)
-            .fill(dot_color)
-            .shrink_by(0.);
-        if breathe && !ui.reduce_motion {
-            marker = marker.cycle(rune::Cycle {
-                period: 2.6,
-                ..BREATHE_CYCLE
-            });
-        }
-        btn = btn.child(marker);
-    }
-    btn
-}
-
 /// Passive, non-clickable telemetry for the active machine in Work Mode.
 /// Outbound proxy mode and numeric link latency are presented as two separate,
 /// cleanly legible chips without channel names or redundant signal bars.
@@ -1702,28 +1604,9 @@ fn work_machine_status(ui: &Ui, state: &AppState, avail_w: f32) -> Option<El> {
     Some(telemetry)
 }
 
-pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, width: f32) -> El {
-    let avail_w = (width - chrome.leading - chrome.trailing).max(0.);
-    let mut bar = row()
-        .key("terminal-tabs")
-        .w_full()
-        .h(TITLEBAR_HEIGHT)
-        .window_drag()
-        .preserve_focus_on_press(true)
-        .pl(14. + chrome.leading)
-        .pr(10. + chrome.trailing)
-        .center_y()
-        .gap(5.)
-        .fill(ui.bg)
-        .child(control_mode_switch(ui, state, avail_w))
-        .child(
-            el().inert()
-                .shrink_by(0.)
-                .w(1.)
-                .h(14.)
-                .mx(2.)
-                .fill(ui.border),
-        );
+pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
+    let avail_w = chrome::available_width(ui);
+    let mut bar = chrome::title_bar(ui, state, chrome::Bar::Work);
     if state.machine_home.is_some() {
         if state
             .pages
@@ -1910,15 +1793,16 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
         );
     }
     bar = bar.children(work_machine_status(ui, state, avail_w));
-    if avail_w > 480. && state.can_return_from_attention() {
+    if state.can_return_from_attention() {
         let label = tr!(ui, "notify.returnPrevious");
         bar = bar.child(
             button(ui, row())
                 .key("top-attention-return")
                 .role("button")
-                .label(label)
-                .help(tr!(ui, "notify.returnPreviousHelp"))
-                .h(26.)
+                .label(tr!(ui, "notify.returnPreviousHelp"))
+                .on_hover_change(|s: &mut AppState, inside, _: &mut Tx| s.return_hovered = inside)
+                .h(28.)
+                .shrink_by(0.)
                 .px(8.)
                 .gap(4.)
                 .center_y()
@@ -1926,15 +1810,15 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState, chrome: rune::ChromeInsets, wid
                 .fill(ui.raised)
                 .border(1., ui.border)
                 .on_press(|s: &mut AppState| {
-                    s.jump_next_attention();
+                    s.return_from_attention();
                 })
-                .child(symbol(&BACK, 13., ui.body))
-                .child(
+                .child(symbol(&BACK, icon_size::INLINE, ui.body))
+                .children((avail_w > 480.).then(|| {
                     text(label)
                         .font(label_font(12., 600.))
                         .color(ui.body)
-                        .nowrap(),
-                ),
+                        .nowrap()
+                })),
         );
     }
     bar
@@ -1983,6 +1867,8 @@ mod tests {
         assert!(SignalBadge::Blocked > SignalBadge::Error);
         assert!(SignalBadge::Error > SignalBadge::Done);
         assert!(SignalBadge::Done > SignalBadge::Working);
+        assert!(SignalBadge::Done > SignalBadge::Bell);
+        assert!(SignalBadge::Bell > SignalBadge::Working);
 
         let state = AppState::with_config(crate::config::AppConfig::default());
         let panel = PanelLayout {
@@ -1996,10 +1882,14 @@ mod tests {
             let (blk_icon, blk_color, blk_label) = signal_visuals(&ui, SignalBadge::Blocked);
             let (err_icon, err_color, err_label) = signal_visuals(&ui, SignalBadge::Error);
             let (done_icon, done_color, done_label) = signal_visuals(&ui, SignalBadge::Done);
+            let (bell_icon, bell_color, bell_label) = signal_visuals(&ui, SignalBadge::Bell);
 
             assert_eq!(blk_icon.name, CIRCLE_HELP.name);
             assert_eq!(err_icon.name, ALERT.name);
             assert_eq!(done_icon.name, CHECK_CIRCLE.name);
+            assert_eq!(bell_icon.name, BELL.name);
+            assert_eq!(bell_color, ui.accent);
+            assert_ne!(bell_label, blk_label);
 
             assert_eq!(blk_color, ui.warning);
             assert_eq!(err_color, ui.danger);

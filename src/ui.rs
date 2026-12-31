@@ -1,6 +1,7 @@
 //! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
 //! changes terminal geometry or interrupts a program.
 
+mod chrome;
 mod commands;
 mod confirm;
 mod error_strip;
@@ -23,6 +24,7 @@ use icons::*;
 use panes::search_bar;
 use tabs::{link_preview, tab_bar};
 use theme::Ui;
+pub(crate) use theme::UiTheme;
 
 use rune::tok::type_;
 use rune::{
@@ -151,7 +153,7 @@ fn grid_font_with_line_height(size: f32, line_height: f32) -> TextStyle {
 /// - Card / section heading: 14–16 pt
 /// - Primary body, labels, tabs, sidebar, inputs: 13 pt (`field_font()`)
 /// - Secondary captions, paths, metadata, hints: 12 pt (legibility floor)
-fn label_font(size: f32, weight: f32) -> TextStyle {
+pub(crate) fn label_font(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).lh((size * 1.45).round())
 }
 fn field_font() -> TextStyle {
@@ -414,67 +416,65 @@ fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     layer(ui, state, body, width, height)
 }
 
+/// A paint-only preview. It must not move a cell, take focus or handle input.
+fn return_highlight(ui: &Ui, id: usize, radius: f32) -> El {
+    el().key(format!("return-highlight-{id}"))
+        .inert()
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .radius(radius)
+        .fill(ui.accent.alpha(0.07))
+        .border(2., ui.accent)
+        .motion(Spring::NONE)
+        .transition(Transition::none())
+}
+
 fn card_border_color(ui: &Ui) -> rune::Color {
     ui.foreground.alpha(if ui.dark { 0.065 } else { 0.085 })
 }
 
-fn tab_content_transition(ui: &Ui, dir: i8, node: El) -> El {
+/// Keep the frame and the pointer targets stationary. Only incoming content
+/// travels, and never from zero opacity. Removing the previous text immediately
+/// also keeps rapid reversals from stacking multiple legible pages.
+fn reveal_content(ui: &Ui, node: El, dx: f32, dy: f32) -> El {
     if ui.reduce_motion {
-        return node;
+        return node.mount_whole().transition(Transition::none());
     }
-    let mut exit = Transition::opacity();
-    exit.removal.opacity_window = (0.50, 1.0);
-    let transition = if dir == 0 {
-        Transition::asymmetric(Transition::none(), exit)
-    } else {
-        let dx = (dir as f32) * 14.;
-        let mut enter = Transition::offset(dx, 0.).combined(Transition::opacity());
-        enter.insertion.opacity_window = (0.20, 0.90);
-        Transition::asymmetric(enter, exit)
-    };
-    node.transition(transition.springs(SpringPair::new(
-        Spring::smooth(0.20, 0.0),
-        Spring::smooth(0.09, 0.0),
-    )))
+    let mut enter = Transition::offset(dx, dy);
+    enter.insertion.opacity = 0.62;
+    node.transition(
+        Transition::asymmetric(enter, Transition::none())
+            .springs(SpringPair::new(Spring::smooth(0.17, 0.), Spring::NONE)),
+    )
 }
 
-/// Full-window opaque overlay matching the entire application window stage (`ui.bg`).
-/// The backdrop stays immediately opaque (zero terminal bleed-through) while the inner
-/// Control Mode surface springs cleanly into place with Rune's scale + offset + opacity curve.
-fn full_overlay(ui: &Ui, _state: &AppState, body: El) -> El {
-    let panel = ui.panel;
-    let mut inner = col()
-        .key("control-surface-motion")
-        .w_full()
-        .h_full()
-        .child(body);
-    if !ui.reduce_motion {
-        inner = inner
-            .transition(
-                Transition::scale(0.975)
-                    .combined(Transition::offset(0., 8.))
-                    .combined(Transition::opacity())
-                    .springs(SpringPair::new(
-                        Spring::snappy(0.24, 0.05),
-                        Spring::smooth(0.15, 0.0),
-                    )),
-            )
-            .transition_opacity_motion(
-                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
-                rune::Curve::tween(0.10, rune::Easing::EASE_IN),
-            );
+fn tab_content_transition(ui: &Ui, dir: i8, node: El) -> El {
+    if dir == 0 {
+        reveal_content(ui, node, 0., 5.)
+    } else {
+        reveal_content(ui, node, f32::from(dir) * 8., 0.)
     }
+}
+
+/// Rune defaults to a fade on the outermost inserted element. An opaque fill
+/// on a fading group still reveals live terminal text under the incoming page.
+fn full_overlay(ui: &Ui, body: El) -> El {
+    let panel = ui.panel;
     let surface = col()
         .key("dialog")
         .absolute(0., 0.)
         .size(panel.width, panel.height)
         .fill(ui.bg)
         .modal(true, |s: &mut AppState| s.back())
-        .child(inner);
+        .transition(Transition::none())
+        .child(body.transition(Transition::none()));
     col()
         .key("overlay")
         .absolute(0., panel.chrome.top)
         .size(panel.width, panel.height)
+        .fill(ui.bg)
+        .transition(Transition::none())
         .child(surface)
 }
 
@@ -558,7 +558,7 @@ fn resize_hint(ui: &Ui, state: &AppState) -> Option<El> {
     )
 }
 
-fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
+fn notice(ui: &Ui, state: &AppState) -> Option<El> {
     let dragging_without_zone = state.active_split_drop_target().is_none()
         && state
             .tab_drag
@@ -574,7 +574,14 @@ fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
     let pill_info: Option<(&str, &rune::Icon, rune::Color)> = if dragging_without_zone {
         Some((tr!(ui, "split.drop"), &SPLIT, ui.accent))
     } else if let Some(toast) = state.notice.as_ref().filter(|t| !t.warning) {
-        Some((toast.message.as_str(), &CHECK, ui.accent))
+        use crate::app::ToastCue;
+        let (icon, tone) = match toast.cue {
+            ToastCue::Message => (&INFO, ui.accent),
+            ToastCue::Confirmed => (&CHECK_CIRCLE, ui.online),
+            #[cfg(unix)]
+            ToastCue::Sending => (&UPLOAD, ui.accent),
+        };
+        Some((toast.message.as_str(), icon, tone))
     } else {
         None
     };
@@ -583,7 +590,7 @@ fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
         return None;
     }
 
-    let max_card_w = (ui.panel.width - 36.).clamp(1., 420.);
+    let max_card_w = (ui.panel.width - 36.).clamp(1., 448.);
     let top_anchor_y = ui.panel.chrome.top + TITLEBAR_HEIGHT + 8.;
     let safe_bottom = ui.panel.height + ui.panel.chrome.top - 16.;
     let available_h = (safe_bottom - top_anchor_y).max(48.);
@@ -591,11 +598,11 @@ fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
     let status_pill = pill_info.map(|(value, icon, ink)| {
         row()
             .max_w(max_card_w)
-            .min_h(30.)
+            .min_h(34.)
             .px(11.)
             .py(6.)
             .center_y()
-            .gap(6.)
+            .gap(8.)
             .radius(9.)
             .fill(ui.raised)
             .border(1., ui.foreground.alpha(0.1))
@@ -606,10 +613,10 @@ fn notice(ui: &Ui, state: &AppState, _modal: bool) -> Option<El> {
                 ..Default::default()
             })
             .inert()
-            .child(symbol(icon, 14., ink).shrink_by(0.))
+            .child(symbol(icon, icon_size::CONTROL, ink).shrink_by(0.))
             .child(
                 text(value.trim().to_owned())
-                    .font(label_font(12., 550.))
+                    .font(label_font(13., 550.))
                     .color(ui.foreground)
                     .min_w(0.)
                     .shrink()
@@ -678,10 +685,8 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         height: height - chrome.top,
         short: height - chrome.top < 520.,
     };
-    let mut theme = Ui::new(state, cx.system_dark(), panel_layout);
-    let system_reduced_motion = cx.system_reduced_motion();
-    state.system_reduced_motion.set(system_reduced_motion);
-    theme.reduce_motion |= system_reduced_motion;
+    state.system_reduced_motion.set(cx.system_reduced_motion());
+    let theme = Ui::new(state, cx.system_dark(), panel_layout);
     cx.reduced_motion(theme.reduce_motion);
     cx.help_look(rune::HelpLook::system(theme.dark).on_focus(true));
     let ui = &theme;
@@ -692,7 +697,6 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let base_panel = panel(ui, state, &mut panel_overlays);
     let has_confirm = confirm_prompt.is_some();
     let has_modal = modal_layer.is_some();
-    let toast_over_panel = base_panel.is_some() || has_modal || has_confirm;
     let base_panel = base_panel.map(|el| {
         if has_modal || has_confirm {
             el.inert()
@@ -715,6 +719,14 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(panes)
         .children(link_preview(ui, state))
         .children(search_bar(ui, state, inner_w));
+    // Returning restores contrast in place. Never translate, resize or snapshot a live VT.
+    let main_content = if ui.reduce_motion {
+        main_content
+    } else {
+        main_content
+            .opacity(if state.in_control_mode() { 0.68 } else { 1. })
+            .opacity_motion(rune::Curve::tween(0.12, rune::Easing::EASE_OUT))
+    };
     let main = col()
         .key("work-stage")
         .grow(1.)
@@ -733,7 +745,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .grow(1.)
         .h_full()
         .motion(Spring::NONE)
-        .child(tab_bar(ui, state, chrome, bar_width))
+        .child(tab_bar(ui, state))
         .child(main);
     let layout = row()
         .key("layout")
@@ -772,7 +784,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .children(active_overlays)
         .children(confirm_prompt)
         .children(resize_hint(ui, state))
-        .children(notice(ui, state, toast_over_panel));
+        .children(notice(ui, state));
     if ui.reduce_motion {
         app_root
     } else {

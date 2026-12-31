@@ -64,27 +64,33 @@ impl ConnectTarget {
 
 /// Shared peer 3-tab navigation header (`44px`, aligned with macOS traffic lights)
 /// used by all Control Mode views (`Graph`, `Inbox`, and `Settings`).
-pub(in crate::ui) fn control_header(
-    ui: &Ui,
-    state: &AppState,
-    active: ControlTab,
-    trailing: Vec<El>,
-) -> El {
-    let chrome = ui.panel.chrome;
-    let width = (ui.panel.width - chrome.leading - chrome.trailing).max(1.);
+pub(in crate::ui) fn control_header(ui: &Ui, state: &AppState, active: ControlTab) -> El {
+    let width = chrome::available_width(ui);
     let compact = width < 700.;
-    let icon_only = width < 500.;
+    let icon_only = width < 416.;
 
     let tab_item =
         |key: &'static str, label: &'static str, icon: &'static rune::Icon, tab: ControlTab| {
             let is_active = active == tab;
             let tone = if is_active { ui.accent } else { ui.muted };
+            let (marker, detail) = match tab {
+                ControlTab::Graph => (
+                    chrome::terminal_mark(ui).map(|tone| ("control-graph-attention", tone)),
+                    chrome::attention_summary(ui, true, false),
+                ),
+                #[cfg(unix)]
+                ControlTab::Inbox => (
+                    chrome::file_mark(ui).map(|tone| ("control-files-attention", tone)),
+                    chrome::attention_summary(ui, false, true),
+                ),
+                ControlTab::Settings => (None, String::new()),
+            };
             let mut item = tooltip::attach_when(
                 button(ui, row())
                     .key(key)
                     .role("tab")
                     .checked(is_active)
-                    .label(label)
+                    .label(tooltip::lines([label, detail.as_str()]))
                     .h(30.)
                     .px(if icon_only || compact { 8. } else { 10. })
                     .gap(6.)
@@ -120,11 +126,11 @@ pub(in crate::ui) fn control_header(
                 }
                 item = item.child(active_pill);
             }
-            item = item.child(
-                symbol(icon, icon_size::CONTROL, tone)
-                    .key(format!("{key}-icon"))
-                    .shrink_by(0.),
-            );
+            item = item.child(tooltip::attach_when(
+                chrome::marked_icon(ui, icon, tone, marker).key(format!("{key}-icon")),
+                !detail.is_empty(),
+                detail,
+            ));
             if !icon_only {
                 item = item.child(
                     text(label)
@@ -167,37 +173,7 @@ pub(in crate::ui) fn control_header(
         ControlTab::Settings,
     ));
 
-    let mut bar = row()
-        .key("panel-heading")
-        .w_full()
-        .h(TITLEBAR_HEIGHT)
-        .shrink_by(0.)
-        .center_y()
-        .window_drag()
-        .preserve_focus_on_press(true)
-        .fill(ui.bg)
-        .pl(chrome.leading + if compact { 10. } else { 14. })
-        .pr(chrome.trailing + 10.)
-        .gap(if compact { 6. } else { 10. })
-        .child(nav)
-        .child(el().grow(1.));
-
-    for item in trailing {
-        bar = bar.child(item);
-    }
-
-    let close_key = if state.control_modal.is_some() {
-        "control-close-panel-bg"
-    } else {
-        "close-panel"
-    };
-    bar.child(close_button(ui, close_key, move |s, _| {
-        if active == ControlTab::Settings {
-            s.save_settings();
-        } else {
-            s.close_panel();
-        }
-    }))
+    chrome::title_bar(ui, state, chrome::Bar::Control).child(nav)
 }
 
 struct ConnectChoice {
@@ -500,6 +476,14 @@ pub(in crate::ui) fn connect_view(
                 s.dismiss_control_modal();
                 return true;
             }
+            if crate::shortcuts::matches_action(
+                &s.config.shortcuts,
+                crate::shortcuts::ShortcutAction::QuickSwitch,
+                e,
+            ) {
+                s.close_control_plane();
+                return true;
+            }
             if count == 0 {
                 return false;
             }
@@ -591,12 +575,20 @@ pub(in crate::ui) fn connect_view(
     dialog(ui, state, body, width, height)
 }
 
-fn cycle_in_list(list: &[usize], current: usize) -> Option<usize> {
+fn cycle_in_list(list: &[usize], current: usize, backward: bool) -> Option<usize> {
     if list.is_empty() {
         return None;
     }
+    let len = list.len();
     if let Some(pos) = list.iter().position(|&idx| idx == current) {
-        Some(list[(pos + 1) % list.len()])
+        let next = if backward {
+            (pos + len - 1) % len
+        } else {
+            (pos + 1) % len
+        };
+        Some(list[next])
+    } else if backward {
+        Some(list[len - 1])
     } else {
         Some(list[0])
     }
@@ -604,6 +596,7 @@ fn cycle_in_list(list: &[usize], current: usize) -> Option<usize> {
 
 fn select_overview_node(s: &mut AppState, next: usize, tx: &mut Tx) {
     let animate = !s.reduce_motion();
+    s.overview_select_hint = None;
     if let Panel::Overview { selected, .. } = &mut s.panel {
         if animate {
             tx.animated();
@@ -710,10 +703,10 @@ fn overview_split_divider(ui: &Ui, state: &AppState) -> El {
     track.child(line)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn control_primary_card(ui: &Ui, dragging: bool, child: El) -> El {
     let mut card = col()
         .key("control-primary-card")
+        .transition(Transition::none())
         .min_w(0.)
         .grow(1.)
         .h_full()
@@ -732,6 +725,7 @@ pub(in crate::ui) fn control_primary_card(ui: &Ui, dragging: bool, child: El) ->
 pub(in crate::ui) fn control_stage(ui: &Ui, stage_row: El) -> El {
     col()
         .key("control-stage")
+        .transition(Transition::none())
         .w_full()
         .min_h(0.)
         .grow(1.)
@@ -739,7 +733,7 @@ pub(in crate::ui) fn control_stage(ui: &Ui, stage_row: El) -> El {
         .px(CARD_PAD_X)
         .pt(CARD_PAD_TOP)
         .pb(CARD_PAD_BOTTOM)
-        .child(stage_row)
+        .child(stage_row.transition(Transition::none()))
 }
 
 #[cfg(unix)]
@@ -793,7 +787,7 @@ fn inbox_view(ui: &Ui, state: &AppState, header: El, overlays: &mut Vec<El>) -> 
         })
         .child(header)
         .child(control_stage(ui, stage_row));
-    full_overlay(ui, state, body)
+    full_overlay(ui, body)
 }
 
 fn overview_view(
@@ -811,7 +805,7 @@ fn overview_view(
         OverviewTab::Inbox => ControlTab::Inbox,
     };
 
-    let header = control_header(ui, state, active_control_tab, Vec::new());
+    let header = control_header(ui, state, active_control_tab);
 
     #[cfg(not(unix))]
     let _ = overlays;
@@ -823,23 +817,33 @@ fn overview_view(
 
     // Graph view (default Control Mode landing surface)
     let model = tree::build(ui, state);
-    use tree::StatusBucket::{Blocked, Error, Working};
     let count = model.nav.len();
-    let active = selected
+    let hint_idx = state
+        .overview_select_hint
+        .as_ref()
+        .and_then(|hint| model.find_hint(hint));
+    let active = hint_idx
+        .or(selected)
         .unwrap_or(model.default_selected)
         .min(count.saturating_sub(1));
     let choice = model.nav.get(active).map(|n| n.target.clone());
+    let choice_page_session = match &choice {
+        Some(OverviewTarget::Page(page_id)) => model.preferred_session_for_page(page_id),
+        _ => None,
+    };
     let moves: Vec<tree::NavMoves> = model.nav.iter().map(tree::NavNode::moves).collect();
     let parents: Vec<Option<usize>> = model.nav.iter().map(|n| n.parent).collect();
-    let statuses: Vec<_> = model.states().collect();
-    let attention_nodes: Vec<_> = statuses
-        .iter()
-        .filter_map(|&(i, status)| matches!(status, Blocked | Error).then_some(i))
-        .collect();
-    let working_nodes: Vec<_> = statuses
-        .iter()
-        .filter_map(|&(i, status)| (status == Working).then_some(i))
-        .collect();
+    let mut attention_nodes = Vec::new();
+    let mut working_nodes = Vec::new();
+    let mut all_terminal_nodes = Vec::new();
+    for (i, status) in model.states() {
+        all_terminal_nodes.push(i);
+        if status.needs_attention() {
+            attention_nodes.push(i);
+        } else if status.is_working() {
+            working_nodes.push(i);
+        }
+    }
     let remembered = last_child.clone();
 
     let offline: Vec<&crate::config::Machine> = state
@@ -960,6 +964,9 @@ fn overview_view(
                     .child(inner),
             ),
         );
+        // Overview has no left rail. Reusing a rail page's frame here would
+        // carry its 200pt layout offset into the graph and clip the far edge.
+        card = card.key("overview-primary-card");
         if state.overview_detail_drag.is_none() && !ui.reduce_motion {
             card = card.hold_landing_width();
         }
@@ -1009,19 +1016,19 @@ fn overview_view(
         .h_full()
         .focusable(true)
         .on_key(move |s: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            if s.renaming.is_some() || s.tab_renaming.is_some() || s.net_ui.forward_form_open {
+                return false;
+            }
             if e.key == Key::Escape {
                 s.back();
                 return true;
-            }
-            if s.renaming.is_some() || s.net_ui.forward_form_open {
-                return false;
             }
             if crate::shortcuts::matches_action(
                 &s.config.shortcuts,
                 crate::shortcuts::ShortcutAction::QuickSwitch,
                 e,
             ) {
-                s.close_panel();
+                s.close_control_plane();
                 return true;
             }
             if crate::shortcuts::matches_action(
@@ -1032,24 +1039,67 @@ fn overview_view(
                 s.open_connection_picker();
                 return true;
             }
-            if e.key == Key::Tab {
+            if tx.text_focused() {
+                return false;
+            }
+            if e.key == Key::Tab && !e.mods.ctrl && !e.mods.cmd && !e.mods.alt {
                 let target_list = if !attention_nodes.is_empty() {
                     &attention_nodes
-                } else {
+                } else if !working_nodes.is_empty() {
                     &working_nodes
+                } else {
+                    &all_terminal_nodes
                 };
-                if let Some(next) = cycle_in_list(target_list, active) {
+                if let Some(next) = cycle_in_list(target_list, active, e.mods.shift) {
                     select_overview_node(s, next, tx);
                 }
                 return true;
             }
-            if e.key == Key::Enter {
+            if e.key == Key::Function(2)
+                && !e.mods.ctrl
+                && !e.mods.cmd
+                && !e.mods.alt
+                && !e.mods.shift
+            {
+                match &choice {
+                    Some(OverviewTarget::Session { session_id, .. }) => {
+                        s.start_terminal_rename(*session_id, tx);
+                        return true;
+                    }
+                    Some(OverviewTarget::Page(page_id)) => {
+                        s.inspect_page_in_overview(page_id);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            if e.key == Key::Enter && !e.mods.ctrl && !e.mods.cmd && !e.mods.alt {
                 if let Some(item) = &choice {
-                    item.open(s);
+                    match item {
+                        OverviewTarget::Session { .. } => item.open(s),
+                        OverviewTarget::Page(page_id) => {
+                            if let Some(sid) = choice_page_session {
+                                OverviewTarget::Session {
+                                    page_id: page_id.clone(),
+                                    session_id: sid,
+                                }
+                                .open(s);
+                            } else {
+                                s.inspect_page_in_overview(page_id);
+                            }
+                        }
+                        OverviewTarget::Machine(id) => {
+                            if s.inspected_machine() == Some(id.as_str()) {
+                                s.clear_inspected_machine();
+                            } else {
+                                s.inspect_machine_in_overview(id);
+                            }
+                        }
+                    }
                 }
                 return true;
             }
-            if count == 0 {
+            if count == 0 || e.mods.ctrl || e.mods.cmd || e.mods.alt {
                 return false;
             }
             let m = moves[active];
@@ -1057,8 +1107,22 @@ fn overview_view(
             let next = match e.key {
                 Key::Down if narrow => (active + 1).min(count - 1),
                 Key::Up if narrow => active.saturating_sub(1),
-                Key::Down => m.next.unwrap_or_else(|| (active + 1).min(count - 1)),
-                Key::Up => m.prev.unwrap_or_else(|| active.saturating_sub(1)),
+                Key::Down => m.next.unwrap_or(active),
+                Key::Up => m.prev.unwrap_or(active),
+                Key::Home => {
+                    if narrow {
+                        0
+                    } else {
+                        m.first_same_level.unwrap_or(active)
+                    }
+                }
+                Key::End => {
+                    if narrow {
+                        count - 1
+                    } else {
+                        m.last_same_level.unwrap_or(active)
+                    }
+                }
                 Key::Left => {
                     if let Some(parent) = m.parent {
                         record_parent = Some((parent, active));
@@ -1073,12 +1137,13 @@ fn overview_view(
                     {
                         saved
                     } else {
-                        m.first_child.unwrap_or(active)
+                        m.preferred_child.or(m.first_child).unwrap_or(active)
                     }
                 }
                 _ => return false,
             };
             let animate = !s.reduce_motion();
+            s.overview_select_hint = None;
             if let Panel::Overview {
                 selected,
                 last_child,
@@ -1098,7 +1163,7 @@ fn overview_view(
         })
         .child(header)
         .child(main_stage);
-    full_overlay(ui, state, body)
+    full_overlay(ui, body)
 }
 
 pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {

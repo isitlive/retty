@@ -173,7 +173,7 @@ impl AppState {
                 view.tabs.push(id);
                 view.active = Some(id);
                 self.focus_requested = true;
-                self.acknowledge(tr!("ssh.loginTab"));
+                self.inform(tr!("ssh.loginTab"));
             }
             Err(e) => self.warn(e),
         }
@@ -460,10 +460,16 @@ impl AppState {
         let Some(session) = self.session(id) else {
             return;
         };
-        if !self
+        let page_id = session.page_id.clone();
+        let in_active_page = self
             .current_view()
-            .is_some_and(|view| view.tabs.contains(&id))
-        {
+            .is_some_and(|view| view.tabs.contains(&id));
+        let in_overview_page = self.overview_graph_open()
+            && self
+                .pages
+                .get(&page_id)
+                .is_some_and(|view| view.tabs.contains(&id));
+        if !in_active_page && !in_overview_page {
             return;
         }
         let initial = self
@@ -507,12 +513,30 @@ impl AppState {
             return false;
         };
         let name = field.text.trim().to_owned();
-        let targets = self.terminal_targets(id);
+        let in_overview = self.overview_graph_open();
+        let page_id = self
+            .session(id)
+            .map(|s| s.page_id.clone())
+            .unwrap_or_else(|| self.config.active_page_id.clone());
+        let targets: Vec<usize> = self.pages.get(&page_id).map_or_else(Vec::new, |view| {
+            if in_overview {
+                view.tabs.contains(&id).then_some(id).into_iter().collect()
+            } else {
+                view.group_of(id).map_or_else(
+                    || view.tabs.contains(&id).then_some(id).into_iter().collect(),
+                    |group| group.members.clone(),
+                )
+            }
+        });
         if targets.is_empty() {
-            self.focus_requested = true;
+            if in_overview {
+                self.refocus_overview_graph();
+            } else {
+                self.focus_requested = true;
+            }
             return false;
         }
-        if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
+        if let Some(view) = self.pages.get_mut(&page_id) {
             for target_id in targets {
                 let meta = view.tab_meta.entry(target_id).or_default();
                 meta.title = (!name.is_empty()).then(|| name.clone());
@@ -521,14 +545,23 @@ impl AppState {
                 }
             }
         }
-        self.focus_requested = true;
+        if in_overview {
+            self.set_overview_focus_hint(crate::app::OverviewFocusHint::Session(id));
+            self.refocus_overview_graph();
+        } else {
+            self.focus_requested = true;
+        }
         self.save();
         true
     }
 
     pub fn cancel_tab_rename(&mut self) {
         self.tab_renaming = None;
-        self.focus_requested = true;
+        if self.overview_graph_open() {
+            self.refocus_overview_graph();
+        } else {
+            self.focus_requested = true;
+        }
     }
 
     pub fn restore_terminal_title(&mut self, id: usize) {
@@ -571,6 +604,7 @@ impl AppState {
 
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
+        self.return_before_close(id);
         self.purge_session_state(id, true);
         let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
             return;

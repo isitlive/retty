@@ -2,7 +2,7 @@
 //!
 //! `NotifyCore` owns edge-triggered alerting, cooldowns, and the 3-card floating HUD window;
 //! `NotificationCenter` archives every emitted alert so bursts (>3) and expired cards are never
-//! silently lost and can be reviewed, jumped to, marked read, or cleared from the right drawer.
+//! silently lost when inspecting the Overview or jumping to the next terminal.
 
 use std::time::Instant;
 
@@ -38,12 +38,18 @@ impl NotificationCenter {
         self.records.iter().filter(|r| r.unread).count()
     }
 
-    /// Number of unread archived notifications not currently visible in `visible_alerts`.
-    pub fn hidden_unread_count(&self, visible_alerts: &[AlertItem]) -> usize {
+    /// Unread archived notifications not currently visible in the HUD.
+    pub fn hidden_unread<'a>(
+        &'a self,
+        visible_alerts: &'a [AlertItem],
+    ) -> impl Iterator<Item = &'a NotificationRecord> {
         self.records
             .iter()
-            .filter(|r| r.unread && !visible_alerts.iter().any(|a| a.id == r.id))
-            .count()
+            .filter(move |r| r.unread && !visible_alerts.iter().any(|a| a.id == r.id))
+    }
+
+    pub fn hidden_unread_count(&self, visible_alerts: &[AlertItem]) -> usize {
+        self.hidden_unread(visible_alerts).count()
     }
 
     pub fn find(&self, id: u64) -> Option<&NotificationRecord> {

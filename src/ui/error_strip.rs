@@ -87,7 +87,7 @@ pub(super) fn inline_validation(
             copy_key: Some(copy_key.unwrap_or_else(|| format!("{key}-copy"))),
             key,
             tone: StripTone::Error,
-            title: tr!(ui, "errors.title").to_owned(),
+            title: tr!(ui, "errors.validationTitle").to_owned(),
             message,
             count: 1,
             max_body_h,
@@ -154,7 +154,7 @@ pub(super) fn banner(
     let primary_action = if extra_count > 0 {
         Some((
             "notice-more-errors".into(),
-            tr!(ui, "errors.moreCount", count = extra_count),
+            tr!(ui, "errors.viewAll", count = total),
             Arc::new(|s: &mut AppState, _: &mut Tx| s.open_debug_logs()) as StripAction,
         ))
     } else {
@@ -163,7 +163,7 @@ pub(super) fn banner(
     let secondary_action = if extra_count > 0 {
         Some((
             "notice-dismiss-all".into(),
-            tr!(ui, "errors.dismissAll", count = total),
+            tr!(ui, "errors.dismissAll").to_owned(),
             Arc::new(|s: &mut AppState, _: &mut Tx| s.dismiss_all_errors()) as StripAction,
         ))
     } else {
@@ -181,7 +181,8 @@ pub(super) fn banner(
             floating: true,
             width: Some(width),
             copy_key: Some("notice-copy".into()),
-            show_logs: true,
+            // The multi-error footer already opens the logs.
+            show_logs: extra_count == 0,
             logs_key: Some("notice-logs".into()),
             dismiss: Some((
                 "notice-dismiss".into(),
@@ -224,24 +225,27 @@ pub(super) fn active_card(ui: &Ui, state: &AppState, err: &ActiveError) -> El {
 }
 
 fn format_error_title(ui: &Ui, state: &AppState, err: &ActiveError) -> String {
-    let base = tr!(ui, "errors.title");
-    match err.host.as_deref() {
-        Some(host_id) if !host_id.is_empty() => {
-            let name = state
-                .config
-                .machine(host_id)
-                .map(|m| m.display_name(ui.messages))
-                .unwrap_or(host_id);
-            if err.source.is_empty() || err.source == "app.warn" {
-                format!("{base} · {name}")
-            } else {
-                format!("{base} · {name} · {}", err.source)
-            }
-        }
-        _ if !err.source.is_empty() && err.source != "app.warn" => {
-            format!("{base} · {}", err.source)
-        }
-        _ => base.to_owned(),
+    // Keep diagnostic source IDs in the logs. The visible heading names the
+    // operation and, when available, the machine the user can act on.
+    let base = match err.source {
+        "host" | "ssh" => tr!(ui, "errors.hostTitle"),
+        "share" => tr!(ui, "errors.shareTitle"),
+        "daemon" => tr!(ui, "errors.daemonTitle"),
+        "net_helper" => tr!(ui, "errors.helperTitle"),
+        "forward" => tr!(ui, "errors.forwardTitle"),
+        "route" => tr!(ui, "errors.routeTitle"),
+        "relay" => tr!(ui, "errors.relayTitle"),
+        "storage" => tr!(ui, "errors.storageTitle"),
+        "logs" => tr!(ui, "errors.logsTitle"),
+        _ => tr!(ui, "errors.title"),
+    };
+    match err
+        .host
+        .as_deref()
+        .and_then(|host| state.config.machine(host))
+    {
+        Some(machine) => format!("{base} · {}", machine.display_name(ui.messages)),
+        None => base.to_owned(),
     }
 }
 
@@ -256,10 +260,10 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
         .grow(1.)
         .center_y()
         .gap(6.)
-        .child(symbol(&ALERT, 13.5, accent).shrink_by(0.))
+        .child(symbol(&ALERT, icon_size::CONTROL, accent).shrink_by(0.))
         .child(
             text(spec.title)
-                .font(label_font(12., 640.))
+                .font(label_font(13., 640.))
                 .color(accent)
                 .min_w(0.)
                 .shrink_by(1.)
@@ -271,18 +275,18 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
                 .shrink_by(0.)
                 .px(5.)
                 .py(1.)
-                .radius(999.)
-                .fill(accent.alpha(0.18))
+                .radius(5.)
+                .fill(accent.alpha(0.10))
                 .child(
-                    text(format!("×{}", spec.count))
-                        .font(label_font(10.5, 650.).mono())
+                    text(tr!(ui, "errors.occurrences", count = spec.count))
+                        .font(label_font(12., 600.))
                         .color(accent)
                         .nowrap(),
                 ),
         );
     }
 
-    let mut actions = row().shrink_by(0.).center_y().gap(4.);
+    let mut actions = row().shrink_by(0.).center_y().gap(2.);
     if !trimmed.is_empty()
         && let Some(copy_key) = spec.copy_key
     {
@@ -338,8 +342,9 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
 
     box_el = if spec.floating {
         box_el
+            .radius(12.)
             .fill(ui.raised)
-            .border(1.25, accent.alpha(0.55))
+            .border(1., ui.border)
             .box_shadow(rune::Shadow {
                 y: 4.,
                 blur: 16.,
@@ -348,8 +353,8 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
             })
     } else {
         box_el
-            .fill(accent.alpha(if ui.dark { 0.11 } else { 0.075 }))
-            .border(1., accent.alpha(if ui.dark { 0.28 } else { 0.24 }))
+            .fill(accent.alpha(if ui.dark { 0.075 } else { 0.05 }))
+            .border(1., accent.alpha(0.20))
     };
 
     box_el = box_el.child(header);
@@ -365,10 +370,11 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
                 .scroll(ScrollSpec::default())
                 .child(
                     text(copy_text)
-                        .font(label_font(12., 480.))
+                        .font(label_font(13., 480.))
                         .color(ui.foreground)
                         .w_full()
-                        .wrap_anywhere(),
+                        .wrap_anywhere()
+                        .text_wrap(rune::text::TextWrap::Balance),
                 ),
         );
     }
@@ -376,7 +382,7 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
     if spec.primary_action.is_some() || spec.secondary_action.is_some() {
         let mut footer = row().w_full().min_w(0.).center_y().gap(6.);
         if let Some((k, label, cb)) = spec.primary_action {
-            footer = footer.child(strip_text_btn(ui, k, label, accent, cb));
+            footer = footer.child(strip_text_btn(ui, k, label, ui.accent, cb));
         }
         footer = footer.child(el().grow(1.).min_w(0.));
         if let Some((k, label, cb)) = spec.secondary_action {
@@ -400,14 +406,13 @@ fn strip_icon_btn(
         .key(key)
         .role("button")
         .label(tip.clone())
-        .size(24., 24.)
+        .size(28., 28.)
         .center()
-        .radius(6.)
-        .fill(ui.raised.alpha(0.65))
-        .border(1., ui.border)
+        .radius(7.)
+        .hover(ui.foreground.alpha(0.09))
         .help(tip)
         .on_press(move |s: &mut AppState, tx: &mut Tx| on_press(s, tx))
-        .child(symbol(icon, 12.5, color))
+        .child(symbol(icon, icon_size::INLINE, color))
 }
 
 fn strip_text_btn(
@@ -430,7 +435,7 @@ fn strip_text_btn(
         .on_press(move |s: &mut AppState, tx: &mut Tx| on_press(s, tx))
         .child(
             text(label)
-                .font(label_font(11.5, 560.))
+                .font(label_font(12., 560.))
                 .color(color)
                 .nowrap(),
         )

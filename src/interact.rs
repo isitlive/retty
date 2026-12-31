@@ -1045,7 +1045,10 @@ impl AppState {
         };
         let pull_id = self.inbox.begin_staging_pull(&machine_name, &file_name);
         let ack_name = file_name.clone();
-        self.acknowledge(tr!("links.fileSending", name = ack_name));
+        self.show_status(
+            crate::app::ToastCue::Sending,
+            tr!("links.fileSending", name = ack_name),
+        );
         std::thread::Builder::new()
             .name("retty-file-send".into())
             .spawn(move || {

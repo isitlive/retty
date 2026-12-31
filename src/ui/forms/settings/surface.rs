@@ -181,24 +181,7 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
         }
         nav = nav.child(item);
     }
-    if !ui.reduce_motion {
-        nav = nav
-            .transition(
-                Transition::asymmetric(
-                    Transition::offset(-14., 0.).combined(Transition::opacity()),
-                    Transition::offset(-10., 0.).combined(Transition::opacity()),
-                )
-                .springs(SpringPair::new(
-                    Spring::smooth(0.22, 0.0),
-                    Spring::smooth(0.09, 0.0),
-                )),
-            )
-            .transition_opacity_motion(
-                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
-                rune::Curve::tween(0.08, rune::Easing::EASE_IN),
-            );
-    }
-    nav
+    nav.mount_whole().transition(Transition::none())
 }
 
 pub(in crate::ui::forms) fn surface(
@@ -211,7 +194,6 @@ pub(in crate::ui::forms) fn surface(
         ui,
         state,
         super::super::super::switcher::ControlTab::Settings,
-        Vec::new(),
     );
     let compact_rail = ui.panel.width < 680.;
     let sidebar_w = if compact_rail { 50. } else { 196. };
@@ -302,22 +284,8 @@ pub(in crate::ui::forms) fn surface(
         .min_h(0.)
         .grow(1.)
         .child(pane);
-    if !ui.reduce_motion && state.control_tab_dir == 0 {
-        pane_wrap = pane_wrap
-            .transition(
-                Transition::asymmetric(
-                    Transition::offset(0., 6.).combined(Transition::opacity()),
-                    Transition::opacity(),
-                )
-                .springs(SpringPair::new(
-                    Spring::smooth(0.18, 0.0),
-                    Spring::smooth(0.08, 0.0),
-                )),
-            )
-            .transition_opacity_motion(
-                rune::Curve::tween(0.13, rune::Easing::EASE_OUT),
-                rune::Curve::tween(0.08, rune::Easing::EASE_IN),
-            );
+    if state.control_tab_dir == 0 {
+        pane_wrap = reveal_content(ui, pane_wrap, 0., 4.);
     }
 
     let mut settings_body = col()
@@ -366,5 +334,5 @@ pub(in crate::ui::forms) fn surface(
         .fill(ui.bg)
         .child(header)
         .child(super::super::super::switcher::control_stage(ui, stage_row));
-    full_overlay(ui, state, root)
+    full_overlay(ui, root)
 }

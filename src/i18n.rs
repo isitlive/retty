@@ -19,11 +19,35 @@ pub enum Language {
     System,
 }
 
+#[cfg(not(test))]
 pub static APP: LazyLock<I18n> = LazyLock::new(|| {
     let messages = I18n::new(&CATALOG);
     messages.set_locale(*SYSTEM);
     messages
 });
+
+// Parallel Rune test windows share a process, but each one owns its locale.
+// Use the same immutable language tables as the views. The desktop still
+// publishes its saved locale process-wide to its background jobs.
+#[cfg(test)]
+thread_local! {
+    static TEST_LANGUAGE: std::cell::Cell<Language> = const { std::cell::Cell::new(Language::System) };
+}
+
+#[cfg(test)]
+pub struct TestCatalog;
+
+#[cfg(test)]
+pub static APP: TestCatalog = TestCatalog;
+
+#[cfg(test)]
+impl std::ops::Deref for TestCatalog {
+    type Target = I18n;
+
+    fn deref(&self) -> &I18n {
+        TEST_LANGUAGE.get().messages()
+    }
+}
 
 static SYSTEM: LazyLock<usize> = LazyLock::new(|| {
     let preferred = rune_i18n::system_languages();
@@ -32,16 +56,19 @@ static SYSTEM: LazyLock<usize> = LazyLock::new(|| {
 
 impl Language {
     fn index(self) -> usize {
-        let catalog = &*APP;
+        static CATALOG_INDEX: I18n = I18n::new(&CATALOG);
         match self {
             Self::System => *SYSTEM,
-            Self::Chinese => catalog.find_locale("zh-CN").unwrap(),
-            Self::English => catalog.find_locale("en").unwrap(),
+            Self::Chinese => CATALOG_INDEX.find_locale("zh-CN").unwrap(),
+            Self::English => CATALOG_INDEX.find_locale("en").unwrap(),
         }
     }
 
     pub fn apply(self) {
+        #[cfg(not(test))]
         APP.set_locale(self.index());
+        #[cfg(test)]
+        TEST_LANGUAGE.set(self);
     }
 
     pub fn messages(self) -> &'static I18n {
@@ -108,6 +135,20 @@ macro_rules! plural {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn parallel_test_windows_retain_their_own_notification_language() {
+        Language::English.apply();
+        let expected = plural!("upload.failed", 2);
+        let other = std::thread::spawn(|| {
+            Language::Chinese.apply();
+            plural!("upload.failed", 2)
+        })
+        .join()
+        .unwrap();
+        assert_ne!(expected, other);
+        assert_eq!(plural!("upload.failed", 2), expected);
+    }
 
     #[test]
     fn every_catalog_has_the_same_keys_and_placeholders() {

@@ -9,201 +9,180 @@ use std::time::Duration;
 
 use rune::{
     Align, AppHandle, Color, Cx, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlaySpec, ScreenEdge, Shadow, TextStyle, col, el, row, text,
+    OverlayOptions, OverlaySpec, ScreenEdge, Shadow, col, row, text,
 };
 
 use crate::app::AppState;
-use crate::appearance::{Accent, Appearance, Theme};
-use crate::core::notify::{AlertItem, AlertKind};
-use crate::ui::icons::{ALERT, BELL, CHECK_CIRCLE, CIRCLE_HELP, CLOSE, symbol};
+use crate::config::AppConfig;
+use crate::core::notify::{AlertItem, AlertKind, MAX_VISIBLE_ALERTS};
+use crate::ui::icons::{CLOSE, GRID, symbol};
+use crate::ui::{UiTheme, label_font};
 
-const HUD_WIDTH: f32 = 360.0;
-const HUD_HEIGHT: f32 = 420.0;
+const HUD_WIDTH: f32 = 360.;
+const HUD_HEIGHT: f32 = 420.;
+const PREVIEW_SECONDS: f64 = 4.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HudCard {
-    pub id: u64,
-    pub kind: AlertKind,
-    pub status_label: String,
-    pub title: String,
-    pub subtitle: String,
-    pub preview: bool,
+struct HudCard {
+    id: u64,
+    kind: AlertKind,
+    terminal: String,
+    machine: String,
+    page: String,
+    preview: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct HudPalette {
-    pub dark: bool,
-    pub panel_bg: Color,
-    pub raised: Color,
-    pub border: Color,
-    pub fg: Color,
-    pub body: Color,
-    pub muted: Color,
-    pub accent: Color,
-    pub online: Color,
-    pub warning: Color,
-    pub danger: Color,
-}
-
-impl Default for HudPalette {
-    fn default() -> Self {
-        Self::from_theme(Theme::Dark, Accent::default(), true)
-    }
-}
-
-impl HudPalette {
-    pub fn from_appearance(appearance: &Appearance, dark: bool) -> Self {
-        Self::from_theme(appearance.theme, appearance.accent, dark)
-    }
-
-    pub fn from_theme(theme: Theme, accent: Accent, dark: bool) -> Self {
-        let forest = theme == Theme::Forest;
-        let pick = |night: u32, day: u32, pine: u32| {
-            c(if forest {
-                pine
-            } else if dark {
-                night
-            } else {
-                day
-            })
-        };
+impl HudCard {
+    fn new(id: u64, kind: AlertKind, machine: &str, page: &str, terminal: &str) -> Self {
+        // No terminal output in the HUD. Even a user-supplied multi-line name
+        // must not add a third line or move the dismiss target.
+        fn line(label: &str) -> String {
+            label.lines().next().unwrap_or_default().trim().to_owned()
+        }
+        let machine = line(machine);
+        let mut page = line(page);
+        if page == machine {
+            page.clear();
+        }
         Self {
-            dark,
-            panel_bg: pick(0x1e212a, 0xfafafc, 0x232b26),
-            raised: pick(0x262a35, 0xffffff, 0x2c3630),
-            border: pick(0x323746, 0xd8dce6, 0x38453d),
-            fg: pick(0xe6e9f2, 0x161923, 0xe7efe9),
-            body: pick(0xbec4d4, 0x3d4458, 0xc3cdc4),
-            muted: pick(0x8d95ab, 0x5f667d, 0x92a398),
-            accent: c(accent.color(dark)),
-            online: pick(0x5cb88a, 0x149464, 0x67b88d),
-            warning: pick(0xe2b063, 0x985611, 0xdfb66c),
-            danger: pick(0xe8777e, 0xb4293e, 0xe68484),
+            id,
+            kind,
+            terminal: line(terminal),
+            machine,
+            page,
+            preview: false,
         }
     }
 }
 
-#[derive(Default)]
 pub struct HudState {
-    pub cards: Vec<HudCard>,
-    pub overflow_label: Option<String>,
-    pub palette: HudPalette,
-    pub app: Option<AppHandle<AppState>>,
+    cards: Vec<HudCard>,
+    extra_unread: usize,
+    theme: UiTheme,
+    // X11 can fall back to an opaque surface. Paint its entire footprint.
+    solid_stack: bool,
+    app: Option<AppHandle<AppState>>,
 }
 
-/// Manages the optional floating notification overlay handle inside `AppState`.
+impl HudState {
+    pub fn for_app(app: AppHandle<AppState>) -> Self {
+        Self {
+            app: Some(app),
+            solid_stack: cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            cards: Vec::new(),
+            extra_unread: 0,
+            theme: UiTheme::new(&Default::default(), true, false),
+            solid_stack: false,
+            app: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NotificationHud {
     pub handle: Option<OverlayHandle<HudState>>,
     shown: bool,
     preview_seq: u64,
+    preview_until: Option<f64>,
 }
 
 impl NotificationHud {
+    fn set_visible(&mut self, visible: bool, reduce_motion: bool) {
+        if self.shown == visible {
+            return;
+        }
+        if let Some(handle) = &self.handle {
+            self.shown = visible;
+            match (visible, reduce_motion) {
+                (true, true) => handle.show(),
+                (false, true) => handle.hide(),
+                (true, false) => handle.fade_in(Duration::from_millis(140)),
+                (false, false) => handle.fade_out(Duration::from_millis(120)),
+            }
+        }
+    }
+
     pub fn sync(
         &mut self,
         alerts: &[AlertItem],
         extra_unread: usize,
-        appearance: &Appearance,
-        dark: bool,
-        messages: &rune_i18n::I18n,
+        config: &AppConfig,
+        theme: UiTheme,
     ) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        if alerts.is_empty() {
-            if self.shown {
-                self.shown = false;
-                handle.fade_out(Duration::from_millis(150));
-                handle.update(|state, _| {
-                    state.cards.clear();
-                    state.overflow_label = None;
-                });
-            }
+        self.preview_until = None;
+        if alerts.is_empty() && !self.shown {
             return;
         }
-        let palette = HudPalette::from_appearance(appearance, dark);
-        let cards: Vec<HudCard> = alerts
+        let cards = alerts
             .iter()
             .map(|item| {
-                let status_label = match item.kind {
-                    AlertKind::Blocked => tr!(@get messages, "notify.blocked").to_owned(),
-                    AlertKind::Done => tr!(@get messages, "notify.done").to_owned(),
-                    AlertKind::Error => tr!(@get messages, "notify.error").to_owned(),
-                    AlertKind::Bell => tr!(@get messages, "notify.bell").to_owned(),
-                };
-                let title = item.machine_name.clone();
-                let subtitle = item
-                    .tab_title
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                HudCard {
-                    id: item.id,
-                    kind: item.kind,
-                    status_label,
-                    title,
-                    subtitle,
-                    preview: false,
-                }
+                let page = config
+                    .page(&item.page_id)
+                    .map(|p| p.display_name(theme.messages))
+                    .unwrap_or_default();
+                HudCard::new(
+                    item.id,
+                    item.kind,
+                    &item.machine_name,
+                    page,
+                    &item.tab_title,
+                )
             })
             .collect();
-        let overflow_label =
-            (extra_unread > 0).then(|| tr!(@get messages, "notify.hudMore", count = extra_unread));
         handle.update(move |state, _| {
             state.cards = cards;
-            state.overflow_label = overflow_label;
-            state.palette = palette;
+            state.extra_unread = extra_unread;
+            state.theme = theme;
         });
-        if !self.shown {
-            self.shown = true;
-            handle.fade_in(Duration::from_millis(150));
+        self.set_visible(!alerts.is_empty(), theme.reduce_motion);
+    }
+
+    pub fn preview_until(&self) -> Option<f64> {
+        self.preview_until
+    }
+
+    /// Keep the displayed cards and the current preview deadline intact.
+    pub fn restyle(&self, theme: UiTheme) {
+        if self.shown
+            && let Some(handle) = &self.handle
+        {
+            handle.update(move |state, _| state.theme = theme);
         }
     }
 
-    /// Shows a transient preview card in the floating HUD so the user can inspect the
-    /// live top-right notification look directly from Settings.
     pub fn show_preview(
         &mut self,
         kind: AlertKind,
-        title: String,
-        subtitle: String,
-        appearance: &Appearance,
-        dark: bool,
-        messages: &rune_i18n::I18n,
+        machine: &str,
+        tab: &str,
+        theme: UiTheme,
+        clock: f64,
     ) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
         self.preview_seq = self.preview_seq.wrapping_add(1);
-        let id = 0x7FFF_0000_0000_0000 + self.preview_seq;
-        let status_label = match kind {
-            AlertKind::Blocked => tr!(@get messages, "notify.blocked").to_owned(),
-            AlertKind::Done => tr!(@get messages, "notify.done").to_owned(),
-            AlertKind::Error => tr!(@get messages, "notify.error").to_owned(),
-            AlertKind::Bell => tr!(@get messages, "notify.bell").to_owned(),
-        };
-        let palette = HudPalette::from_appearance(appearance, dark);
-        let card = HudCard {
-            id,
-            kind,
-            status_label,
-            title,
-            subtitle,
-            preview: true,
-        };
+        let id = self.preview_seq | (1 << 63);
+        self.preview_until = Some(clock + PREVIEW_SECONDS);
+        let mut card = HudCard::new(id, kind, machine, "", tab);
+        card.preview = true;
         handle.update(move |state, _| {
-            state.palette = palette;
+            state.theme = theme;
             state.cards.retain(|c| !c.preview);
             state.cards.insert(0, card);
-            state.cards.truncate(3);
         });
-        if !self.shown {
-            self.shown = true;
-            handle.fade_in(Duration::from_millis(150));
-        }
+        self.set_visible(true, theme.reduce_motion);
     }
 }
 
@@ -221,62 +200,72 @@ pub fn overlay_spec() -> OverlaySpec<HudState> {
             input: OverlayInput::Regions,
             ..Default::default()
         })
+        .fit_content_height()
 }
 
-fn c(hex: u32) -> Color {
-    Color::srgb(hex)
-}
-
-fn hud_font(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).lh((size * 1.38).round())
-}
-
-fn view(state: &HudState, _cx: &mut Cx<HudState>) -> El {
-    // Generous horizontal & bottom padding ensures drop shadows never clip against
-    // the overlay edge while `OverlayInput::Regions` keeps empty areas click-through.
-    let mut stack = col().w_full().px(14.0).pt(6.0).pb(26.0).gap(8.0);
-    for card in &state.cards {
+fn view(state: &HudState, cx: &mut Cx<HudState>) -> El {
+    cx.reduced_motion(state.theme.reduce_motion || cx.system_reduced_motion());
+    let mut stack = if state.solid_stack {
+        col().w_full().fill(state.theme.panel_bg).gap(2.)
+    } else {
+        col().w_full().px(14.).pt(6.).pb(26.).gap(8.)
+    };
+    // A preview can temporarily displace a card, never discard a live alert.
+    for card in state.cards.iter().take(MAX_VISIBLE_ALERTS) {
         stack = stack.child(card_el(state, card));
     }
-    if let Some(label) = &state.overflow_label {
-        stack = stack.child(overflow_pill(state, label));
+    let count = state.extra_unread + state.cards.len().saturating_sub(MAX_VISIBLE_ALERTS);
+    if count > 0 {
+        let p = state.theme;
+        stack = stack.child(overflow_pill(
+            state,
+            tr!(p, "notify.hudMore", count = count),
+        ));
     }
     stack
 }
 
-fn overflow_pill(state: &HudState, label: &str) -> El {
-    let p = state.palette;
-    let bg = p.panel_bg.alpha(if p.dark { 0.96 } else { 0.98 });
-    let hover = p.raised.alpha(if p.dark { 0.98 } else { 1.0 });
-    row()
-        .key("hud-overflow-pill")
+fn surface(state: &HudState, label: String) -> El {
+    let p = &state.theme;
+    let card = row()
         .hit()
+        .role("button")
+        .label(label)
         .w_full()
-        .h(34.0)
-        .px(12.0)
-        .gap(7.0)
-        .center()
-        .radius(10.0)
+        .center_y()
         .cursor(rune::Cursor::Pointer)
-        .fill(bg)
-        .hover(hover)
-        .border(1.0, p.border)
-        .box_shadow(Shadow {
-            y: 6.0,
-            blur: 18.0,
-            color: c(0x050615).alpha(if p.dark { 0.34 } else { 0.14 }),
-            ..Default::default()
-        })
+        .fill(p.panel_bg)
+        .hover(p.raised)
+        .border(1., p.border);
+    if state.solid_stack {
+        return card;
+    }
+    card.radius(12.).box_shadow(Shadow {
+        y: 6.,
+        blur: 18.,
+        color: Color::srgb(0x050615).alpha(if p.dark { 0.34 } else { 0.14 }),
+        ..Default::default()
+    })
+}
+
+fn overflow_pill(state: &HudState, label: String) -> El {
+    let p = &state.theme;
+    surface(state, label.clone())
+        .key("hud-overflow-pill")
+        .h(34.)
+        .px(12.)
+        .gap(7.)
+        .center()
         .on_press(|s: &mut HudState| {
             if let Some(app) = s.app.as_ref() {
                 app.open();
                 app.update(|state, _| state.open_attention_in_overview());
             }
         })
-        .child(symbol(&BELL, 13.5, p.accent).shrink_by(0.))
+        .child(symbol(&GRID, 14., p.accent).shrink_by(0.))
         .child(
-            text(label.to_owned())
-                .font(hud_font(12.0, 580.0))
+            text(label)
+                .font(label_font(12., 580.))
                 .color(p.body)
                 .nowrap()
                 .truncate_fade(),
@@ -284,114 +273,199 @@ fn overflow_pill(state: &HudState, label: &str) -> El {
 }
 
 fn card_el(state: &HudState, card: &HudCard) -> El {
-    let p = state.palette;
-    let bg = p.panel_bg.alpha(if p.dark { 0.96 } else { 0.98 });
-    let hover = p.raised.alpha(if p.dark { 0.98 } else { 1.0 });
-    let close_hover = p.fg.alpha(if p.dark { 0.10 } else { 0.07 });
-    let (icon, tone, emphasize_status) = match card.kind {
-        AlertKind::Blocked => (&CIRCLE_HELP, p.warning, true),
-        AlertKind::Error => (&ALERT, p.danger, true),
-        AlertKind::Done => (&CHECK_CIRCLE, p.online, false),
-        AlertKind::Bell => (&BELL, p.accent, false),
+    let p = &state.theme;
+    let (icon, tone, status) = p.alert_visual(card.kind);
+    let important = matches!(card.kind, AlertKind::Blocked | AlertKind::Error);
+    let id = card.id;
+    let preview = card.preview;
+    let terminal = if card.terminal.is_empty() {
+        tr!(p, "switch.treeTerminal")
+    } else {
+        &card.terminal
     };
-    let alert_id = card.id;
-    let dismiss_id = card.id;
-    let is_preview = card.preview;
-
-    let accent_bar = el().w(3.0).h(38.0).shrink_by(0.).radius(1.5).fill(tone);
-
-    let icon_tile = row()
-        .size(32.0, 32.0)
+    let page = if preview {
+        tr!(p, "notify.preview")
+    } else {
+        &card.page
+    };
+    let path = [card.machine.as_str(), page]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let label = format!("{terminal} · {status}\n{}", path.join(" · "));
+    let tile = row()
+        .size(32., 32.)
         .shrink_by(0.)
         .center()
-        .radius(8.5)
-        .fill(tone.alpha(if p.dark { 0.14 } else { 0.11 }))
-        .border(1.0, tone.alpha(if p.dark { 0.28 } else { 0.24 }))
-        .child(symbol(icon, 16.0, tone));
-
-    let mut title_row = row().w_full().center_y().gap(6.0).child(
-        text(card.title.clone())
-            .font(hud_font(13.0, 640.0))
-            .color(p.fg)
-            .nowrap()
-            .shrink_by(0.),
-    );
-    if !card.subtitle.is_empty() {
-        title_row = title_row
-            .child(
+        .radius(9.)
+        .fill(tone.alpha(if p.dark { 0.12 } else { 0.09 }))
+        .child(symbol(icon, 19., tone));
+    let heading = row()
+        .w_full()
+        .min_w(0.)
+        .center_y()
+        .gap(8.)
+        .child(
+            text(terminal.to_owned())
+                .key(format!("hud-terminal-{id}"))
+                .font(label_font(13.5, 680.))
+                .color(p.foreground)
+                .min_w(0.)
+                .grow(1.)
+                .nowrap()
+                .truncate(),
+        )
+        .child(
+            text(status)
+                .key(format!("hud-status-{id}"))
+                .font(label_font(12., 590.))
+                .color(if important { tone } else { p.body })
+                .nowrap()
+                .shrink_by(0.),
+        );
+    let mut context = row().w_full().min_w(0.).center_y().gap(5.);
+    for (i, part) in path.iter().enumerate() {
+        if i > 0 {
+            context = context.child(
                 text("·")
-                    .font(hud_font(12.0, 500.0))
+                    .font(label_font(12., 600.))
                     .color(p.muted)
-                    .nowrap(),
-            )
-            .child(
-                text(card.subtitle.clone())
-                    .font(hud_font(12.5, 500.0))
-                    .color(p.body)
-                    .min_w(0.)
-                    .grow(1.)
-                    .nowrap()
-                    .truncate_fade(),
+                    .shrink_by(0.),
             );
+        }
+        let segment = text((*part).to_owned())
+            .key(format!("hud-context-{id}-{i}"))
+            .font(label_font(12., 500.))
+            .color(p.muted)
+            .min_w(0.)
+            .nowrap()
+            .truncate_middle();
+        context = context.child(if i == 0 {
+            segment.shrink()
+        } else {
+            // Preserve a short workspace even when the machine name is long.
+            segment.max_w(118.).shrink_by(0.)
+        });
     }
 
-    let content = col().grow(1.0).min_w(0.0).gap(3.0).child(title_row).child(
-        text(card.status_label.clone())
-            .font(hud_font(12.0, if emphasize_status { 560.0 } else { 480.0 }))
-            .color(if emphasize_status { tone } else { p.muted })
-            .w_full()
-            .nowrap()
-            .truncate_fade(),
-    );
-
-    let close_btn = row()
-        .key(format!("hud-dismiss-{dismiss_id}"))
+    let content = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(2.)
+        .child(heading)
+        .child(context);
+    let close = tr!(p, "notify.dismiss");
+    let dismiss = row()
+        .key(format!("hud-dismiss-{id}"))
         .hit()
-        .size(24.0, 24.0)
+        .role("button")
+        .label(close)
+        .size(28., 28.)
         .shrink_by(0.)
-        .radius(6.5)
+        .radius(7.)
         .center()
         .cursor(rune::Cursor::Pointer)
-        .hover(close_hover)
+        .hover(p.foreground.alpha(0.09))
         .on_press(move |s: &mut HudState| {
-            s.cards.retain(|c| c.id != dismiss_id);
-            if !is_preview && let Some(app) = s.app.as_ref() {
-                app.update(move |state, _| state.dismiss_notification(dismiss_id));
+            s.cards.retain(|c| c.id != id);
+            if !preview && let Some(app) = s.app.as_ref() {
+                app.update(move |state, _| state.dismiss_notification(id));
             }
         })
-        .child(symbol(&CLOSE, 13.0, p.muted));
+        .child(symbol(&CLOSE, 14., p.muted));
 
-    row()
-        .key(format!("hud-card-{alert_id}"))
-        .hit()
-        .w_full()
-        .pl(10.0)
-        .pr(10.0)
-        .py(11.0)
-        .gap(10.0)
-        .center_y()
-        .radius(13.0)
-        .cursor(rune::Cursor::Pointer)
-        .fill(bg)
-        .hover(hover)
-        .border(1.0, p.border)
-        .box_shadow(Shadow {
-            y: 8.0,
-            blur: 24.0,
-            color: c(0x050615).alpha(if p.dark { 0.42 } else { 0.16 }),
-            ..Default::default()
-        })
+    surface(state, label)
+        .key(format!("hud-card-{id}"))
+        .pl(12.)
+        .pr(7.)
+        .py(11.)
+        .gap(10.)
         .on_press(move |s: &mut HudState| {
-            s.cards.retain(|c| c.id != alert_id);
-            if !is_preview && let Some(app) = s.app.as_ref() {
+            if !preview && let Some(app) = s.app.as_ref() {
+                // Only retire a live card after the destination accepted the
+                // request. A validation error or a prompt can stop navigation.
                 app.open();
-                app.update(move |state, _| state.activate_notification(alert_id));
+                app.update(move |state, _| state.activate_notification(id));
+            } else {
+                s.cards.retain(|c| c.id != id);
             }
         })
-        .child(accent_bar)
-        .child(icon_tile)
+        .child(tile)
         .child(content)
-        .child(close_btn)
+        .child(dismiss)
+}
+
+#[cfg(any(test, feature = "tooling"))]
+fn sample(language: crate::i18n::Language, theme: crate::appearance::Theme) -> HudState {
+    use crate::appearance::Appearance;
+    let appearance = Appearance {
+        language,
+        theme,
+        ..Default::default()
+    };
+    let theme = UiTheme::new(&appearance, true, false);
+    HudState {
+        theme,
+        cards: vec![
+            HudCard::new(1, AlertKind::Blocked, "Build 01", "Retty", "deploy"),
+            HudCard::new(
+                2,
+                AlertKind::Error,
+                "GPU Lab — Shanghai East · Production",
+                "Inference",
+                "eval-oom",
+            ),
+            HudCard::new(
+                3,
+                AlertKind::Done,
+                tr!(theme, "machine.local"),
+                "Retty",
+                "cargo test --workspace --locked",
+            ),
+        ],
+        extra_unread: 2,
+        solid_stack: false,
+        app: None,
+    }
+}
+
+/// The non-activating overlay has its own state and event dispatch. Render it
+/// in an isolated headless app, with no system overlay or real notifications.
+#[cfg(feature = "tooling")]
+pub(crate) fn render_scene() -> bool {
+    use crate::appearance::Theme;
+    use crate::i18n::Language;
+    type Scene = (&'static str, fn(&mut HudState));
+    const SCENES: &[Scene] = &[
+        ("hud-zh", |s| *s = sample(Language::Chinese, Theme::Dark)),
+        ("hud-en", |s| *s = sample(Language::English, Theme::Light)),
+        ("hud-forest", |s| {
+            *s = sample(Language::Chinese, Theme::Forest)
+        }),
+    ];
+    let mut args = std::env::args_os().skip(1).take_while(|a| a != "--");
+    if !args.any(|a| a == "--scene")
+        || !args
+            .next()
+            .is_some_and(|name| SCENES.iter().any(|(n, _)| name == *n))
+    {
+        return false;
+    }
+    rune::App::new(rune::AppSpec {
+        scenes: SCENES,
+        // Native overlays inherit the main window's font families. An isolated
+        // tooling app must register the same bundled face itself.
+        fonts: &[crate::appearance::UI_FONT_BYTES],
+        families: (crate::appearance::UI_FONT, "ui-monospace"),
+        ..rune::AppSpec::new(
+            "Notifications",
+            (HUD_WIDTH, 304.),
+            HudState::default,
+            |s, cx| col().w_full().h_full().fill(s.theme.bg).child(view(s, cx)),
+        )
+    })
+    .run();
+    true
 }
 
 #[cfg(test)]
@@ -399,26 +473,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_names_cannot_cover_status_or_dismiss_across_themes() {
+        use crate::appearance::Theme;
+        use crate::i18n::Language;
+        for lang in [Language::Chinese, Language::English] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Forest] {
+                let mut s = sample(lang, theme);
+                let name = "release-上海-production-".repeat(8);
+                s.cards[0] = HudCard::new(1, AlertKind::Blocked, &name, "Inference", &name);
+                s.cards[1] = HudCard::new(2, AlertKind::Bell, "Remote", &name, "ssh\nsecond");
+                assert_eq!(s.cards[1].terminal, "ssh");
+                let mut rt = rune::Runtime::new(
+                    s,
+                    view,
+                    (HUD_WIDTH, HUD_HEIGHT),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 2.,
+                    },
+                );
+                rt.frame(0.);
+                for id in 1..=3 {
+                    let rect = |name: &str| rt.presented(&format!("hud-{name}-{id}")).unwrap().0;
+                    let title = rect("terminal");
+                    let status = rect("status");
+                    let close = rect("dismiss");
+                    let card = rect("card");
+                    assert!(title[2] > 80. && title[0] + title[2] < status[0]);
+                    assert!(status[2] > 24. && status[0] + status[2] < close[0]);
+                    assert!(close[2] >= 28. && close[0] + close[2] < card[0] + card[2]);
+                    for segment in 0..2 {
+                        let path = rt
+                            .presented(&format!("hud-context-{id}-{segment}"))
+                            .unwrap()
+                            .0;
+                        assert!(path[2] > 12. && path[0] + path[2] < close[0]);
+                    }
+                }
+                let (x, y) = rt.find("hud-dismiss-2").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.3);
+                assert_eq!(
+                    rt.state.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+                    [1, 3]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hud_height_fits_three_cards_overflow_pill_and_shadows_without_clipping() {
         let mut rt = rune::Runtime::new(
             HudState {
                 cards: (1..=3)
-                    .map(|id| HudCard {
-                        id,
-                        kind: match id {
-                            1 => AlertKind::Blocked,
-                            2 => AlertKind::Error,
-                            _ => AlertKind::Done,
-                        },
-                        status_label: "等待审批 / 输入".into(),
-                        title: format!("Build 0{id}"),
-                        subtitle: "claude · long-session-title".into(),
-                        preview: false,
+                    .map(|id| {
+                        HudCard::new(
+                            id,
+                            match id {
+                                1 => AlertKind::Blocked,
+                                2 => AlertKind::Error,
+                                _ => AlertKind::Done,
+                            },
+                            &format!("Build 0{id}"),
+                            "Retty",
+                            "long-session-title",
+                        )
                     })
                     .collect(),
-                overflow_label: Some("还有 2 条未读 · 查看全部".into()),
-                palette: HudPalette::default(),
-                app: None,
+                extra_unread: 2,
+                ..Default::default()
             },
             view,
             (HUD_WIDTH, HUD_HEIGHT),

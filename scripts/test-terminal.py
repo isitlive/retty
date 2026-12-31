@@ -51,6 +51,28 @@ cases = [
 ]
 
 
+def query_reply(query):
+    os.write(1, query)
+    buf = bytearray()
+    end = time.monotonic() + 0.4
+    while (left := end - time.monotonic()) > 0 and select.select([0], [], [], left)[0]:
+        data = os.read(0, 4096)
+        if not data:
+            break
+        buf.extend(data)
+    return buf.decode("utf8", errors="replace") or None
+
+
+def detached_palette():
+    """A session created without a window starts with the daemon's fallback colors."""
+    tty.setraw(0)
+    names = ('foreground', 'cursor color', 'palette color 1', 'background')
+    replies = {name: query_reply(queries[name]) for name in names}
+    Path('palette.tmp').write_text(json.dumps(replies))
+    Path('palette.tmp').replace('palette.json')
+    time.sleep(20)
+
+
 def child():
     tty.setraw(0)
     # A shell can start before the window and VT are ready. Synchronize on a
@@ -70,15 +92,7 @@ def child():
         if name == 'screen size':
             # The initial PTY may be resized by the first window layout.
             results['size'] = list(os.get_terminal_size(0))
-        os.write(1, query)
-        buf = bytearray()
-        end = time.monotonic() + 0.4
-        while (left := end - time.monotonic()) > 0 and select.select([0], [], [], left)[0]:
-            data = os.read(0, 4096)
-            if not data:
-                break
-            buf.extend(data)
-        results[name] = buf.decode("utf8", errors="replace") or None
+        results[name] = query_reply(query)
     results['keys'] = []
     for i, (sequence, _, _) in enumerate(cases):
         os.write(1, sequence + b'\x1b[Hmode')
@@ -168,6 +182,19 @@ def run(mode):
                     request(sock, 'resize',id=test,size={'rows':6, 'cols':width})
                     result['resize'].append(lines())
                 request(sock, 'close', id=test)
+                probe = request(
+                    sock, 'create', cwd=f, size={'rows': 6, 'cols': 32},
+                    shell=sys.executable, args=[str(shell), '--detached-palette'],
+                )['created']['id']
+                try:
+                    wait((tmp/'palette.json').is_file, 'unattached palette replies')
+                    detached = json.loads((tmp/'palette.json').read_text())
+                    assert detached['foreground'] == '\x1b]10;rgb:ebeb/eaea/f5f5\x1b\\'
+                    assert detached['cursor color'] == '\x1b]12;rgb:b5b5/a2a2/ffff\x1b\\'
+                    assert detached['palette color 1'] == '\x1b]4;1;rgb:f3f3/9090/a0a0\x1b\\'
+                    assert detached['background'] == '\x1b]11;rgb:1515/1616/2020\x1b\\'
+                finally:
+                    request(sock, 'close', id=probe)
             expected = [b.hex() for _,_,b in cases]
             print(mode, 'key bytes', result['keys'], flush=True)
             print(mode, 'queries', {k: result[k] for k in queries}, flush=True)
@@ -181,9 +208,12 @@ def run(mode):
             cols, rows = result['size']
             assert result['screen size'] == f'\x1b[8;{rows};{cols}t'
             assert result['modifyOtherKeys'] == '\x1b[>4;0m'
-            assert result['foreground'] == '\x1b]10;rgb:ebeb/eaea/f5f5\x1b\\'
-            assert result['cursor color'] == '\x1b]12;rgb:b5b5/a2a2/ffff\x1b\\'
-            assert result['palette color 1'] == '\x1b]4;1;rgb:f3f3/9090/a0a0\x1b\\'
+            # Both direct and attached PTYs must report what the window draws
+            # (Dusk + Violet), even before the user changes a preference.
+            assert result['foreground'] == '\x1b]10;rgb:dcdc/e0e0/eaea\x1b\\'
+            assert result['cursor color'] == '\x1b]12;rgb:a5a5/9999/f5f5\x1b\\'
+            assert result['palette color 1'] == '\x1b]4;1;rgb:e5e5/7b7b/8888\x1b\\'
+            assert result['background'] == '\x1b]11;rgb:1b1b/1e1e/2626\x1b\\'
             assert result['DSR cursor'] == '\x1b[3;7R'
             assert result['DECXCPR'] == '\x1b[?3;7R'
             assert result['mode 2004'] == '\x1b[?2004;1$y'
@@ -191,7 +221,6 @@ def run(mode):
             assert result['XTGETTCAP TN'] == '\x1bP1+r544e=787465726d2d323536636f6c6f72\x1b\\'
             assert result['DECRQSS SGR'] == '\x1bP1$r0m\x1b\\'
             assert result['keyboard flags'] == '\x1b[?0u'
-            assert result['background'] == '\x1b]11;rgb:1515/1616/2020\x1b\\'
             if mode == 'managed':
                 assert not partial and 'finished-view' in vt, 'sync frame leaked or never released'
                 assert result['history'][0] == '┌──┐'
@@ -206,7 +235,9 @@ def run(mode):
                 request(sock, 'shutdown',force=True)
 
 if __name__ == '__main__':
-    if os.environ.get('RETTY_PROBE_CHILD') == '1' and Path(__file__) == Path.home()/'probe':
+    if sys.argv[1:] == ['--detached-palette'] and Path(__file__) == Path.home()/'probe':
+        detached_palette()
+    elif os.environ.get('RETTY_PROBE_CHILD') == '1' and Path(__file__) == Path.home()/'probe':
         child()
     else:
         subprocess.run([

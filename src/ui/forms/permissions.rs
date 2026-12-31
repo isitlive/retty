@@ -729,5 +729,5 @@ pub(in crate::ui::forms) fn surface(ui: &Ui, state: &AppState, onboarding: bool)
         .child(scroller)
         .child(footer);
 
-    full_overlay(ui, state, root)
+    full_overlay(ui, root)
 }

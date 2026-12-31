@@ -1714,7 +1714,7 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
 }
 
 #[test]
-fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
+fn next_attention_prioritizes_blocked_over_error_then_unwinds_each_interruption() {
     use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
 
     let mut cfg = local_config();
@@ -1785,7 +1785,7 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
     assert_eq!(rt.state.active_page_id(), p1_id);
     assert_eq!(rt.state.focused_id(), Some(err_tab));
 
-    // Once all attention alerts are cleared, pressing jump again returns to `origin`!
+    // With no remaining alerts the same shortcut unwinds one interruption per press.
     let err_alert = rt
         .state
         .notify_core
@@ -1797,8 +1797,12 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
         rt.state.dismiss_notification(aid);
     }
     assert!(rt.state.jump_next_attention());
+    assert_eq!(rt.state.active_page_id(), p2_id);
+    assert_eq!(rt.state.focused_id(), Some(blocked_tab));
+    assert!(rt.state.jump_next_attention());
     assert_eq!(rt.state.active_page_id(), p1_id);
     assert_eq!(rt.state.focused_id(), Some(origin));
+    assert!(!rt.state.can_return_from_attention());
 
     // Trigger a real bell on unfocused `err_tab` (Unix) or synthetic Bell alert and click the top-bar pill.
     #[cfg(unix)]

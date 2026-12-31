@@ -999,6 +999,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
                 if !ui.reduce_motion {
                     indicator = indicator.sequence(rune::Sequence::new(FOCUS));
                 }
+            } else {
+                indicator = indicator.key(format!("pane-status-{id}"));
             }
             header = header.child(indicator);
         }
@@ -1147,6 +1149,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             })
             .child(grid(ui, state, slot, id)),
     )
+    .children((ui.return_highlight == Some(id)).then(|| return_highlight(ui, id, CARD_RADIUS)))
 }
 
 use crate::split::{DropEdge, SplitAxis, SplitNode};

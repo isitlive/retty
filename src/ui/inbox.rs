@@ -1028,6 +1028,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
         if !active_rows.is_empty() {
             list = list.child(
                 col()
+                    .key("sent-queue-section")
                     .w_full()
                     .gap(6.)
                     .child(section_label(
@@ -1041,6 +1042,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
         for (idx, (day, rows)) in day_groups.into_iter().enumerate() {
             list = list.child(
                 col()
+                    .key(format!("sent-section-{day:?}-{idx}"))
                     .w_full()
                     .gap(6.)
                     .child(section_label(ui, day_name(ui, day, today), None))
@@ -1048,13 +1050,19 @@ fn list(ui: &Ui, state: &AppState) -> El {
             );
         }
         if has_more {
-            list = list.child(row().w_full().center().child(text_button(
-                ui,
-                "sent-more",
-                tr!(ui, "list.more"),
-                false,
-                |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
-            )));
+            list = list.child(
+                row()
+                    .key("sent-pagination")
+                    .w_full()
+                    .center()
+                    .child(text_button(
+                        ui,
+                        "sent-more",
+                        tr!(ui, "list.more"),
+                        false,
+                        |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
+                    )),
+            );
         }
         return list;
     }
@@ -1176,6 +1184,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
         });
         list = list.child(
             col()
+                .key("inbox-queue-section")
                 .w_full()
                 .gap(6.)
                 .child(section_label(
@@ -1190,6 +1199,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
     for (idx, (day, rows)) in day_groups.into_iter().enumerate() {
         list = list.child(
             col()
+                .key(format!("inbox-section-{day:?}-{idx}"))
                 .w_full()
                 .gap(6.)
                 .child(section_label(ui, day_name(ui, day, today), None))
@@ -1198,19 +1208,26 @@ fn list(ui: &Ui, state: &AppState) -> El {
     }
 
     if total_matches > inbox.limit {
-        list = list.child(row().w_full().center().child(text_button(
-            ui,
-            "inbox-more",
-            tr!(ui, "list.more"),
-            false,
-            |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
-        )));
+        list = list.child(
+            row()
+                .key("inbox-pagination")
+                .w_full()
+                .center()
+                .child(text_button(
+                    ui,
+                    "inbox-more",
+                    tr!(ui, "list.more"),
+                    false,
+                    |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
+                )),
+        );
     }
     list
 }
 
 fn empty_history(ui: &Ui, title: &str, help: &str, icon: &'static rune::Icon) -> El {
     col()
+        .key("inbox-empty-history")
         .w_full()
         .gap(10.)
         .px(16.)
@@ -1863,24 +1880,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
         .child(el().w_full().h(1.).my(4.).fill(ui.hairline))
         .child(send_btn);
 
-    if !ui.reduce_motion {
-        nav = nav
-            .transition(
-                Transition::asymmetric(
-                    Transition::offset(-14., 0.).combined(Transition::opacity()),
-                    Transition::offset(-10., 0.).combined(Transition::opacity()),
-                )
-                .springs(SpringPair::new(
-                    Spring::smooth(0.22, 0.0),
-                    Spring::smooth(0.09, 0.0),
-                )),
-            )
-            .transition_opacity_motion(
-                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
-                rune::Curve::tween(0.08, rune::Easing::EASE_IN),
-            );
-    }
-    nav
+    nav.mount_whole().transition(Transition::none())
 }
 
 fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
@@ -1964,13 +1964,14 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                 .center_y()
                 .child(
                     text(tr!(ui, "inbox.history"))
+                        .key("history-title")
                         .font(label_font(19., 650.))
                         .color(ui.foreground)
                         .nowrap(),
                 )
-                .child(filters(ui, state))
-                .child(el().grow(1.))
-                .child(history_toolbar_actions(ui, state)),
+                .child(filters(ui, state).key("history-filters"))
+                .child(el().key("history-spacer").grow(1.))
+                .child(history_toolbar_actions(ui, state).key("history-actions")),
         );
     } else {
         page = page
@@ -1983,13 +1984,14 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .center_y()
                     .child(
                         text(tr!(ui, "inbox.history"))
+                            .key("history-title")
                             .font(label_font(17., 650.))
                             .color(ui.foreground)
                             .min_w(0.)
                             .grow(1.)
                             .truncate_fade(),
                     )
-                    .child(history_toolbar_actions(ui, state)),
+                    .child(history_toolbar_actions(ui, state).key("history-actions")),
             )
             .child(
                 row()

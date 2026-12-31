@@ -252,6 +252,10 @@ fn main() {
             return;
         }
     }
+    #[cfg(feature = "tooling")]
+    if notify::hud::render_scene() {
+        return;
+    }
     // Leave an installed app's icon to AppKit. Overriding it on launch
     // causes a visible size jump between Finder and the running Dock item.
     #[cfg(target_os = "macos")]
@@ -276,10 +280,7 @@ fn main() {
         let handle = application.handle();
         let hud_handle = application.overlay(
             notify::hud::overlay_spec(),
-            notify::hud::HudState {
-                app: Some(handle.clone()),
-                ..Default::default()
-            },
+            notify::hud::HudState::for_app(handle.clone()),
         );
         application.handle().update(move |s, _| {
             s.tray.handle = Some(handle);

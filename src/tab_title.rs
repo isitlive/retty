@@ -56,7 +56,7 @@ fn is_leading_indicator(ch: char) -> bool {
 /// Strips leading spinner glyphs, status icons and symbol-only tokens (e.g.
 /// `"⠇ agy"`, `"✳ Claude Code"`, `"⠋ Working"`) so decorative terminal title
 /// indicators never become the tab's program name.
-fn strip_decorative_prefix(title: &str) -> &str {
+pub(crate) fn strip_decorative_prefix(title: &str) -> &str {
     let mut rest =
         title.trim_start_matches(|ch: char| ch.is_whitespace() || is_leading_indicator(ch));
     while let Some(word) = rest.split_whitespace().next() {
@@ -92,7 +92,7 @@ fn shell_name(shell: &str) -> String {
     if program.is_empty() { "shell" } else { program }.into()
 }
 
-fn looks_like_context(title: &str, cwd: &Path, home: &Path) -> bool {
+pub(crate) fn looks_like_context(title: &str, cwd: &Path, home: &Path) -> bool {
     let candidate = title.strip_prefix("Select ").unwrap_or(title);
     let after_label = candidate
         .split_once(": ")

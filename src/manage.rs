@@ -335,6 +335,16 @@ pub(crate) fn active_machine_form_parts<'a>(
     None
 }
 
+impl SettingsForm {
+    pub(crate) fn return_tab(&self) -> Option<OverviewTab> {
+        #[cfg(unix)]
+        if self.return_to_inbox {
+            return Some(OverviewTab::Inbox);
+        }
+        self.return_to_overview.as_ref().map(|_| OverviewTab::Graph)
+    }
+}
+
 impl AppState {
     /// The text field `index` of the open form (a scratch field once it closed).
     pub fn form_field(&mut self, index: usize) -> &mut TextEdit {
@@ -421,6 +431,85 @@ impl AppState {
         }
     }
 
+    /// Requests keyboard focus back on the Overview graph container (`"quick-switcher"`)
+    /// whenever Overview Graph is active without a text-focused workspace inspector or modal.
+    pub(crate) fn refocus_overview_graph(&mut self) {
+        if self.control_modal.is_none()
+            && !self.confirming_removal()
+            && self.renaming.is_none()
+            && self.tab_renaming.is_none()
+            && matches!(
+                &self.panel,
+                Panel::Overview {
+                    tab: OverviewTab::Graph,
+                    inspector,
+                    ..
+                } if !matches!(inspector, Some(OverviewInspector::Page(_)))
+            )
+        {
+            self.focus_form = true;
+        }
+    }
+
+    pub(crate) fn set_overview_focus_hint(&mut self, hint: crate::app::OverviewFocusHint) {
+        self.overview_select_hint = Some(hint);
+        if let Panel::Overview { selected, .. } = &mut self.panel {
+            *selected = None;
+        }
+    }
+
+    /// Returns directly from any Control Mode surface (Overview, Files, Settings, or
+    /// nested ControlModal) to Work Mode while preserving live Settings persistence
+    /// and unsaved-server guards.
+    pub fn close_control_plane(&mut self) {
+        self.control_modal = None;
+        self.server_other_modal = None;
+        if matches!(self.panel, Panel::Settings(_))
+            && (!self.apply_settings_now() || self.pause_server_exit(ServerExit::Close))
+        {
+            return;
+        }
+        self.close_panel();
+    }
+
+    pub fn switch_control_tab_index(&mut self, index: usize) {
+        #[cfg(unix)]
+        match index {
+            0 => self.switch_control_tab(OverviewTab::Graph),
+            1 => self.switch_control_tab(OverviewTab::Inbox),
+            2 => self.switch_to_settings_tab(),
+            _ => {}
+        }
+        #[cfg(not(unix))]
+        match index {
+            0 => self.switch_control_tab(OverviewTab::Graph),
+            1 => self.switch_to_settings_tab(),
+            _ => {}
+        }
+    }
+
+    pub fn cycle_control_tab(&mut self, step: isize) {
+        #[cfg(unix)]
+        const COUNT: isize = 3;
+        #[cfg(not(unix))]
+        const COUNT: isize = 2;
+        let cur = match &self.panel {
+            Panel::Overview {
+                tab: OverviewTab::Graph,
+                ..
+            } => 0isize,
+            #[cfg(unix)]
+            Panel::Overview {
+                tab: OverviewTab::Inbox,
+                ..
+            } => 1isize,
+            Panel::Settings(_) => COUNT - 1,
+            _ => return,
+        };
+        let next = (cur + step).rem_euclid(COUNT) as usize;
+        self.switch_control_tab_index(next);
+    }
+
     /// Closes only the nested `ControlModal` layer, returning cleanly to the
     /// underlying Control Mode surface (Overview or Settings) without touching Work Mode.
     pub fn dismiss_control_modal(&mut self) {
@@ -428,14 +517,9 @@ impl AppState {
         self.server_other_modal = None;
         self.confirm_delete = None;
         self.control_modal = None;
-        self.focus_form = matches!(
-            self.panel,
-            Panel::Overview {
-                tab: OverviewTab::Graph,
-                ..
-            }
-        );
+        self.focus_form = false;
         self.focus_requested = false;
+        self.refocus_overview_graph();
     }
 
     pub fn close_panel(&mut self) {
@@ -444,6 +528,8 @@ impl AppState {
         self.permissions.core.set_panel_open(false);
         self.control_modal = None;
         self.server_other_modal = None;
+        self.overview_select_hint = None;
+        self.tab_renaming = None;
         self.panel = Panel::None;
         self.focus_form = false;
         self.focus_requested = true;
@@ -552,9 +638,9 @@ impl AppState {
                     self.connect_machine(&id);
                 }
                 ServerExit::Enter(_) => {}
-                ServerExit::ControlTab(tab) => {
-                    self.panel = Panel::None;
-                    self.open_control_tab(tab);
+                ServerExit::ControlTab(tab) => self.open_control_tab(tab),
+                ServerExit::Attention(request) => {
+                    self.finish_attention(request);
                 }
             }
             return;
@@ -562,8 +648,14 @@ impl AppState {
         if let Some(request) = self.closing.take() {
             if request.valid(self) {
                 self.close_terminal(request.id);
-            } else {
+                if request.from_overview {
+                    self.focus_requested = false;
+                    self.refocus_overview_graph();
+                }
+            } else if !self.in_control_mode() {
                 self.focus_requested = true;
+            } else {
+                self.refocus_overview_graph();
             }
             return;
         }
@@ -586,6 +678,7 @@ impl AppState {
                     *inspector = None;
                 }
                 self.remove_page_preserving_panel(&id);
+                self.refocus_overview_graph();
             }
             DeleteTarget::Machine(id) => self.delete_machine(&id),
             DeleteTarget::KillHost(id) => {
@@ -593,18 +686,21 @@ impl AppState {
                 self.kill_host_tasks(&id);
                 #[cfg(not(unix))]
                 let _ = id;
+                self.refocus_overview_graph();
             }
             DeleteTarget::UninstallRemoteDaemon(id) => {
                 #[cfg(unix)]
                 self.uninstall_remote_daemon(&id);
                 #[cfg(not(unix))]
                 let _ = id;
+                self.refocus_overview_graph();
             }
             DeleteTarget::UninstallNetHelper(id) => {
                 #[cfg(unix)]
                 self.uninstall_component_net_helper(&id);
                 #[cfg(not(unix))]
                 let _ = id;
+                self.refocus_overview_graph();
             }
         }
     }
@@ -620,14 +716,21 @@ impl AppState {
         if self.closing.take().is_some() {
             if !self.in_control_mode() {
                 self.focus_requested = true;
+            } else {
+                self.refocus_overview_graph();
             }
             return;
         }
         if self.confirm_delete.take().is_some() {
+            self.refocus_overview_graph();
             return;
         }
         if self.renaming.is_some() {
             self.cancel_rename();
+            return;
+        }
+        if self.tab_renaming.is_some() {
+            self.cancel_tab_rename();
             return;
         }
         if let Some(modal) = &mut self.control_modal {
@@ -686,10 +789,12 @@ impl AppState {
                     if self.net_ui.forward_form_open {
                         self.net_ui.forward_form_open = false;
                         self.net_ui.forward_error = None;
+                        self.refocus_overview_graph();
                         return;
                     }
                     if inspector.take().is_some() {
                         self.net_ui.close_controls();
+                        self.refocus_overview_graph();
                         return;
                     }
                     self.close_panel();
@@ -744,6 +849,8 @@ impl AppState {
         self.control_tab_dir = prev_rank.map_or(0, |prev| (next_rank - prev).signum());
         self.control_modal = None;
         self.server_other_modal = None;
+        self.overview_select_hint = None;
+        self.tab_renaming = None;
         if let Panel::Overview {
             tab: cur,
             inspector,
@@ -775,6 +882,9 @@ impl AppState {
     }
 
     pub fn switch_control_tab(&mut self, tab: OverviewTab) {
+        if matches!(self.panel, Panel::Overview { tab: current, .. } if current == tab) {
+            return;
+        }
         self.control_modal = None;
         self.server_other_modal = None;
         if matches!(self.panel, Panel::Settings(_)) {
@@ -788,7 +898,9 @@ impl AppState {
         match tab {
             OverviewTab::Graph => self.open_switcher(),
             #[cfg(unix)]
-            OverviewTab::Inbox => self.open_inbox(),
+            // Moving between peer tabs keeps the current directory, filter and query.
+            // Explicit file commands still choose their own starting location.
+            OverviewTab::Inbox => self.open_control_tab(OverviewTab::Inbox),
         }
     }
 
@@ -846,8 +958,10 @@ impl AppState {
                 local_error: None,
             });
         }
+        self.set_overview_focus_hint(crate::app::OverviewFocusHint::Machine(id.to_owned()));
         self.net_ui.forward_form_open = false;
         self.net_ui.forward_error = None;
+        self.refocus_overview_graph();
         if is_local {
             self.net_ui.close_controls();
             return;
@@ -880,6 +994,7 @@ impl AppState {
             *tab = OverviewTab::Graph;
             *inspector = Some(OverviewInspector::Page(Box::new(form)));
         }
+        self.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(page_id.to_owned()));
         self.focus_form = true;
         self.net_ui.close_controls();
     }
@@ -1028,7 +1143,6 @@ impl AppState {
         if let Panel::Settings(form) = &mut self.panel
             && let Some(inspected) = form.return_to_overview.take()
         {
-            self.panel = Panel::None;
             self.focus_form = false;
             self.open_control_tab(OverviewTab::Graph);
             if let Some(host) = inspected
@@ -1037,7 +1151,6 @@ impl AppState {
                 self.inspect_machine_in_overview(&host);
             }
         } else if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
-            self.panel = Panel::None;
             self.focus_form = false;
             #[cfg(unix)]
             self.open_control_tab(OverviewTab::Inbox);
@@ -1053,6 +1166,7 @@ impl AppState {
         self.overview_detail_drag = None;
         self.overview_detail_at_limit = false;
         self.net_ui.close_controls();
+        self.refocus_overview_graph();
     }
 
     pub(crate) fn begin_panel(&mut self) {
@@ -1132,23 +1246,28 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self) {
-        if !self.in_control_mode() {
+        if self.inbox_open() {
+            // Preferences invoked from Files is a round trip to its receive settings.
+            self.control_tab_dir = 1;
+            self.open_settings_inner(true, None);
+        } else if self.in_control_mode() {
+            self.switch_to_settings_tab();
+        } else {
             self.control_tab_dir = 0;
+            self.open_settings_inner(false, None);
         }
-        let return_to_inbox = self.inbox_open();
-        self.open_settings_inner(return_to_inbox, None);
     }
 
     pub fn switch_to_settings_tab(&mut self) {
+        if matches!(self.panel, Panel::Settings(_)) {
+            return;
+        }
         let prev_rank = self.control_tab_rank();
         self.control_tab_dir = prev_rank.map_or(0, |prev| (2 - prev).signum());
         self.control_modal = None;
         self.server_other_modal = None;
-        if let Panel::Settings(form) = &mut self.panel {
-            form.return_to_overview = None;
-            form.return_to_inbox = false;
-            return;
-        }
+        self.overview_select_hint = None;
+        self.tab_renaming = None;
         self.open_settings_inner(false, None);
     }
 
@@ -1382,7 +1501,9 @@ impl AppState {
         let mut valid = true;
         form.error = None;
 
-        if self.config.appearance != form.appearance {
+        let appearance_changed = self.config.appearance != form.appearance;
+        let motion_changed = self.config.reduce_motion != form.reduce_motion;
+        if appearance_changed {
             if self.config.appearance.language != form.appearance.language {
                 form.appearance.language.apply();
             }
@@ -1529,7 +1650,7 @@ impl AppState {
             self.link_miss = None;
             changed = true;
         }
-        if self.config.reduce_motion != form.reduce_motion {
+        if motion_changed {
             self.config.reduce_motion = form.reduce_motion;
             changed = true;
         }
@@ -1614,6 +1735,9 @@ impl AppState {
         }
         if notify_changed {
             self.sync_notify_policy();
+        }
+        if appearance_changed || motion_changed {
+            self.notify_hud.restyle(crate::ui::UiTheme::for_state(self));
         }
         if changed {
             self.save();
@@ -2457,6 +2581,7 @@ impl AppState {
             if clear {
                 *inspector = None;
                 self.net_ui.close_controls();
+                self.refocus_overview_graph();
             }
         }
         if matches!(self.control_modal, Some(ControlModal::Machine(_))) {
@@ -2511,8 +2636,13 @@ impl AppState {
         };
         let mut page = crate::config::WorkPage::new(&name, &machine);
         page.default_name = Some(false);
+        let new_page_id = page.id.clone();
         self.config.pages.push(page);
         self.collapsed.remove(host);
+        if self.overview_graph_open() {
+            self.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(new_page_id));
+            self.refocus_overview_graph();
+        }
         self.save();
     }
 
@@ -2528,6 +2658,10 @@ impl AppState {
                 view.tabs.push(id);
                 if view.active.is_none() {
                     view.active = Some(id);
+                }
+                if self.overview_graph_open() {
+                    self.set_overview_focus_hint(crate::app::OverviewFocusHint::Session(id));
+                    self.refocus_overview_graph();
                 }
                 self.notice = None;
                 self.save();
@@ -2630,12 +2764,20 @@ impl AppState {
         {
             self.save();
         }
-        self.focus_requested = true;
+        if self.overview_graph_open() {
+            self.refocus_overview_graph();
+        } else {
+            self.focus_requested = true;
+        }
     }
 
     pub fn cancel_rename(&mut self) {
         self.renaming = None;
-        self.focus_requested = true;
+        if self.overview_graph_open() {
+            self.refocus_overview_graph();
+        } else {
+            self.focus_requested = true;
+        }
     }
 
     // ---- terminals -----------------------------------------------------------------------
@@ -2705,13 +2847,6 @@ impl AppState {
         }
         self.focus_requested = true;
         self.save();
-    }
-
-    pub fn tab_has_bell(&self, id: usize) -> bool {
-        let Some(session) = self.session(id) else {
-            return false;
-        };
-        session.bell_count() > self.bells_seen.get(&id).copied().unwrap_or(0)
     }
 }
 

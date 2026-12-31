@@ -13,6 +13,7 @@ pub(crate) mod wake;
 mod workspace;
 
 pub use self::network::DaemonSummary;
+pub(crate) use self::notify::{AttentionRequest, ControlAttention};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -56,12 +57,23 @@ pub type Link = DaemonLink;
 #[cfg(not(unix))]
 pub type Link = ();
 
+/// Feedback for a transient status pill. Persistent warnings are presented
+/// separately by the error strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastCue {
+    Message,
+    Confirmed,
+    #[cfg(unix)]
+    Sending,
+}
+
 /// A single replaceable message. The deadline belongs to this message, so a
 /// late failure never inherits a previous acknowledgement's expiry.
 #[derive(Debug)]
 pub struct Toast {
     pub message: String,
     pub warning: bool,
+    pub(crate) cue: ToastCue,
     until: Option<f64>,
 }
 
@@ -270,6 +282,9 @@ pub struct AppState {
     pub(crate) overview_split_width: f32,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
     pub(crate) control_tab_dir: i8,
+    /// Optional semantic target to highlight on the next Overview render (e.g. after spawning a node
+    /// or opening an inspector), cleared automatically on manual keyboard/pointer navigation.
+    pub(crate) overview_select_hint: Option<OverviewFocusHint>,
     /// Native Rune `VectorPlayer` + `LiveShape` runtime for continuous Overview flow animation.
     pub(crate) overview_flow: std::cell::RefCell<OverviewFlowRuntime>,
     /// Non-daemon remote machines explicitly connected from Control Mode so they stay visible
@@ -298,7 +313,8 @@ pub struct AppState {
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
     pub(crate) last_aux_chime_at: Option<f64>,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
-    pub(crate) attention_return: Option<(String, usize)>,
+    attention_stack: notify::AttentionStack,
+    pub(crate) return_hovered: bool,
     pub(crate) last_clock: f64,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
@@ -435,6 +451,15 @@ pub enum OverviewTab {
     Graph,
     #[cfg(unix)]
     Inbox,
+}
+
+/// Semantic node identity used to synchronize Overview keyboard selection across
+/// dynamic node insertions or inspector transitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OverviewFocusHint {
+    Machine(String),
+    Page(String),
+    Session(usize),
 }
 
 /// Right-side inspector card active beside Overview Graph.
@@ -733,6 +758,7 @@ impl AppState {
             overview_detail_at_limit: false,
             overview_split_width: 0.0,
             control_tab_dir: 0,
+            overview_select_hint: None,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
             opened_machines: HashSet::new(),
             focus_form: false,
@@ -760,7 +786,8 @@ impl AppState {
             chime_player: crate::notify::sound::ChimePlayer::new(false),
             last_aux_chime_at: None,
             notify_push: Default::default(),
-            attention_return: None,
+            attention_stack: Default::default(),
+            return_hovered: false,
             last_clock: 0.0,
             scratch: TextEdit::new(""),
             updater: crate::update::Manager::new(false),
@@ -1181,7 +1208,7 @@ impl AppState {
                         PasteAck::Skipped => tr!("paste.skipped"),
                         PasteAck::Deferred => tr!("paste.deferred"),
                     };
-                    self.acknowledge(msg);
+                    self.inform(msg);
                 }
                 PasteEffect::WarnCacheFailed(error) => {
                     self.warn(tr!("paste.cacheFailed", error = error));
@@ -1300,11 +1327,20 @@ impl AppState {
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn acknowledge(&mut self, message: impl Into<String>) {
+        self.show_status(ToastCue::Confirmed, message);
+    }
+
+    pub(crate) fn inform(&mut self, message: impl Into<String>) {
+        self.show_status(ToastCue::Message, message);
+    }
+
+    pub(crate) fn show_status(&mut self, cue: ToastCue, message: impl Into<String>) {
         let message = message.into();
         crate::debug_log::log(retty_net::diag::LogLevel::Info, "app.notice", &message);
         self.notice = Some(Toast {
             message,
             warning: false,
+            cue,
             until: None,
         });
     }
@@ -1343,6 +1379,7 @@ impl AppState {
         self.notice = Some(Toast {
             message,
             warning: true,
+            cue: ToastCue::Message,
             until: None,
         });
     }
@@ -1458,6 +1495,7 @@ impl AppState {
         self.notice = Some(Toast {
             message: tr!("logs.cleared").into(),
             warning: false,
+            cue: ToastCue::Confirmed,
             until: None,
         });
     }
@@ -1723,7 +1761,7 @@ impl AppState {
         changed |= update_changed;
         match effect {
             crate::update::PollEffect::None => {}
-            crate::update::PollEffect::Notice(message) => self.acknowledge(message),
+            crate::update::PollEffect::Notice(message) => self.inform(message),
             crate::update::PollEffect::Warn(message) => self.warn(message),
             crate::update::PollEffect::QuitForRestart => {
                 self.save();
@@ -1938,14 +1976,12 @@ impl AppState {
             more.then_some(Duration::from_millis(1)),
         );
         if self.window_focused
-            && let Some(id) = self.focused_id()
+            && let Some(id) = self.visible_terminal_id()
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)
         {
             self.bells_seen.insert(id, bells);
             #[cfg(unix)]
-            if matches!(self.panel, Panel::None)
-                && let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal)
-            {
+            if let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal) {
                 self.signals_seen.insert(id, seq);
             }
         }
@@ -2041,15 +2077,20 @@ impl AppState {
                 Some(ControlModal::Machine(form)) if form.id.is_none() => 1,
                 _ => 0,
             };
-            let field = self.form_field(index);
-            field.anchor = 0;
-            field.focus = field.text.len();
+            let select_form_field = |state: &mut Self, idx: usize| {
+                let field = state.form_field(idx);
+                field.anchor = 0;
+                field.focus = field.text.len();
+            };
             match &self.control_modal {
                 Some(ControlModal::ConnectPicker { selected, .. }) => {
+                    let sel = *selected;
+                    select_form_field(self, index);
                     tx.focus("quick-query", false);
-                    tx.scroll_into_view(format!("switch-item-{selected}"));
+                    tx.scroll_into_view(format!("switch-item-{sel}"));
                 }
                 Some(ControlModal::Machine(_)) => {
+                    select_form_field(self, index);
                     tx.focus(format!("form-field-{index}"), false);
                 }
                 Some(ControlModal::Import(_)) => {}
@@ -2061,17 +2102,27 @@ impl AppState {
                         ..
                     } => {
                         if *tab == OverviewTab::Graph {
+                            let sel = *selected;
                             if matches!(inspector, Some(OverviewInspector::Page(_))) {
+                                select_form_field(self, index);
                                 tx.focus("form-field-0", false);
-                            } else {
+                            } else if self.renaming.is_none()
+                                && self.tab_renaming.is_none()
+                                && !self.confirming_removal()
+                            {
                                 tx.focus("quick-switcher", false);
-                                if let Some(sel) = selected {
+                                if let Some(sel) = sel {
                                     tx.scroll_into_view(format!("switch-item-{sel}"));
+                                } else if let Some(OverviewFocusHint::Session(id)) =
+                                    self.overview_select_hint
+                                {
+                                    tx.scroll_into_view(format!("overview-terminal-{id}"));
                                 }
                             }
                         }
                     }
                     _ => {
+                        select_form_field(self, index);
                         tx.focus(format!("form-field-{index}"), false);
                     }
                 },

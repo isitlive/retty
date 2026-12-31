@@ -2,6 +2,7 @@
 
 mod appearance;
 mod chrome;
+mod continuity;
 mod contracts;
 #[cfg(unix)]
 mod drop;

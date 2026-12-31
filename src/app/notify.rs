@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use rune::Tx;
 
-use super::{AppState, OverviewTab};
+use super::{AppState, OverviewTab, Panel};
 use crate::core::notify::{
     AlertKind, NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
 };
@@ -17,6 +17,30 @@ pub(crate) struct ControlAttention {
     pub error: usize,
     pub pending_files: usize,
     pub failed_files: usize,
+}
+
+#[derive(Default)]
+pub(super) struct AttentionStack {
+    /// Oldest first. Ordinary tab changes do not add return steps.
+    steps: Vec<usize>,
+    /// Last explicit jump. Focus may have moved manually since then.
+    destination: Option<usize>,
+}
+
+/// A settings confirmation must resume the same operation on the same
+/// terminal. In particular a deferred Back must never push a new entry.
+#[derive(Clone)]
+pub(crate) struct AttentionRequest {
+    page_id: String,
+    session_id: usize,
+    action: AttentionAction,
+}
+
+#[derive(Clone, Copy)]
+enum AttentionAction {
+    Jump,
+    Activate(u64),
+    Back,
 }
 
 fn activity_of(session: &TerminalSession) -> SessionActivity {
@@ -53,16 +77,20 @@ impl AppState {
             .notify_core
             .step(NotifyEvent::PolicyUpdated(policy), self.last_clock);
         let _ = self.apply_notify_effects(effects, None);
+        if !self.config.notify_hud && self.notify_hud.preview_until().is_some() {
+            self.refresh_notify_hud();
+        }
     }
 
     pub(crate) fn notify_session_removed(&mut self, id: usize) {
-        if self
-            .attention_return
-            .as_ref()
-            .is_some_and(|(_, sid)| *sid == id)
-        {
-            self.attention_return = None;
+        let stack = &mut self.attention_stack;
+        if stack.destination == Some(id) {
+            stack.destination = None;
         }
+        stack.steps.retain(|&sid| sid != id);
+        // Removing B from A → B → A leaves just one stop at A.
+        stack.steps.dedup();
+        self.prune_attention_stack();
         self.notify_center.remove_session(id);
         self.notify_push.remove_session(id);
         let effects = self
@@ -105,57 +133,143 @@ impl AppState {
         let _ = self.apply_notify_effects(effects, None);
     }
 
+    fn attention_target(&self, id: usize) -> Option<&TerminalSession> {
+        let session = self.session(id)?;
+        self.config.page(&session.page_id)?;
+        let view = self.pages.get(&session.page_id)?;
+        view.tabs.contains(&id).then_some(session)
+    }
+
+    fn request_attention(&mut self, request: AttentionRequest) -> bool {
+        if self.confirming_removal() || self.control_modal.is_some() {
+            return false;
+        }
+        if matches!(self.panel, Panel::Settings(_))
+            && (self
+                .attention_target(request.session_id)
+                .is_none_or(|s| s.page_id != request.page_id)
+                || !self.apply_settings_now()
+                || self.pause_server_exit(crate::manage::ServerExit::Attention(request.clone())))
+        {
+            return false;
+        }
+        self.finish_attention(request)
+    }
+
+    pub(crate) fn finish_attention(&mut self, request: AttentionRequest) -> bool {
+        let AttentionRequest {
+            page_id,
+            session_id,
+            action,
+        } = request;
+        if self
+            .attention_target(session_id)
+            .is_none_or(|s| s.page_id != page_id)
+        {
+            return false;
+        }
+        self.prune_attention_stack();
+        if matches!(action, AttentionAction::Back) {
+            // Recheck after a discard prompt. Closing the requested pane must
+            // not silently redirect the confirmation to an older one.
+            if self.attention_stack.steps.last().copied() != Some(session_id) {
+                return false;
+            }
+            self.attention_stack.steps.pop();
+            if self.attention_stack.steps.is_empty() {
+                // The button disappears, so there may be no pointer-leave event.
+                self.return_hovered = false;
+            }
+        } else if let Some(current) = self
+            .focused_session()
+            .filter(|s| s.alive() && s.id != session_id)
+        {
+            self.attention_stack.steps.push(current.id);
+        }
+        if self.focused_id() != Some(session_id) {
+            self.attention_stack.destination =
+                (!self.attention_stack.steps.is_empty()).then_some(session_id);
+        }
+        if let AttentionAction::Activate(alert_id) = action {
+            self.notify_center.mark_read(alert_id);
+            let effects = self
+                .notify_core
+                .step(NotifyEvent::Activate(alert_id), self.last_clock);
+            let focused_by_core = effects
+                .iter()
+                .any(|e| matches!(e, NotifyEffect::FocusSession { .. }));
+            self.apply_notify_effects(effects, None);
+            if focused_by_core {
+                return true;
+            }
+        }
+        self.focus_notification_target(session_id, &page_id);
+        true
+    }
+
     pub fn activate_notification(&mut self, alert_id: u64) {
-        self.notify_center.mark_read(alert_id);
-        let archived = self
+        let target = self
             .notify_center
             .find(alert_id)
-            .map(|r| (r.session_id, r.page_id.clone()));
-        let target_sid = archived.as_ref().map(|(sid, _)| *sid).or_else(|| {
-            self.notify_core
-                .active_alerts()
-                .iter()
-                .find(|a| a.id == alert_id)
-                .map(|a| a.session_id)
+            .map(|r| (r.session_id, r.page_id.clone()))
+            .or_else(|| {
+                self.notify_core
+                    .active_alerts()
+                    .iter()
+                    .find(|a| a.id == alert_id)
+                    .map(|a| (a.session_id, a.page_id.clone()))
+            });
+        let Some((session_id, page_id)) = target else {
+            return;
+        };
+        self.request_attention(AttentionRequest {
+            page_id,
+            session_id,
+            action: AttentionAction::Activate(alert_id),
         });
-        if self.attention_return.is_none()
-            && let Some(cur) = self.focused_id()
-            && target_sid != Some(cur)
-        {
-            self.attention_return = Some((self.active_page_id(), cur));
-        }
-        let effects = self
-            .notify_core
-            .step(NotifyEvent::Activate(alert_id), self.last_clock);
-        let focused_by_core = effects
-            .iter()
-            .any(|e| matches!(e, NotifyEffect::FocusSession { .. }));
-        self.apply_notify_effects(effects, None);
-        if !focused_by_core && let Some((session_id, page_id)) = archived {
-            self.focus_notification_target(session_id, &page_id);
-        }
-        if self.in_control_mode() {
-            self.close_panel();
-        }
+    }
+
+    /// Preview and Back must agree even if an interrupted shell just exited.
+    pub(crate) fn attention_return_target(&self) -> Option<&TerminalSession> {
+        let current = self.focused_id();
+        self.attention_stack.steps.iter().rev().find_map(|&id| {
+            if current == Some(id) {
+                return None;
+            }
+            self.attention_target(id).filter(|s| s.alive())
+        })
     }
 
     pub(crate) fn can_return_from_attention(&self) -> bool {
-        let Some((page, sid)) = &self.attention_return else {
-            return false;
-        };
-        self.config.page(page).is_some()
-            && self.session(*sid).is_some_and(|s| s.alive())
-            && (self.active_page_id() != *page || self.focused_id() != Some(*sid))
+        self.attention_return_target().is_some()
+    }
+
+    /// Unwind before the layout picks a neighboring pane. Closing a background
+    /// terminal or managing terminals from Overview must never redirect input.
+    pub(super) fn return_before_close(&mut self, id: usize) {
+        if self.attention_stack.destination == Some(id)
+            && self.focused_id() == Some(id)
+            && matches!(self.panel, Panel::None)
+        {
+            self.return_from_attention();
+        }
+    }
+
+    /// Discard only the invalid prefix in return order. Closing a session
+    /// eagerly removes all its entries, including those deeper in the stack.
+    fn prune_attention_stack(&mut self) {
+        let next = self.attention_return_target().map(|s| s.id);
+        while self.attention_stack.steps.last().copied() != next {
+            self.attention_stack.steps.pop();
+        }
+        if next.is_none() {
+            self.attention_stack.destination = None;
+            self.return_hovered = false;
+        }
     }
 
     fn prune_zombie_notifications(&mut self) {
-        if self.attention_return.as_ref().is_some_and(|(page, sid)| {
-            self.config.page(page).is_none()
-                || !self.session(*sid).is_some_and(|s| s.alive())
-                || (self.active_page_id() == *page && self.focused_id() == Some(*sid))
-        }) {
-            self.attention_return = None;
-        }
+        self.prune_attention_stack();
         if self
             .notify_center
             .records()
@@ -199,7 +313,73 @@ impl AppState {
     /// Opens Control Mode Overview to inspect terminals needing attention (used by HUD overflow).
     pub fn open_attention_in_overview(&mut self) {
         self.prune_zombie_notifications();
-        self.open_control_tab(OverviewTab::Graph);
+        // Reuse the regular Settings exit guards, including an unsaved server draft.
+        self.switch_control_tab(OverviewTab::Graph);
+        if !self.overview_graph_open() {
+            return;
+        }
+        // “More” should reveal a terminal outside the three visible cards.
+        // Preserve the usual priority order and don't consume its unread state.
+        let candidates = self.attention_candidates();
+        let visible = self.notify_core.active_alerts();
+        let hidden = candidates.iter().find(|(_, _, id)| {
+            self.notify_center
+                .hidden_unread(visible)
+                .any(|r| r.session_id == *id)
+        });
+        if let Some((_, _, id)) = hidden.or_else(|| candidates.first()) {
+            self.set_overview_focus_hint(super::OverviewFocusHint::Session(*id));
+            self.refocus_overview_graph();
+        }
+    }
+
+    /// A selected terminal behind a full-window page has not been viewed.
+    pub(super) fn visible_terminal_id(&self) -> Option<usize> {
+        if self.machine_home.is_none() && matches!(self.panel, Panel::None) {
+            self.focused_id()
+        } else {
+            None
+        }
+    }
+
+    /// One projection for the tab, pane, overview and attention shortcut. A
+    /// current program state takes precedence over older archived notifications.
+    /// An unresolved input request persists until the program changes state.
+    pub(crate) fn terminal_alert(&self, session: &TerminalSession) -> Option<AlertKind> {
+        let id = session.id;
+        let bell = (session.bell_count() > self.bells_seen.get(&id).copied().unwrap_or(0))
+            .then_some(AlertKind::Bell);
+        #[cfg(unix)]
+        if let Some((seq, signal)) = session.program_signal() {
+            use retty_daemon::program::State;
+            let seen = self.signals_seen.get(&id) == Some(&seq);
+            return match signal {
+                State::Blocked => Some(AlertKind::Blocked),
+                State::Error if !seen => Some(AlertKind::Error),
+                State::Done if !seen => Some(AlertKind::Done),
+                _ => bell,
+            };
+        }
+        if self.window_focused && self.visible_terminal_id() == Some(id) {
+            return bell;
+        }
+        // The HUD may have expired or been capped at three cards. The latest
+        // record for a terminal supersedes earlier records, even if now read.
+        let alert = self
+            .notify_core
+            .active_alerts()
+            .iter()
+            .find(|a| a.session_id == id)
+            .map(|a| a.kind)
+            .or_else(|| {
+                self.notify_center
+                    .records()
+                    .iter()
+                    .find(|r| r.session_id == id)
+                    .filter(|r| r.unread)
+                    .map(|r| r.kind)
+            });
+        alert.max(bell)
     }
 
     fn session_attention_kind(
@@ -207,42 +387,10 @@ impl AppState {
         session: &TerminalSession,
         focused: Option<usize>,
     ) -> Option<AlertKind> {
-        let sid = session.id;
-        if Some(sid) == focused {
+        if !session.alive() || Some(session.id) == focused {
             return None;
         }
-        if !session.alive() {
-            return None;
-        }
-        let activity = activity_of(session);
-        let alert_kind = self
-            .notify_core
-            .active_alerts()
-            .iter()
-            .find(|a| a.session_id == sid)
-            .map(|a| a.kind);
-        if activity == SessionActivity::Blocked || alert_kind == Some(AlertKind::Blocked) {
-            return Some(AlertKind::Blocked);
-        }
-        if activity == SessionActivity::Error || alert_kind == Some(AlertKind::Error) {
-            return Some(AlertKind::Error);
-        }
-        #[cfg(unix)]
-        let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
-            matches!(st, retty_daemon::program::State::Done)
-                && seq > self.signals_seen.get(&sid).copied().unwrap_or(0)
-        });
-        #[cfg(not(unix))]
-        let has_unseen_done = false;
-        if has_unseen_done || alert_kind == Some(AlertKind::Done) {
-            return Some(AlertKind::Done);
-        }
-        let has_unseen_bell =
-            session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
-        if has_unseen_bell || alert_kind == Some(AlertKind::Bell) {
-            return Some(AlertKind::Bell);
-        }
-        None
+        self.terminal_alert(session)
     }
 
     fn session_attention_priority(
@@ -264,7 +412,7 @@ impl AppState {
         if self.sessions.is_empty() {
             return None;
         }
-        let focused = self.focused_id();
+        let focused = self.visible_terminal_id();
         let mut best: Option<u8> = None;
         let mut count = 0usize;
         for session in &self.sessions {
@@ -283,7 +431,7 @@ impl AppState {
         if self.attention_summary().is_none() {
             return Vec::new();
         }
-        let focused = self.focused_id();
+        let focused = self.visible_terminal_id();
         let active_page = self.active_page_id();
 
         // Build deterministic workspace ordering starting immediately after current focus.
@@ -324,37 +472,35 @@ impl AppState {
         let Some(page_id) = self.session(target_id).map(|t| t.page_id.clone()) else {
             return false;
         };
-        if let Some(current_id) = self.focused_id()
-            && self.attention_return.is_none()
-            && target_id != current_id
-        {
-            self.attention_return = Some((self.active_page_id(), current_id));
-        }
-        if !matches!(self.panel, crate::app::Panel::None) {
-            self.close_panel();
-        }
-        self.focus_notification_target(target_id, &page_id);
-        true
+        self.request_attention(AttentionRequest {
+            page_id,
+            session_id: target_id,
+            action: AttentionAction::Jump,
+        })
+    }
+
+    /// Back restores one interruption, independent of any remaining alerts.
+    pub(crate) fn return_from_attention(&mut self) -> bool {
+        let Some(target) = self.attention_return_target() else {
+            return false;
+        };
+        self.request_attention(AttentionRequest {
+            page_id: target.page_id.clone(),
+            session_id: target.id,
+            action: AttentionAction::Back,
+        })
     }
 
     /// Jumps to the highest-priority unfocused session needing attention.
-    /// When no attention sessions remain, returns to the saved origin session if still live.
+    /// With no remaining alerts, unwind one interruption.
     pub fn jump_next_attention(&mut self) -> bool {
         if let Some((_, _, target_id)) = self.attention_candidates().into_iter().next() {
             return self.jump_to_attention(target_id);
         }
-        if let Some((ret_page, ret_id)) = self.attention_return.take()
-            && self.config.page(&ret_page).is_some()
-            && self.session(ret_id).is_some()
-            && (self.active_page_id() != ret_page || self.focused_id() != Some(ret_id))
-        {
-            if !matches!(self.panel, crate::app::Panel::None) {
-                self.close_panel();
-            }
-            self.focus_notification_target(ret_id, &ret_page);
-            return true;
+        if self.can_return_from_attention() {
+            return self.return_from_attention();
         }
-        self.acknowledge(tr!("notify.noAttention"));
+        self.inform(tr!("notify.noAttention"));
         false
     }
 
@@ -362,7 +508,7 @@ impl AppState {
     /// unfocused terminals needing attention plus unread/pending/failed file transfers.
     #[cfg(test)]
     pub(crate) fn notification_bell_count(&self) -> usize {
-        let focused = self.focused_id();
+        let focused = self.visible_terminal_id();
         let mut seen = std::collections::HashSet::new();
         let mut terminal = 0usize;
         for session in &self.sessions {
@@ -387,30 +533,14 @@ impl AppState {
     /// Triggers strictly on background terminal `Error` / `Blocked` or Files `pending` / `failed`;
     /// routine background `Done` and `Bell` stay silent on the chrome.
     pub(crate) fn control_switch_attention(&self) -> Option<ControlAttention> {
-        let focused = self.focused_id();
+        let focused = self.visible_terminal_id();
         let mut blocked = 0usize;
         let mut error = 0usize;
-        let mut seen = std::collections::HashSet::new();
         for session in &self.sessions {
             match self.session_attention_kind(session, focused) {
-                Some(AlertKind::Blocked) => {
-                    seen.insert(session.id);
-                    blocked += 1;
-                }
-                Some(AlertKind::Error) => {
-                    seen.insert(session.id);
-                    error += 1;
-                }
+                Some(AlertKind::Blocked) => blocked += 1,
+                Some(AlertKind::Error) => error += 1,
                 _ => {}
-            }
-        }
-        for rec in self.notify_center.records() {
-            if rec.unread && Some(rec.session_id) != focused && seen.insert(rec.session_id) {
-                match rec.kind {
-                    AlertKind::Blocked => blocked += 1,
-                    AlertKind::Error => error += 1,
-                    AlertKind::Done | AlertKind::Bell => {}
-                }
             }
         }
         #[cfg(unix)]
@@ -434,50 +564,35 @@ impl AppState {
     }
 
     pub(crate) fn refresh_notify_hud(&mut self) {
-        let appearance = self.appearance().clone();
-        let dark = crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
-        let lang = appearance.language.messages();
+        let theme = crate::ui::UiTheme::for_state(self);
         let alerts = self.notify_core.active_alerts();
         let extra = self.notify_center.hidden_unread_count(alerts);
-        self.notify_hud.sync(alerts, extra, &appearance, dark, lang);
+        self.notify_hud.sync(alerts, extra, &self.config, theme);
     }
 
     /// Triggers an immediate sample notification respecting the current delivery mode
     /// (Card only, Sound only, or Card + Sound) so users can inspect HUD & chime live.
     pub fn preview_notification(&mut self) {
-        let (hud_on, sound_on, appearance) = match &self.panel {
-            crate::app::Panel::Settings(form) => {
-                (form.notify_hud, form.notify_sound, form.appearance.clone())
-            }
-            _ => (
-                self.config.notify_hud,
-                self.config.notify_sound,
-                self.config.appearance.clone(),
-            ),
+        let (hud_on, sound_on) = match &self.panel {
+            crate::app::Panel::Settings(form) => (form.notify_hud, form.notify_sound),
+            _ => (self.config.notify_hud, self.config.notify_sound),
         };
         if !hud_on && !sound_on {
-            self.warn(tr!("settings.notifyPreviewOffHint"));
+            self.inform(tr!("settings.notifyPreviewOffHint"));
             return;
         }
         let step = self.notify_preview_step;
         self.notify_preview_step = step.wrapping_add(1);
-        let (kind, machine, tab) = match step % 3 {
+        let (kind, machine, tab) = match step % 4 {
             0 => (AlertKind::Blocked, "Build 01", "deploy"),
             1 => (AlertKind::Error, "GPU Lab", "eval-oom"),
-            _ => (AlertKind::Done, "Retty", "cargo test"),
+            2 => (AlertKind::Done, "Retty", "cargo test"),
+            _ => (AlertKind::Bell, "Build 01", "ssh"),
         };
         if hud_on {
-            let dark =
-                crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
-            let lang = appearance.language.messages();
-            self.notify_hud.show_preview(
-                kind,
-                machine.to_owned(),
-                tab.to_owned(),
-                &appearance,
-                dark,
-                lang,
-            );
+            let theme = crate::ui::UiTheme::for_state(self);
+            self.notify_hud
+                .show_preview(kind, machine, tab, theme, self.last_clock);
         }
         if sound_on {
             self.chime_player.play(kind);
@@ -515,15 +630,29 @@ impl AppState {
 
     pub(crate) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) -> bool {
         self.prune_zombie_notifications();
+        // Check the current deadline so an old wake cannot remove a newer preview.
+        if self
+            .notify_hud
+            .preview_until()
+            .is_some_and(|due| clock >= due)
+        {
+            self.refresh_notify_hud();
+        }
+        super::wake::set_deadline(
+            tx,
+            super::wake::NOTIFY_PREVIEW,
+            self.notify_hud.preview_until(),
+        );
+        let visible = self.visible_terminal_id();
         if self.window_focused
-            && let Some(sid) = self.focused_id()
+            && let Some(sid) = visible
         {
             self.notify_center.mark_session_read(sid);
         }
         let mut effects = self.notify_core.step(
             NotifyEvent::FocusChanged {
                 window_focused: self.window_focused,
-                focused_session: self.focused_id(),
+                focused_session: visible,
             },
             clock,
         );
@@ -674,8 +803,6 @@ impl AppState {
         effects: Vec<NotifyEffect>,
         tx: Option<&mut Tx>,
     ) -> bool {
-        let appearance = self.appearance().clone();
-        let dark = crate::render::Palette::from_appearance(&appearance, self.system_dark.get()).0;
         let now = Instant::now();
         let mut min_wake: Option<std::time::Duration> = None;
         let mut changed = false;
@@ -684,9 +811,8 @@ impl AppState {
                 NotifyEffect::SyncHud(alerts) => {
                     self.notify_center.record_alerts(&alerts, now);
                     let extra = self.notify_center.hidden_unread_count(&alerts);
-                    let lang = appearance.language.messages();
-                    self.notify_hud
-                        .sync(&alerts, extra, &appearance, dark, lang);
+                    let theme = crate::ui::UiTheme::for_state(self);
+                    self.notify_hud.sync(&alerts, extra, &self.config, theme);
                 }
                 NotifyEffect::PlayChime(kind) => {
                     self.last_aux_chime_at = Some(self.last_clock);

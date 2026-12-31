@@ -36,10 +36,10 @@ class Desktop:
         time.sleep(0.7)
 
     @staticmethod
-    def window():
+    def window(title="Retty"):
         windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
         for line in windows.splitlines():
-            if '"Retty"' in line:
+            if f'"{title}"' in line:
                 # The title is set before X11 maps the window. Focusing an
                 # unmapped window fails with BadMatch on slower desktops.
                 window = line.split()[0]
@@ -49,6 +49,11 @@ class Desktop:
                 )
                 if info.returncode == 0 and "Map State: IsViewable" in info.stdout:
                     return int(window, 16)
+
+    def focus(self):
+        window, revert = c.c_ulong(), c.c_int()
+        self.x.XGetInputFocus(self.display, c.byref(window), c.byref(revert))
+        return window.value
 
     def clipboard_ready(self):
         atom = self.x.XInternAtom(self.display, b"CLIPBOARD", 0)
@@ -293,6 +298,63 @@ def remote_delivery(ui, home, config, env):
     print("PASS  native SSH import, deployment, input, external CLI, verified files, repeated name, search, read state, close")
 
 
+def notification_roundtrip(ui, path, source, nested, origin):
+    """Only a deliberate banner click may move input to the waiting split."""
+    def history(sid):
+        return [line.strip() for line in request(path, "history", id=sid, range=None)["lines"]]
+
+    ui.type_text("echo draft")
+    focused = ui.focus()
+    assert focused == ui.window()
+
+    def interrupt(sid, shot):
+        cmd = (
+            "printf '\\033]7501;state=working\\007'; sleep 1; "
+            "printf '\\033]7501;state=blocked:kind=question\\007'; "
+            "read reply; echo handled$reply; printf '\\033]7501;state=clear\\007'\r"
+        )
+        request(path, "input", id=sid, bytes=list(cmd.encode()))
+        hud = wait_for(lambda: ui.window("retty-notify"), "native notification")
+        ui.capture(shot)
+        assert ui.focus() == focused, "notification stole keyboard focus"
+        info = subprocess.check_output(["xwininfo", "-id", str(hud)], text=True,
+                                       env={**os.environ, "LC_ALL": "C"})
+
+        def metric(key):
+            return int(info.split(key + ":", 1)[1].split()[0])
+
+        height = metric("Height")
+        assert 40 <= height <= 120, f"one card should not cover a full stack ({height}px)"
+        ui.click(metric("Absolute upper-left X") + metric("Width") // 2,
+                 metric("Absolute upper-left Y") + height // 2)
+        wait_for(lambda: not ui.window("retty-notify"), "dismiss activated banner")
+
+    interrupt(source, "notification")
+    ui.type_text("ye")
+    interrupt(nested, "notification-nested")
+    # Previewing the next pane must not redirect keyboard input.
+    ui.test.XTestFakeMotionEvent(ui.display, 0, 1236, 22, 0)
+    ui.x.XFlush(ui.display)
+    ui.capture("return-hover")
+    ui.type_text("ok")
+    ui.keys("Return")
+    wait_for(lambda: "handledok" in history(nested), "nested jump to the other split")
+    ui.click(1236, 22)  # Back to the interrupted question.
+    ui.type_text("s")
+    ui.keys("Return")
+    wait_for(lambda: "handledyes" in history(source), "notification jump to the requesting split")
+    ui.click(1236, 22)  # Return to the interrupted terminal in the 1280 px window.
+    ui.type_text("42")
+    ui.keys("Return")
+    wait_for(lambda: "draft42" in history(origin), "preserve the interrupted input")
+    assert "draft42" not in history(source)
+    assert "draft42" not in history(nested)
+    assert "handledyes" not in history(nested)
+    assert "handledok" not in history(source)
+    ui.capture("return-origin")
+    print("PASS  two non-activating notifications, hover preview and two interrupted drafts")
+
+
 def run(tmp):
     build = Path(os.environ.get("RETTY_TEST_BUILD_DIR", "target/release")).resolve()
     desktop = build / "retty"
@@ -359,9 +421,26 @@ def run(tmp):
         assert len(sessions()) == 1
         ui.keys("Escape")
         time.sleep(0.3)
+        # A search belongs to Files even across rapid peer switches. Return at
+        # the same position and finish a partly typed command in the original PTY.
+        ui.type_text("echo split")
+        ui.click(30, 22)
+        ui.keys("Control_L", "2")
+        ui.keys("Control_L", "Shift_L", "f")
+        ui.type_text("draft42")
+        ui.keys("Escape")
+        ui.keys("Control_L", "3")
+        ui.keys("Control_L", "1")
+        ui.click(30, 22)
+        ui.type_text("73")
+        ui.keys("Return")
+        wait_for(lambda: "split73" in output().splitlines(), "resume original terminal draft")
+        assert "draft42" not in output(), "control input leaked into the PTY"
+        assert len(sessions()) == 1 and sessions()[0]["id"] == first
+        print("PASS  native terminal draft, control navigation and isolated file search")
         # The active tab's leading icon opens the split actions. Opening or
         # cancelling the menu must not create a shell. The shortcut is explicit.
-        ui.click(274, 22)
+        ui.click(254, 22)
         ui.capture("split-menu")
         assert len(sessions()) == 1, "opening the menu must not create a shell"
         ui.keys("Escape")
@@ -379,12 +458,12 @@ def run(tmp):
         # Centers in the 1280 × 800 Xvfb window. The language selector is
         # right aligned and changes width with the selected translation.
         def select_language(language):
-            ui.click(594, 592)
-            ui.click(551, {"system": 624, "zh-CN": 654, "en": 684}[language])
+            ui.click(702, 624)
+            ui.click(647, {"system": 656, "zh-CN": 686, "en": 716}[language])
 
         def preview_light_teal():
-            ui.click(374, 210)
-            ui.click(492, 296)
+            ui.click(499, 178)
+            ui.click(610, 276)
 
         original = preferences()
         ui.keys("Control_L", "comma")
@@ -396,7 +475,7 @@ def run(tmp):
         # and discards an invalid edit without rolling back valid choices.
         live = preferences()["appearance"]
         assert live["language"] == "zh-CN" and live["theme"] == "light" and live["accent"] == "teal", live
-        ui.click(558, 486)
+        ui.click(678, 465)
         ui.keys("Control_L", "a")
         ui.type_text("x")
         ui.keys("Escape")
@@ -409,13 +488,13 @@ def run(tmp):
         ui.keys("Control_L", "comma")
         time.sleep(0.35)
         select_language("en")
-        ui.click(501, 432)
+        ui.click(695, 412)
         time.sleep(0.2)
         ui.type_text("system mono")
         time.sleep(0.15)
         ui.keys("Return")
         time.sleep(0.25)
-        ui.click(558, 486)
+        ui.click(678, 465)
         ui.keys("Control_L", "a")
         time.sleep(0.1)
         ui.type_text("18")
@@ -424,7 +503,7 @@ def run(tmp):
         time.sleep(0.5 if os.environ.get("CI") else 0.2)
         preview_light_teal()
         ui.capture("appearance-edited")
-        ui.click(1250, 28)  # Close
+        ui.click(30, 22)  # Return from Settings at the original mode switch.
         wait_for(lambda: preferences()["font_size"] == 18, "save font size")
         saved = preferences()["appearance"]
         assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
@@ -444,9 +523,9 @@ def run(tmp):
         assert all(s["size"]["rows"] < split_rows for s in sessions())
         ui.keys("Control_L", "comma")
         ui.capture("appearance-restored")
-        ui.click(1095, 114)  # Reset only visual choices
+        ui.click(1155, 94)  # Reset only visual choices
         select_language("system")
-        ui.click(1250, 28)
+        ui.click(30, 22)
         wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
         assert preferences()["font_size"] == original["font_size"]
         wait_for(lambda: all(s["size"]["rows"] == split_rows for s in sessions()), "restore PTY rows")
@@ -454,6 +533,9 @@ def run(tmp):
         ui.keys("Control_L", "Shift_L", "t")
         wait_for(lambda: len(sessions()) == 3, "third tab")
         ui.capture("tabs")
+        third, = {s["id"] for s in sessions()} - original_ids
+        second, = original_ids - {first}
+        notification_roundtrip(ui, path, first, second, third)
 
         files = {
             "实验报告 01.md": "# 实验结果\n\n运行正常。\n".encode(),
@@ -472,7 +554,7 @@ def run(tmp):
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "receipt ACK")
         ui.keys("Control_L", "Shift_L", "i")
         ui.capture("inbox")
-        ui.click(310, 705)
+        ui.click(106, 762)  # Send files at the bottom of the Files rail.
         ui.capture("send")
         ui.keys("Escape")
         time.sleep(0.3)
@@ -492,12 +574,15 @@ def run(tmp):
                 ui.keys(name)
             ui.capture("image-find")
             assert not (receipt / "read").exists()
-            ui.click(550, 655)  # Mark the one search result, leaving the other receipts unread.
+            # Copy the one result's path without launching a desktop application.
+            ui.click(1122, 234)  # More on the first row below the search field.
+            ui.capture("image-actions")
+            ui.click(994, 115)  # Copy path.
             wait_for((receipt / "read").exists, "mark received PNG read")
             for item in sent:
                 assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
             ui.capture("image-read")
-            ui.click(623, 82)
+            ui.click(30, 22)  # Return directly from the filtered list.
         else:
             ui.keys("Escape")
         ui.keys("Control_L", "Shift_L", "w")

@@ -3,7 +3,7 @@
 //! (`src/ui/icons.rs`, `src/ui/tabs.rs`) with zero nested box clutter.
 
 use super::*;
-use crate::ui::tabs::{SignalBadge, bell_icon, idle_icon_sized, signal_icon_sized};
+use crate::ui::tabs::{SignalBadge, idle_icon_sized, signal_icon_sized, signal_visuals};
 
 fn section(
     ui: &Ui,
@@ -268,25 +268,25 @@ pub(super) fn view(ui: &Ui) -> El {
         clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Working, "help-legend-working".into(), size),
-            tr!(ui, "help.legendWorkingTitle"),
+            signal_visuals(ui, SignalBadge::Working).2,
             tr!(ui, "help.legendWorkingDesc"),
         ),
         clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Blocked, "help-legend-blocked".into(), size),
-            tr!(ui, "help.legendBlockedTitle"),
+            signal_visuals(ui, SignalBadge::Blocked).2,
             tr!(ui, "help.legendBlockedDesc"),
         ),
         clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Error, "help-legend-error".into(), size),
-            tr!(ui, "help.legendErrorTitle"),
+            signal_visuals(ui, SignalBadge::Error).2,
             tr!(ui, "help.legendErrorDesc"),
         ),
         clean_entry(
             ui,
             signal_icon_sized(ui, SignalBadge::Done, "help-legend-done".into(), size),
-            tr!(ui, "help.legendDoneTitle"),
+            signal_visuals(ui, SignalBadge::Done).2,
             tr!(ui, "help.legendDoneDesc"),
         ),
         clean_entry(
@@ -297,9 +297,15 @@ pub(super) fn view(ui: &Ui) -> El {
         ),
         clean_entry(
             ui,
-            bell_icon(ui, size).key("help-legend-bell"),
-            tr!(ui, "help.legendBellTitle"),
+            signal_icon_sized(ui, SignalBadge::Bell, "help-legend-bell".into(), size),
+            signal_visuals(ui, SignalBadge::Bell).2,
             tr!(ui, "help.legendBellDesc"),
+        ),
+        clean_entry(
+            ui,
+            symbol(&PLUG, size, ui.accent).key("help-legend-connecting"),
+            tr!(ui, "switch.treeConnecting"),
+            tr!(ui, "help.legendConnectingDesc"),
         ),
         clean_entry(
             ui,
@@ -332,7 +338,7 @@ pub(super) fn view(ui: &Ui) -> El {
         clean_entry(
             ui,
             text("ms")
-                .font(label_font(11.5, 700.).mono())
+                .font(label_font(12., 700.).mono())
                 .color(ui.online)
                 .nowrap(),
             tr!(ui, "help.legendLatencyTitle"),

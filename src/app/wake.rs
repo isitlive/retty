@@ -38,3 +38,4 @@ pub const LATENCY: WakeKey = WakeKey::new(14);
 pub const NOTIFY_CORE: WakeKey = WakeKey::new(15);
 pub const NOTIFY_PUSH: WakeKey = WakeKey::new(16);
 pub const TRAY: WakeKey = WakeKey::new(17);
+pub const NOTIFY_PREVIEW: WakeKey = WakeKey::new(18);
