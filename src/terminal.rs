@@ -2172,6 +2172,8 @@ mod tests {
                 cwd: None,
                 capabilities: retty_daemon::SessionCapabilities::CURRENT,
                 network: None,
+                handle: None,
+                workspace_id: None,
             },
             offset: 0,
             history_rows: 2,

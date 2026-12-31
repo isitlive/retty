@@ -6,17 +6,20 @@ use crate::config::Machine;
 use crate::network_state::NetBadgeKind;
 use crate::ui::Ui;
 
+// Direct: clean straight point-to-point arrow (`● ───▶`) — no proxy intermediary.
 line!(
     NET_DIRECT,
-    r#"<circle cx="5.5" cy="15" r="3.25"/><circle cx="18.5" cy="9" r="3.25"/><path d="M8.5 13.6l7-3.2"/>"#
+    r#"<circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h13.5m-4.5-4.5L20.5 12 16 16.5"/>"#
 );
+// Proxy: traffic routed through a central proxy gateway (`── ◇ ──▶`).
 line!(
     NET_PROXY_ENV,
-    r#"<path d="M15 4H5a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10M6.5 8.5 10 12l-3.5 3.5M14 12h8m-4-4 4 4-4 4"/>"#
+    r#"<path d="M2.5 12H6.5M17.5 12H21.5m-3-3 3 3-3 3"/><path d="M12 5.5 17.5 12 12 18.5 6.5 12Z"/>"#
 );
+// Proxy stale / broken: the same proxy gateway severed by a slash (`── ◇̸ ──`).
 line!(
     NET_PROXY_STALE,
-    r#"<path d="M9 7H6.5a5 5 0 0 0 0 10H9M15 17h2.5a5 5 0 0 0 0-10H15M2.5 2.5l19 19"/>"#
+    r#"<path d="M2.5 12H6.5M17.5 12H21.5"/><path d="M9.5 8.5 12 5.5 17.5 12l-2 2.4M14.5 15.5 12 18.5 6.5 12l2-2.4"/><path d="M4 4l16 16"/>"#
 );
 line!(
     PORT_FORWARD,

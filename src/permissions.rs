@@ -318,26 +318,24 @@ fn run_silent_probe(
 }
 
 impl AppState {
+    #[cfg(target_os = "macos")]
     pub fn start_permissions_startup_probe(&mut self) {
         let effects = self.permissions.core.start_silent_probe();
         self.apply_permission_effects(effects);
     }
 
     pub fn open_permissions(&mut self, onboarding: bool) {
-        let parent = match std::mem::replace(&mut self.panel, Panel::None) {
-            Panel::Settings(form) => Some(form),
-            other => {
-                self.panel = other;
-                None
+        if onboarding {
+            self.begin_panel();
+            self.panel = Panel::Permissions { onboarding: true };
+            let effects = self.permissions.core.open_manual();
+            self.apply_permission_effects(effects);
+        } else {
+            if !matches!(self.panel, Panel::Settings(_)) {
+                self.open_settings();
             }
-        };
-        self.begin_panel();
-        if let Some(form) = parent {
-            self.permissions_return_settings = Some(form);
+            self.settings_tab(crate::manage::SettingsTab::Permissions);
         }
-        self.panel = Panel::Permissions { onboarding };
-        let effects = self.permissions.core.open_manual();
-        self.apply_permission_effects(effects);
     }
 
     pub fn request_permission(&mut self, id: PermissionId) {
@@ -430,7 +428,9 @@ impl AppState {
                         self.save();
                     }
                 }
-                PermissionEffect::ClosePanel if allow_close => {
+                PermissionEffect::ClosePanel
+                    if allow_close && matches!(self.panel, Panel::Permissions { .. }) =>
+                {
                     self.dismiss_panel();
                 }
                 PermissionEffect::ClosePanel => {}

@@ -53,8 +53,26 @@ pub(super) fn file_mark(ui: &Ui) -> Option<rune::Color> {
     let counts = ui.attention?;
     if counts.failed_files > 0 {
         Some(ui.danger)
+    } else if counts.pending_files > 0 {
+        Some(ui.warning)
     } else {
-        (counts.pending_files > 0).then_some(ui.warning)
+        (counts.unread_files > 0).then_some(ui.accent)
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn file_badge(ui: &Ui) -> Option<(usize, rune::Color)> {
+    let counts = ui.attention?;
+    let total = counts.file_badge_count();
+    (total > 0).then(|| (total, file_mark(ui).unwrap_or(ui.accent)))
+}
+
+#[cfg(unix)]
+pub(super) fn badge_count_text(count: usize) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
     }
 }
 
@@ -68,6 +86,13 @@ pub(super) fn attention_summary(ui: &Ui, terminals: bool, files: bool) -> String
     }
     if terminals && counts.error > 0 {
         lines.push(tr!(ui, "control.attnError", count = counts.error));
+    }
+    if files && counts.unread_files > 0 {
+        lines.push(tr!(
+            ui,
+            "control.attnUnreadFiles",
+            count = counts.unread_files
+        ));
     }
     if files && counts.pending_files > 0 {
         lines.push(tr!(ui, "control.attnFiles", count = counts.pending_files));
@@ -338,6 +363,7 @@ pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -
         .center_y()
         .radius(8.)
         .fill(ui.foreground.alpha(if ui.dark { 0.04 } else { 0.035 }))
+        .border(1., ui.foreground.alpha(if ui.dark { 0.075 } else { 0.085 }))
         .hover(ui.foreground.alpha(if ui.dark { 0.08 } else { 0.065 }))
         .on_press(|s: &mut AppState| s.open_switcher())
         .child(

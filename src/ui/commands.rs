@@ -70,7 +70,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             )
         };
 
-    let mut row_count = 8usize;
+    let mut row_count = 7usize;
     let mut items = col()
         .w_full()
         .gap(2.)
@@ -176,7 +176,11 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     }
 
     let width = 286.0_f32.min((ui.panel.width - 16.0).max(160.0));
-    let natural_h = 10.0 + row_count as f32 * 36.0 + sep_count as f32 * 9.0;
+    let total_children = row_count + sep_count;
+    let natural_h = 10.0
+        + row_count as f32 * 34.0
+        + sep_count as f32 * 7.0
+        + total_children.saturating_sub(1) as f32 * 2.0;
     let max_h = (ui.panel.height - 16.0).max(120.0);
     let height = natural_h.min(max_h);
     let x = (*x - 6.0).clamp(8.0, (ui.panel.width - width - 8.0).max(8.0));

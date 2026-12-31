@@ -1,5 +1,6 @@
 mod import;
 mod notify_push;
+#[cfg(any(target_os = "macos", test))]
 mod permissions;
 mod servers;
 mod settings;
@@ -837,7 +838,10 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         Panel::TerminalMenu(_) => super::tabs::menu(ui, state),
         Panel::SplitComposer => super::tabs::split_composer(ui, state),
         Panel::Settings(form) => Some(settings::surface(ui, state, form, overlays)),
-        Panel::Permissions { onboarding } => Some(permissions::surface(ui, state, *onboarding)),
+        #[cfg(any(target_os = "macos", test))]
+        Panel::Permissions { onboarding } => {
+            Some(permissions::onboarding_surface(ui, state, *onboarding))
+        }
     }
 }
 

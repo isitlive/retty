@@ -88,14 +88,14 @@ impl AppState {
     }
 
     pub fn activate_terminal(&mut self, id: usize) {
-        let activate = {
+        let (activate, had_previous) = {
             let Some(view) = self.pages.get(&self.config.active_page_id) else {
                 return;
             };
             if !view.tabs.contains(&id) {
                 return;
             }
-            view.active != Some(id)
+            (view.active != Some(id), view.active.is_some())
         };
         if activate {
             self.cancel_ime();
@@ -103,6 +103,9 @@ impl AppState {
             self.wheel_accum = 0.;
             if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
                 view.focus(id);
+            }
+            if had_previous {
+                self.trigger_switch_flash(id);
             }
             self.save();
         }
@@ -255,13 +258,25 @@ impl AppState {
     }
 
     pub fn toggle_zoom(&mut self, id: usize) {
-        if let Some(view) = self.pages.get_mut(&self.config.active_page_id)
+        let zoomed = if let Some(view) = self.pages.get_mut(&self.config.active_page_id)
             && let Some(group) = view.group_mut().filter(|g| g.members.contains(&id))
         {
             group.zoomed = !group.zoomed;
+            let z = group.zoomed;
             view.focus(id);
+            Some(z)
+        } else {
+            None
+        };
+        if let Some(zoomed) = zoomed {
             self.cancel_ime();
             self.focus_requested = true;
+            self.trigger_switch_flash(id);
+            self.inform(if zoomed {
+                tr!("split.zoomed")
+            } else {
+                tr!("split.restored")
+            });
             self.save();
         }
     }

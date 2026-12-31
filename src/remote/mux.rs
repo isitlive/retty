@@ -635,6 +635,8 @@ mod tests {
             cwd: None,
             capabilities: retty_daemon::SessionCapabilities::default(),
             network: None,
+            handle: None,
+            workspace_id: None,
         };
         let waker: SharedWaker = Arc::new(Mutex::new(None));
         let first = open_mux_session(&socket, &info, Arc::clone(&waker), Box::new(())).unwrap();

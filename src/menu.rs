@@ -50,6 +50,7 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             None,
             |s, _| s.open_settings(),
         ),
+        #[cfg(target_os = "macos")]
         item(
             tr!(@get lang, "permissions.menuTitle"),
             "app-permissions",
@@ -237,7 +238,10 @@ mod tests {
                 );
             }
             assert!(ids.contains("app-about"));
+            #[cfg(target_os = "macos")]
             assert!(ids.contains("app-permissions"));
+            #[cfg(not(target_os = "macos"))]
+            assert!(!ids.contains("app-permissions"));
             assert!(ids.contains("shell-connect-machine"));
             assert!(ids.contains("help-guide"));
             assert!(ids.contains("edit-copy-screen"));

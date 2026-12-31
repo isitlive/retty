@@ -593,10 +593,21 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
     }
 
     let vertical_tabs = state.tab_bar_layout() == crate::config::TabBarLayout::Vertical;
-    let max_card_w = (ui.panel.width - 36.).clamp(1., 448.);
+    let vertical_work_stage =
+        vertical_tabs && matches!(state.panel, Panel::None) && state.machine_home.is_none();
+    let (anchor_x, anchor_w) = if vertical_work_stage {
+        let (min_w, max_w) = AppState::vertical_tab_bounds(ui.panel.width, ui.panel.chrome.leading);
+        let rail_w = state.config.vertical_tab_width.clamp(min_w, max_w);
+        let stage_x = CARD_PAD_X + rail_w + DOCK_GAP;
+        let stage_w = (ui.panel.width - stage_x - CARD_PAD_X).max(1.);
+        (stage_x + 12., (stage_w - 24.).max(1.))
+    } else {
+        (18., (ui.panel.width - 36.).max(1.))
+    };
+    let max_card_w = anchor_w.clamp(1., 448.);
     let top_anchor_y = ui.panel.chrome.top
-        + if vertical_tabs {
-            CARD_PAD_TOP + 10.
+        + if vertical_work_stage {
+            CARD_PAD_TOP + 12.
         } else {
             TITLEBAR_HEIGHT + 8.
         };
@@ -604,43 +615,66 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
     let available_h = (safe_bottom - top_anchor_y).max(48.);
 
     let status_pill = pill_info.map(|(value, icon, ink)| {
-        row()
+        let mut pill = row()
+            .key(format!("notice-pill-{}", state.notice_seq))
             .max_w(max_card_w)
-            .min_h(34.)
-            .px(11.)
+            .min_h(36.)
+            .pl(9.)
+            .pr(13.)
             .py(6.)
             .center_y()
             .gap(8.)
-            .radius(9.)
-            .fill(ui.raised)
-            .border(1., ui.foreground.alpha(0.1))
+            .radius(10.)
+            .fill(if ui.reduce_motion {
+                ui.raised
+            } else {
+                ui.raised.alpha(if ui.dark { 0.94 } else { 0.96 })
+            })
+            .border(1., ink.alpha(if ui.dark { 0.36 } else { 0.30 }))
             .box_shadow(rune::Shadow {
-                y: 3.,
-                blur: 12.,
-                color: c(0x050615).alpha(0.18),
+                y: 6.,
+                blur: 20.,
+                color: c(0x050615).alpha(if ui.dark { 0.40 } else { 0.16 }),
                 ..Default::default()
             })
             .inert()
-            .child(symbol(icon, icon_size::CONTROL, ink).shrink_by(0.))
+            .child(
+                row()
+                    .size(20., 20.)
+                    .shrink_by(0.)
+                    .center()
+                    .radius(6.)
+                    .fill(ink.alpha(if ui.dark { 0.16 } else { 0.13 }))
+                    .child(symbol(icon, 13.5, ink)),
+            )
             .child(
                 text(value.trim().to_owned())
-                    .font(label_font(13., 550.))
+                    .font(label_font(12.5, 580.))
                     .color(ui.foreground)
                     .min_w(0.)
                     .shrink()
                     .wrap_anywhere(),
-            )
+            );
+        if !ui.reduce_motion {
+            pill = pill.backdrop_blur(rune::BackdropBlur::new(14.0).saturate(1.25));
+        }
+        present(state, pill, 0., -5.)
     });
 
     let extra_errors = state.active_errors.len().saturating_sub(1);
-    let pill_reserve = if status_pill.is_some() { 42. } else { 0. };
+    let pill_reserve = if status_pill.is_some() { 44. } else { 0. };
     let footer_reserve = if extra_errors > 0 { 32. } else { 0. };
     let max_body_h = (available_h - pill_reserve - footer_reserve - 70.).clamp(28., 180.);
 
     let alert_card = active_error.map(|err| {
         (
             err.message.clone(),
-            error_strip::banner(ui, state, err, extra_errors, max_card_w, max_body_h),
+            present(
+                state,
+                error_strip::banner(ui, state, err, extra_errors, max_card_w, max_body_h),
+                0.,
+                -4.,
+            ),
         )
     });
 
@@ -668,17 +702,22 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
             .child(card),
         (None, Some(pill)) => {
             let label = pill_info.map(|(v, _, _)| v.to_owned()).unwrap_or_default();
-            pill.key("notice").role("status").label(label)
+            row()
+                .key("notice")
+                .role("status")
+                .label(label)
+                .inert()
+                .child(pill)
         }
         (None, None) => return None,
     };
 
-    let anchor_rect = [18., top_anchor_y, (ui.panel.width - 36.).max(1.), 0.];
+    let anchor_rect = [anchor_x, top_anchor_y, anchor_w, 0.];
     let anchored = root
         .anchored_rect_fit(anchor_rect, rune::Side::Bottom, rune::Align::Center, 0.)
         .anchored_flip(false)
         .anchored_margin(16.);
-    Some(present(state, anchored, 0., -4.))
+    Some(anchored)
 }
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {

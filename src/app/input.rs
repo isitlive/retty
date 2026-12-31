@@ -163,7 +163,18 @@ impl AppState {
             });
             return;
         }
-        self.paste_for(id, content.text());
+        if self.paste_for_inner(id, content.text()) {
+            self.acknowledge_paste(content.text());
+        }
+    }
+
+    fn acknowledge_paste(&mut self, text: &str) {
+        let lines = text.lines().count();
+        if lines > 1 {
+            self.acknowledge(tr!("terminal.pastedLines", count = lines));
+        } else {
+            self.acknowledge(tr!("terminal.pasted"));
+        }
     }
 
     /// Clears the local marked text and invalidates a delayed OS commit. Rune
@@ -405,11 +416,15 @@ impl AppState {
     }
 
     pub fn paste_for(&mut self, id: usize, text: &str) {
+        let _ = self.paste_for_inner(id, text);
+    }
+
+    fn paste_for_inner(&mut self, id: usize, text: &str) -> bool {
         if text.is_empty() || !self.can_paste(id) {
-            return;
+            return false;
         }
         let Some(session) = self.session(id) else {
-            return;
+            return false;
         };
         if self.config.confirm_paste
             && crate::core::paste_guard::newline_can_submit(
@@ -428,14 +443,14 @@ impl AppState {
                 text,
             });
             self.cancel_ime();
-            return;
+            return false;
         }
-        self.paste_into(id, text);
+        self.paste_into(id, text)
     }
 
-    fn paste_into(&mut self, id: usize, text: &str) {
+    fn paste_into(&mut self, id: usize, text: &str) -> bool {
         if self.focused_id() != Some(id) {
-            return;
+            return false;
         }
         self.selections.remove(&id);
         let scroll_on_input = self.config.scroll_on_input;
@@ -444,7 +459,9 @@ impl AppState {
                 session.scroll_to(0);
             }
             session.paste(text);
+            return true;
         }
+        false
     }
 
     pub fn finish_paste(&mut self, accept: bool) {
@@ -453,8 +470,9 @@ impl AppState {
             && self.session(paste.id).is_some_and(|session| {
                 session.alive() && session.input_version() == paste.input_version
             })
+            && self.paste_into(paste.id, &paste.text)
         {
-            self.paste_into(paste.id, &paste.text);
+            self.acknowledge_paste(&paste.text);
         }
         self.focus_requested = true;
     }

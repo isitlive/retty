@@ -420,6 +420,30 @@ impl Session {
         crate::locale::enable_pty_utf8(&*pair.master);
         let id = SessionId::new_v4();
         let network_info = session_network_info(&spec.env);
+        let workspace_id = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "RETTY_WORKSPACE_ID")
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let handle = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "RETTY_HANDLE")
+            .or_else(|| spec.env.iter().rev().find(|(k, _)| k == "RETTY_AGENT_NAME"))
+            .and_then(|(_, v)| crate::handles::normalize_handle(v).ok())
+            .unwrap_or_else(|| {
+                crate::handles::pick_unique_handle(
+                    std::iter::empty(),
+                    crate::handles::random_seed(),
+                )
+            });
+        let has_agent_name = spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "RETTY_AGENT_NAME" && !v.trim().is_empty());
         let mut command = CommandBuilder::new(&shell);
         command.args(&spec.args);
         command.cwd(&cwd);
@@ -434,6 +458,10 @@ impl Session {
         }
         if network_info.actual_driver == crate::protocol::ActualNetDriver::Env {
             command.env("RETTY_NET_DRIVER", "env");
+        }
+        command.env("RETTY_HANDLE", &handle);
+        if !has_agent_name {
+            command.env("RETTY_AGENT_NAME", &handle);
         }
         // Ignore any inherited or forwarded identity from the launching shell.
         command.env("RETTY_SESSION_ID", id.to_string());
@@ -461,6 +489,8 @@ impl Session {
             cwd: None,
             capabilities: crate::protocol::SessionCapabilities::CURRENT,
             network: Some(network_info),
+            handle: Some(handle),
+            workspace_id,
         };
         let scrollback = spec
             .scrollback
@@ -604,6 +634,11 @@ impl Session {
 
     pub(crate) fn info(&self) -> SessionInfo {
         self.term().info()
+    }
+
+    /// Updates this live session's terminal signature handle without restarting the PTY.
+    pub(crate) fn set_handle(&self, handle: String) {
+        self.term().info.handle = Some(handle);
     }
 
     /// Re-reads the shell's working directory unless OSC 7 already reported one or the shell

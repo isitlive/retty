@@ -848,6 +848,8 @@ mod tests {
             cwd: None,
             capabilities: SessionCapabilities::default(),
             network: None,
+            handle: None,
+            workspace_id: None,
         };
         let session_json = serde_json::to_value(&info).unwrap();
         let build = retty_daemon::build_id().to_owned();

@@ -671,13 +671,16 @@ struct NodeSurfaceStyle {
     border: rune::Color,
     border_width: f32,
     hover_border: rune::Color,
+    glow: Option<rune::Shadow>,
 }
 
-/// Calm monochrome elevation hierarchy for Overview graph cards:
-/// 1. Keyboard selection (`selected`) lifts cleanly with a crisp soft neutral border.
-/// 2. Open right-side inspector (`inspected`) keeps a subtle elevated neutral border.
-/// 3. Active Work Mode origin (`in_focus_chain`) stays calmly recognizable as an
-///    anchor without introducing loud accent washes—leaving color strictly for live signals.
+/// Visual focus hierarchy for Overview graph cards (consistent with Work Mode tabs):
+/// 1. Keyboard/cursor selection (`selected`) is an unmistakable theme-accent focal point
+///    (subtle accent wash, 1.5px accent border, soft focal shadow, inset left accent bar;
+///    no redundant Enter keycap).
+/// 2. Open right-side inspector (`inspected`) keeps a softer secondary accent outline.
+/// 3. Active Work Mode origin (`in_focus_chain`) stays calmly recognizable as an anchor
+///    without competing against the live cursor.
 fn node_surface(
     ui: &Ui,
     in_focus_chain: bool,
@@ -686,41 +689,66 @@ fn node_surface(
 ) -> NodeSurfaceStyle {
     if selected {
         return NodeSurfaceStyle {
-            fill: ui.raised,
-            border: ui.foreground.alpha(if ui.dark { 0.34 } else { 0.30 }),
-            border_width: 1.25,
-            hover_border: ui.foreground.alpha(if ui.dark { 0.44 } else { 0.38 }),
+            fill: ui.accent.alpha(if inspected { 0.17 } else { 0.14 }),
+            border: ui.accent.alpha(0.72),
+            border_width: 1.5,
+            hover_border: ui.accent.alpha(0.88),
+            glow: Some(rune::Shadow {
+                y: 2.0,
+                blur: 12.0,
+                color: ui.accent.alpha(0.22),
+                ..Default::default()
+            }),
         };
     }
     if inspected {
         return NodeSurfaceStyle {
-            fill: ui.raised,
-            border: ui.foreground.alpha(if ui.dark { 0.24 } else { 0.22 }),
+            fill: ui.accent.alpha(0.075),
+            border: ui.accent.alpha(0.42),
             border_width: 1.25,
-            hover_border: ui.foreground.alpha(if ui.dark { 0.34 } else { 0.30 }),
+            hover_border: ui.accent.alpha(0.58),
+            glow: None,
         };
     }
     if in_focus_chain {
         return NodeSurfaceStyle {
-            fill: ui.raised.alpha(if ui.dark { 0.78 } else { 0.98 }),
-            border: ui.foreground.alpha(if ui.dark { 0.14 } else { 0.16 }),
+            fill: ui.raised.alpha(0.80),
+            border: ui.accent.alpha(0.26),
             border_width: 1.0,
-            hover_border: ui.foreground.alpha(0.24),
+            hover_border: ui.accent.alpha(0.42),
+            glow: None,
         };
     }
     NodeSurfaceStyle {
-        fill: ui.raised.alpha(if ui.dark { 0.48 } else { 0.94 }),
-        border: ui.foreground.alpha(if ui.dark { 0.07 } else { 0.09 }),
+        fill: ui.raised.alpha(0.48),
+        border: ui.foreground.alpha(0.075),
         border_width: 1.0,
-        hover_border: ui.foreground.alpha(if ui.dark { 0.16 } else { 0.18 }),
+        hover_border: ui.foreground.alpha(0.18),
+        glow: None,
     }
 }
 
+fn selected_rail(ui: &Ui, key: String) -> El {
+    col()
+        .key(key)
+        .inert()
+        .absolute(3., 0.)
+        .h_full()
+        .py(10.)
+        .justify_center()
+        .child(el().w(3.).h_full().radius(1.5).fill(ui.accent))
+}
+
 fn apply_card_surface(node: El, style: NodeSurfaceStyle, hover_fill: rune::Color) -> El {
-    node.fill(style.fill)
+    let mut node = node
+        .fill(style.fill)
         .border(style.border_width, style.border)
         .hover(hover_fill)
-        .hover_border(style.hover_border)
+        .hover_border(style.hover_border);
+    if let Some(glow) = style.glow {
+        node = node.box_shadow(glow);
+    }
+    node
 }
 
 /// Unified single-source read-only latency readout for a remote machine card.
@@ -986,6 +1014,12 @@ fn machine_card(
         .radius(10.)
         .clip_rounded(10.);
     card = apply_card_surface(card, style, ui.foreground.alpha(0.035));
+    if selected {
+        card = card.child(selected_rail(
+            ui,
+            format!("overview-selected-rail-machine-{}", branch.id),
+        ));
+    }
     card.child(open_area).child(card_add_button(
         ui,
         format!("overview-machine-add-page-{}", branch.id),
@@ -1189,10 +1223,16 @@ fn page_card(
         .radius(9.)
         .clip_rounded(9.);
     card = apply_card_surface(card, style, ui.foreground.alpha(0.04));
+    if selected && !is_dragging {
+        card = card.child(selected_rail(
+            ui,
+            format!("overview-selected-rail-page-{}", page.id),
+        ));
+    }
     if is_dragging {
         card = card
             .fill(ui.raised)
-            .border(1.5, ui.foreground.alpha(if ui.dark { 0.44 } else { 0.38 }))
+            .border(1.5, ui.accent.alpha(0.75))
             .motion(Spring::NONE);
     }
     card.child(open_area).child(card_add_button(
@@ -1338,7 +1378,7 @@ fn terminal_card(
                 .size(22., 22.)
                 .center()
                 .group_opacity(1., 0.)
-                .child(dot(ui.foreground.alpha(if ui.dark { 0.42 } else { 0.38 }))),
+                .child(dot(ui.accent.alpha(0.76))),
         );
     }
 
@@ -1354,6 +1394,12 @@ fn terminal_card(
         .clip_rounded(8.5)
         .hover_group();
     card = apply_card_surface(card, style, ui.foreground.alpha(0.04));
+    if selected {
+        card = card.child(selected_rail(
+            ui,
+            format!("overview-selected-rail-term-{sid}"),
+        ));
+    }
     card.child(open_area).child(trailing)
 }
 
@@ -1843,8 +1889,8 @@ pub(super) fn canvas(
         },
     );
 
-    let base_color = ui.foreground.alpha(if ui.dark { 0.095 } else { 0.12 });
-    let origin_color = ui.foreground.alpha(if ui.dark { 0.22 } else { 0.24 });
+    let base_color = ui.foreground.alpha(0.095);
+    let origin_color = ui.accent.alpha(0.30);
     let mut base_edges = Vec::with_capacity(edges_meta.len());
     let mut focus_edges = Vec::new();
     let mut flow_edges: Vec<([f32; 2], [f32; 2], bool)> = Vec::new();
@@ -1860,15 +1906,15 @@ pub(super) fn canvas(
             } else {
                 base_color
             },
-            width: if is_origin && !is_selected { 1.3 } else { 1.2 },
+            width: if is_origin && !is_selected { 1.35 } else { 1.2 },
             draw_ports: false,
         });
         if is_selected {
             focus_edges.push(CurveEdge {
                 from,
                 to,
-                color: ui.foreground.alpha(if ui.dark { 0.46 } else { 0.42 }),
-                width: 1.5,
+                color: ui.accent.alpha(0.84),
+                width: 1.85,
                 draw_ports: true,
             });
         }

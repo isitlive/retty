@@ -183,6 +183,20 @@ impl BoardMessageView {
     }
 }
 
+/// Live terminal/agent participant visible on a Workspace Blackboard roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMember {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// True when this handle currently has an active `retty board wait` parked on the daemon.
+    #[serde(default)]
+    pub waiting: bool,
+    /// True when the backing PTY session is running on this daemon.
+    #[serde(default)]
+    pub online: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub board_id: String,
@@ -206,6 +220,8 @@ pub struct BoardSnapshot {
     pub messages: Vec<BoardMessageView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<BoardMember>,
 }
 
 /// Export formatting mode for [`render_board_markdown`].
@@ -511,6 +527,10 @@ pub struct BoardPostedResult {
     pub handoff_rounds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_members: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +597,11 @@ pub enum BoardControlAction {
     SetMaxRounds {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_rounds: Option<u32>,
+    },
+    /// Updates a live terminal session's handle without restarting its shell.
+    SetHandle {
+        target_session_id: String,
+        handle: String,
     },
 }
 
@@ -820,6 +845,28 @@ struct BoardSlot {
 pub(crate) struct BoardStore {
     root: Option<PathBuf>,
     boards: Mutex<HashMap<String, BoardSlot>>,
+    /// Live handle overrides keyed by `SessionId::to_string()` (for live renames across holders).
+    handle_overrides: Mutex<HashMap<String, String>>,
+    /// Active `board wait` listeners keyed by `(board_id, handle_lowercase) -> count`.
+    waiters: std::sync::Arc<Mutex<HashMap<(String, String), usize>>>,
+}
+
+pub(crate) struct WaiterGuard {
+    waiters: std::sync::Arc<Mutex<HashMap<(String, String), usize>>>,
+    key: (String, String),
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self.waiters.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.key) {
+            if *count <= 1 {
+                map.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1231,6 +1278,8 @@ impl BoardStore {
         Self {
             root: None,
             boards: Mutex::new(HashMap::new()),
+            handle_overrides: Mutex::new(HashMap::new()),
+            waiters: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1238,7 +1287,151 @@ impl BoardStore {
         Self {
             root: Some(socket.with_added_extension("boards")),
             boards: Mutex::new(HashMap::new()),
+            handle_overrides: Mutex::new(HashMap::new()),
+            waiters: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn enter_waiter(&self, board_id: &str, recipient: &str) -> WaiterGuard {
+        let key = (
+            board_id.to_owned(),
+            recipient
+                .trim()
+                .trim_start_matches('@')
+                .to_ascii_lowercase(),
+        );
+        {
+            let mut map = self.waiters.lock().unwrap();
+            *map.entry(key.clone()).or_insert(0) += 1;
+        }
+        WaiterGuard {
+            waiters: std::sync::Arc::clone(&self.waiters),
+            key,
+        }
+    }
+
+    pub(crate) fn set_handle_override(&self, session_id: &str, handle: &str) -> io::Result<String> {
+        let normalized = crate::handles::normalize_handle(handle).map_err(invalid_input)?;
+        let sid = session_id.trim();
+        if sid.is_empty() || sid.len() > 64 {
+            return Err(invalid_input("invalid session_id"));
+        }
+        self.handle_overrides
+            .lock()
+            .unwrap()
+            .insert(sid.to_owned(), normalized.clone());
+        Ok(normalized)
+    }
+
+    pub(crate) fn has_handle_overrides(&self) -> bool {
+        !self.handle_overrides.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn apply_handle_overrides(&self, sessions: &mut [crate::protocol::SessionInfo]) {
+        let overrides = self.handle_overrides.lock().unwrap();
+        if overrides.is_empty() {
+            return;
+        }
+        for info in sessions {
+            if let Some(handle) = overrides.get(&info.id.to_string()) {
+                info.handle = Some(handle.clone());
+            }
+        }
+    }
+
+    pub(crate) fn collect_members(
+        &self,
+        board_id: &str,
+        sessions: &[crate::protocol::SessionInfo],
+    ) -> Vec<BoardMember> {
+        let waiting_set: HashSet<String> = {
+            let map = self.waiters.lock().unwrap();
+            map.iter()
+                .filter(|((b, _), count)| b == board_id && **count > 0)
+                .map(|((_, h), _)| h.clone())
+                .collect()
+        };
+        let mut by_handle: BTreeMap<String, BoardMember> = BTreeMap::new();
+        for info in sessions {
+            if info.status != crate::protocol::Status::Running {
+                continue;
+            }
+            let belongs = match info.workspace_id.as_deref() {
+                Some(ws) => ws == board_id,
+                None => board_id == "default",
+            };
+            if !belongs {
+                continue;
+            }
+            let Some(handle) = info
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let key = handle.to_ascii_lowercase();
+            let waiting = waiting_set.contains(&key);
+            by_handle.insert(
+                key,
+                BoardMember {
+                    handle: handle.to_owned(),
+                    session_id: Some(info.id.to_string()),
+                    waiting,
+                    online: true,
+                },
+            );
+        }
+        for waiter in waiting_set {
+            if !waiter.is_empty() && !matches!(waiter.as_str(), "all" | "human" | "system") {
+                by_handle.entry(waiter.clone()).or_insert(BoardMember {
+                    handle: waiter,
+                    session_id: None,
+                    waiting: true,
+                    online: false,
+                });
+            }
+        }
+        let mut members: Vec<BoardMember> = by_handle.into_values().collect();
+        members.sort_by(|a, b| {
+            b.waiting
+                .cmp(&a.waiting)
+                .then_with(|| b.online.cmp(&a.online))
+                .then_with(|| a.handle.cmp(&b.handle))
+        });
+        members
+    }
+
+    pub(crate) fn annotate_post_roster(
+        &self,
+        board_id: &str,
+        result: &mut BoardPostedResult,
+        sessions: &[crate::protocol::SessionInfo],
+    ) {
+        let members = self.collect_members(board_id, sessions);
+        if members.is_empty() {
+            return;
+        }
+        let known: HashSet<String> = members
+            .iter()
+            .map(|m| m.handle.to_ascii_lowercase())
+            .collect();
+        let mut unknown = Vec::new();
+        for target in &result.message.to {
+            let lower = target.to_ascii_lowercase();
+            if lower == BROADCAST_RECIPIENT
+                || lower == "human"
+                || lower == result.message.from.to_ascii_lowercase()
+            {
+                continue;
+            }
+            if !known.contains(&lower) {
+                unknown.push(target.clone());
+            }
+        }
+        result.active_members = members.into_iter().map(|m| m.handle).collect();
+        result.unknown_recipients = unknown;
     }
 
     fn require_root(&self) -> io::Result<&Path> {
@@ -1439,6 +1632,7 @@ impl BoardStore {
                     .collect(),
                 messages: Vec::new(),
                 archives: self.list_archives(board_id),
+                members: Vec::new(),
             });
         }
         let tail = tail.unwrap_or(DEFAULT_SHOW_TAIL).min(MAX_QUERY_LIMIT);
@@ -1461,6 +1655,7 @@ impl BoardStore {
             pins: board.pins.values().cloned().collect(),
             messages,
             archives: self.list_archives(board_id),
+            members: Vec::new(),
         })
     }
 
@@ -1967,6 +2162,8 @@ impl BoardStore {
             lifecycle: slot.data.lifecycle,
             handoff_rounds: slot.data.handoff_rounds(),
             round_warning: slot.data.round_warning(),
+            unknown_recipients: Vec::new(),
+            active_members: Vec::new(),
         })
     }
 
@@ -2158,6 +2355,12 @@ impl BoardStore {
                     let _ = d.sync_all();
                 }
                 archived_id = Some(archive);
+            }
+            BoardControlAction::SetHandle {
+                target_session_id,
+                handle,
+            } => {
+                self.set_handle_override(&target_session_id, &handle)?;
             }
         }
 
@@ -3143,5 +3346,106 @@ mod tests {
                 .show("ws-exp", None, None, false, Some(&arch_id))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn roster_waiters_live_handle_overrides_and_unknown_recipient_warnings() {
+        use crate::protocol::{SessionCapabilities, SessionInfo, Size, Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BoardStore::open(&dir.path().join("daemon.sock"));
+
+        let s1 = uuid::Uuid::new_v4();
+        let s2 = uuid::Uuid::new_v4();
+        let s_other_ws = uuid::Uuid::new_v4();
+        let make_session = |id, ws: &str, handle: &str, status| SessionInfo {
+            id,
+            pid: 1000,
+            shell: std::path::PathBuf::from("/bin/zsh"),
+            args: Vec::new(),
+            initial_cwd: std::path::PathBuf::from("/tmp"),
+            size: Size { rows: 24, cols: 80 },
+            status,
+            revision: 1,
+            cwd: None,
+            capabilities: SessionCapabilities::CURRENT,
+            network: None,
+            handle: Some(handle.into()),
+            workspace_id: Some(ws.into()),
+        };
+
+        let mut sessions = vec![
+            make_session(s1, "ws-team", "otter", Status::Running),
+            make_session(s2, "ws-team", "mochi", Status::Running),
+            make_session(s_other_ws, "ws-other", "cactus", Status::Running),
+        ];
+
+        // Live waiter guard marks @mochi as waiting while held, then clears on drop.
+        {
+            let _guard = store.enter_waiter("ws-team", "@Mochi");
+            let members = store.collect_members("ws-team", &sessions);
+            assert_eq!(members.len(), 2);
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.handle == "otter" && m.online && !m.waiting)
+            );
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.handle == "mochi" && m.online && m.waiting)
+            );
+            assert!(!members.iter().any(|m| m.handle == "cactus"));
+        }
+        let members_after = store.collect_members("ws-team", &sessions);
+        assert!(members_after.iter().all(|m| !m.waiting));
+
+        // Live handle override updates session info and workspace roster without restarting PTY.
+        let renamed = store
+            .set_handle_override(&s1.to_string(), " @Nebula ")
+            .unwrap();
+        assert_eq!(renamed, "nebula");
+        assert!(store.has_handle_overrides());
+        store.apply_handle_overrides(&mut sessions);
+        assert_eq!(sessions[0].handle.as_deref(), Some("nebula"));
+
+        // Posting to a valid handle produces no warnings; unknown recipients are flagged.
+        let mut posted_ok = store
+            .post(
+                "ws-team",
+                BoardPostRequest {
+                    from: "nebula".into(),
+                    session_id: Some(s1.to_string()),
+                    to: vec!["MOCHI".into(), "all".into()],
+                    kind: MessageKind::Handoff,
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Ready for review".into(),
+                    body: "Please check.".into(),
+                },
+            )
+            .unwrap();
+        store.annotate_post_roster("ws-team", &mut posted_ok, &sessions);
+        assert!(posted_ok.unknown_recipients.is_empty());
+        assert!(posted_ok.active_members.contains(&"nebula".to_owned()));
+        assert!(posted_ok.active_members.contains(&"mochi".to_owned()));
+
+        let mut posted_typo = store
+            .post(
+                "ws-team",
+                BoardPostRequest {
+                    from: "nebula".into(),
+                    session_id: Some(s1.to_string()),
+                    to: vec!["ghost".into(), "human".into()],
+                    kind: MessageKind::Question,
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Anyone there?".into(),
+                    body: "Ping.".into(),
+                },
+            )
+            .unwrap();
+        store.annotate_post_roster("ws-team", &mut posted_typo, &sessions);
+        assert_eq!(posted_typo.unknown_recipients, vec!["ghost".to_owned()]);
     }
 }

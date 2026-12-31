@@ -112,7 +112,7 @@ fn closing_an_inactive_tab_from_the_right_keeps_focus_and_enables_consecutive_cl
 }
 
 #[test]
-fn inactive_tabs_show_subtle_dividers_and_relax_title_width() {
+fn horizontal_tabs_render_as_lightweight_cards_with_focus_highlight_and_relaxed_width() {
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
     let page = state.config.active_page_id.clone();
@@ -138,9 +138,13 @@ fn inactive_tabs_show_subtle_dividers_and_relax_title_width() {
         first_rect[2] > 194.0 && first_rect[2] <= 261.0,
         "long tab title should expand past old 194px cap up to 260px: {first_rect:?}"
     );
+    // Horizontal tabs are separated as lightweight cards (no floating vertical dividers).
     assert!(rt.presented(&format!("tab-divider-{first}")).is_none());
-    assert!(rt.presented(&format!("tab-divider-{second}")).is_some());
-    assert!(rt.presented(&format!("tab-divider-{third}")).is_some());
+    assert!(rt.presented(&format!("tab-divider-{second}")).is_none());
+    assert!(rt.presented(&format!("tab-divider-{third}")).is_none());
+    assert!(rt.presented(&format!("tab-active-bg-{first}")).is_some());
+    assert!(rt.presented(&format!("tab-active-bar-{first}")).is_some());
+    assert!(rt.presented(&format!("tab-active-bg-{second}")).is_none());
 }
 
 #[cfg(unix)]
@@ -858,4 +862,173 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
         "Linux vertical tabs layout audit failed:\n{}",
         issues.join("\n")
     );
+}
+
+#[test]
+fn vertical_cards_focus_highlight_switch_flash_and_action_toasts() {
+    let mut cfg = local_config();
+    cfg.tab_bar_layout = config::TabBarLayout::Vertical;
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+    // Cold startup / add_terminal must not leave a stale switch flash on the second tab.
+    state.switch_flash = None;
+    let mut rt = runtime(state);
+    rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.set_titlebar_inset(ui::CHROME.titlebar_inset());
+    rt.frame(0.1);
+
+    // 1. Active vertical tab renders distinct focus highlight card + left accent bar.
+    assert!(rt.presented(&format!("tab-active-bg-{second}")).is_some());
+    assert!(rt.presented(&format!("tab-active-bar-{second}")).is_some());
+    assert!(rt.presented(&format!("tab-active-bg-{first}")).is_none());
+
+    // 2. Switching to another terminal triggers a perimeter flash strictly inside the target card,
+    //    then expires automatically after its deadline.
+    press_button(&mut rt, &format!("terminal-tab-{first}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(first));
+    let (flash_id, flash_seq, _) = rt
+        .state
+        .switch_flash
+        .expect("switch flash armed on tab switch");
+    assert_eq!(flash_id, first);
+    let (surface, _) = rt.presented(&format!("surface-{first}")).unwrap();
+    let (pulse, _) = rt
+        .presented(&format!("pane-switch-pulse-{first}-{flash_seq}"))
+        .expect("perimeter flash must render on newly focused terminal");
+    assert!(
+        (pulse[0] - surface[0]).abs() <= 1.0
+            && (pulse[1] - surface[1]).abs() <= 1.0
+            && (pulse[2] - surface[2]).abs() <= 1.0
+            && (pulse[3] - surface[3]).abs() <= 1.0,
+        "perimeter flash must align with surface card: surface={surface:?} pulse={pulse:?}"
+    );
+    assert!(rt.presented(&format!("tab-active-bg-{first}")).is_some());
+    assert!(rt.presented(&format!("tab-active-bar-{first}")).is_some());
+
+    // Flash clears cleanly once its duration elapses.
+    rt.frame(0.9);
+    assert!(rt.state.switch_flash.is_none());
+    assert!(
+        rt.presented(&format!("pane-switch-pulse-{first}-{flash_seq}"))
+            .is_none()
+    );
+
+    // 3. Regaining window focus also flashes the active terminal perimeter.
+    let now = rt.state.last_clock;
+    rt.state.on_window_focus_changed(false, now);
+    rt.state.on_window_focus_changed(true, now + 0.05);
+    rt.frame(0.05);
+    assert_eq!(rt.state.switch_flash.map(|(id, _, _)| id), Some(first));
+    rt.frame(0.7);
+    assert!(rt.state.switch_flash.is_none());
+
+    // 4. External clipboard change (e.g. text_input Cmd+C or local pbcopy) shows Copied toast
+    //    only while window is focused and outside focus-regain / self-copy debounce windows.
+    let base = rt.state.last_clock;
+    rt.state.notice = None;
+    rt.state.on_window_focus_changed(false, base);
+    rt.state.handle_clipboard_change(base + 0.1);
+    assert!(
+        rt.state.notice.is_none(),
+        "background clipboard changes must be ignored while unfocused"
+    );
+    rt.state.on_window_focus_changed(true, base + 0.2);
+    rt.state.handle_clipboard_change(base + 0.35);
+    assert!(
+        rt.state.notice.is_none(),
+        "clipboard changes immediately after regaining focus must be ignored"
+    );
+    rt.state.handle_clipboard_change(base + 1.0);
+    rt.frame(0.05);
+    let lang = rt.state.config.appearance.language.messages();
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.copied"))
+    );
+
+    // Vertical-mode toast anchors inside the right-hand terminal stage rather than straddling the rail.
+    let (rail, _) = rt.presented("vertical-tab-rail").unwrap();
+    let (stage, _) = rt.presented("work-stage").unwrap();
+    let (notice_rect, _) = rt.presented("notice").unwrap();
+    let notice_center_x = notice_rect[0] + notice_rect[2] * 0.5;
+    let stage_center_x = stage[0] + stage[2] * 0.5;
+    assert!(
+        notice_rect[0] >= rail[0] + rail[2],
+        "vertical-mode toast must not overlap sidebar: rail={rail:?} notice={notice_rect:?}"
+    );
+    assert!(
+        (notice_center_x - stage_center_x).abs() <= 4.0,
+        "vertical-mode toast must center over terminal stage: stage={stage:?} notice={notice_rect:?}"
+    );
+
+    // Specific Retty copy toast is not clobbered by the trailing OS clipboard notification.
+    let copy_at = rt.state.last_clock;
+    rt.state.acknowledge(tr!(@get lang, "logs.copiedReport"));
+    rt.state.handle_clipboard_change(copy_at + 0.15);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "logs.copiedReport"))
+    );
+
+    // 5. Key terminal actions emit crisp toasts and increment notice_seq.
+    let seq_before = rt.state.notice_seq;
+    rt.state.clear_history();
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.cleared"))
+    );
+    assert!(rt.state.notice_seq > seq_before);
+
+    rt.state.select_all();
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.selectedAll"))
+    );
+
+    rt.state.zoom(1.0);
+    assert!(
+        rt.state.notice.as_deref().is_some_and(|m| m.contains("pt")),
+        "zoom must announce new font size: {:?}",
+        rt.state.notice
+    );
+    rt.state.zoom(0.0);
+    assert!(
+        rt.state.notice.as_deref().is_some_and(|m| m.contains("pt")),
+        "zoom reset must announce default font size: {:?}",
+        rt.state.notice
+    );
+
+    rt.state.toggle_terminal_pin(first);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.pinned"))
+    );
+    rt.state.toggle_terminal_pin(first);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.unpinned"))
+    );
+
+    rt.state
+        .paste_clipboard(first, &rune::ClipboardContent::new("hello world"));
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!(@get lang, "terminal.pasted"))
+    );
+
+    // Layout audit clean with toast + focus highlight + vertical cards active across sizes.
+    for vp in [(1280.0, 800.0), (520.0, 360.0)] {
+        rt.set_viewport(vp, 1.0);
+        rt.frame(3.4);
+        let issues = super::layout_audit::layout_violations(&rt.elements(), vp);
+        assert!(
+            issues.is_empty(),
+            "vertical cards + toast layout audit failed at {vp:?}:\n{}",
+            issues.join("\n")
+        );
+    }
 }

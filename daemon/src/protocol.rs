@@ -240,6 +240,12 @@ pub struct SessionInfo {
     /// `None` when served by an older daemon/holder (desktop treats as `Unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<SessionNetworkInfo>,
+    /// Terminal signature handle (e.g. `otter`, `mochi`) used as default Blackboard identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Retty workspace ID (`RETTY_WORKSPACE_ID`) owning this terminal session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// A self-contained viewport. Replacing an older frame never requires replaying shell input.

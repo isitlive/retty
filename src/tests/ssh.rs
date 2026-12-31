@@ -1312,7 +1312,7 @@ fn loopback_ssh_network_changes_reattach_each_shell_once_without_replaying_input
 fn loopback_ssh_terminal_negotiation_preserves_newlines_and_palette() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = local_config();
-    cfg.appearance.theme = crate::appearance::Theme::Light;
+    cfg.appearance.theme = crate::appearance::Theme::Dark;
     let machine = config::Machine::ssh("测试终端", "retty-test");
     let base = crate::deploy::test_install_dir(&machine).unwrap();
     let _guard = TestServer(base.clone());
@@ -1345,7 +1345,7 @@ check() {
     fi
 }
 check '\033[?1u'
-check '\033]11;rgb:fafa/fafa/fcfc\033\\'
+check '\033]11;rgb:1b1b/1e1e/2626\033\\'
 printf '\r\nTUI_READY\r\n'
 check '\033[13;2u'
 check '\r'

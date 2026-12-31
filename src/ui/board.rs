@@ -6,7 +6,130 @@
 use super::*;
 
 #[cfg(unix)]
-use retty_daemon::{BoardControlAction, BoardLifecycle, BoardMessageView, BoardPin, MessageKind};
+use retty_daemon::{
+    BoardControlAction, BoardLifecycle, BoardMessageView, BoardPin, BoardSnapshot, MessageKind,
+};
+
+#[cfg(unix)]
+struct RosterEntry {
+    handle: String,
+    online: bool,
+    waiting: bool,
+}
+
+#[cfg(unix)]
+fn collect_board_roster(state: &AppState, snap: &BoardSnapshot) -> Vec<RosterEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for member in &snap.members {
+        if seen.insert(member.handle.to_ascii_lowercase()) {
+            out.push(RosterEntry {
+                handle: member.handle.clone(),
+                online: member.online,
+                waiting: member.waiting,
+            });
+        }
+    }
+    for handle in state.workspace_terminal_handles(&state.board_ui.page_id) {
+        if seen.insert(handle.to_ascii_lowercase()) {
+            out.push(RosterEntry {
+                handle,
+                online: true,
+                waiting: false,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn composer_targets_handle(composer_to: &str, target: &str) -> bool {
+    let trimmed = composer_to.trim();
+    if target.eq_ignore_ascii_case("all") {
+        return trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all");
+    }
+    trimmed
+        .split(',')
+        .map(|part| part.trim().trim_start_matches('@'))
+        .any(|part| part.eq_ignore_ascii_case(target))
+}
+
+#[cfg(unix)]
+fn roster_card(ui: &Ui, state: &AppState, roster: &[RosterEntry]) -> El {
+    let composer_to = state.board_ui.composer_to.text.as_str();
+    let mut chips = row().w_full().flex_wrap().gap(5.);
+    for member in roster {
+        let handle = member.handle.clone();
+        let targeted = composer_targets_handle(composer_to, &handle);
+        let status_color = if member.waiting {
+            ui.accent
+        } else if member.online {
+            ui.online
+        } else {
+            ui.faint
+        };
+        let mut chip = button(ui, row())
+            .key(format!("board-roster-member-{handle}"))
+            .role("button")
+            .label(format!("@{handle}"))
+            .h(24.)
+            .px(7.)
+            .gap(5.)
+            .center_y()
+            .radius(6.)
+            .shrink_by(0.)
+            .fill(if targeted {
+                ui.accent.alpha(0.16)
+            } else {
+                ui.foreground.alpha(0.04)
+            })
+            .border(
+                1.,
+                if targeted {
+                    ui.accent.alpha(0.45)
+                } else {
+                    ui.hairline
+                },
+            )
+            .hover(if targeted {
+                ui.accent.alpha(0.22)
+            } else {
+                ui.foreground.alpha(0.08)
+            })
+            .on_press(move |s: &mut AppState| s.board_set_recipient(&handle))
+            .child(dot(status_color).shrink_by(0.))
+            .child(
+                text(format!("@{}", member.handle))
+                    .font(label_font(11.5, if targeted { 620. } else { 540. }).mono())
+                    .color(if targeted { ui.accent } else { ui.foreground })
+                    .nowrap(),
+            );
+        if member.waiting {
+            chip = chip.child(
+                text(tr!(ui, "board.rosterWaiting"))
+                    .font(label_font(10.5, 560.))
+                    .color(ui.accent)
+                    .nowrap(),
+            );
+        }
+        chips = chips.child(chip);
+    }
+    col()
+        .key("board-roster")
+        .w_full()
+        .px(10.)
+        .py(8.)
+        .gap(6.)
+        .radius(8.)
+        .fill(ui.foreground.alpha(0.025))
+        .border(1., ui.hairline)
+        .child(
+            text(tr!(ui, "board.rosterHeading", count = roster.len()))
+                .font(label_font(11.5, 620.))
+                .color(ui.muted),
+        )
+        .child(chips)
+}
 
 #[cfg(unix)]
 fn lifecycle_badge(ui: &Ui, lifecycle: BoardLifecycle) -> El {
@@ -697,6 +820,75 @@ fn composer_footer(ui: &Ui, state: &AppState) -> El {
                 .on_edit(|s: &mut AppState| s.board_composer_to_field()),
         );
 
+    let to_chips = board.snapshot.as_ref().and_then(|snap| {
+        let roster = collect_board_roster(state, snap);
+        if roster.is_empty() {
+            return None;
+        }
+        let current_to = board.composer_to.text.as_str();
+        let all_active = composer_targets_handle(current_to, "all");
+        let mut strip = row()
+            .key("board-to-chips")
+            .w_full()
+            .flex_wrap()
+            .gap(4.)
+            .child(
+                button(ui, row())
+                    .key("board-to-chip-all")
+                    .role("button")
+                    .label("all")
+                    .h(21.)
+                    .px(7.)
+                    .center()
+                    .radius(5.)
+                    .shrink_by(0.)
+                    .fill(if all_active {
+                        ui.accent.alpha(0.18)
+                    } else {
+                        ui.foreground.alpha(0.04)
+                    })
+                    .on_press(|s: &mut AppState| s.board_set_recipient("all"))
+                    .child(
+                        text("all")
+                            .font(label_font(10.8, if all_active { 620. } else { 520. }).mono())
+                            .color(if all_active { ui.accent } else { ui.muted })
+                            .nowrap(),
+                    ),
+            );
+        for member in roster {
+            let handle = member.handle;
+            let active = composer_targets_handle(current_to, &handle);
+            let label = format!("@{handle}");
+            let mut chip = button(ui, row())
+                .key(format!("board-to-chip-{handle}"))
+                .role("button")
+                .label(label.clone())
+                .h(21.)
+                .px(7.)
+                .gap(4.)
+                .center_y()
+                .radius(5.)
+                .shrink_by(0.)
+                .fill(if active {
+                    ui.accent.alpha(0.18)
+                } else {
+                    ui.foreground.alpha(0.04)
+                })
+                .on_press(move |s: &mut AppState| s.board_set_recipient(&handle));
+            if member.waiting {
+                chip = chip.child(dot(ui.accent).shrink_by(0.));
+            }
+            chip = chip.child(
+                text(label)
+                    .font(label_font(10.8, if active { 620. } else { 520. }).mono())
+                    .color(if active { ui.accent } else { ui.muted })
+                    .nowrap(),
+            );
+            strip = strip.child(chip);
+        }
+        Some(strip)
+    });
+
     let input_row = row()
         .w_full()
         .gap(8.)
@@ -730,7 +922,11 @@ fn composer_footer(ui: &Ui, state: &AppState) -> El {
             ),
         );
 
-    footer.child(to_row).child(kind_row).child(input_row)
+    footer
+        .child(to_row)
+        .children(to_chips)
+        .child(kind_row)
+        .child(input_row)
 }
 
 pub(super) fn workspace_board_view(ui: &Ui, state: &AppState) -> El {
@@ -1139,6 +1335,14 @@ pub(super) fn workspace_board_view(ui: &Ui, state: &AppState) -> El {
                                 .wrap_anywhere(),
                         ),
                 );
+            }
+
+            // Section 0: Active workspace terminals / Blackboard roster
+            if !read_only {
+                let roster = collect_board_roster(state, snap);
+                if !roster.is_empty() {
+                    scroll = scroll.child(roster_card(ui, state, &roster));
+                }
             }
 
             // Section 1: Pinned area (goal, rules, custom pins)

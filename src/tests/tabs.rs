@@ -444,6 +444,7 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
         10,
         config::TabMetadata {
             title: Some("Trainer".into()),
+            handle: Some("otter".into()),
             pinned: true,
             restart_cmd: Some("tmux attach -t train".into()),
         },
@@ -597,4 +598,104 @@ fn double_clicking_tab_starts_inline_rename_and_concurrent_close_probes_do_not_c
         assert!(s.poll_close());
     });
     assert_eq!(rt.state.closing.as_ref().map(|r| r.id), Some(id2));
+}
+
+#[test]
+fn terminal_handles_auto_assign_uniquely_render_and_edit_inline() {
+    let mut rt = runtime(state_with_terminal());
+    rt.update(|s, _| {
+        s.add_terminal();
+        s.add_terminal();
+    });
+    rt.frame(0.2);
+
+    let ids = rt.state.active_view().tabs;
+    assert_eq!(ids.len(), 3);
+    let handles: Vec<String> = ids
+        .iter()
+        .map(|&id| {
+            rt.state
+                .terminal_handle(id)
+                .expect("auto handle")
+                .to_owned()
+        })
+        .collect();
+    let unique: std::collections::HashSet<&str> = handles.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "workspace terminals must receive distinct handles: {handles:?}"
+    );
+
+    // Horizontal tab cards display lightweight @handle badges.
+    for &id in &ids {
+        assert!(
+            rt.find(&format!("tab-handle-{id}")).is_some(),
+            "horizontal tab {id} should render @handle badge"
+        );
+    }
+
+    // Vertical tab cards also display lightweight @handle badges.
+    rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Vertical);
+    rt.frame(0.2);
+    for &id in &ids {
+        assert!(
+            rt.find(&format!("tab-handle-{id}")).is_some(),
+            "vertical tab {id} should render @handle badge"
+        );
+    }
+
+    // Edit handle inline from the right-click tab context menu (normalizing `@CustomFox` -> `customfox`).
+    let first = ids[0];
+    let second = ids[1];
+    secondary_click(&mut rt, &format!("terminal-tab-{first}"));
+    press_button(&mut rt, &format!("edit-handle-{first}"));
+    rt.frame(0.1);
+    assert!(rt.state.tab_renaming_handle);
+    assert!(matches!(&rt.state.tab_renaming, Some((id, _)) if *id == first));
+    type_text(&mut rt, "@CustomFox");
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert!(!rt.state.tab_renaming_handle);
+    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
+
+    // Reject duplicate handle in the same workspace and preserve tab 2's handle.
+    let second_before = rt.state.terminal_handle(second).unwrap().to_owned();
+    secondary_click(&mut rt, &format!("terminal-tab-{second}"));
+    press_button(&mut rt, &format!("edit-handle-{second}"));
+    rt.frame(0.1);
+    type_text(&mut rt, "CUSTOMFOX");
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.terminal_handle(second),
+        Some(second_before.as_str())
+    );
+    assert!(rt.state.notice.is_some());
+
+    // Reject reserved handle (`all`).
+    secondary_click(&mut rt, &format!("terminal-tab-{second}"));
+    press_button(&mut rt, &format!("edit-handle-{second}"));
+    rt.frame(0.1);
+    type_text(&mut rt, "all");
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.terminal_handle(second),
+        Some(second_before.as_str())
+    );
+
+    // Setting and restoring a custom tab title must never erase the terminal's @handle.
+    secondary_click(&mut rt, &format!("terminal-tab-{first}"));
+    press_button(&mut rt, &format!("rename-tab-{first}"));
+    rt.frame(0.1);
+    assert!(!rt.state.tab_renaming_handle);
+    type_text(&mut rt, "Builder");
+    rt.key(Key::Enter.into());
+    rt.frame(0.2);
+    assert_eq!(rt.state.custom_tab_title(first), Some("Builder"));
+    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
+    rt.update(|s, _| s.restore_terminal_title(first));
+    assert!(rt.state.custom_tab_title(first).is_none());
+    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
 }

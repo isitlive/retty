@@ -10,7 +10,7 @@ impl AppState {
         size: (u16, u16),
         directory: StartDirectory,
     ) -> Result<usize, String> {
-        self.spawn_terminal_with_options(page_id, size, directory, true)
+        self.spawn_terminal_with_options(page_id, size, directory, true, None)
     }
 
     /// Duplication starts only a fresh shell. Page initialization belongs to an
@@ -21,7 +21,7 @@ impl AppState {
         size: (u16, u16),
         directory: StartDirectory,
     ) -> Result<usize, String> {
-        self.spawn_terminal_with_options(page_id, size, directory, false)
+        self.spawn_terminal_with_options(page_id, size, directory, false, None)
     }
 
     fn spawn_terminal_with_options(
@@ -30,6 +30,7 @@ impl AppState {
         size: (u16, u16),
         directory: StartDirectory,
         initialize: bool,
+        preserved_handle: Option<String>,
     ) -> Result<usize, String> {
         let page = self
             .config
@@ -74,9 +75,16 @@ impl AppState {
         let inherit = parent
             .filter(|s| s.hosted_remote)
             .and_then(TerminalSession::daemon_id);
-        let mut env: Vec<(String, String)> = Vec::with_capacity(page.env.len() + 2);
+        let handle = preserved_handle
+            .and_then(|h| crate::handles::normalize_handle(&h).ok())
+            .unwrap_or_else(|| self.allocate_page_handle(&page.id));
+        let mut env: Vec<(String, String)> = Vec::with_capacity(page.env.len() + 4);
         env.push(("RETTY_WORKSPACE_ID".into(), page.id.clone()));
         env.push(("RETTY_WORKSPACE_NAME".into(), page.name.clone()));
+        env.push(("RETTY_HANDLE".into(), handle.clone()));
+        if !page.env.contains_key("RETTY_AGENT_NAME") {
+            env.push(("RETTY_AGENT_NAME".into(), handle.clone()));
+        }
         env.extend(
             page.env
                 .iter()
@@ -88,8 +96,15 @@ impl AppState {
         #[cfg(unix)]
         if machine.remote_daemon && !machine.is_local() {
             let mut session =
-                TerminalSession::pending(id, page.id, cwd, target.display_name(), None);
+                TerminalSession::pending(id, page.id.clone(), cwd, target.display_name(), None);
             session.resize(size.0, size.1);
+            self.pages
+                .entry(page.id)
+                .or_default()
+                .tab_meta
+                .entry(id)
+                .or_default()
+                .handle = Some(handle);
             self.sessions.push(session);
             self.connect_remote_from(id, inherit, initialize);
             return Ok(id);
@@ -140,6 +155,13 @@ impl AppState {
             session.send(format!("{}\r", command.trim_end()));
         }
         self.sessions.push(session);
+        self.pages
+            .entry(page.id)
+            .or_default()
+            .tab_meta
+            .entry(id)
+            .or_default()
+            .handle = Some(handle);
         self.record_plain_ssh_terminal_network(id, &machine);
         Ok(id)
     }
@@ -158,6 +180,7 @@ impl AppState {
         machine.share_network = false;
         let id = self.next_id;
         self.next_id += 1;
+        let handle = self.allocate_page_handle(&page.id);
         match TerminalSession::spawn_with_scrollback(
             id,
             page.id.clone(),
@@ -173,6 +196,7 @@ impl AppState {
                 self.sessions.push(session);
                 self.record_plain_ssh_terminal_network(id, &machine);
                 let view = self.pages.entry(page.id).or_default();
+                view.tab_meta.entry(id).or_default().handle = Some(handle);
                 view.tabs.push(id);
                 view.active = Some(id);
                 self.focus_requested = true;
@@ -329,6 +353,30 @@ impl AppState {
             .as_deref()
     }
 
+    pub fn terminal_handle(&self, id: usize) -> Option<&str> {
+        let session = self.session(id)?;
+        self.pages
+            .get(&session.page_id)?
+            .tab_meta
+            .get(&id)?
+            .handle
+            .as_deref()
+    }
+
+    pub(crate) fn allocate_page_handle(&self, page_id: &str) -> String {
+        let used: Vec<&str> = self
+            .pages
+            .get(page_id)
+            .map(|view| {
+                view.tab_meta
+                    .values()
+                    .filter_map(|meta| meta.handle.as_deref())
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::handles::pick_unique_handle(used, crate::handles::random_seed())
+    }
+
     #[cfg(all(test, unix))]
     pub fn custom_tab_restart_cmd(&self, id: usize) -> Option<&str> {
         let session = self.session(id)?;
@@ -353,7 +401,14 @@ impl AppState {
         let page_id = old.page_id.clone();
         let cwd = old.current_cwd().unwrap_or_else(|| old.cwd.clone());
         let size = old.size();
-        let new_id = match self.spawn_terminal(&page_id, size, StartDirectory::Path(cwd)) {
+        let preserved_handle = self.terminal_handle(id).map(str::to_owned);
+        let new_id = match self.spawn_terminal_with_options(
+            &page_id,
+            size,
+            StartDirectory::Path(cwd),
+            true,
+            preserved_handle,
+        ) {
             Ok(new_id) => new_id,
             Err(error) => {
                 self.warn(error);
@@ -377,7 +432,14 @@ impl AppState {
                     }
                 }
             }
-            if let Some(meta) = view.tab_meta.remove(&id) {
+            let allocated_handle = view
+                .tab_meta
+                .get(&new_id)
+                .and_then(|meta| meta.handle.clone());
+            if let Some(mut meta) = view.tab_meta.remove(&id) {
+                if meta.handle.is_none() {
+                    meta.handle = allocated_handle;
+                }
                 view.tab_meta.insert(new_id, meta);
             }
         }
@@ -500,6 +562,35 @@ impl AppState {
         self.renaming = None;
         self.focus_requested = false;
         self.focus_form = false;
+        self.tab_renaming_handle = false;
+        self.tab_renaming = Some((id, edit));
+        tx.focus(crate::manage::RENAME_FIELD, false);
+    }
+
+    pub fn start_terminal_handle_edit(&mut self, id: usize, tx: &mut Tx) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let page_id = session.page_id.clone();
+        let in_active_page = self
+            .current_view()
+            .is_some_and(|view| view.tabs.contains(&id));
+        let in_overview_page = self.overview_graph_open()
+            && self
+                .pages
+                .get(&page_id)
+                .is_some_and(|view| view.tabs.contains(&id));
+        if !in_active_page && !in_overview_page {
+            return;
+        }
+        let initial = self.terminal_handle(id).unwrap_or("").to_owned();
+        let mut edit = TextEdit::new(initial.clone());
+        edit.anchor = 0;
+        edit.focus = initial.len();
+        self.renaming = None;
+        self.focus_requested = false;
+        self.focus_form = false;
+        self.tab_renaming_handle = true;
         self.tab_renaming = Some((id, edit));
         tx.focus(crate::manage::RENAME_FIELD, false);
     }
@@ -512,15 +603,58 @@ impl AppState {
     }
 
     pub fn commit_tab_rename(&mut self) -> bool {
+        let editing_handle = std::mem::take(&mut self.tab_renaming_handle);
         let Some((id, field)) = self.tab_renaming.take() else {
             return false;
         };
-        let name = field.text.trim().to_owned();
         let in_overview = self.overview_graph_open();
         let page_id = self
             .session(id)
             .map(|s| s.page_id.clone())
             .unwrap_or_else(|| self.config.active_page_id.clone());
+        if editing_handle {
+            let Ok(normalized) = crate::handles::normalize_handle(&field.text) else {
+                self.inform(tr!("terminal.handleInvalid"));
+                if in_overview {
+                    self.refocus_overview_graph();
+                } else {
+                    self.focus_requested = true;
+                }
+                return false;
+            };
+            let duplicate = self.pages.get(&page_id).is_some_and(|view| {
+                view.tab_meta.iter().any(|(&other_id, meta)| {
+                    other_id != id
+                        && meta
+                            .handle
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&normalized))
+                })
+            });
+            if duplicate {
+                self.inform(tr!("terminal.handleDuplicate", handle = normalized));
+                if in_overview {
+                    self.refocus_overview_graph();
+                } else {
+                    self.focus_requested = true;
+                }
+                return false;
+            }
+            if let Some(view) = self.pages.get_mut(&page_id) {
+                view.tab_meta.entry(id).or_default().handle = Some(normalized.clone());
+            }
+            self.sync_terminal_handle_to_daemon(id, &normalized);
+            self.acknowledge(tr!("terminal.handleUpdated", handle = normalized));
+            if in_overview {
+                self.set_overview_focus_hint(crate::app::OverviewFocusHint::Session(id));
+                self.refocus_overview_graph();
+            } else {
+                self.focus_requested = true;
+            }
+            self.save();
+            return true;
+        }
+        let name = field.text.trim().to_owned();
         let targets: Vec<usize> = self.pages.get(&page_id).map_or_else(Vec::new, |view| {
             if in_overview {
                 view.tabs.contains(&id).then_some(id).into_iter().collect()
@@ -560,6 +694,7 @@ impl AppState {
 
     pub fn cancel_tab_rename(&mut self) {
         self.tab_renaming = None;
+        self.tab_renaming_handle = false;
         if self.overview_graph_open() {
             self.refocus_overview_graph();
         } else {
@@ -602,6 +737,11 @@ impl AppState {
         }
         view.tabs
             .sort_by_key(|id| !view.tab_meta.get(id).is_some_and(|meta| meta.pinned));
+        if pinned {
+            self.acknowledge(tr!("terminal.pinned"));
+        } else {
+            self.inform(tr!("terminal.unpinned"));
+        }
         self.save();
     }
 
@@ -656,13 +796,15 @@ impl AppState {
         if self.config.page(page_id).is_none() {
             return;
         }
-        self.reset_workspace_input(
-            self.machine_home.is_some() || self.config.active_page_id != page_id,
-        );
+        let changing = self.machine_home.is_some() || self.config.active_page_id != page_id;
+        self.reset_workspace_input(changing);
         self.machine_home = None;
         self.config.active_page_id = page_id.to_owned();
         if let Some(page) = self.config.page(page_id) {
             self.collapsed.remove(&page.machine_id);
+        }
+        if changing && let Some(id) = self.focused_id() {
+            self.trigger_switch_flash(id);
         }
     }
 
@@ -671,6 +813,7 @@ impl AppState {
         self.close_search();
         self.renaming = None;
         self.tab_renaming = None;
+        self.tab_renaming_handle = false;
         let _ = changing;
         #[cfg(unix)]
         {
@@ -727,6 +870,9 @@ impl AppState {
     pub fn leave_machine_home(&mut self) {
         if self.machine_home.take().is_some() {
             self.focus_requested = true;
+            if let Some(id) = self.focused_id() {
+                self.trigger_switch_flash(id);
+            }
         }
     }
 

@@ -416,6 +416,7 @@ async fn handle_with_first(
                     sessions.extend(list);
                 }
                 sessions.sort_by_key(|s| s.pid);
+                state.boards.apply_handle_overrides(&mut sessions);
                 Ok(Response::Sessions(sessions))
             }
             Ok(Request::CachePut { name, bytes, inbox }) => {
@@ -536,7 +537,9 @@ async fn handle_with_first(
                     tokio::io::copy_bidirectional(&mut socket, upstream).await?;
                     return Ok(());
                 }
-                if h.protocol >= 9 {
+                if h.protocol >= 9
+                    && !(matches!(req, Request::List) && state.boards.has_handle_overrides())
+                {
                     upstream.write_all(&raw).await?;
                     let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
                         .await?
@@ -554,7 +557,10 @@ async fn handle_with_first(
                     writer.write_all(&raw_resp).await?;
                     continue;
                 }
-                let response = crate::holder::request(upstream, &req).await?;
+                let mut response = crate::holder::request(upstream, &req).await?;
+                if let Response::Sessions(list) = &mut response {
+                    state.boards.apply_handle_overrides(list);
+                }
                 if let Request::Close { id } = &req
                     && matches!(response, Response::Ack)
                 {
@@ -713,13 +719,18 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             full,
             archive,
         } => {
-            let state = state.clone();
-            let snapshot = blocking(move || {
-                state
-                    .boards
+            let board_for_members = board.clone();
+            let is_live = archive.is_none();
+            let st = state.clone();
+            let mut snapshot = blocking(move || {
+                st.boards
                     .show(&board, tail, pin.as_deref(), full, archive.as_deref())
             })
             .await?;
+            if is_live {
+                let sessions = list_all_sessions(state).await;
+                snapshot.members = state.boards.collect_members(&board_for_members, &sessions);
+            }
             Response::BoardSnapshot(snapshot)
         }
         Request::BoardRead { board, query } => {
@@ -738,11 +749,26 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             Response::BoardPin(result)
         }
         Request::BoardPost { board, post } => {
-            let state = state.clone();
-            let result = blocking(move || state.boards.post(&board, post)).await?;
+            let board_for_roster = board.clone();
+            let st = state.clone();
+            let mut result = blocking(move || st.boards.post(&board, post)).await?;
+            let sessions = list_all_sessions(state).await;
+            state
+                .boards
+                .annotate_post_roster(&board_for_roster, &mut result, &sessions);
             Response::BoardPosted(result)
         }
         Request::BoardControl { board, control } => {
+            if let crate::board::BoardControlAction::SetHandle {
+                ref target_session_id,
+                ref handle,
+            } = control.action
+                && let Ok(parsed) = uuid::Uuid::parse_str(target_session_id.trim())
+                && let Ok(norm) = crate::handles::normalize_handle(handle)
+                && let Some(session) = state.sessions.lock().unwrap().get(&parsed).cloned()
+            {
+                session.set_handle(norm);
+            }
             let state = state.clone();
             let result = blocking(move || state.boards.control(&board, control)).await?;
             Response::BoardControl(result)
@@ -827,6 +853,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             })
             .await?;
             list.sort_by_key(|info| info.pid);
+            state.boards.apply_handle_overrides(&mut list);
             Response::Sessions(list)
         }
         Request::Palette { id, colors } => {
@@ -961,6 +988,31 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
     })
 }
 
+async fn list_all_sessions(state: &State) -> Vec<crate::protocol::SessionInfo> {
+    let mut sessions = if let Some(pool) = &state.holder {
+        let mut all = Vec::new();
+        for h in pool.all() {
+            if let Ok(mut stream) = UnixStream::connect(&h.path).await
+                && let Ok(Response::Sessions(list)) =
+                    crate::holder::request(&mut stream, &Request::List).await
+            {
+                all.extend(list);
+            }
+        }
+        all
+    } else {
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| s.info())
+            .collect()
+    };
+    state.boards.apply_handle_overrides(&mut sessions);
+    sessions
+}
+
 async fn wait_for_board(
     state: &State,
     board: &str,
@@ -969,6 +1021,7 @@ async fn wait_for_board(
 ) -> io::Result<Option<Response>> {
     wait.timeout_secs = wait.timeout_secs.min(crate::board::MAX_WAIT_TIMEOUT_SECS);
     let board_owned = board.to_owned();
+    let _waiter_guard = state.boards.enter_waiter(&board_owned, &wait.recipient);
     let (baseline, baseline_epoch, mut updates) = {
         let st = Arc::clone(state);
         let b = board_owned.clone();

@@ -911,12 +911,12 @@ fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
 
 #[test]
 fn removal_prompt_stays_bounded_in_light_dark_and_narrow_windows() {
-    for theme in [
-        crate::appearance::Theme::Dark,
-        crate::appearance::Theme::Light,
+    for accent in [
+        crate::appearance::Accent::Violet,
+        crate::appearance::Accent::Teal,
     ] {
         let mut state = state_with_terminal();
-        state.config.appearance.theme = theme;
+        state.config.appearance.accent = accent;
         let local = state.config.active_page().machine_id.clone();
         state.new_page(&local);
         let page = state.active_page_id();
@@ -929,7 +929,7 @@ fn removal_prompt_stays_bounded_in_light_dark_and_narrow_windows() {
         rt.frame(0.8);
         rt.frame(1.1);
         let (rect, _) = rt.presented("remove-prompt").unwrap();
-        assert!(rect[0] >= 0. && rect[1] >= 0., "{theme:?}: {rect:?}");
+        assert!(rect[0] >= 0. && rect[1] >= 0., "{accent:?}: {rect:?}");
         assert!(rect[0] + rect[2] <= 520. && rect[1] + rect[3] <= 360.);
         assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
         assert!(rt.find("confirm-remove").is_some());
@@ -2475,11 +2475,28 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
         "workspace status icon must be vertically centered in its card: card={page_rect:?} icon={page_icon:?}"
     );
 
-    // 2. Left/Right remembers last_child (`t_working`) and Enter opens it.
+    // 2. Left/Right moves the unmistakable cursor rail across columns, remembers
+    // last_child (`t_working`), and Enter opens it.
+    assert!(
+        rt.find(&format!("overview-selected-rail-term-{t_working}"))
+            .is_some()
+    );
     rt.key(Key::Left.into());
     rt.frame(0.1);
+    assert!(
+        rt.find(&format!("overview-selected-rail-page-{page_id}"))
+            .is_some()
+    );
+    assert!(
+        rt.find(&format!("overview-selected-rail-term-{t_working}"))
+            .is_none()
+    );
     rt.key(Key::Right.into());
     rt.frame(0.1);
+    assert!(
+        rt.find(&format!("overview-selected-rail-term-{t_working}"))
+            .is_some()
+    );
     rt.key(Key::Enter.into());
     rt.frame(0.2);
     assert_eq!(rt.state.focused_id(), Some(t_working));
@@ -2681,37 +2698,58 @@ fn permissions_onboarding_blocks_pty_persists_checked_version_and_roundtrips_fro
         Some(env!("CARGO_PKG_VERSION"))
     );
 
-    // 3. Reopening from Settings -> Appearance and closing returns to Settings.
+    // 3. Permissions live in the left Settings navigation on macOS (not buried in Appearance).
     rt.update(|s, _| s.open_settings());
     rt.frame(0.2);
-    assert!(rt.find("open-permissions").is_some());
-    press_button(&mut rt, "open-permissions");
+    assert!(rt.find("open-permissions").is_none());
+    assert!(rt.find("open-notify-settings").is_none());
+    assert!(rt.find("permissions-tab").is_some());
+    assert!(rt.find("general-tab").is_some());
+    press_button(&mut rt, "permissions-tab");
     rt.frame(0.2);
     assert!(matches!(
-        rt.state.panel,
-        app::Panel::Permissions { onboarding: false }
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Permissions
     ));
-    assert!(rt.find("perm-finish").is_some());
-    rt.key(Key::Escape.into());
-    rt.frame(0.2);
-    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+    assert!(rt.find("perm-card-full-disk-access").is_some());
+    assert!(rt.find("perm-folders-list").is_some());
+    assert!(rt.find("perm-card-local-network").is_some());
 
-    // 4. Reopening from Settings -> General card works and cascades FDA -> all folders ready.
-    press_button(&mut rt, "general-tab");
-    rt.frame(0.2);
-    rt.update(|_, tx| tx.scroll_into_view("setting-open-permissions"));
-    rt.frame(0.3);
-    press_button(&mut rt, "setting-open-permissions");
-    rt.frame(0.2);
+    // 4. Granting Full Disk Access updates live state inside Settings -> Permissions cleanly,
+    //    and calling open_permissions(false) from the menu jumps straight to Settings -> Permissions.
     rt.state
         .permissions
         .core
         .apply_preview_states(&[(PermissionId::FullDiskAccess, PermissionStatus::Granted)]);
     rt.frame(0.2);
     assert!(rt.state.permissions.core.is_ready());
-    press_button(&mut rt, "perm-finish");
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Permissions
+    ));
+    rt.update(|s, _| {
+        s.close_panel();
+        s.open_permissions(false);
+    });
     rt.frame(0.2);
-    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Permissions
+    ));
+
+    // 5. On non-macOS platforms, the macOS-exclusive Permissions tab is hidden from Settings.
+    #[cfg(not(target_os = "macos"))]
+    {
+        rt.state.permissions = crate::permissions::PermissionsRuntime::new(
+            PermissionPlatform::Linux,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            rt.state.wake.clone(),
+        );
+        rt.update(|s, _| s.settings_tab(crate::manage::SettingsTab::Appearance));
+        rt.frame(0.2);
+        assert!(rt.find("permissions-tab").is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -3336,6 +3374,138 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
             .as_ref()
             .is_some_and(|snap| snap.archives.is_empty())
     }));
+
+    if let Ok(mut c) = Client::connect(&sock) {
+        let _ = c.shutdown(true);
+    }
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_blackboard_live_roster_and_recipient_chips() {
+    use retty_daemon::{
+        BoardControlAction, BoardControlOp, BoardPostRequest, Client, CreateSpec, MessageKind, Size,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let server = thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Client::connect(&sock).is_err() {
+        assert!(std::time::Instant::now() < deadline, "daemon did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let page_id = cfg.pages[0].id.clone();
+
+    let (otter_id, _mochi_id) = {
+        let mut c = Client::connect(&sock).unwrap();
+        let make_spec = |handle: &str| CreateSpec {
+            cwd: Some(dir.path().to_path_buf()),
+            size: Size { rows: 24, cols: 80 },
+            shell: Some("/bin/sh".into()),
+            args: Vec::new(),
+            env: vec![
+                ("RETTY_WORKSPACE_ID".into(), page_id.clone()),
+                ("RETTY_HANDLE".into(), handle.into()),
+            ],
+            scrollback: None,
+        };
+        let s1 = c.create(make_spec("otter")).unwrap();
+        let s2 = c.create(make_spec("mochi")).unwrap();
+        assert_eq!(s1.handle.as_deref(), Some("otter"));
+        assert_eq!(s2.handle.as_deref(), Some("mochi"));
+
+        // Posting to an unknown recipient returns unknown_recipients + live active_members.
+        let posted = c
+            .board_post(
+                page_id.clone(),
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: Some(s1.id.to_string()),
+                    to: vec!["nobody".into()],
+                    kind: MessageKind::Note,
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Check roster warning".into(),
+                    body: "Hello".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(posted.unknown_recipients, vec!["nobody".to_owned()]);
+        assert!(posted.active_members.contains(&"otter".to_owned()));
+        assert!(posted.active_members.contains(&"mochi".to_owned()));
+        (s1.id, s2.id)
+    };
+
+    let connect_sock = sock.clone();
+    let state = AppState::open(dir.path().to_path_buf(), || {
+        remote::DaemonLink::connect(connect_sock.clone()).map(Some)
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|s, _| s.inspect_page_in_overview(&page_id));
+    rt.frame(0.2);
+
+    press_button(&mut rt, "workspace-tab-board");
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
+    rt.frame(0.2);
+
+    // Live roster bar and composer recipient quick-select chips both render.
+    assert!(rt.find("board-roster").is_some());
+    assert!(rt.find("board-roster-member-otter").is_some());
+    assert!(rt.find("board-roster-member-mochi").is_some());
+    assert!(rt.find("board-to-chips").is_some());
+    assert!(rt.find("board-to-chip-all").is_some());
+    assert!(rt.find("board-to-chip-mochi").is_some());
+
+    // Clicking a roster member or composer chip updates composer_to cleanly.
+    press_button(&mut rt, "board-roster-member-mochi");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "mochi");
+    press_button(&mut rt, "board-to-chip-otter");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "otter");
+    press_button(&mut rt, "board-to-chip-all");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "all");
+
+    // Live SetHandle on daemon updates the session handle without restarting PTY.
+    {
+        let mut c = Client::connect(&sock).unwrap();
+        c.board_control(
+            page_id.clone(),
+            BoardControlOp {
+                action: BoardControlAction::SetHandle {
+                    target_session_id: otter_id.to_string(),
+                    handle: "nebula".into(),
+                },
+                actor: "human".into(),
+                session_id: Some(otter_id.to_string()),
+                reason: None,
+            },
+        )
+        .unwrap();
+        let list = c.list().unwrap();
+        let renamed = list.iter().find(|s| s.id == otter_id).unwrap();
+        assert_eq!(renamed.handle.as_deref(), Some("nebula"));
+    }
+    press_button(&mut rt, "board-refresh");
+    assert!(wait(&mut rt, |s| {
+        s.board_ui.snapshot.as_ref().is_some_and(|snap| {
+            snap.members.iter().any(|m| m.handle == "nebula")
+                && !snap.members.iter().any(|m| m.handle == "otter")
+        })
+    }));
+    rt.frame(0.2);
+    assert!(rt.find("board-roster-member-nebula").is_some());
 
     if let Ok(mut c) = Client::connect(&sock) {
         let _ = c.shutdown(true);

@@ -1047,6 +1047,11 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let session_id = std::env::var("RETTY_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
+    let mut handle = std::env::var("RETTY_HANDLE")
+        .ok()
+        .or_else(|| std::env::var("RETTY_AGENT_NAME").ok())
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty());
     let workspace_id = std::env::var("RETTY_WORKSPACE_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1071,6 +1076,16 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     {
         daemon_connected = true;
         daemon_protocol = Some(info.protocol);
+        if let Some(sid) = session_id.as_deref()
+            && let Ok(parsed) = uuid::Uuid::parse_str(sid)
+            && let Ok(sessions) = client.list()
+            && let Some(live) = sessions
+                .into_iter()
+                .find(|s| s.id == parsed)
+                .and_then(|s| s.handle)
+        {
+            handle = Some(live);
+        }
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
     let net_driver = std::env::var("RETTY_NET_DRIVER")
@@ -1088,6 +1103,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "skill_version": crate::skill::VERSION,
             "skill_sha256": crate::skill::skill_sha256(),
             "session_id": session_id,
+            "handle": handle,
             "workspace_id": workspace_id,
             "workspace_name": workspace_name,
             "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
@@ -1108,6 +1124,9 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         println!("in_retty: {in_retty}");
         if let Some(id) = &session_id {
             println!("session_id: {id}");
+        }
+        if let Some(h) = &handle {
+            println!("handle: @{h}");
         }
         if let Some(ws) = &workspace_id {
             match &workspace_name {

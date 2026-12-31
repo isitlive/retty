@@ -16,6 +16,7 @@ mod events;
 mod fd_pass;
 mod flow_control;
 pub mod graphics;
+pub mod handles;
 mod holder;
 pub mod hyperlinks;
 pub mod locale;
@@ -31,11 +32,13 @@ mod transfer;
 
 pub use board::{
     ANCHOR_GOAL, ANCHOR_RULES, BoardControlAction, BoardControlOp, BoardControlResult,
-    BoardExportMode, BoardLifecycle, BoardMessage, BoardMessageHit, BoardMessageView, BoardPin,
-    BoardPinHit, BoardPinOp, BoardPinResult, BoardPostRequest, BoardPostedResult, BoardReadQuery,
-    BoardReadResult, BoardSearchQuery, BoardSearchResult, BoardSearchScope, BoardSnapshot,
-    BoardWaitReason, BoardWaitRequest, BoardWaitResult, MessageKind, render_board_markdown,
+    BoardExportMode, BoardLifecycle, BoardMember, BoardMessage, BoardMessageHit, BoardMessageView,
+    BoardPin, BoardPinHit, BoardPinOp, BoardPinResult, BoardPostRequest, BoardPostedResult,
+    BoardReadQuery, BoardReadResult, BoardSearchQuery, BoardSearchResult, BoardSearchScope,
+    BoardSnapshot, BoardWaitReason, BoardWaitRequest, BoardWaitResult, MessageKind,
+    render_board_markdown,
 };
+pub use handles::{HANDLES, normalize_handle, pick_unique_handle, random_seed};
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{

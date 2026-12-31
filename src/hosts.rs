@@ -214,6 +214,7 @@ impl Host {
 // disconnect or cancellation wins, close only that shell, never an old PTY.
 struct Opened {
     session: Option<Box<TerminalSession>>,
+    daemon_handle: Option<String>,
     created: bool,
     run_init: bool,
     share_error: Option<(ShareRequest, String)>,
@@ -231,7 +232,7 @@ impl Drop for Opened {
 
 struct Discovered {
     socket: PathBuf,
-    sessions: Vec<(SessionId, Box<TerminalSession>)>,
+    sessions: Vec<(SessionId, Option<String>, Box<TerminalSession>)>,
 }
 
 struct RouteSwitched {
@@ -567,6 +568,7 @@ struct Request {
     id: usize,
     page: WorkPage,
     machine: Machine,
+    handle: Option<String>,
     size: (u16, u16),
     cwd: PathBuf,
     previous: Option<SessionId>,
@@ -639,6 +641,12 @@ impl Request {
             env.push(("TERM_PROGRAM".into(), "Retty".into()));
             env.push(("RETTY_WORKSPACE_ID".into(), self.page.id.clone()));
             env.push(("RETTY_WORKSPACE_NAME".into(), self.page.name.clone()));
+            if let Some(handle) = self.handle.as_deref() {
+                env.push(("RETTY_HANDLE".into(), handle.to_owned()));
+                if !self.page.env.contains_key("RETTY_AGENT_NAME") {
+                    env.push(("RETTY_AGENT_NAME".into(), handle.to_owned()));
+                }
+            }
             env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
             client
                 .create_with_colors(
@@ -682,6 +690,7 @@ impl Request {
         session.hosted_remote = true;
         Ok(Some(Opened {
             session: Some(Box::new(session)),
+            daemon_handle: info.handle.clone(),
             created,
             run_init: created && self.initialize,
             share_error,
@@ -735,6 +744,7 @@ impl AppState {
             return;
         };
         let host = machine.id.clone();
+        let handle = self.terminal_handle(id).map(str::to_owned);
         let pending = Arc::new(());
         let request = Request {
             colors: self.terminal_colors(),
@@ -743,6 +753,7 @@ impl AppState {
             id,
             page,
             machine,
+            handle,
             size,
             cwd,
             previous,
@@ -1497,7 +1508,7 @@ impl AppState {
             .filter_map(TerminalSession::daemon_id)
             .collect();
         let mut modified = false;
-        for (daemon_id, mut fresh) in discovered.sessions {
+        for (daemon_id, daemon_handle, mut fresh) in discovered.sessions {
             if !attached.insert(daemon_id) {
                 continue;
             }
@@ -1515,9 +1526,20 @@ impl AppState {
                 .map(|s| s.id)
                 && let Some(slot) = self.session_mut(existing_id)
             {
+                let page_id = slot.page_id.clone();
                 fresh.id = slot.id;
-                fresh.page_id = slot.page_id.clone();
+                fresh.page_id = page_id.clone();
                 slot.reattach(*fresh);
+                if let Some(handle) = daemon_handle
+                    .as_deref()
+                    .and_then(|h| crate::handles::normalize_handle(h).ok())
+                    && let Some(view) = self.pages.get_mut(&page_id)
+                {
+                    let meta = view.tab_meta.entry(existing_id).or_default();
+                    if meta.handle.is_none() {
+                        meta.handle = Some(handle);
+                    }
+                }
                 self.notify_session_removed(existing_id);
                 self.reattaching_notify_seed.insert(existing_id);
                 if self.focused_id() == Some(existing_id) {
@@ -1541,12 +1563,26 @@ impl AppState {
                     id
                 }
             };
+            let assigned_handle = daemon_handle
+                .as_deref()
+                .and_then(|h| crate::handles::normalize_handle(h).ok())
+                .filter(|candidate| {
+                    !self.pages.get(&root_id).is_some_and(|view| {
+                        view.tab_meta.values().any(|meta| {
+                            meta.handle
+                                .as_deref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(candidate))
+                        })
+                    })
+                })
+                .unwrap_or_else(|| self.allocate_page_handle(&root_id));
             let new_id = self.next_id;
             self.next_id += 1;
             fresh.id = new_id;
             fresh.page_id = root_id.clone();
             self.sessions.push(*fresh);
             let view = self.pages.entry(root_id).or_default();
+            view.tab_meta.entry(new_id).or_default().handle = Some(assigned_handle);
             view.tabs.push(new_id);
             view.active.get_or_insert(new_id);
             modified = true;
@@ -1887,12 +1923,25 @@ impl AppState {
                         Event::Ready(mut opened) => {
                             let rebuilt = opened.created && slot.daemon_id().is_some();
                             let created = opened.created;
+                            let page_id = slot.page_id.clone();
                             slot.reattach(*opened.session.take().unwrap());
                             let socket = slot.daemon().map(|s| s.socket.clone());
                             let net_info = slot
                                 .daemon()
                                 .and_then(|d| d.network())
                                 .map(crate::network_state::TerminalNetworkInfo::from);
+                            if let Some(handle) = opened
+                                .daemon_handle
+                                .take()
+                                .as_deref()
+                                .and_then(|h| crate::handles::normalize_handle(h).ok())
+                                && let Some(view) = self.pages.get_mut(&page_id)
+                            {
+                                let meta = view.tab_meta.entry(id).or_default();
+                                if meta.handle.is_none() {
+                                    meta.handle = Some(handle);
+                                }
+                            }
                             self.hosts.last_host_errors.remove(&host);
                             self.clear_host_errors(&host, Some("host"));
                             if let Some((requested, error)) = opened.share_error.take() {
@@ -2008,7 +2057,7 @@ fn discover_from_link(
             waker.clone(),
         ) {
             session.hosted_remote = true;
-            sessions.push((info.id, Box::new(session)));
+            sessions.push((info.id, info.handle.clone(), Box::new(session)));
         }
     }
     if sessions.is_empty() && !has_outbox {

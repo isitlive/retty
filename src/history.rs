@@ -301,6 +301,8 @@ mod tests {
                 cwd: None,
                 capabilities: SessionCapabilities::CURRENT,
                 network: None,
+                handle: None,
+                workspace_id: None,
             },
             offset,
             history_rows,

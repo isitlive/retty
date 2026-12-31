@@ -41,16 +41,17 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     press_button(&mut rt, "language-option-zh-CN");
     settle(&mut rt, 2.0);
     assert!(contains(&rt, "终端字体"));
-    press_button(&mut rt, "theme-light");
-    settle(&mut rt, 3.0);
-    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xfafafc));
+    assert!(rt.find("theme-light").is_none());
+    assert!(rt.find("theme-forest").is_none());
+    assert!(rt.find("theme-system").is_none());
+    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0x1b1e26));
     press_button(&mut rt, "accent-teal");
     settle(&mut rt, 4.0);
     assert_eq!(
         fill(&rt, "preview-cursor"),
-        rune::Color::srgb(Accent::Teal.color(false))
+        rune::Color::srgb(Accent::Teal.color(true))
     );
-    assert_eq!(rt.state.config.appearance.theme, Theme::Light);
+    assert_eq!(rt.state.config.appearance.theme, Theme::Dark);
     assert_eq!(rt.state.config.appearance.accent, Accent::Teal);
     rt.state.form_field(0).text = "NaN".into();
     press_button(&mut rt, "close-panel");
@@ -62,7 +63,7 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     settle(&mut rt, 6.0);
     assert!(matches!(rt.state.panel, app::Panel::None));
     assert_eq!(rt.state.focused_id(), id);
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfafafc));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x1b1e26));
 }
 
 #[test]
@@ -119,8 +120,8 @@ fn save_and_reload_apply_size_theme_and_both_font_slots() {
     let mut rt = runtime(state);
     settle(&mut rt, 0.0);
     let saved = Appearance {
-        theme: Theme::Light,
-        accent: Accent::Violet,
+        theme: Theme::Dark,
+        accent: Accent::Teal,
         fonts: Fonts {
             interface: Some("DejaVu Sans".into()),
             terminal: Some("DejaVu Sans Mono".into()),
@@ -139,7 +140,7 @@ fn save_and_reload_apply_size_theme_and_both_font_slots() {
     assert_eq!(rt.state.config.appearance, saved);
     assert!(rt.font_families().0.contains("DejaVu Sans"));
     assert!(rt.font_families().1.contains("DejaVu Sans Mono"));
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfafafc));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x1b1e26));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     rt.state.config.save(&path).unwrap();

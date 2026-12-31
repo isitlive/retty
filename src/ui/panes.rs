@@ -876,6 +876,12 @@ const BELL_PULSE: &[rune::Beat] = &[
     rune::Beat::new(0.07).opacity(1.0),
     rune::Beat::new(0.45).opacity(0.0),
 ];
+const SWITCH_PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.).opacity(0.0),
+    rune::Beat::new(0.06).opacity(1.0),
+    rune::Beat::new(0.24).opacity(0.72),
+    rune::Beat::new(0.48).opacity(0.0),
+];
 const LINK_FLASH: &[rune::Beat] = &[
     rune::Beat::new(0.).opacity(1.0),
     rune::Beat::new(0.10).scale(1.03).opacity(1.0),
@@ -1134,6 +1140,32 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
         }
         wrap = wrap.child(drop_ring);
     }
+    let switch_flash = state
+        .switch_flash
+        .filter(|(fid, _, _)| *fid == id)
+        .map(|(_, seq, _)| {
+            let mut ring = el()
+                .key(format!("pane-switch-pulse-{id}-{seq}"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(CARD_RADIUS)
+                .border(2.0, ui.accent.alpha(if ui.dark { 0.88 } else { 0.82 }))
+                .box_shadow(rune::Shadow {
+                    inset: true,
+                    blur: 20.,
+                    spread: 1.5,
+                    color: ui.accent.alpha(if ui.dark { 0.34 } else { 0.24 }),
+                    ..Default::default()
+                })
+                .motion(Spring::NONE)
+                .transition(Transition::none());
+            if !ui.reduce_motion {
+                ring = ring.sequence(rune::Sequence::new(SWITCH_PULSE));
+            }
+            ring
+        });
     wrap.child(
         col()
             .key(format!("pane-margin-{slot}"))
@@ -1148,6 +1180,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, visible_len: usize, p
             })
             .child(grid(ui, state, slot, id)),
     )
+    .children(switch_flash)
     .children((ui.return_highlight == Some(id)).then(|| return_highlight(ui, id, CARD_RADIUS)))
 }
 

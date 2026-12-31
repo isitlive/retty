@@ -1141,6 +1141,9 @@ pub struct SessionResume {
 pub struct TabMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Short ASCII terminal signature handle (e.g. `otter`, `mochi`) used as Blackboard identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     /// Optional explicit single-line shell command to resume this tab after a reboot.
@@ -1443,6 +1446,7 @@ mod tests {
                     "a".into(),
                     TabMetadata {
                         title: Some("发布 🚀".into()),
+                        handle: Some("mochi".into()),
                         pinned: true,
                         restart_cmd: None,
                     },
@@ -1654,6 +1658,7 @@ mod tests {
             "remote:abc".into(),
             TabMetadata {
                 title: Some("API".into()),
+                handle: Some("otter".into()),
                 pinned: true,
                 restart_cmd: Some("tmux attach -t api".into()),
             },

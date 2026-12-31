@@ -5,7 +5,7 @@ use rune::Color;
 
 use super::{PanelLayout, c};
 use crate::app::AppState;
-use crate::appearance::{Appearance, Theme};
+use crate::appearance::Appearance;
 use crate::core::notify::AlertKind;
 use crate::render::Palette;
 
@@ -98,39 +98,29 @@ impl UiTheme {
 
     pub(crate) fn new(appearance: &Appearance, system_dark: bool, reduce_motion: bool) -> Self {
         let (dark, terminal) = Palette::from_appearance(appearance, system_dark);
-        let forest = appearance.theme == Theme::Forest;
-        let color = |night, day, pine| {
-            c(if forest {
-                pine
-            } else if dark {
-                night
-            } else {
-                day
-            })
-        };
         let accent = appearance.accent.color(dark);
         Self {
             messages: appearance.language.messages(),
             dark,
             reduce_motion,
-            bg: color(0x14161c, 0xf0f1f5, 0x181e1a),
+            bg: c(0x14161c),
             #[cfg(unix)]
-            selected_bg: color(0x2b303d, 0xdcdde5, 0x313d36),
-            panel_bg: color(0x1e212a, 0xfafafc, 0x232b26),
-            raised: color(0x262a35, 0xffffff, 0x2c3630),
-            body: color(0xbec4d4, 0x3d4458, 0xc3cdc4),
-            accent_text: color(0x14161c, 0xffffff, 0x151b17),
-            field_bg: color(0x161820, 0xebedf3, 0x1a201c),
-            border: color(0x323746, 0xd8dce6, 0x38453d),
-            hairline: color(0x272b36, 0xe3e5ee, 0x2d3731),
+            selected_bg: c(0x2b303d),
+            panel_bg: c(0x1e212a),
+            raised: c(0x262a35),
+            body: c(0xbec4d4),
+            accent_text: c(0x14161c),
+            field_bg: c(0x161820),
+            border: c(0x323746),
+            hairline: c(0x272b36),
             foreground: c(terminal.foreground),
-            muted: color(0x8d95ab, 0x5f667d, 0x92a398),
-            faint: color(0x70788e, 0x717890, 0x788c7f),
+            muted: c(0x8d95ab),
+            faint: c(0x70788e),
             accent: c(accent),
-            online: color(0x5cb88a, 0x149464, 0x67b88d),
-            danger: color(0xe8777e, 0xb4293e, 0xe68484),
-            warning: color(0xe2b063, 0x985611, 0xdfb66c),
-            track: color(0x4a5060, 0xb2bac6, 0x45564c),
+            online: c(0x5cb88a),
+            danger: c(0xe8777e),
+            warning: c(0xe2b063),
+            track: c(0x4a5060),
             terminal,
         }
     }
@@ -151,37 +141,32 @@ mod tests {
             height: 640.,
             short: false,
         };
-        for theme in [Theme::System, Theme::Dark, Theme::Light, Theme::Forest] {
-            state.config.appearance.theme = theme;
-            for dark in [true, false] {
-                for accent in Accent::ALL {
-                    state.config.appearance.accent = accent;
-                    let ui = Ui::new(&state, dark, panel);
-                    let kit = crate::ui::ui_kit(&ui);
-                    for (ink, bg) in [
-                        (ui.muted, ui.field_bg),
-                        (kit.field_placeholder_color(), ui.field_bg),
-                        (ui.accent_text, ui.accent),
-                        (ui.body, ui.panel_bg),
-                        // Status and path remain legible when a HUD card is hovered.
-                        (ui.warning, ui.panel_bg),
-                        (ui.warning, ui.raised),
-                        (ui.danger, ui.panel_bg),
-                        (ui.danger, ui.raised),
-                        (ui.muted, ui.panel_bg),
-                        (ui.muted, ui.raised),
-                    ] {
-                        let a = ink.luminance();
-                        let b = bg.luminance();
-                        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                        assert!(
-                            ratio >= 4.5,
-                            "{theme:?} {accent:?} {} / {} {ratio}",
-                            ink.hex(),
-                            bg.hex()
-                        );
-                    }
-                }
+        for accent in Accent::ALL {
+            state.config.appearance.accent = accent;
+            let ui = Ui::new(&state, true, panel);
+            let kit = crate::ui::ui_kit(&ui);
+            for (ink, bg) in [
+                (ui.muted, ui.field_bg),
+                (kit.field_placeholder_color(), ui.field_bg),
+                (ui.accent_text, ui.accent),
+                (ui.body, ui.panel_bg),
+                // Status and path remain legible when a HUD card is hovered.
+                (ui.warning, ui.panel_bg),
+                (ui.warning, ui.raised),
+                (ui.danger, ui.panel_bg),
+                (ui.danger, ui.raised),
+                (ui.muted, ui.panel_bg),
+                (ui.muted, ui.raised),
+            ] {
+                let a = ink.luminance();
+                let b = bg.luminance();
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{accent:?} {} / {} {ratio}",
+                    ink.hex(),
+                    bg.hex()
+                );
             }
         }
     }

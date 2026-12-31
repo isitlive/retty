@@ -15,8 +15,16 @@ use crate::terminal::TerminalSession;
 pub(crate) struct ControlAttention {
     pub blocked: usize,
     pub error: usize,
+    pub unread_files: usize,
     pub pending_files: usize,
     pub failed_files: usize,
+}
+
+impl ControlAttention {
+    #[cfg(unix)]
+    pub(crate) fn file_badge_count(self) -> usize {
+        self.unread_files + self.pending_files + self.failed_files
+    }
 }
 
 #[derive(Default)]
@@ -539,17 +547,22 @@ impl AppState {
             }
         }
         #[cfg(unix)]
-        let (pending_files, failed_files) = {
+        let (unread_files, pending_files, failed_files) = {
             let s = self.inbox.notification_summary();
-            (s.pending_decisions, s.failed_downloads + s.failed_uploads)
+            (
+                s.unread_received,
+                s.pending_decisions,
+                s.failed_downloads + s.failed_uploads,
+            )
         };
         #[cfg(not(unix))]
-        let (pending_files, failed_files) = (0usize, 0usize);
+        let (unread_files, pending_files, failed_files) = (0usize, 0usize, 0usize);
 
-        if error > 0 || blocked > 0 || pending_files > 0 || failed_files > 0 {
+        if error > 0 || blocked > 0 || unread_files > 0 || pending_files > 0 || failed_files > 0 {
             Some(ControlAttention {
                 blocked,
                 error,
+                unread_files,
                 pending_files,
                 failed_files,
             })

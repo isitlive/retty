@@ -17,6 +17,8 @@ pub enum SettingsTab {
     General,
     Servers,
     Shortcuts,
+    #[cfg(any(target_os = "macos", test))]
+    Permissions,
     Help,
     Logs,
     About,
@@ -506,16 +508,26 @@ impl AppState {
     }
 
     pub fn close_panel(&mut self) {
+        let was_control_plane = matches!(self.panel, Panel::Overview { .. } | Panel::Settings(_));
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
+        #[cfg(any(target_os = "macos", test))]
         self.permissions.core.set_panel_open(false);
         self.control_modal = None;
         self.server_other_modal = None;
         self.overview_select_hint = None;
         self.tab_renaming = None;
+        self.tab_renaming_handle = false;
         self.panel = Panel::None;
         self.focus_form = false;
         self.focus_requested = true;
+        if was_control_plane
+            && self.machine_home.is_none()
+            && self.switch_flash.is_none()
+            && let Some(id) = self.focused_id()
+        {
+            self.trigger_switch_flash(id);
+        }
     }
 
     pub fn inbox_open(&self) -> bool {
@@ -827,6 +839,7 @@ impl AppState {
         self.server_other_modal = None;
         self.overview_select_hint = None;
         self.tab_renaming = None;
+        self.tab_renaming_handle = false;
         if let Panel::Overview {
             tab: cur,
             inspector,
@@ -1076,14 +1089,10 @@ impl AppState {
 
     fn finish_dismiss_panel(&mut self) {
         self.server_other_modal = None;
+        #[cfg(any(target_os = "macos", test))]
         if matches!(self.panel, Panel::Permissions { .. }) {
             let effects = self.permissions.core.dismiss();
             self.apply_permission_effects_without_close(effects);
-            if let Some(form) = self.permissions_return_settings.take() {
-                self.panel = Panel::Settings(form);
-                self.focus_form = false;
-                return;
-            }
         }
         if let Panel::Settings(form) = &mut self.panel
             && let Some(inspected) = form.return_to_overview.take()
@@ -1163,6 +1172,7 @@ impl AppState {
                     self.dismiss_panel();
                 }
             }
+            #[cfg(any(target_os = "macos", test))]
             Panel::Permissions { .. } => self.dismiss_panel(),
             Panel::None
             | Panel::Overview { .. }
@@ -1214,6 +1224,7 @@ impl AppState {
         self.server_other_modal = None;
         self.overview_select_hint = None;
         self.tab_renaming = None;
+        self.tab_renaming_handle = false;
         self.open_settings_inner(false, None);
     }
 
@@ -1415,6 +1426,11 @@ impl AppState {
         }
         if tab == SettingsTab::Servers {
             self.ensure_server_editor();
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if tab == SettingsTab::Permissions {
+            let effects = self.permissions.core.open_manual();
+            self.apply_permission_effects(effects);
         }
         self.focus_form = false;
         self.font_pickers = Default::default();

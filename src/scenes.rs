@@ -98,22 +98,14 @@ pub(super) const SCENES: &[Scene] = &[
         workspace::desktop(s, i18n::Language::Chinese);
         s.open_switcher();
     }),
-    // System lets --theme exercise the exact same legend on a light or dark surface.
     ("help-zh", |s| {
         chinese(s);
-        s.config.appearance.theme = appearance::Theme::System;
         s.open_help_settings();
     }),
     ("help-en", |s| {
         s.config.appearance.language = i18n::Language::English;
         #[cfg(not(test))]
         s.config.appearance.language.apply();
-        s.config.appearance.theme = appearance::Theme::System;
-        s.open_help_settings();
-    }),
-    ("help-forest", |s| {
-        chinese(s);
-        s.config.appearance.theme = appearance::Theme::Forest;
         s.open_help_settings();
     }),
     ("connect-zh", |s| {
@@ -129,10 +121,12 @@ pub(super) const SCENES: &[Scene] = &[
         chinese(s);
         s.open_settings();
     }),
+    #[cfg(any(target_os = "macos", test))]
     ("permissions-zh", |s| {
         chinese(s);
         preview_macos_permissions(s);
     }),
+    #[cfg(any(target_os = "macos", test))]
     ("permissions-en", |s| {
         s.config.appearance.language = i18n::Language::English;
         #[cfg(not(test))]
@@ -178,6 +172,7 @@ fn chinese(state: &mut AppState) {
     state.config.appearance.language.apply();
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn preview_macos_permissions(state: &mut AppState) {
     use crate::core::permissions::{PermissionId, PermissionPlatform, PermissionStatus};
     state.permissions = crate::permissions::PermissionsRuntime::new(

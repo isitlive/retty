@@ -815,6 +815,7 @@ impl AppState {
                 unit: SelectUnit::Cell,
             },
         );
+        self.inform(tr!("terminal.selectedAll"));
     }
 
     /// The last `count` non-empty lines of the focused terminal, history included.
@@ -838,6 +839,7 @@ impl AppState {
             self.selections.remove(&id);
             self.command_selection.remove(&id);
             self.command_flash = self.command_flash.filter(|flash| flash.id != id);
+            self.acknowledge(tr!("terminal.cleared"));
         }
     }
 

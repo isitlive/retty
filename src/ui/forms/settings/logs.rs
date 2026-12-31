@@ -24,16 +24,52 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .display()
         .to_string();
 
+    // Header matching Settings -> General / Shortcuts (`lead` rhythm: 19pt title + quiet right actions).
+    let header_actions = row()
+        .shrink_by(0.)
+        .flex_wrap()
+        .center_y()
+        .gap(6.)
+        .child(ghost_action(
+            ui,
+            "logs-open-folder",
+            tr!(ui, "logs.openFolder"),
+            Some(&FOLDER_OPEN),
+            |s, tx| s.open_logs_dir(tx),
+        ))
+        .child(
+            text_button(
+                ui,
+                "logs-copy-report",
+                tr!(ui, "logs.copyReport"),
+                false,
+                |s, tx| s.copy_diagnostic_report(tx),
+            )
+            .h(30.)
+            .px(11.),
+        );
+
     let mut page = col().key("settings-logs-page").w_full().gap(16.).child(
         col()
             .w_full()
             .gap(4.)
             .child(
-                text(tr!(ui, "logs.title"))
-                    .font(label_font(15., 650.))
-                    .color(ui.foreground)
+                row()
                     .w_full()
-                    .wrap_anywhere(),
+                    .min_w(0.)
+                    .min_h(40.)
+                    .flex_wrap()
+                    .gap(10.)
+                    .center_y()
+                    .child(
+                        text(tr!(ui, "logs.title"))
+                            .font(label_font(19., 650.))
+                            .color(ui.foreground)
+                            .min_w(180.)
+                            .grow(1.)
+                            .wrap_anywhere(),
+                    )
+                    .child(header_actions),
             )
             .child(
                 text(tr!(ui, "logs.subtitle"))
@@ -44,23 +80,23 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             ),
     );
 
+    // Card 1: File logging toggle + calm hairline-separated status & path footer.
     let status_label = if file_active {
         tr!(ui, "logs.statusActive")
     } else {
         tr!(ui, "logs.statusMemoryOnly")
     };
-    let status_color = if file_active { ui.accent } else { ui.muted };
+    let status_dot_color = if file_active { ui.online } else { ui.faint };
+    let status_text_color = if file_active { ui.body } else { ui.muted };
 
     let logging_card = col()
         .key("logs-config-card")
         .w_full()
-        .px(16.)
-        .py(12.)
-        .gap(10.)
         .radius(10.)
+        .clip_rounded(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
-        .child(switch(
+        .child(col().w_full().px(16.).py(12.).child(switch(
             ui,
             "setting-debug-log",
             tr!(ui, "logs.fileLogging"),
@@ -72,33 +108,34 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
+        )))
+        .child(el().w_full().h(1.).fill(ui.hairline))
         .child(
             row()
                 .w_full()
                 .min_w(0.)
+                .px(16.)
+                .py(10.)
                 .center_y()
                 .gap(8.)
                 .flex_wrap()
                 .child(
                     row()
                         .shrink_by(0.)
-                        .px(8.)
-                        .py(3.)
-                        .radius(999.)
-                        .fill(status_color.alpha(0.14))
-                        .border(1., status_color.alpha(0.32))
+                        .center_y()
+                        .gap(6.)
+                        .child(el().size(7., 7.).radius(3.5).fill(status_dot_color))
                         .child(
                             text(status_label)
-                                .font(label_font(11.5, 600.))
-                                .color(status_color)
+                                .font(label_font(12., 560.))
+                                .color(status_text_color)
                                 .nowrap(),
                         ),
                 )
                 .child(
-                    text(format!("{}: {path_display}", tr!(ui, "logs.path")))
+                    text(path_display)
                         .font(label_font(11.5, 450.).mono())
-                        .color(ui.muted)
+                        .color(ui.faint)
                         .min_w(0.)
                         .grow(1.)
                         .wrap_anywhere(),
@@ -113,21 +150,22 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 .min_w(0.)
                 .center_y()
                 .gap(8.)
+                .px(3.)
                 .child(
                     text(format!(
                         "{} ({})",
                         tr!(ui, "errors.title"),
                         state.active_errors.len()
                     ))
-                    .font(label_font(13., 620.))
+                    .font(label_font(12.5, 650.))
                     .color(ui.danger)
                     .min_w(0.)
                     .grow(1.),
                 )
-                .child(action_btn(
+                .child(ghost_action(
                     ui,
-                    "logs-dismiss-all".into(),
-                    tr!(ui, "errors.dismissAll").to_owned(),
+                    "logs-dismiss-all",
+                    tr!(ui, "errors.dismissAll"),
                     None,
                     |s, _| s.dismiss_all_errors(),
                 )),
@@ -138,61 +176,67 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         page = page.child(errs);
     }
 
-    let filter_bar = row()
-        .key("logs-toolbar")
-        .w_full()
-        .min_w(0.)
-        .flex_wrap()
+    // Card 2: Unified log viewer card with integrated segmented filter + ghost toolbar.
+    let filter_tray = row()
+        .key("logs-filter-group")
+        .role("tablist")
+        .h(30.)
+        .px(2.)
+        .gap(2.)
+        .shrink_by(0.)
         .center_y()
-        .gap(8.)
-        .child(filter_pill(
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.hairline)
+        .child(segment_tab(
             ui,
             "logs-filter-all",
             tr!(ui, "logs.filterAll", count = total),
             !errors_only,
             |s| s.debug_log_errors_only = false,
         ))
-        .child(filter_pill(
+        .child(segment_tab(
             ui,
             "logs-filter-errors",
             tr!(ui, "logs.filterErrors", count = error_count),
             errors_only,
             |s| s.debug_log_errors_only = true,
-        ))
-        .child(el().grow(1.).min_w(0.))
-        .child(action_btn(
-            ui,
-            "logs-copy-report".into(),
-            tr!(ui, "logs.copyReport").to_owned(),
-            Some(&COPY),
-            |s, tx| s.copy_diagnostic_report(tx),
-        ))
-        .child(action_btn(
-            ui,
-            "logs-copy-lines".into(),
-            tr!(ui, "logs.copyLogs").to_owned(),
-            Some(&DOCUMENT),
-            |s, tx| {
-                let only = s.debug_log_errors_only;
-                s.copy_debug_logs(only, tx);
-            },
-        ))
-        .child(action_btn(
-            ui,
-            "logs-open-folder".into(),
-            tr!(ui, "logs.openFolder").to_owned(),
-            Some(&FOLDER_OPEN),
-            |s, tx| s.open_logs_dir(tx),
-        ))
-        .child(action_btn(
-            ui,
-            "logs-clear".into(),
-            tr!(ui, "logs.clear").to_owned(),
-            Some(&TRASH),
-            |s, _| s.clear_debug_logs(),
         ));
 
-    page = page.child(filter_bar);
+    let toolbar = row()
+        .key("logs-toolbar")
+        .w_full()
+        .min_w(0.)
+        .px(14.)
+        .py(10.)
+        .flex_wrap()
+        .center_y()
+        .gap(8.)
+        .child(filter_tray)
+        .child(el().grow(1.).min_w(0.))
+        .child(
+            row()
+                .shrink_by(0.)
+                .center_y()
+                .gap(4.)
+                .child(ghost_action(
+                    ui,
+                    "logs-copy-lines",
+                    tr!(ui, "logs.copyLogs"),
+                    Some(&COPY),
+                    |s, tx| {
+                        let only = s.debug_log_errors_only;
+                        s.copy_debug_logs(only, tx);
+                    },
+                ))
+                .child(ghost_action(
+                    ui,
+                    "logs-clear",
+                    tr!(ui, "logs.clear"),
+                    Some(&TRASH),
+                    |s, _| s.clear_debug_logs(),
+                )),
+        );
 
     let filtered: Vec<_> = entries
         .into_iter()
@@ -205,57 +249,91 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .key("logs-viewer-card")
         .w_full()
         .min_w(0.)
-        .px(14.)
-        .py(12.)
-        .gap(8.)
         .radius(10.)
+        .clip_rounded(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
-        .child(
-            text(tr!(ui, "logs.summary", total = total, errors = error_count))
-                .font(label_font(11.75, 520.))
-                .color(ui.muted)
-                .w_full()
-                .wrap_anywhere(),
-        );
+        .child(toolbar)
+        .child(el().w_full().h(1.).fill(ui.hairline));
 
     if filtered.is_empty() {
         viewer = viewer.child(
-            text(if errors_only {
-                tr!(ui, "logs.emptyErrors")
-            } else {
-                tr!(ui, "logs.empty")
-            })
-            .font(label_font(12.25, 450.))
-            .color(ui.muted)
-            .w_full()
-            .wrap_anywhere()
-            .py(12.),
+            row().w_full().px(16.).py(28.).center().child(
+                text(if errors_only {
+                    tr!(ui, "logs.emptyErrors")
+                } else {
+                    tr!(ui, "logs.empty")
+                })
+                .font(label_font(12.25, 480.))
+                .color(ui.muted)
+                .wrap_anywhere(),
+            ),
         );
     } else {
         let mut list = col()
             .key("logs-entry-list")
             .w_full()
             .min_w(0.)
-            .max_h(if ui.panel.short { 160. } else { 320. })
+            .max_h(if ui.panel.short { 180. } else { 360. })
             .min_h(0.)
             .scroll(ScrollSpec::default())
-            .gap(4.);
-        for entry in filtered {
-            let color = match entry.level {
-                LogLevel::Error => ui.danger,
-                LogLevel::Warn => ui.warning,
-                LogLevel::Info => ui.body,
-                LogLevel::Debug => ui.muted,
+            .px(14.)
+            .py(6.);
+        for (idx, entry) in filtered.into_iter().enumerate() {
+            let (level_color, msg_color) = match entry.level {
+                LogLevel::Error => (ui.danger, ui.danger),
+                LogLevel::Warn => (ui.warning, ui.foreground),
+                LogLevel::Info => (ui.muted, ui.body),
+                LogLevel::Debug => (ui.faint, ui.muted),
             };
-            list = list.child(
-                text(entry.format_line())
-                    .key(format!("log-entry-{}", entry.seq))
-                    .font(label_font(11.5, 450.).mono())
-                    .color(color)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
+            let short_time = entry
+                .timestamp
+                .split_once(' ')
+                .map_or(entry.timestamp.as_str(), |(_, t)| t.trim_end_matches('Z'));
+            let mut item = col()
+                .key(format!("log-entry-{}", entry.seq))
+                .w_full()
+                .min_w(0.)
+                .py(6.)
+                .gap(2.)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.)
+                        .center_y()
+                        .gap(8.)
+                        .flex_wrap()
+                        .child(
+                            text(entry.level.as_str())
+                                .font(label_font(10.5, 650.).mono())
+                                .color(level_color)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(entry.component)
+                                .font(label_font(11., 540.).mono())
+                                .color(ui.muted)
+                                .nowrap(),
+                        )
+                        .child(el().grow(1.).min_w(0.))
+                        .child(
+                            text(short_time.to_owned())
+                                .font(label_font(10.5, 450.).mono())
+                                .color(ui.faint)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    text(entry.message)
+                        .font(label_font(12., 460.).mono())
+                        .color(msg_color)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            if idx > 0 {
+                item = item.border_sides([1., 0., 0., 0.], ui.hairline);
+            }
+            list = list.child(item);
         }
         viewer = viewer.child(list);
     }
@@ -263,63 +341,64 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     page.child(viewer)
 }
 
-fn filter_pill(
+fn segment_tab(
     ui: &Ui,
     key: &'static str,
     label: String,
     active: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    button(ui, row())
+    let mut btn = button(ui, row())
         .key(key)
         .role("tab")
         .a11y_selected(active)
         .label(label.clone())
-        .h(28.)
+        .h(24.)
         .px(10.)
         .center_y()
-        .radius(7.)
+        .radius(6.)
         .fill(if active {
-            ui.accent.alpha(0.16)
+            ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
         } else {
-            ui.raised
+            rune::Color::TRANSPARENT
         })
-        .border(1., if active { ui.accent } else { ui.border })
         .on_press(on_press)
         .child(
             text(label)
-                .font(label_font(12., if active { 600. } else { 500. }))
+                .font(label_font(12., if active { 620. } else { 520. }))
                 .color(if active { ui.accent } else { ui.body })
                 .nowrap(),
-        )
+        );
+    if active {
+        btn = btn.border(1., ui.accent.alpha(0.35));
+    }
+    btn
 }
 
-fn action_btn(
+fn ghost_action(
     ui: &Ui,
-    key: String,
-    label: String,
+    key: &'static str,
+    label: &'static str,
     icon: Option<&'static rune::Icon>,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     let mut node = button(ui, row())
         .key(key)
         .role("button")
-        .label(label.clone())
-        .h(28.)
-        .px(10.)
+        .label(label)
+        .h(30.)
+        .px(8.)
         .gap(6.)
         .center_y()
         .radius(7.)
-        .fill(ui.raised)
-        .border(1., ui.border)
         .on_press(on_press);
     if let Some(ic) = icon {
-        node = node.child(symbol(ic, 12.5, ui.body));
+        node = node.child(symbol(ic, 14., ui.muted));
     }
     node.child(
         text(label)
-            .font(label_font(12., 540.))
-            .color(ui.body)
+            .font(label_font(12., 580.))
+            .color(ui.muted)
             .nowrap(),
     )
 }

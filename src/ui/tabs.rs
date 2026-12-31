@@ -289,6 +289,39 @@ pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
     }
 }
 
+fn handle_badge(ui: &Ui, id: usize, handle: &str, active: bool, max_w: f32) -> El {
+    row()
+        .key(format!("tab-handle-{id}"))
+        .shrink_by(0.)
+        .max_w(max_w)
+        .h(17.)
+        .px(5.)
+        .center()
+        .radius(4.5)
+        .fill(if active {
+            ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+        } else {
+            ui.foreground.alpha(0.055)
+        })
+        .border(
+            1.,
+            if active {
+                ui.accent.alpha(if ui.dark { 0.34 } else { 0.28 })
+            } else {
+                ui.foreground.alpha(0.08)
+            },
+        )
+        .help(tr!(ui, "terminal.handleHelp", handle = handle))
+        .child(
+            text(format!("@{handle}"))
+                .min_w(0.)
+                .truncate_fade()
+                .font(label_font(10.5, if active { 600. } else { 520. }).mono())
+                .color(if active { ui.accent } else { ui.muted })
+                .nowrap(),
+        )
+}
+
 fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
@@ -331,9 +364,15 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 cwd: session.display_cwd(),
                 home: &crate::config::home_dir(),
             });
+            let handle_suffix = state
+                .terminal_handle(*id)
+                .map(|h| format!(" (@{h})"))
+                .unwrap_or_default();
             let name = match signal.filter(|(_, target)| target == id) {
-                Some((badge, _)) => format!("{title} · {}", signal_visuals(ui, badge).2),
-                None => title.clone(),
+                Some((badge, _)) => {
+                    format!("{title}{handle_suffix} · {}", signal_visuals(ui, badge).2)
+                }
+                None => format!("{title}{handle_suffix}"),
             };
             Some(format!("{name}\n{full}"))
         })
@@ -378,10 +417,8 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let resting_icon = if let Some(indicator) = indicator {
         indicator
     } else {
-        let color = if grouped {
+        let color = if grouped || active {
             ui.accent
-        } else if active {
-            ui.body
         } else {
             ui.faint
         };
@@ -437,6 +474,9 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             .on_press(move |s: &mut AppState| s.request_close(id))
             .child(symbol(&CLOSE, 13., ui.muted))
     };
+    let handle = (!grouped && max_w >= 168.)
+        .then(|| state.terminal_handle(id))
+        .flatten();
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
@@ -445,14 +485,22 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .min_w(74.)
         .max_w(max_w)
         .pl(10.)
-        .pr(2.)
+        .pr(4.)
         .gap(4.)
         .center_y()
-        .radius(7.)
+        .radius(8.)
         .hover_group()
-        .hover(ui.foreground.alpha(0.055))
+        .hover(if active {
+            ui.accent.alpha(0.06)
+        } else {
+            ui.foreground.alpha(0.07)
+        })
         .cursor(rune::Cursor::Pointer)
-        .fill(rune::Color::TRANSPARENT)
+        .fill(if active {
+            rune::Color::TRANSPARENT
+        } else {
+            ui.foreground.alpha(0.032)
+        })
         .opacity(
             if state.tab_drag.as_ref().is_some_and(|d| {
                 d.terminal == id && !d.reordered && d.split_pull() > TAB_DROP_DISTANCE
@@ -537,8 +585,23 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             .absolute(0., 0.)
             .w_full()
             .h_full()
-            .radius(7.)
-            .fill(ui.foreground.alpha(0.09));
+            .radius(8.)
+            .fill(ui.accent.alpha(0.16))
+            .border(1.25, ui.accent.alpha(0.62))
+            .box_shadow(rune::Shadow {
+                y: 1.5,
+                blur: 8.,
+                color: ui.accent.alpha(0.18),
+                ..Default::default()
+            })
+            .child(
+                el().key(format!("tab-active-bar-{id}"))
+                    .inert()
+                    .absolute(3., 8.)
+                    .size(2.5, 14.)
+                    .radius(1.25)
+                    .fill(ui.accent),
+            );
         if !ui.reduce_motion {
             active_bg = active_bg
                 .matched("active-tab-pill")
@@ -546,41 +609,64 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                 .matched_motion(Spring::snappy(0.24, 0.04));
         }
         tab = tab.child(active_bg);
+    } else {
+        tab = tab.border(1., ui.foreground.alpha(0.075));
     }
     if let Some((renaming_id, field)) = &state.tab_renaming
         && *renaming_id == id
     {
-        return Some(
-            row()
-                .key(format!("terminal-tab-{id}"))
-                .role("tab")
-                .h(32.)
-                .min_w(112.)
-                .max_w(max_w)
-                .px(6.)
-                .center_y()
-                .radius(7.)
-                .fill(ui.raised)
-                .child(
-                    text_input(field, field_font())
-                        .key(RENAME_FIELD)
-                        .label(tr!(ui, "terminal.rename"))
-                        .single_line()
-                        .grow(1.)
-                        .h(24.)
-                        .px(6.)
-                        .py(2.)
-                        .radius(5.)
-                        .fill(ui.field_bg)
-                        .border(1., ui.accent)
-                        .color(ui.foreground)
-                        .on_edit(|s: &mut AppState| s.tab_rename_field())
-                        .on_submit(|s: &mut AppState, _: &mut Tx| {
-                            s.commit_tab_rename();
-                        })
-                        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename()),
-                ),
-        );
+        let editing_handle = state.tab_renaming_handle;
+        let mut input = text_input(
+            field,
+            if editing_handle {
+                label_font(12.5, 520.).mono()
+            } else {
+                field_font()
+            },
+        )
+        .key(RENAME_FIELD)
+        .label(if editing_handle {
+            tr!(ui, "terminal.handleEdit")
+        } else {
+            tr!(ui, "terminal.rename")
+        })
+        .single_line()
+        .grow(1.)
+        .h(24.)
+        .px(6.)
+        .py(2.)
+        .radius(5.)
+        .fill(ui.field_bg)
+        .border(1., ui.accent)
+        .color(ui.foreground)
+        .on_edit(|s: &mut AppState| s.tab_rename_field())
+        .on_submit(|s: &mut AppState, _: &mut Tx| {
+            s.commit_tab_rename();
+        })
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename());
+        if editing_handle {
+            input = input.placeholder(tr!(ui, "terminal.handleHint"), ui.muted);
+        }
+        let mut editor = row()
+            .key(format!("terminal-tab-{id}"))
+            .role("tab")
+            .h(32.)
+            .min_w(112.)
+            .max_w(max_w)
+            .px(6.)
+            .gap(4.)
+            .center_y()
+            .radius(7.)
+            .fill(ui.raised);
+        if editing_handle {
+            editor = editor.child(
+                text("@")
+                    .font(label_font(12.5, 640.).mono())
+                    .color(ui.accent)
+                    .shrink_by(0.),
+            );
+        }
+        return Some(editor.child(input));
     }
     let mut title = text(label.clone())
         .key(format!("tab-label-{id}"))
@@ -605,6 +691,18 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         }
     }
     tab = tab.child(leading_slot).child(title);
+    if let Some(handle) = handle {
+        // Reserve a constant slot width in horizontal tabs so varying handle lengths
+        // never shift adjacent tab close buttons during consecutive mouse-click closes.
+        tab = tab.child(
+            row()
+                .w(68.)
+                .shrink_by(0.)
+                .justify_end()
+                .center_y()
+                .child(handle_badge(ui, id, handle, active, 68.)),
+        );
+    }
     let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
         let resolved = state.terminal_network_state(member);
         resolved.is_stale_proxy().then(|| {
@@ -800,15 +898,25 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             tr!(ui, "terminal.rename"),
             &EDIT,
             |state, id, tx| state.start_terminal_rename(id, tx),
-        ))
-        .child(menu_item(
+        ));
+    if !grouped {
+        menu = menu.child(menu_item(
             ui,
             id,
-            format!("duplicate-tab-{id}"),
-            tr!(ui, "terminal.duplicate"),
-            &COPY,
-            |state, id, _| state.duplicate_terminal(id),
+            format!("edit-handle-{id}"),
+            tr!(ui, "terminal.handleEdit"),
+            &AT_SIGN,
+            |state, id, tx| state.start_terminal_handle_edit(id, tx),
         ));
+    }
+    menu = menu.child(menu_item(
+        ui,
+        id,
+        format!("duplicate-tab-{id}"),
+        tr!(ui, "terminal.duplicate"),
+        &COPY,
+        |state, id, _| state.duplicate_terminal(id),
+    ));
     if let Some(cwd) = state.session_cwd_differs_from_page(id) {
         menu = menu.child(
             menu_item(
@@ -1980,9 +2088,15 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                 cwd: session.display_cwd(),
                 home: &crate::config::home_dir(),
             });
+            let handle_suffix = state
+                .terminal_handle(*id)
+                .map(|h| format!(" (@{h})"))
+                .unwrap_or_default();
             let name = match signal.filter(|(_, target)| target == id) {
-                Some((badge, _)) => format!("{title} · {}", signal_visuals(ui, badge).2),
-                None => title.clone(),
+                Some((badge, _)) => {
+                    format!("{title}{handle_suffix} · {}", signal_visuals(ui, badge).2)
+                }
+                None => format!("{title}{handle_suffix}"),
             };
             Some(format!("{name}\n{full}"))
         })
@@ -2092,47 +2206,66 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     if let Some((renaming_id, field)) = &state.tab_renaming
         && *renaming_id == id
     {
-        return Some(
-            row()
-                .key(format!("terminal-tab-{id}"))
-                .role("tab")
-                .w_full()
-                .h(50.)
-                .px(8.)
-                .center_y()
-                .radius(9.)
-                .fill(ui.raised)
-                .border(1., ui.foreground.alpha(if ui.dark { 0.14 } else { 0.12 }))
-                .child(
-                    text_input(field, field_font())
-                        .key(RENAME_FIELD)
-                        .label(tr!(ui, "terminal.rename"))
-                        .single_line()
-                        .grow(1.)
-                        .h(28.)
-                        .px(8.)
-                        .py(3.)
-                        .radius(6.)
-                        .fill(ui.field_bg)
-                        .border(1., ui.accent)
-                        .color(ui.foreground)
-                        .on_edit(|s: &mut AppState| s.tab_rename_field())
-                        .on_submit(|s: &mut AppState, _: &mut Tx| {
-                            s.commit_tab_rename();
-                        })
-                        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename()),
-                ),
-        );
+        let editing_handle = state.tab_renaming_handle;
+        let mut input = text_input(
+            field,
+            if editing_handle {
+                label_font(12.5, 520.).mono()
+            } else {
+                field_font()
+            },
+        )
+        .key(RENAME_FIELD)
+        .label(if editing_handle {
+            tr!(ui, "terminal.handleEdit")
+        } else {
+            tr!(ui, "terminal.rename")
+        })
+        .single_line()
+        .grow(1.)
+        .h(28.)
+        .px(8.)
+        .py(3.)
+        .radius(6.)
+        .fill(ui.field_bg)
+        .border(1., ui.accent)
+        .color(ui.foreground)
+        .on_edit(|s: &mut AppState| s.tab_rename_field())
+        .on_submit(|s: &mut AppState, _: &mut Tx| {
+            s.commit_tab_rename();
+        })
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.cancel_tab_rename());
+        if editing_handle {
+            input = input.placeholder(tr!(ui, "terminal.handleHint"), ui.muted);
+        }
+        let mut editor = row()
+            .key(format!("terminal-tab-{id}"))
+            .role("tab")
+            .w_full()
+            .h(52.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .radius(9.)
+            .fill(ui.raised)
+            .border(1., ui.accent.alpha(if ui.dark { 0.55 } else { 0.48 }));
+        if editing_handle {
+            editor = editor.child(
+                text("@")
+                    .font(label_font(13., 640.).mono())
+                    .color(ui.accent)
+                    .shrink_by(0.),
+            );
+        }
+        return Some(editor.child(input));
     }
 
     let program_glyph = program_icon(&label, grouped);
     let resting_icon = if let Some(ind) = indicator {
         ind
     } else {
-        let color = if grouped {
+        let color = if grouped || active {
             ui.accent
-        } else if active {
-            ui.body
         } else {
             ui.muted
         };
@@ -2216,7 +2349,7 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .role("tab")
         .label(help.clone())
         .w_full()
-        .h(50.)
+        .h(52.)
         .pl(9.)
         .pr(8.)
         .py(7.)
@@ -2224,9 +2357,17 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .center_y()
         .radius(9.)
         .hover_group()
-        .hover(ui.foreground.alpha(if ui.dark { 0.045 } else { 0.038 }))
+        .hover(if active {
+            ui.accent.alpha(if ui.dark { 0.06 } else { 0.045 })
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.07 } else { 0.058 })
+        })
         .cursor(rune::Cursor::Pointer)
-        .fill(rune::Color::TRANSPARENT)
+        .fill(if active {
+            rune::Color::TRANSPARENT
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.032 } else { 0.028 })
+        })
         .opacity(if dragging_to_split { 0.55 } else { 1. })
         .on_press(move |s: &mut AppState| s.activate_terminal(activate_id))
         .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_terminal_rename(id, tx))
@@ -2246,8 +2387,22 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             .w_full()
             .h_full()
             .radius(9.)
-            .fill(ui.raised)
-            .border(1., ui.foreground.alpha(if ui.dark { 0.13 } else { 0.11 }));
+            .fill(ui.accent.alpha(if ui.dark { 0.16 } else { 0.11 }))
+            .border(1.25, ui.accent.alpha(if ui.dark { 0.64 } else { 0.56 }))
+            .box_shadow(rune::Shadow {
+                y: 2.,
+                blur: 10.,
+                color: ui.accent.alpha(if ui.dark { 0.20 } else { 0.13 }),
+                ..Default::default()
+            })
+            .child(
+                el().key(format!("tab-active-bar-{id}"))
+                    .inert()
+                    .absolute(2.5, 13.)
+                    .size(2.5, 26.)
+                    .radius(1.5)
+                    .fill(ui.accent),
+            );
         if !ui.reduce_motion {
             active_bg = active_bg
                 .matched("active-tab-pill")
@@ -2255,6 +2410,8 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                 .matched_motion(Spring::snappy(0.24, 0.04));
         }
         row_el = row_el.child(active_bg);
+    } else {
+        row_el = row_el.border(1., ui.foreground.alpha(if ui.dark { 0.075 } else { 0.085 }));
     }
 
     let title_el = text(primary_title)
@@ -2263,8 +2420,12 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .min_w(0.)
         .grow(1.)
         .truncate_fade()
-        .font(label_font(13., if active { 620. } else { 540. }))
-        .color(if active { ui.foreground } else { ui.body });
+        .font(label_font(13., if active { 640. } else { 530. }))
+        .color(if active {
+            ui.foreground
+        } else {
+            ui.body.alpha(0.88)
+        });
 
     let mut top_row = row()
         .w_full()
@@ -2273,6 +2434,10 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .gap(4.)
         .center_y()
         .child(title_el);
+
+    if !grouped && let Some(handle) = state.terminal_handle(id) {
+        top_row = top_row.child(handle_badge(ui, id, handle, active, 84.));
+    }
 
     let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
         let resolved = state.terminal_network_state(member);
@@ -2353,8 +2518,12 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             .w_full()
             .min_w(0.)
             .truncate_fade()
-            .font(label_font(11.5, 460.))
-            .color(if active { ui.muted } else { ui.faint })
+            .font(label_font(11.5, 470.))
+            .color(if active {
+                ui.body.alpha(0.84)
+            } else {
+                ui.faint
+            })
     };
 
     let body_col = col()
@@ -2530,7 +2699,7 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
         .grow(1.)
         .px(8.)
         .py(8.)
-        .gap(5.);
+        .gap(6.);
     if let Some(view) = state.current_view() {
         for id in view.units() {
             if let Some(item) = vertical_tab(ui, state, id) {
@@ -2606,6 +2775,64 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
                     ),
             );
         }
+    }
+
+    #[cfg(unix)]
+    if let Some((count, tone)) = chrome::file_badge(ui) {
+        let title = tr!(ui, "control.tabInbox");
+        let summary = chrome::attention_summary(ui, false, true);
+        let help = tooltip::lines([
+            tooltip::action_for(title, state, crate::shortcuts::ShortcutAction::OpenInbox),
+            summary.clone(),
+        ]);
+        let badge_text = chrome::badge_count_text(count);
+        footer = footer.child(
+            button(ui, row())
+                .key("work-inbox-badge")
+                .role("button")
+                .label(tooltip::lines([title, summary.as_str()]))
+                .help(help)
+                .w_full()
+                .h(30.)
+                .pl(9.)
+                .pr(8.)
+                .gap(8.)
+                .center_y()
+                .radius(8.)
+                .fill(tone.alpha(if ui.dark { 0.13 } else { 0.10 }))
+                .border(1., tone.alpha(0.32))
+                .hover(tone.alpha(if ui.dark { 0.20 } else { 0.16 }))
+                .on_press(|s: &mut AppState| s.open_inbox())
+                .child(row().size(20., 20.).shrink_by(0.).center().child(symbol(
+                    &INBOX,
+                    icon_size::INLINE,
+                    tone,
+                )))
+                .child(
+                    text(title)
+                        .font(label_font(12.2, 580.))
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                )
+                .child(
+                    row()
+                        .shrink_by(0.)
+                        .h(18.)
+                        .min_w(18.)
+                        .px(5.)
+                        .center()
+                        .radius(9.)
+                        .fill(tone.alpha(if ui.dark { 0.22 } else { 0.16 }))
+                        .child(
+                            text(badge_text)
+                                .font(label_font(10.5, 650.).mono())
+                                .color(tone)
+                                .nowrap(),
+                        ),
+                ),
+        );
     }
 
     if let Some(update) = state.updater.available() {
@@ -2868,29 +3095,13 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
         .min_w(0.)
         .shrink()
         .h(36.)
-        .gap(2.)
+        .gap(5.)
         .center_y();
     let tab_max_w = (avail_w - 220.).clamp(96., 224.);
     if let Some(view) = state.current_view() {
-        let units = view.units();
-        let focused = state.focused_id();
-        for (idx, id) in units.iter().copied().enumerate() {
+        for id in view.units() {
             if let Some(item) = tab(ui, state, id, tab_max_w) {
                 strip = strip.child(item);
-                let current_active = focused == Some(id);
-                let next_active = units
-                    .get(idx + 1)
-                    .is_some_and(|&next| focused == Some(next));
-                if !current_active && !next_active {
-                    strip = strip.child(
-                        el().key(format!("tab-divider-{id}"))
-                            .inert()
-                            .w(1.)
-                            .h(14.)
-                            .radius(0.5)
-                            .fill(ui.foreground.alpha(0.09)),
-                    );
-                }
             }
         }
     }
@@ -3002,6 +3213,40 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
                     ),
             );
         }
+    }
+    #[cfg(unix)]
+    if let Some((count, tone)) = chrome::file_badge(ui) {
+        let title = tr!(ui, "control.tabInbox");
+        let summary = chrome::attention_summary(ui, false, true);
+        let help = tooltip::lines([
+            tooltip::action_for(title, state, crate::shortcuts::ShortcutAction::OpenInbox),
+            summary.clone(),
+        ]);
+        let badge_text = chrome::badge_count_text(count);
+        bar = bar.child(
+            button(ui, row())
+                .key("work-inbox-badge")
+                .role("button")
+                .label(tooltip::lines([title, summary.as_str()]))
+                .help(help)
+                .shrink_by(0.)
+                .h(26.)
+                .px(7.)
+                .gap(4.)
+                .center_y()
+                .radius(7.)
+                .fill(tone.alpha(if ui.dark { 0.14 } else { 0.11 }))
+                .border(1., tone.alpha(0.34))
+                .hover(tone.alpha(if ui.dark { 0.22 } else { 0.17 }))
+                .on_press(|s: &mut AppState| s.open_inbox())
+                .child(symbol(&INBOX, 13., tone).shrink_by(0.))
+                .child(
+                    text(badge_text)
+                        .font(label_font(11.5, 650.).mono())
+                        .color(tone)
+                        .nowrap(),
+                ),
+        );
     }
     if let Some(update) = state.updater.available() {
         let label = format!("v{}", update.version);

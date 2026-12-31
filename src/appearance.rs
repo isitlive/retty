@@ -17,12 +17,12 @@ pub const MONO_BOLD_BYTES: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Bold.ttf");
 pub const FACES: &[&[u8]] = &[MONO_REGULAR_BYTES, MONO_BOLD_BYTES];
 
+/// Retty currently ships a single signature dark theme (`Dark`). Older configs
+/// mentioning removed themes (`light`, `forest`, `system`) deserialize cleanly
+/// into `Dark` via `#[serde(other)]`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    System,
-    Light,
-    Forest,
     #[default]
     #[serde(other)]
     Dark,
@@ -175,11 +175,8 @@ impl FontCatalog {
 
 impl Theme {
     pub fn scheme(self) -> rune::ColorScheme {
-        match self {
-            Self::Dark | Self::Forest => rune::ColorScheme::Dark,
-            Self::Light => rune::ColorScheme::Light,
-            Self::System => rune::ColorScheme::System,
-        }
+        let Self::Dark = self;
+        rune::ColorScheme::Dark
     }
 }
 

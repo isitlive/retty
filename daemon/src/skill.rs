@@ -63,7 +63,7 @@ Before running Retty commands, verify this Skill's `version` matches `$TERM_PROG
 
 ## 2. Workspace Blackboard (`retty board`)
 
-Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETTY_WORKSPACE_ID`, override with `--board ID`; `--from`/`--for` default to `$RETTY_AGENT_NAME`).
+Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETTY_WORKSPACE_ID`, override with `--board ID`). Every Retty terminal automatically receives a unique short `@handle` (e.g. `otter`, `mochi`, visible in `retty context` and `retty board show`'s `members:` roster); `--from` and `--for` default automatically to the current terminal's live handle (`$RETTY_HANDLE`).
 
 **Structure**:
 - **2 reserved anchors** always shown at top: `goal` (what done looks like) and `rules` (verification commands, guardrails, handoff/review conventions).
@@ -79,10 +79,10 @@ Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETT
   `"${RETTY_CLI:-retty}" board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --pin KEY] [--archive ID] [--limit N] [--index] [--json]`
 - Set or update an anchor or named pin (Markdown via stdin, `--file`, or arg):
   `"${RETTY_CLI:-retty}" board pin KEY [BODY] [--from NAME] [--expect-rev N] [--lock|--unlock] [--clear] [--rm] [--json]`
-- Post a handoff, review, question, note, or decision (Markdown via stdin or `--body`):
-  `"${RETTY_CLI:-retty}" board post --from ME --to TARGET[,...] --kind handoff|review|question|note|decision [--reply-to SEQ] [--ref FILE:LINES]... [--summary "..."] [--json]`
-- Block without polling until matching messages, `goal`/`rules` edits, or pause/done arrive (default timeout 60s; `0` = immediate check):
-  `"${RETTY_CLI:-retty}" board wait --for ME [--after SEQ] [--timeout SECS] [--include-pins] [--json]`
+- Post a handoff, review, question, note, or decision (Markdown via stdin or `--body`; `--from` defaults to this terminal's handle):
+  `"${RETTY_CLI:-retty}" board post --to TARGET[,...] --kind handoff|review|question|note|decision [--from ME] [--reply-to SEQ] [--ref FILE:LINES]... [--summary "..."] [--json]`
+- Block without polling until matching messages, `goal`/`rules` edits, or pause/done arrive (default timeout 60s; `0` = immediate check; `--for` defaults to this terminal's handle):
+  `"${RETTY_CLI:-retty}" board wait [--for ME] [--after SEQ] [--timeout SECS] [--include-pins] [--json]`
 - Lifecycle, archive & export:
   `"${RETTY_CLI:-retty}" board pause|resume|done|clear [--keep-locked] [--reason "..."]` · `delete SEQ` · `archive [--label NAME] [--keep-locked] [--list|--delete ID]` · `export [--archive ID] [--decisions-only] [--format md|json] [-o FILE]` · `limit N` · `tail [-f]`
 

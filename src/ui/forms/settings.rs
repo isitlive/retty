@@ -9,25 +9,45 @@ mod logs;
 mod surface;
 pub(super) use surface::surface;
 
-fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
+fn settings_card_group(
+    ui: &Ui,
+    heading_key: &'static str,
+    title: &'static str,
+    icon: &'static rune::Icon,
+    rows: Vec<El>,
+) -> El {
+    let mut card = col()
+        .w_full()
+        .radius(10.)
+        .clip_rounded(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border);
+    for (idx, item) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(el().w_full().h(1.).fill(ui.hairline));
+        }
+        card = card.child(row().w_full().px(14.).py(11.).child(item));
+    }
     col()
         .w_full()
-        .pb(12.)
-        .gap(9.)
-        .child(section_heading(
-            ui,
-            "settings-notifications-heading",
-            tr!(ui, "settings.groupAlerts"),
-        ))
-        .child(notify_options_card(ui, form))
-        .child(notify_push::card(ui, state, form))
-        .child(divider(ui))
-        .child(section_heading(
-            ui,
-            "settings-input-heading",
-            tr!(ui, "settings.groupInput"),
-        ))
-        .child(switch(
+        .gap(7.)
+        .child(
+            row()
+                .key(heading_key)
+                .w_full()
+                .h(24.)
+                .pl(2.)
+                .gap(7.)
+                .center_y()
+                .child(symbol(icon, 14., ui.accent).shrink_by(0.))
+                .child(text(title).font(label_font(13., 620.)).color(ui.foreground)),
+        )
+        .child(card)
+}
+
+fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
+    let mut input_rows = vec![
+        switch(
             ui,
             "setting-clipboard",
             tr!(ui, "settings.clipboard"),
@@ -39,8 +59,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(switch(
+        ),
+        switch(
             ui,
             "setting-copy-on-select",
             tr!(ui, "settings.copyOnSelect"),
@@ -52,9 +72,11 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(scroll_lines_row(ui, form))
-        .children(cfg!(unix).then_some(switch(
+        ),
+        scroll_lines_row(ui, form),
+    ];
+    if cfg!(unix) {
+        input_rows.push(switch(
             ui,
             "setting-receive",
             tr!(ui, "settings.receive"),
@@ -66,16 +88,13 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        )))
-        .children(cfg!(unix).then_some(download_dir_row(ui, form)))
-        .child(divider(ui))
-        .child(section_heading(
-            ui,
-            "settings-terminal-heading",
-            tr!(ui, "settings.groupTerminal"),
-        ))
-        .child(scrollback_row(ui, form))
-        .child(switch(
+        ));
+        input_rows.push(download_dir_row(ui, form));
+    }
+
+    let terminal_rows = vec![
+        scrollback_row(ui, form),
+        switch(
             ui,
             "setting-scroll-on-input",
             tr!(ui, "settings.scrollOnInput"),
@@ -87,8 +106,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(switch(
+        ),
+        switch(
             ui,
             "setting-option-meta",
             tr!(ui, "settings.optionAsMeta"),
@@ -100,8 +119,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(switch(
+        ),
+        switch(
             ui,
             "setting-link-modifier",
             tr!(ui, "settings.linkModifier"),
@@ -113,15 +132,12 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(word_chars_row(ui, form))
-        .child(divider(ui))
-        .child(section_heading(
-            ui,
-            "settings-window-heading",
-            tr!(ui, "settings.groupWindow"),
-        ))
-        .child(switch(
+        ),
+        word_chars_row(ui, form),
+    ];
+
+    let window_rows = vec![
+        switch(
             ui,
             "setting-tray",
             tr!(ui, "settings.showTray"),
@@ -133,8 +149,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(switch(
+        ),
+        switch(
             ui,
             "setting-updates",
             tr!(ui, "settings.autoUpdates"),
@@ -146,9 +162,57 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
+        ),
+        update_card(ui, state),
+    ];
+
+    col()
+        .w_full()
+        .pb(16.)
+        .gap(20.)
+        .child(
+            col()
+                .w_full()
+                .gap(10.)
+                .child(
+                    row()
+                        .key("settings-notifications-heading")
+                        .w_full()
+                        .h(24.)
+                        .pl(2.)
+                        .gap(7.)
+                        .center_y()
+                        .child(symbol(&BELL, 14., ui.accent).shrink_by(0.))
+                        .child(
+                            text(tr!(ui, "settings.groupAlerts"))
+                                .font(label_font(13., 620.))
+                                .color(ui.foreground),
+                        ),
+                )
+                .child(notify_options_card(ui, form))
+                .child(notify_push::card(ui, state, form)),
+        )
+        .child(settings_card_group(
+            ui,
+            "settings-input-heading",
+            tr!(ui, "settings.groupInput"),
+            &COPY,
+            input_rows,
         ))
-        .child(update_card(ui, state))
-        .child(permissions_card(ui, state))
+        .child(settings_card_group(
+            ui,
+            "settings-terminal-heading",
+            tr!(ui, "settings.groupTerminal"),
+            &PROMPT,
+            terminal_rows,
+        ))
+        .child(settings_card_group(
+            ui,
+            "settings-window-heading",
+            tr!(ui, "settings.groupWindow"),
+            &SLIDERS,
+            window_rows,
+        ))
 }
 
 fn tab_layout_row(ui: &Ui, form: &SettingsForm) -> El {
@@ -258,12 +322,7 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
     col()
         .key("setting-download-dir")
         .w_full()
-        .px(12.)
-        .py(10.)
         .gap(5.)
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
         .child(
             row()
                 .w_full()
@@ -300,36 +359,6 @@ fn download_dir_row(ui: &Ui, form: &SettingsForm) -> El {
 
 fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
     use crate::core::notify::NotifyScope;
-    let pill =
-        |key: String, label: String, active: bool, action: Box<dyn Fn(&mut SettingsForm)>| {
-            button(ui, row())
-                .key(key)
-                .role("radio")
-                .checked(active)
-                .label(label.clone())
-                .h(26.)
-                .px(9.)
-                .center_y()
-                .radius(6.)
-                .fill(if active {
-                    ui.accent.alpha(0.16)
-                } else {
-                    ui.raised
-                })
-                .border(1., if active { ui.accent } else { ui.border })
-                .on_press(move |s: &mut AppState| {
-                    if let Panel::Settings(f) = &mut s.panel {
-                        action(f);
-                        s.apply_settings_now();
-                    }
-                })
-                .child(
-                    text(label)
-                        .font(label_font(12., if active { 600. } else { 500. }))
-                        .color(if active { ui.accent } else { ui.body })
-                        .nowrap(),
-                )
-        };
     let delivery_enabled = form.notify_hud || form.notify_sound;
     let mut delivery_bar = row()
         .key("settings-notify-delivery-group")
@@ -400,7 +429,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 if !hud && !sound {
                     ui.field_bg
                 } else {
-                    ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
+                    ui.accent.alpha(0.16)
                 }
             } else {
                 rune::Color::TRANSPARENT
@@ -440,19 +469,75 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
         delivery_bar = delivery_bar.child(opt);
     }
 
+    let mut scope_bar = row()
+        .role("radiogroup")
+        .label(tr!(ui, "settings.notifyScope"))
+        .h(32.)
+        .px(2.)
+        .gap(2.)
+        .shrink_by(0.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.raised)
+        .border(1., ui.hairline);
+    for (key, label, scope) in [
+        (
+            "setting-notify-scope-all",
+            tr!(ui, "settings.notifyScopeAll"),
+            NotifyScope::All,
+        ),
+        (
+            "setting-notify-scope-important",
+            tr!(ui, "settings.notifyScopeImportant"),
+            NotifyScope::ImportantOnly,
+        ),
+    ] {
+        let active = form.notify_scope == scope;
+        let mut opt = button(ui, row())
+            .key(key)
+            .role("radio")
+            .checked(active)
+            .label(label)
+            .h(26.)
+            .px(10.)
+            .center()
+            .radius(6.)
+            .fill(if active {
+                ui.accent.alpha(0.16)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.notify_scope = scope;
+                    s.apply_settings_now();
+                }
+            })
+            .child(
+                text(label)
+                    .font(label_font(12., if active { 620. } else { 520. }))
+                    .color(if active { ui.accent } else { ui.body })
+                    .nowrap(),
+            );
+        if active {
+            opt = opt.border(1., ui.accent.alpha(0.36));
+        }
+        scope_bar = scope_bar.child(opt);
+    }
+
     col()
         .key("settings-notify-options")
         .w_full()
-        .px(13.)
-        .py(12.)
-        .gap(10.)
         .radius(10.)
+        .clip_rounded(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
         .child(
             col()
                 .w_full()
-                .gap(6.)
+                .px(14.)
+                .py(12.)
+                .gap(8.)
                 .child(
                     row()
                         .w_full()
@@ -461,7 +546,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                         .gap(8.)
                         .child(
                             text(tr!(ui, "settings.notifyDelivery"))
-                                .font(label_font(13., 620.))
+                                .font(label_font(13., 600.))
                                 .color(ui.foreground),
                         )
                         .child(
@@ -495,31 +580,24 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
         .child(
             col()
                 .w_full()
+                .px(14.)
+                .py(11.)
                 .gap(6.)
                 .opacity(if delivery_enabled { 1. } else { 0.5 })
                 .child(
-                    text(tr!(ui, "settings.notifyScope"))
-                        .font(label_font(13., 600.))
-                        .color(ui.foreground),
-                )
-                .child(
                     row()
                         .w_full()
-                        .gap(6.)
                         .center_y()
+                        .gap(12.)
                         .flex_wrap()
-                        .child(pill(
-                            "setting-notify-scope-all".into(),
-                            tr!(ui, "settings.notifyScopeAll").into(),
-                            form.notify_scope == NotifyScope::All,
-                            Box::new(|f| f.notify_scope = NotifyScope::All),
-                        ))
-                        .child(pill(
-                            "setting-notify-scope-important".into(),
-                            tr!(ui, "settings.notifyScopeImportant").into(),
-                            form.notify_scope == NotifyScope::ImportantOnly,
-                            Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
-                        )),
+                        .child(
+                            text(tr!(ui, "settings.notifyScope"))
+                                .font(label_font(13., 600.))
+                                .color(ui.foreground)
+                                .min_w(0.)
+                                .grow(1.),
+                        )
+                        .child(scope_bar),
                 )
                 .child(
                     text(tr!(ui, "settings.notifyScopeHelp"))
@@ -530,7 +608,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 ),
         )
         .child(el().w_full().h(1.).fill(ui.hairline))
-        .child({
+        .child(row().w_full().px(14.).py(11.).child({
             let active = form.notify_sound && form.notify_scope == NotifyScope::All;
             switch(
                 ui,
@@ -546,7 +624,7 @@ fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
                 },
             )
             .opacity(if active { 1. } else { 0.5 })
-        })
+        }))
 }
 
 fn update_card(ui: &Ui, state: &AppState) -> El {
@@ -683,13 +761,8 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
     row()
         .key("update-card")
         .w_full()
-        .px(12.)
-        .py(11.)
         .gap(12.)
         .center_y()
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
         .child(
             col()
                 .grow(1.)
@@ -708,72 +781,6 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
                 ),
         )
         .child(actions)
-}
-
-fn permissions_needs_attention(state: &AppState) -> bool {
-    use crate::core::permissions::{PermissionPlatform, PermissionStatus};
-    let core = &state.permissions.core;
-    match core.platform() {
-        PermissionPlatform::MacOs => !core.is_ready(),
-        PermissionPlatform::Linux | PermissionPlatform::Windows => core
-            .items()
-            .into_iter()
-            .any(|(_, status)| status == PermissionStatus::Denied),
-    }
-}
-
-fn permissions_card(ui: &Ui, state: &AppState) -> El {
-    let ready = state.permissions.core.is_ready();
-    let needs_attention = permissions_needs_attention(state);
-    let pending = state.permissions.core.pending_count();
-    let (detail, detail_color) = if ready {
-        (tr!(ui, "permissions.settingsReady").into(), ui.online)
-    } else if needs_attention {
-        (
-            tr!(ui, "permissions.settingsPending", count = pending),
-            ui.warning,
-        )
-    } else {
-        (tr!(ui, "permissions.settingsHint").into(), ui.muted)
-    };
-    row()
-        .key("settings-permissions-card")
-        .w_full()
-        .px(12.)
-        .py(11.)
-        .gap(12.)
-        .center_y()
-        .radius(10.)
-        .fill(ui.field_bg)
-        .border(1., ui.border)
-        .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(3.)
-                .child(
-                    text(tr!(ui, "permissions.title"))
-                        .font(label_font(13., 600.))
-                        .color(ui.foreground),
-                )
-                .child(
-                    text(detail)
-                        .font(label_font(12., 500.))
-                        .color(detail_color)
-                        .wrap_anywhere(),
-                ),
-        )
-        .child(
-            text_button(
-                ui,
-                "setting-open-permissions",
-                tr!(ui, "permissions.openCheck"),
-                false,
-                |s, _| s.open_permissions(false),
-            )
-            .h(30.)
-            .px(12.),
-        )
 }
 
 pub(super) fn open_config(ui: &Ui) -> El {
@@ -796,32 +803,11 @@ pub(super) fn open_config(ui: &Ui) -> El {
         .child(text(label).font(label_font(12., 600.)).color(ui.muted))
 }
 
-pub(super) fn section_heading(ui: &Ui, key: &'static str, label: &'static str) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(28.)
-        .px(3.)
-        .center_y()
-        .child(text(label).font(label_font(12.5, 650.)).color(ui.muted))
-}
-
-fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
-    col()
-        .w_full()
-        .gap(7.)
-        .child(
-            text(tr!(ui, "settings.interaction"))
-                .key("interaction-title")
-                .font(label_font(14., 640.))
-                .color(ui.foreground)
-                .mb(4.),
-        )
-        .child(tab_layout_row(ui, form))
-        .child(motion(ui, form))
-        .child(divider(ui))
-        .child(cursor_style_row(ui, form))
-        .child(switch(
+fn interactions(ui: &Ui, form: &SettingsForm) -> El {
+    let rows = vec![
+        tab_layout_row(ui, form),
+        motion(ui, form),
+        switch(
             ui,
             "setting-cursor-blink",
             tr!(ui, "settings.cursorBlink"),
@@ -833,9 +819,8 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child(divider(ui))
-        .child(switch(
+        ),
+        switch(
             ui,
             "setting-paste",
             tr!(ui, "settings.paste"),
@@ -847,108 +832,15 @@ fn interactions(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                     s.apply_settings_now();
                 }
             },
-        ))
-        .child({
-            let needs_attention = permissions_needs_attention(state);
-            button(ui, row())
-                .key("open-permissions")
-                .role("button")
-                .label(tr!(ui, "permissions.title"))
-                .h(34.)
-                .w_full()
-                .center_y()
-                .radius(6.)
-                .gap(8.)
-                .px(4.)
-                .on_press(|s: &mut AppState| s.open_permissions(false))
-                .child(symbol(
-                    &SHIELD_CHECK,
-                    15.,
-                    if needs_attention {
-                        ui.warning
-                    } else {
-                        ui.muted
-                    },
-                ))
-                .child(
-                    text(tr!(ui, "permissions.title"))
-                        .font(label_font(13., 550.))
-                        .color(ui.body)
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate_fade(),
-                )
-                .children(needs_attention.then(|| {
-                    text(tr!(ui, "permissions.statusPending"))
-                        .font(label_font(12., 550.))
-                        .color(ui.warning)
-                        .nowrap()
-                }))
-                .child(symbol(&RIGHT, 14., ui.muted))
-        })
-        .child({
-            let mode_label = match (form.notify_hud, form.notify_sound) {
-                (true, true) => tr!(ui, "settings.notifyModeBoth"),
-                (true, false) => tr!(ui, "settings.notifyModeCard"),
-                (false, true) => tr!(ui, "settings.notifyModeSound"),
-                (false, false) => tr!(ui, "settings.notifyModeOff"),
-            };
-            let active = form.notify_hud || form.notify_sound;
-            button(ui, row())
-                .key("open-notify-settings")
-                .role("button")
-                .label(tr!(ui, "settings.notifyDelivery"))
-                .h(34.)
-                .w_full()
-                .center_y()
-                .radius(6.)
-                .gap(8.)
-                .px(4.)
-                .on_press(|s: &mut AppState| s.settings_tab(SettingsTab::General))
-                .child(symbol(
-                    &BELL,
-                    15.,
-                    if active { ui.accent } else { ui.muted },
-                ))
-                .child(
-                    text(tr!(ui, "settings.notifyDelivery"))
-                        .font(label_font(13., 550.))
-                        .color(ui.body)
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate_fade(),
-                )
-                .child(
-                    text(mode_label)
-                        .font(label_font(12., 550.))
-                        .color(if active { ui.accent } else { ui.muted })
-                        .nowrap(),
-                )
-                .child(symbol(&RIGHT, 14., ui.muted))
-        })
-        .child(
-            button(ui, row())
-                .key("general-tab")
-                .role("button")
-                .label(tr!(ui, "settings.additional"))
-                .h(34.)
-                .w_full()
-                .center_y()
-                .radius(6.)
-                .gap(8.)
-                .px(4.)
-                .on_press(|s: &mut AppState| s.settings_tab(SettingsTab::General))
-                .child(symbol(&SLIDERS, 15., ui.muted))
-                .child(
-                    text(tr!(ui, "settings.additional"))
-                        .font(label_font(13., 550.))
-                        .color(ui.body)
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate_fade(),
-                )
-                .child(symbol(&RIGHT, 14., ui.muted)),
-        )
+        ),
+    ];
+    settings_card_group(
+        ui,
+        "interaction-title",
+        tr!(ui, "settings.interaction"),
+        &SLIDERS,
+        rows,
+    )
 }
 
 fn motion(ui: &Ui, form: &SettingsForm) -> El {
@@ -1011,51 +903,130 @@ fn setting(ui: &Ui, label: &str, control: El) -> El {
         .child(control)
 }
 
-fn swatches(ui: &Ui, form: &SettingsForm) -> El {
-    let mut choices = row().gap(6.).center_y();
-    for accent in Accent::ALL {
+fn accent_palette_card(ui: &Ui, form: &SettingsForm) -> El {
+    let swatch_cell = |accent: Accent| {
         let (key, name) = match accent {
-            Accent::Blue => ("accent-blue", tr!(ui, "accent.blue")),
             Accent::Violet => ("accent-violet", tr!(ui, "accent.violet")),
+            Accent::Blue => ("accent-blue", tr!(ui, "accent.blue")),
             Accent::Teal => ("accent-teal", tr!(ui, "accent.teal")),
             Accent::Amber => ("accent-amber", tr!(ui, "accent.amber")),
             Accent::Coral => ("accent-coral", tr!(ui, "accent.coral")),
             Accent::Pink => ("accent-pink", tr!(ui, "accent.pink")),
         };
         let selected = form.appearance.accent == accent;
-        let shade = c(accent.color(ui.dark));
-        let mut swatch = row().size(20., 20.).center().fill(shade).radius(10.);
+        let shade = c(accent.color(true));
+        let mut dot_badge = row()
+            .size(18., 18.)
+            .shrink_by(0.)
+            .center()
+            .fill(shade)
+            .radius(9.);
         if selected {
-            swatch = swatch.child(symbol(&CHECK, 15.0, ui.bg));
+            dot_badge = dot_badge.child(symbol(&CHECK, 12.0, ui.bg));
         }
-        choices = choices.child(
-            button(ui, row())
-                .key(key)
-                .role("button")
-                .label(name)
-                .help(name)
-                .checked(selected)
-                .size(28., 28.)
-                .radius(14.)
-                .center()
-                .border(
-                    1.5,
-                    if selected {
-                        shade
-                    } else {
-                        rune::Color::TRANSPARENT
-                    },
-                )
-                .on_press(move |s: &mut AppState| {
-                    if let Panel::Settings(f) = &mut s.panel {
-                        f.appearance.accent = accent;
-                        s.apply_settings_now();
-                    }
-                })
-                .child(swatch),
+        button(ui, row())
+            .key(key)
+            .role("button")
+            .label(name)
+            .checked(selected)
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .h(36.)
+            .px(10.)
+            .gap(8.)
+            .center_y()
+            .radius(8.)
+            .fill(if selected {
+                shade.alpha(0.16)
+            } else {
+                ui.raised
+            })
+            .border(
+                1.,
+                if selected {
+                    shade.alpha(0.65)
+                } else {
+                    ui.hairline
+                },
+            )
+            .hover(if selected {
+                shade.alpha(0.20)
+            } else {
+                ui.foreground.alpha(0.06)
+            })
+            .on_press(move |s: &mut AppState| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.appearance.accent = accent;
+                    s.apply_settings_now();
+                }
+            })
+            .child(dot_badge)
+            .child(
+                text(name)
+                    .font(label_font(12., if selected { 620. } else { 520. }))
+                    .color(if selected { ui.foreground } else { ui.body })
+                    .min_w(0.)
+                    .grow(1.)
+                    .truncate_fade(),
+            )
+    };
+    let all = Accent::ALL;
+    let grid = col()
+        .w_full()
+        .gap(8.)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .child(swatch_cell(all[0]))
+                .child(swatch_cell(all[1]))
+                .child(swatch_cell(all[2])),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .child(swatch_cell(all[3]))
+                .child(swatch_cell(all[4]))
+                .child(swatch_cell(all[5])),
         );
-    }
-    choices
+
+    col()
+        .key("appearance-palette")
+        .w_full()
+        .gap(7.)
+        .child(
+            row()
+                .w_full()
+                .h(24.)
+                .pl(2.)
+                .gap(7.)
+                .center_y()
+                .child(symbol(&PALETTE, 14., ui.accent).shrink_by(0.))
+                .child(
+                    text(tr!(ui, "settings.accent"))
+                        .font(label_font(13., 620.))
+                        .color(ui.foreground),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .radius(10.)
+                .clip_rounded(10.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .child(row().w_full().px(14.).py(14.).child(grid))
+                .child(el().w_full().h(1.).fill(ui.hairline))
+                .child(
+                    row()
+                        .w_full()
+                        .px(14.)
+                        .py(10.)
+                        .child(cursor_style_row(ui, form)),
+                ),
+        )
 }
 
 fn font_picker(
@@ -1929,73 +1900,71 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
             f.last_text_fields[4] = f.line_height.text.clone();
         },
     );
-    let heading = |title: &'static str| {
-        text(title)
-            .font(label_font(14., 640.))
-            .color(ui.foreground)
-            .min_w(0.)
-            .truncate_fade()
-    };
-    let fonts = col()
-        .key("appearance-fonts")
-        .w_full()
-        .gap(1.)
-        .child(heading(tr!(ui, "settings.fonts")).mb(10.))
-        .child(setting(
-            ui,
-            tr!(ui, "settings.terminalFont"),
-            font_picker(ui, state, form, true, overlays),
-        ))
-        .child(divider(ui))
-        .child(setting(ui, tr!(ui, "settings.textSize"), size))
-        .child(divider(ui))
-        .child(setting(ui, tr!(ui, "settings.lineHeight"), line_height))
-        .child(divider(ui))
-        .child(setting(
-            ui,
-            tr!(ui, "settings.interfaceFont"),
-            font_picker(ui, state, form, false, overlays),
-        ))
-        .child(divider(ui))
-        .child(setting(ui, tr!(ui, "settings.language"), language));
-    let palette = col()
-        .key("appearance-palette")
-        .gap(9.)
-        .w_full()
-        .child(themes(ui, form))
-        .child(setting(ui, tr!(ui, "settings.accent"), swatches(ui, form)));
+    let fonts = settings_card_group(
+        ui,
+        "appearance-fonts-heading",
+        tr!(ui, "settings.fonts"),
+        &PROMPT,
+        vec![
+            setting(
+                ui,
+                tr!(ui, "settings.terminalFont"),
+                font_picker(ui, state, form, true, overlays),
+            ),
+            setting(ui, tr!(ui, "settings.textSize"), size),
+            setting(ui, tr!(ui, "settings.lineHeight"), line_height),
+            setting(
+                ui,
+                tr!(ui, "settings.interfaceFont"),
+                font_picker(ui, state, form, false, overlays),
+            ),
+            setting(ui, tr!(ui, "settings.language"), language),
+        ],
+    )
+    .key("appearance-fonts");
+    let palette = accent_palette_card(ui, form);
     let sample = col()
         .key("appearance-sample")
         .w_full()
-        .gap(10.)
+        .gap(7.)
         .child(
             row()
-                .center_y()
                 .w_full()
-                .child(heading(tr!(ui, "settings.previewTitle")))
+                .min_h(32.)
+                .pl(2.)
+                .gap(7.)
+                .center_y()
+                .child(symbol(&PROMPT, 14., ui.accent).shrink_by(0.))
+                .child(
+                    text(tr!(ui, "settings.previewTitle"))
+                        .font(label_font(13., 620.))
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .truncate_fade(),
+                )
                 .child(el().grow(1.))
                 .child(reset(ui)),
         )
         .child(preview(ui, form));
-    let behavior = interactions(ui, state, form).key("appearance-interactions");
+    let behavior = interactions(ui, form).key("appearance-interactions");
     if ui.panel.width >= 880. {
         let half = |content: El| content.flex_basis(0.).min_w(0.).grow(1.);
         let pair = |a, b| {
             row()
                 .w_full()
-                .gap(if ui.panel.width >= 1080. { 64. } else { 32. })
+                .gap(if ui.panel.width >= 1080. { 32. } else { 24. })
                 .child(half(a))
                 .child(half(b))
         };
         col()
             .w_full()
-            .gap(43.)
+            .gap(24.)
             .child(pair(palette, sample).key("appearance-preview-row"))
             .child(pair(fonts, behavior).key("appearance-behavior-row"))
     } else if ui.panel.short {
         col()
             .w_full()
-            .gap(24.)
+            .gap(20.)
             .child(fonts)
             .child(palette)
             .child(sample)
@@ -2003,167 +1972,10 @@ fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec
     } else {
         col()
             .w_full()
-            .gap(24.)
+            .gap(20.)
             .child(palette)
-            .child(fonts)
             .child(sample)
+            .child(fonts)
             .child(behavior)
     }
-}
-
-fn themes(ui: &Ui, form: &SettingsForm) -> El {
-    let system = form.appearance.theme == Theme::System;
-    let toggle = button(ui, row())
-        .key("theme-system")
-        .role("switch")
-        .checked(system)
-        .label(tr!(ui, "settings.systemTheme"))
-        .radius(8.)
-        .gap(12.)
-        .center_y()
-        .h(30.)
-        .on_press(move |s: &mut AppState| {
-            if let Panel::Settings(f) = &mut s.panel {
-                f.appearance.theme = if system { Theme::Dark } else { Theme::System };
-                s.apply_settings_now();
-            }
-        })
-        .child(
-            text(tr!(ui, "settings.systemTheme"))
-                .font(label_font(12., 500.))
-                .color(ui.muted),
-        )
-        .child(
-            el().size(34., 20.)
-                .radius(10.)
-                .fill(if system { ui.accent } else { ui.track })
-                .child(
-                    el().key("theme-knob")
-                        .size(14., 14.)
-                        .mt(3.)
-                        .ml(if system { 17. } else { 3. })
-                        .radius(7.)
-                        .fill(if ui.dark { c(0xe6e8ef) } else { c(0xffffff) }),
-                ),
-        );
-    let mut cards = row().w_full().gap(8.);
-    for (key, name, theme, colors) in [
-        (
-            "theme-dark",
-            tr!(ui, "theme.dark"),
-            Theme::Dark,
-            [0x1b1e26, 0x14161c, 0xa599f5, 0x70788e],
-        ),
-        (
-            "theme-light",
-            tr!(ui, "theme.light"),
-            Theme::Light,
-            [0xfafafc, 0xebedf3, 0x6449c3, 0xa8afc0],
-        ),
-        (
-            "theme-forest",
-            tr!(ui, "theme.forest"),
-            Theme::Forest,
-            [0x1f2621, 0x181e1a, 0x67b88d, 0x788c7f],
-        ),
-    ] {
-        let [paper, side, accent, ink] = colors.map(c);
-        let selected = form.appearance.theme == theme
-            || (system && (if ui.dark { Theme::Dark } else { Theme::Light }) == theme);
-        let dash = |w: f32, color| el().w_full().max_w(w).h(3.).radius(1.5).fill(color);
-        let thumb = row()
-            .h(102.)
-            .w_full()
-            .fill(paper)
-            .radius(8.)
-            .clip_rounded(8.)
-            .border(1., ui.foreground.alpha(0.07))
-            .child(
-                col()
-                    .h_full()
-                    .w(32.)
-                    .gap(6.)
-                    .pt(7.)
-                    .px(6.)
-                    .fill(side)
-                    .child(
-                        row().h(8.).gap(3.).children(
-                            [0xe8777e, 0xe2b063, 0x5cb88a]
-                                .map(|t| el().size(4., 4.).radius(2.).fill(c(t))),
-                        ),
-                    )
-                    .child(dash(31., ink.alpha(0.46)))
-                    .child(dash(31., accent.alpha(0.62)).h(6.))
-                    .child(dash(30., ink.alpha(0.46))),
-            )
-            .child(
-                col()
-                    .grow(1.)
-                    .min_w(0.)
-                    .child(
-                        row()
-                            .h(17.)
-                            .w_full()
-                            .px(6.)
-                            .center_y()
-                            .fill(side)
-                            .child(dash(42., ink.alpha(0.36)).h(8.).radius(4.)),
-                    )
-                    .child(
-                        col()
-                            .w_full()
-                            .pt(8.)
-                            .px(8.)
-                            .gap(5.)
-                            .child(dash(43., accent))
-                            .child(dash(88., ink))
-                            .child(dash(56., ink.alpha(0.65)))
-                            .child(el().size(5., 8.).radius(1.).fill(accent)),
-                    ),
-            );
-        cards = cards.child(
-            button(ui, col())
-                .key(key)
-                .label(name)
-                .role("button")
-                .checked(selected)
-                .grow(1.)
-                .min_w(0.)
-                .flex_basis(0.)
-                .radius(11.)
-                .gap(2.)
-                .center()
-                .on_press(move |s: &mut AppState| {
-                    if let Panel::Settings(f) = &mut s.panel {
-                        f.appearance.theme = theme;
-                        s.apply_settings_now();
-                    }
-                })
-                .child(
-                    col()
-                        .w_full()
-                        .padding(4.)
-                        .radius(12.)
-                        .border(
-                            2.,
-                            if selected {
-                                ui.accent
-                            } else {
-                                rune::Color::TRANSPARENT
-                            },
-                        )
-                        .child(thumb),
-                )
-                .child(
-                    text(name)
-                        .font(label_font(12., if selected { 650. } else { 500. }))
-                        .color(if selected { ui.foreground } else { ui.muted }),
-                ),
-        );
-    }
-    col()
-        .w_full()
-        .gap(4.)
-        .child(setting(ui, tr!(ui, "settings.theme"), toggle).h(32.))
-        .child(cards)
 }

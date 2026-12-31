@@ -534,10 +534,7 @@ pub(crate) fn render_scene() -> bool {
     type Scene = (&'static str, fn(&mut HudState));
     const SCENES: &[Scene] = &[
         ("hud-zh", |s| *s = sample(Language::Chinese, Theme::Dark)),
-        ("hud-en", |s| *s = sample(Language::English, Theme::Light)),
-        ("hud-forest", |s| {
-            *s = sample(Language::Chinese, Theme::Forest)
-        }),
+        ("hud-en", |s| *s = sample(Language::English, Theme::Dark)),
     ];
     let mut args = std::env::args_os().skip(1).take_while(|a| a != "--");
     if !args.any(|a| a == "--scene")
@@ -573,7 +570,7 @@ mod tests {
         use crate::appearance::Theme;
         use crate::i18n::Language;
         for lang in [Language::Chinese, Language::English] {
-            for theme in [Theme::Dark, Theme::Light, Theme::Forest] {
+            for theme in [Theme::Dark] {
                 let mut s = sample(lang, theme);
                 let name = "release-上海-production-".repeat(8);
                 s.cards[0] = HudCard::new(1, AlertKind::Blocked, &name, "Inference", &name);

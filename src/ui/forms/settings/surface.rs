@@ -66,9 +66,33 @@ fn about(ui: &Ui) -> El {
         )
 }
 
+/// Whether the macOS-exclusive System Permissions tab should appear in the Settings nav.
+fn show_permissions_tab(state: &AppState) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        true
+    }
+    #[cfg(all(not(target_os = "macos"), test))]
+    {
+        state.permissions.core.platform() == crate::core::permissions::PermissionPlatform::MacOs
+    }
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    {
+        let _ = state;
+        false
+    }
+}
+
 /// Level-2 vertical navigation rail on the left side of Control Mode → Settings,
 /// adhering strictly to the Level-1 top tabs / Level-2 left tabs hierarchy.
-fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -> El {
+fn left_nav(
+    ui: &Ui,
+    state: &AppState,
+    current: SettingsTab,
+    compact_rail: bool,
+    sidebar_w: f32,
+) -> El {
     let mut nav = col()
         .key("settings-tabs")
         .role("group")
@@ -78,54 +102,96 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
         .min_h(0.)
         .shrink_by(0.)
         .px(if compact_rail { 6. } else { 10. })
-        .py(if ui.panel.short { 8. } else { 12. })
-        .gap(4.)
+        .py(if ui.panel.short { 6. } else { 12. })
+        .gap(if ui.panel.short { 2. } else { 4. })
+        .scroll(rune::ScrollSpec::default())
+        .scroll_fade(rune::ScrollFade::feather(8.))
         .radius(CARD_RADIUS)
         .clip_rounded(CARD_RADIUS)
         .fill(ui.panel_bg)
         .border(1., card_border_color(ui));
 
-    for (key, label, tab, icon) in [
+    let mut items: Vec<(
+        &'static str,
+        &'static str,
+        SettingsTab,
+        &'static rune::Icon,
+        bool,
+    )> = vec![
         (
             "appearance-tab",
             tr!(ui, "settings.appearance"),
             SettingsTab::Appearance,
             &PALETTE,
+            false,
+        ),
+        (
+            "general-tab",
+            tr!(ui, "settings.additional"),
+            SettingsTab::General,
+            &SLIDERS,
+            false,
         ),
         (
             "servers-tab",
             tr!(ui, "settings.servers"),
             SettingsTab::Servers,
             &SERVER,
+            false,
         ),
         (
             "shortcuts-tab",
             tr!(ui, "settings.shortcuts"),
             SettingsTab::Shortcuts,
             &KEYBOARD,
+            false,
         ),
+    ];
+    #[cfg(any(target_os = "macos", test))]
+    if show_permissions_tab(state) {
+        items.push((
+            "permissions-tab",
+            tr!(ui, "permissions.title"),
+            SettingsTab::Permissions,
+            &SHIELD_CHECK,
+            !state.permissions.core.is_ready(),
+        ));
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    let _ = show_permissions_tab(state);
+    items.extend([
         (
             "help-tab",
             tr!(ui, "settings.help"),
             SettingsTab::Help,
             &BOOK_OPEN,
+            false,
         ),
         (
             "logs-tab",
             tr!(ui, "settings.logs"),
             SettingsTab::Logs,
             &FILE_CODE,
+            false,
         ),
         (
             "about-tab",
             tr!(ui, "settings.about"),
             SettingsTab::About,
             &INFO,
+            false,
         ),
-    ] {
-        let active =
-            current == tab || (current == SettingsTab::General && tab == SettingsTab::Appearance);
-        let tone = if active { ui.accent } else { ui.muted };
+    ]);
+
+    for (key, label, tab, icon, attention) in items {
+        let active = current == tab;
+        let tone = if active {
+            ui.accent
+        } else if attention {
+            ui.warning
+        } else {
+            ui.muted
+        };
         let mut item = tooltip::attach_when(
             button(ui, row())
                 .key(key)
@@ -133,7 +199,8 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
                 .checked(active)
                 .label(label)
                 .w_full()
-                .h(34.)
+                .h(if ui.panel.short { 32. } else { 34. })
+                .shrink_by(0.)
                 .px(if compact_rail { 0. } else { 10. })
                 .gap(9.)
                 .center_y()
@@ -178,6 +245,9 @@ fn left_nav(ui: &Ui, current: SettingsTab, compact_rail: bool, sidebar_w: f32) -
                     .grow(1.)
                     .truncate_fade(),
             );
+            if attention {
+                item = item.child(el().size(6., 6.).shrink_by(0.).radius(3.).fill(ui.warning));
+            }
         }
         nav = nav.child(item);
     }
@@ -226,31 +296,16 @@ pub(in crate::ui::forms) fn surface(
                 SettingsTab::Appearance => appearance(cui, state, form, overlays),
                 SettingsTab::General => col()
                     .w_full()
-                    .gap(12.)
-                    .child(
-                        row()
-                            .gap(8.)
-                            .center_y()
-                            .w_full()
-                            .child(glyph_button(
-                                cui,
-                                "appearance-back",
-                                tr!(cui, "settings.appearance"),
-                                &BACK,
-                                |s, _| s.settings_tab(SettingsTab::Appearance),
-                            ))
-                            .child(
-                                lead(tr!(cui, "settings.additional"), open_config(cui))
-                                    .grow(1.)
-                                    .min_w(0.),
-                            ),
-                    )
+                    .gap(16.)
+                    .child(lead(tr!(cui, "settings.additional"), open_config(cui)))
                     .child(general(cui, state, form)),
                 SettingsTab::Shortcuts => col()
                     .gap(14.)
                     .w_full()
                     .child(lead(tr!(cui, "settings.shortcuts"), reset_shortcuts(cui)))
                     .child(shortcuts(cui, form)),
+                #[cfg(any(target_os = "macos", test))]
+                SettingsTab::Permissions => super::super::permissions::settings_view(cui, state),
                 SettingsTab::Help => help::view(cui),
                 SettingsTab::Logs => logs::view(cui, state, form),
                 SettingsTab::About | SettingsTab::Servers => unreachable!(),
@@ -258,7 +313,7 @@ pub(in crate::ui::forms) fn surface(
             let max_width = match form.tab {
                 SettingsTab::Appearance => 940.,
                 SettingsTab::Help | SettingsTab::Logs => 860.,
-                _ => 780.,
+                _ => 800.,
             };
             let margin = ((cui.panel.width - max_width) * 0.5).max(if cui.panel.width < 600. {
                 18.
@@ -317,7 +372,7 @@ pub(in crate::ui::forms) fn surface(
         .w_full()
         .min_h(0.)
         .grow(1.)
-        .child(left_nav(ui, form.tab, compact_rail, sidebar_w))
+        .child(left_nav(ui, state, form.tab, compact_rail, sidebar_w))
         .child(
             el().key("settings-rail-gap")
                 .w(DOCK_GAP)

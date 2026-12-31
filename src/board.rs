@@ -502,6 +502,79 @@ impl AppState {
         self.board_ui.reply_to = None;
     }
 
+    pub(crate) fn board_set_recipient(&mut self, target: &str) {
+        let clean = target.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            self.board_ui.composer_to = edit("all");
+        } else {
+            self.board_ui.composer_to = edit(clean);
+        }
+    }
+
+    pub(crate) fn workspace_terminal_handles(&self, page_id: &str) -> Vec<String> {
+        let Some(view) = self.pages.get(page_id) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &tab_id in &view.tabs {
+            if let Some(handle) = view
+                .tab_meta
+                .get(&tab_id)
+                .and_then(|meta| meta.handle.as_deref())
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                && seen.insert(handle.to_ascii_lowercase())
+            {
+                out.push(handle.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Best-effort live propagation of a renamed terminal handle to the owning daemon so
+    /// running shells/agents pick up the new identity without restarting the PTY.
+    pub(crate) fn sync_terminal_handle_to_daemon(&self, id: usize, handle: &str) {
+        #[cfg(not(unix))]
+        {
+            let _ = (id, handle);
+        }
+        #[cfg(unix)]
+        {
+            let Some(session) = self.session(id) else {
+                return;
+            };
+            let Some(daemon_id) = session.daemon_id() else {
+                return;
+            };
+            let page_id = session.page_id.clone();
+            let Some(page) = self.config.page(&page_id) else {
+                return;
+            };
+            let Ok(socket) = self.resolve_board_socket(&page.machine_id) else {
+                return;
+            };
+            let daemon_id = daemon_id.to_string();
+            let handle = handle.to_owned();
+            std::thread::spawn(move || {
+                if let Ok(mut client) = connect_board_client(&socket) {
+                    let _ = client.board_control(
+                        page_id,
+                        BoardControlOp {
+                            action: BoardControlAction::SetHandle {
+                                target_session_id: daemon_id.clone(),
+                                handle,
+                            },
+                            actor: "human".to_owned(),
+                            session_id: Some(daemon_id),
+                            reason: None,
+                        },
+                    );
+                }
+            });
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn board_set_composer_kind(&mut self, kind: MessageKind) {
         self.board_ui.composer_kind = kind;

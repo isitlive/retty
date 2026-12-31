@@ -39,3 +39,4 @@ pub const NOTIFY_CORE: WakeKey = WakeKey::new(15);
 pub const NOTIFY_PUSH: WakeKey = WakeKey::new(16);
 pub const TRAY: WakeKey = WakeKey::new(17);
 pub const NOTIFY_PREVIEW: WakeKey = WakeKey::new(18);
+pub const SWITCH_FLASH: WakeKey = WakeKey::new(19);

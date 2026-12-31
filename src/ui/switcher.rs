@@ -69,79 +69,108 @@ pub(in crate::ui) fn control_header(ui: &Ui, state: &AppState, active: ControlTa
     let compact = width < 700.;
     let icon_only = width < 416.;
 
-    let tab_item =
-        |key: &'static str, label: &'static str, icon: &'static rune::Icon, tab: ControlTab| {
-            let is_active = active == tab;
-            let tone = if is_active { ui.accent } else { ui.muted };
-            let (marker, detail) = match tab {
-                ControlTab::Graph => (
-                    chrome::terminal_mark(ui).map(|tone| ("control-graph-attention", tone)),
-                    chrome::attention_summary(ui, true, false),
-                ),
-                #[cfg(unix)]
-                ControlTab::Inbox => (
-                    chrome::file_mark(ui).map(|tone| ("control-files-attention", tone)),
-                    chrome::attention_summary(ui, false, true),
-                ),
-                ControlTab::Settings => (None, String::new()),
-            };
-            let mut item = tooltip::attach_when(
-                button(ui, row())
-                    .key(key)
-                    .role("tab")
-                    .checked(is_active)
-                    .label(tooltip::lines([label, detail.as_str()]))
-                    .h(30.)
-                    .px(if icon_only || compact { 8. } else { 10. })
-                    .gap(6.)
-                    .center()
-                    .radius(7.)
-                    .clip_rounded(7.)
-                    .fill(rune::Color::TRANSPARENT)
-                    .hover(ui.foreground.alpha(0.055))
-                    .shrink_by(0.)
-                    .on_press(move |s: &mut AppState| match tab {
-                        ControlTab::Graph => s.switch_control_tab(OverviewTab::Graph),
-                        #[cfg(unix)]
-                        ControlTab::Inbox => s.switch_control_tab(OverviewTab::Inbox),
-                        ControlTab::Settings => s.switch_to_settings_tab(),
-                    }),
-                icon_only,
-                label,
-            );
-            if is_active {
-                let mut active_pill = col()
-                    .key(format!("{key}-pill"))
-                    .inert()
-                    .absolute(0., 0.)
-                    .w_full()
-                    .h_full()
-                    .radius(7.)
-                    .fill(ui.foreground.alpha(0.09));
-                if !ui.reduce_motion {
-                    active_pill = active_pill
-                        .matched("control-tab-pill")
-                        .matched_in_place()
-                        .matched_motion(Spring::snappy(0.24, 0.05));
-                }
-                item = item.child(active_pill);
+    let tab_item = |key: &'static str,
+                    label: &'static str,
+                    icon: &'static rune::Icon,
+                    tab: ControlTab| {
+        let is_active = active == tab;
+        let tone = if is_active { ui.accent } else { ui.muted };
+        #[cfg(unix)]
+        let file_badge = (tab == ControlTab::Inbox)
+            .then(|| chrome::file_badge(ui))
+            .flatten();
+        let (marker, detail) = match tab {
+            ControlTab::Graph => (
+                chrome::terminal_mark(ui).map(|tone| ("control-graph-attention", tone)),
+                chrome::attention_summary(ui, true, false),
+            ),
+            #[cfg(unix)]
+            ControlTab::Inbox => (
+                icon_only
+                    .then(|| chrome::file_mark(ui).map(|tone| ("control-files-attention", tone)))
+                    .flatten(),
+                chrome::attention_summary(ui, false, true),
+            ),
+            ControlTab::Settings => (None, String::new()),
+        };
+        let mut item = tooltip::attach_when(
+            button(ui, row())
+                .key(key)
+                .role("tab")
+                .checked(is_active)
+                .label(tooltip::lines([label, detail.as_str()]))
+                .h(30.)
+                .px(if icon_only || compact { 8. } else { 10. })
+                .gap(6.)
+                .center()
+                .radius(7.)
+                .clip_rounded(7.)
+                .fill(rune::Color::TRANSPARENT)
+                .hover(ui.foreground.alpha(0.055))
+                .shrink_by(0.)
+                .on_press(move |s: &mut AppState| match tab {
+                    ControlTab::Graph => s.switch_control_tab(OverviewTab::Graph),
+                    #[cfg(unix)]
+                    ControlTab::Inbox => s.switch_control_tab(OverviewTab::Inbox),
+                    ControlTab::Settings => s.switch_to_settings_tab(),
+                }),
+            icon_only,
+            label,
+        );
+        if is_active {
+            let mut active_pill = col()
+                .key(format!("{key}-pill"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(7.)
+                .fill(ui.foreground.alpha(0.09));
+            if !ui.reduce_motion {
+                active_pill = active_pill
+                    .matched("control-tab-pill")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.24, 0.05));
             }
-            item = item.child(tooltip::attach_when(
-                chrome::marked_icon(ui, icon, tone, marker).key(format!("{key}-icon")),
-                !detail.is_empty(),
-                detail,
-            ));
-            if !icon_only {
+            item = item.child(active_pill);
+        }
+        item = item.child(tooltip::attach_when(
+            chrome::marked_icon(ui, icon, tone, marker).key(format!("{key}-icon")),
+            !detail.is_empty(),
+            detail,
+        ));
+        if !icon_only {
+            item = item.child(
+                text(label)
+                    .key(format!("{key}-label"))
+                    .font(label_font(13., if is_active { 620. } else { 520. }))
+                    .color(if is_active { ui.foreground } else { ui.muted })
+                    .nowrap(),
+            );
+            #[cfg(unix)]
+            if let Some((count, badge_tone)) = file_badge {
                 item = item.child(
-                    text(label)
-                        .key(format!("{key}-label"))
-                        .font(label_font(13., if is_active { 620. } else { 520. }))
-                        .color(if is_active { ui.foreground } else { ui.muted })
-                        .nowrap(),
+                    row()
+                        .key("control-files-badge")
+                        .shrink_by(0.)
+                        .h(18.)
+                        .min_w(18.)
+                        .px(5.)
+                        .center()
+                        .radius(9.)
+                        .fill(badge_tone.alpha(if ui.dark { 0.20 } else { 0.14 }))
+                        .border(1., badge_tone.alpha(0.38))
+                        .child(
+                            text(chrome::badge_count_text(count))
+                                .font(label_font(10.5, 650.).mono())
+                                .color(badge_tone)
+                                .nowrap(),
+                        ),
                 );
             }
-            item
-        };
+        }
+        item
+    };
 
     let mut nav = row()
         .key("control-mode-tabs")

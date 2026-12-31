@@ -18,10 +18,13 @@ mod history;
 #[cfg(unix)]
 mod hosts;
 #[cfg(unix)]
-use retty_daemon::{graphics, hyperlinks};
+use retty_daemon::{graphics, handles, hyperlinks};
 #[cfg(unix)]
 mod file_drop;
 mod file_links;
+#[cfg(not(unix))]
+#[path = "../daemon/src/handles.rs"]
+mod handles;
 #[cfg(not(unix))]
 #[path = "../daemon/src/hyperlinks.rs"]
 mod hyperlinks;
@@ -35,6 +38,7 @@ mod menu;
 mod network_state;
 mod notify;
 mod paste;
+#[cfg(any(target_os = "macos", test))]
 mod permissions;
 #[cfg(unix)]
 mod pictures;
@@ -85,19 +89,11 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
         .chrome(ui::CHROME)
         .on_ime(AppState::on_ime)
         .on_modifiers(|state, mods, _| state.pane_modifiers(mods))
-        .on_focus(|state, focused, _| {
-            let regained = focused && !state.window_focused;
-            state.window_focused = focused;
-            if !focused {
-                state.selection_scroll = None;
-                state.pointer_cell = None;
-                state.pane_modifiers(rune::Mods::NONE);
-            }
-            if regained {
-                #[cfg(unix)]
-                state.network_changed();
-                state.permissions_window_focused();
-            }
+        .on_focus(|state, focused, tx| {
+            state.on_window_focus_changed(focused, tx.clock());
+        })
+        .on_clipboard_change(|state, tx| {
+            state.handle_clipboard_change(tx.clock());
         })
 }
 

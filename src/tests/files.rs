@@ -92,11 +92,19 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
         "Work Mode chrome must not display an ambiguous numeric unread badge"
     );
     assert!(
-        rt.find("control-attention-dot").is_none(),
-        "routine received files without pending/failed action stay silent on top-left chrome"
+        rt.find("control-attention-dot").is_some(),
+        "newly received unread files surface on top-left Overview switch"
+    );
+    assert!(
+        rt.find("work-inbox-badge").is_some(),
+        "newly received unread files surface a direct File Transfer pill in Work Mode"
     );
     press_button(&mut rt, "quick-switch");
     rt.frame(0.3);
+    assert!(
+        rt.find("control-files-badge").is_some(),
+        "Control Mode File Transfer tab displays unread count badge"
+    );
     press_button(&mut rt, "control-tab-inbox");
     rt.frame(0.5);
     rt.frame(0.5);
@@ -886,4 +894,79 @@ fn send_button_opens_dropzone_without_dialog_and_escape_unwinds_layers() {
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.4);
     assert!(matches!(rt.state.panel, app::Panel::None));
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_inbox_badge_shows_on_files_tab_and_persists_across_workspaces() {
+    use crate::inbox::{Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+
+    let mut state = state_with_terminal();
+    let dir = tempfile::tempdir().unwrap();
+    state.inbox.root = dir.path().to_path_buf();
+    let first_page = state.active_page_id();
+    let second_page = state.config.new_page("local").unwrap();
+    state.select_page(&second_page);
+    state.add_terminal();
+    let second_term = state.focused_id().unwrap();
+    state.select_page(&first_page);
+
+    state.inbox.entries.push(Entry {
+        phase: Phase::Received,
+        unread: true,
+        record: Record {
+            host: "local".into(),
+            machine: "Build".into(),
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: "artifact.tar.gz".into(),
+                bytes: 4096,
+                sha256: "b".repeat(64),
+                created_at: 1,
+            },
+            received_at: Some(1),
+        },
+    });
+
+    let mut rt = runtime(state);
+    rt.frame(0.1);
+
+    // Horizontal Work Mode shows the unread inbox badge & Overview attention dot.
+    assert!(rt.find("work-inbox-badge").is_some());
+    assert!(rt.find("control-attention-dot").is_some());
+
+    // Open Overview: File Transfer tab carries its own numeric badge pill.
+    press_button(&mut rt, "quick-switch");
+    rt.frame(0.2);
+    assert!(rt.find("control-files-badge").is_some());
+
+    // Jump through Overview into a different workspace's terminal page: badge persists.
+    press_button(&mut rt, &format!("overview-terminal-{second_term}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.active_page_id(), second_page);
+    assert!(rt.find("work-inbox-badge").is_some());
+    assert!(rt.find("control-attention-dot").is_some());
+
+    // Vertical tab layout also displays the global File Transfer badge pill.
+    rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Vertical);
+    rt.frame(0.2);
+    assert!(rt.find("work-inbox-badge").is_some());
+    assert!(rt.find("control-attention-dot").is_some());
+
+    // Clicking the badge jumps straight to File Transfer; marking read clears all badges.
+    press_button(&mut rt, "work-inbox-badge");
+    rt.frame(0.2);
+    assert!(rt.state.inbox_open());
+    assert!(rt.find("control-files-badge").is_some());
+
+    rt.update(|s, _| {
+        s.inbox.entries[0].unread = false;
+    });
+    rt.frame(0.2);
+    assert!(rt.find("control-files-badge").is_none());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.find("work-inbox-badge").is_none());
+    assert!(rt.find("control-attention-dot").is_none());
 }

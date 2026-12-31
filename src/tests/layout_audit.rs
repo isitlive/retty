@@ -520,17 +520,15 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
         (1280.0_f32, 800.0_f32, 2.0_f32),
     ];
 
-    use crate::appearance::Theme;
-    for (theme, dark) in [
-        (Theme::Dark, true),
-        (Theme::Light, false),
-        (Theme::Forest, true),
-        (Theme::System, false),
-        (Theme::System, true),
+    use crate::appearance::{Accent, Theme};
+    for (theme, accent, dark) in [
+        (Theme::Dark, Accent::Violet, true),
+        (Theme::Dark, Accent::Teal, true),
     ] {
         for (w, h, scale) in viewports {
             let mut cfg = local_config();
             cfg.appearance.theme = theme;
+            cfg.appearance.accent = accent;
             cfg.reduce_motion = true;
             let mut gpu = config::Machine::ssh(
                 "超长服务器名称-gpu-cluster-production-01",
@@ -724,13 +722,20 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             rt.state.dismiss_control_modal();
             rt.state.close_panel();
 
-            // 4. Settings dialog (all tabs including Help guide).
+            // 4. Settings dialog (all tabs including Help guide and macOS Permissions).
+            rt.state.permissions = crate::permissions::PermissionsRuntime::new(
+                crate::core::permissions::PermissionPlatform::MacOs,
+                env!("CARGO_PKG_VERSION"),
+                None,
+                rt.state.wake.clone(),
+            );
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
                 manage::SettingsTab::About,
                 manage::SettingsTab::General,
                 manage::SettingsTab::Shortcuts,
+                manage::SettingsTab::Permissions,
                 manage::SettingsTab::Help,
                 manage::SettingsTab::Logs,
                 manage::SettingsTab::Servers,
@@ -738,7 +743,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 rt.update(|s, _| s.settings_tab(tab));
                 assert_clean_frame(
                     &mut rt,
-                    &format!("settings-{tab:?}(theme={theme:?},dark={dark})"),
+                    &format!("settings-{tab:?}(theme={theme:?},accent={accent:?})"),
                     (w, h),
                 );
                 if tab == manage::SettingsTab::Servers {
@@ -746,7 +751,9 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Servers-{target}(theme={theme:?},dark={dark})"),
+                            &format!(
+                                "settings-Servers-{target}(theme={theme:?},accent={accent:?})"
+                            ),
                             (w, h),
                         );
                     }
@@ -754,11 +761,16 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             }
             // Audit English labels on newly added/modified tabs as well.
             rt.state.config.appearance.language = crate::i18n::Language::English;
-            for tab in [manage::SettingsTab::General, manage::SettingsTab::Servers] {
+            for tab in [
+                manage::SettingsTab::Appearance,
+                manage::SettingsTab::General,
+                manage::SettingsTab::Permissions,
+                manage::SettingsTab::Servers,
+            ] {
                 rt.update(|s, _| s.settings_tab(tab));
                 assert_clean_frame(
                     &mut rt,
-                    &format!("settings-{tab:?}-en(theme={theme:?},dark={dark})"),
+                    &format!("settings-{tab:?}-en(theme={theme:?},accent={accent:?})"),
                     (w, h),
                 );
                 if tab == manage::SettingsTab::Servers {
@@ -766,7 +778,9 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                         rt.update(|_, tx| tx.scroll_into_view(target));
                         assert_clean_frame(
                             &mut rt,
-                            &format!("settings-Servers-en-{target}(theme={theme:?},dark={dark})"),
+                            &format!(
+                                "settings-Servers-en-{target}(theme={theme:?},accent={accent:?})"
+                            ),
                             (w, h),
                         );
                     }

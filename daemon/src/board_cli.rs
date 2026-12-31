@@ -38,7 +38,7 @@ pub(crate) const BOARD_HELP: &str = "Workspace Blackboard (`retty board <subcomm
   retty board limit N [--from NAME] [--board ID] [--json]
   retty board tail [-f|--follow] [--tail N] [--include-pins] [--board ID]
 
-Defaults: --board uses $RETTY_WORKSPACE_ID (fallback `default`); --from / --for fall back to $RETTY_AGENT_NAME.";
+Defaults: --board uses $RETTY_WORKSPACE_ID (fallback `default`); --from / --for default to this terminal's handle ($RETTY_HANDLE / $RETTY_AGENT_NAME).";
 
 const WAIT_TIMEOUT_EXIT_CODE: i32 = 124;
 
@@ -122,10 +122,27 @@ fn resolve_board_id(explicit: Option<String>) -> io::Result<String> {
 }
 
 fn env_agent_name() -> Option<String> {
-    std::env::var("RETTY_AGENT_NAME")
+    std::env::var("RETTY_HANDLE")
         .ok()
-        .map(|s| s.trim().to_owned())
+        .or_else(|| std::env::var("RETTY_AGENT_NAME").ok())
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn resolve_live_identity(client: &mut Client) -> Option<String> {
+    if let Some(sid) = env_session_id()
+        && let Ok(parsed) = uuid::Uuid::parse_str(&sid)
+        && let Ok(sessions) = client.list()
+        && let Some(handle) = sessions
+            .into_iter()
+            .find(|s| s.id == parsed)
+            .and_then(|s| s.handle)
+            .map(|h| h.trim().trim_start_matches('@').to_owned())
+            .filter(|h| !h.is_empty())
+    {
+        return Some(handle);
+    }
+    env_agent_name()
 }
 
 fn env_session_id() -> Option<String> {
@@ -340,6 +357,22 @@ fn print_snapshot(snap: &BoardSnapshot, full: bool) {
             snap.total_messages,
             rounds
         );
+    }
+    if !snap.members.is_empty() {
+        let formatted: Vec<String> = snap
+            .members
+            .iter()
+            .map(|m| {
+                if m.waiting {
+                    format!("@{} (waiting)", m.handle)
+                } else if m.online {
+                    format!("@{} (online)", m.handle)
+                } else {
+                    format!("@{}", m.handle)
+                }
+            })
+            .collect();
+        println!("members: {}", formatted.join(", "));
     }
     if let Some(warn) = &snap.round_warning {
         println!("\n> WARNING: {warn}");
@@ -852,11 +885,12 @@ pub(crate) fn run_board_cli(
                     "provide BODY as an argument, via --file PATH, via stdin, or pass --clear",
                 ));
             };
+            let mut client = connect()?;
             let actor = from
-                .or_else(env_agent_name)
+                .or_else(|| resolve_live_identity(&mut client))
                 .unwrap_or_else(|| "human".to_owned());
             let board_id = resolve_board_id(board)?;
-            let res = connect()?.board_pin(
+            let res = client.board_pin(
                 board_id,
                 BoardPinOp {
                     key,
@@ -934,11 +968,16 @@ pub(crate) fn run_board_cli(
             if body.is_some() && file.is_some() {
                 return Err(invalid("pass either --body or --file, not both"));
             }
+            let mut client = connect()?;
             let from = from
-                .or_else(env_agent_name)
-                .ok_or_else(|| invalid("missing --from NAME (or set RETTY_AGENT_NAME)"))?;
+                .or_else(|| resolve_live_identity(&mut client))
+                .ok_or_else(|| {
+                    invalid(
+                        "missing --from NAME (or run inside a Retty terminal / set RETTY_HANDLE)",
+                    )
+                })?;
             if to.is_empty() {
-                return Err(invalid("missing --to NAME (e.g. --to claude or --to all)"));
+                return Err(invalid("missing --to NAME (e.g. --to mochi or --to all)"));
             }
             let resolved_body = if let Some(path) = file {
                 read_body_from_file(Path::new(&path))?
@@ -957,7 +996,7 @@ pub(crate) fn run_board_cli(
                     invalid("provide --summary TEXT or a non-empty Markdown body via --body/--file/stdin")
                 })?;
             let board_id = resolve_board_id(board)?;
-            let res = connect()?.board_post(
+            let res = client.board_post(
                 board_id,
                 BoardPostRequest {
                     from,
@@ -983,6 +1022,19 @@ pub(crate) fn run_board_cli(
                 );
                 if res.lifecycle == BoardLifecycle::Paused {
                     println!("note: board is currently paused");
+                }
+                if !res.unknown_recipients.is_empty() {
+                    let active = res
+                        .active_members
+                        .iter()
+                        .map(|h| format!("@{h}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "warning: recipient(s) not currently on active roster: {} (active: {})",
+                        res.unknown_recipients.join(", "),
+                        active
+                    );
                 }
                 if let Some(warn) = &res.round_warning {
                     println!("warning: {warn}");
@@ -1025,11 +1077,16 @@ pub(crate) fn run_board_cli(
                     _ => return Err(invalid(format!("unknown option for `board wait`: {s}"))),
                 }
             }
+            let mut client = connect()?;
             let recipient = recipient
-                .or_else(env_agent_name)
-                .ok_or_else(|| invalid("missing --for NAME (or set RETTY_AGENT_NAME)"))?;
+                .or_else(|| resolve_live_identity(&mut client))
+                .ok_or_else(|| {
+                    invalid(
+                        "missing --for NAME (or run inside a Retty terminal / set RETTY_HANDLE)",
+                    )
+                })?;
             let board_id = resolve_board_id(board)?;
-            let res = connect()?.board_wait(
+            let res = client.board_wait(
                 board_id,
                 BoardWaitRequest {
                     recipient: recipient.clone(),

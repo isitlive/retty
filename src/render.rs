@@ -22,29 +22,16 @@ pub struct Palette {
 
 impl Default for Palette {
     fn default() -> Self {
-        Self::theme(true, false, 0xb5a2ff)
+        Self::dark(0xb5a2ff)
     }
 }
 
 impl Palette {
     pub fn from_appearance(
         appearance: &crate::appearance::Appearance,
-        system_dark: bool,
+        _system_dark: bool,
     ) -> (bool, Self) {
-        use crate::appearance::Theme;
-        let dark = match appearance.theme {
-            Theme::System => system_dark,
-            Theme::Light => false,
-            Theme::Dark | Theme::Forest => true,
-        };
-        (
-            dark,
-            Self::theme(
-                dark,
-                appearance.theme == Theme::Forest,
-                appearance.accent.color(dark),
-            ),
-        )
+        (true, Self::dark(appearance.accent.color(true)))
     }
 
     pub fn colors(self) -> crate::queries::Colors {
@@ -54,30 +41,15 @@ impl Palette {
         output
     }
 
-    pub fn theme(dark: bool, forest: bool, cursor: u32) -> Self {
-        let color = |night, day, pine| {
-            if forest {
-                pine
-            } else if dark {
-                night
-            } else {
-                day
-            }
-        };
+    pub fn dark(cursor: u32) -> Self {
         Self {
-            foreground: color(0xdce0ea, 0x222535, 0xdde3d8),
-            background: color(0x1b1e26, 0xfafafc, 0x1f2621),
+            foreground: 0xdce0ea,
+            background: 0x1b1e26,
             cursor,
-            preedit: color(0x89b4ec, 0x20559d, 0x88b4c4),
-            selection: color(0x363b52, 0xdad7f9, 0x35483e),
-            search: color(0x6e5428, 0xffdf91, 0x6f582a),
-            ansi: if forest {
-                &FOREST_ANSI
-            } else if dark {
-                &ANSI
-            } else {
-                &LIGHT_ANSI
-            },
+            preedit: 0x89b4ec,
+            selection: 0x363b52,
+            search: 0x6e5428,
+            ansi: &ANSI,
         }
     }
 }
@@ -86,17 +58,6 @@ impl Palette {
 const ANSI: [u32; 16] = [
     0x2d3242, 0xe57b88, 0x78be8c, 0xdfc07c, 0x7aa8ea, 0xb49ae8, 0x6ec0c8, 0xc6cbd9, //
     0x737c96, 0xf08e9a, 0x8fd0a1, 0xedd08e, 0x92bbf4, 0xc5aff2, 0x85d2d8, 0xe6e9f2,
-];
-
-/// Harmonious warm-pine ANSI palette tuned for the Forest theme (`#1f2621`).
-const FOREST_ANSI: [u32; 16] = [
-    0x333e37, 0xe28082, 0x83be8b, 0xdfc280, 0x7daec9, 0xc49ec4, 0x73b9a8, 0xc7cfc4, //
-    0x7a8b80, 0xec9395, 0x99cf9f, 0xecd293, 0x93c1da, 0xd4b1d4, 0x88cab9, 0xe3e8df,
-];
-
-const LIGHT_ANSI: [u32; 16] = [
-    0x1a1d24, 0xb42a37, 0x18723e, 0x885800, 0x245cb0, 0x853ba0, 0x08727d, 0x616775, 0x686e7d,
-    0xc7343a, 0x278348, 0x986007, 0x2e66cf, 0x924bbd, 0x127888, 0x333a48,
 ];
 
 use crate::queries::indexed;

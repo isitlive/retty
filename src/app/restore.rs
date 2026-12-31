@@ -294,7 +294,37 @@ impl AppState {
                 .or_else(|| view.tabs.first().copied());
             for (key, meta) in &runtime.tab_meta {
                 if let Some(&id) = by_daemon_id.get(key) {
-                    view.tab_meta.insert(id, meta.clone());
+                    let mut restored = meta.clone();
+                    if restored.handle.is_none()
+                        && let Some(info) = infos.iter().find(|info| info.id.to_string() == *key)
+                    {
+                        restored.handle = info.handle.clone();
+                    }
+                    view.tab_meta.insert(id, restored);
+                }
+            }
+            // Ensure every restored tab has a unique readable signature handle.
+            let tab_ids: Vec<usize> = view.tabs.clone();
+            for tab_id in tab_ids {
+                if view
+                    .tab_meta
+                    .get(&tab_id)
+                    .and_then(|m| m.handle.as_deref())
+                    .is_none()
+                {
+                    let from_daemon = infos
+                        .iter()
+                        .find(|info| by_daemon_id.get(&info.id.to_string()) == Some(&tab_id))
+                        .and_then(|info| info.handle.clone());
+                    let handle = from_daemon.unwrap_or_else(|| {
+                        let used: Vec<&str> = view
+                            .tab_meta
+                            .values()
+                            .filter_map(|m| m.handle.as_deref())
+                            .collect();
+                        crate::handles::pick_unique_handle(used, crate::handles::random_seed())
+                    });
+                    view.tab_meta.entry(tab_id).or_default().handle = Some(handle);
                 }
             }
             // Old runtimes have no metadata and retain their exact tab order.

@@ -176,6 +176,9 @@ pub struct AppState {
     #[cfg(unix)]
     pub(crate) upload_cancels: HashMap<usize, crate::upload::Cancellation>,
     pub notice: Option<Toast>,
+    pub(crate) notice_seq: u64,
+    last_copy_toast_at: Option<f64>,
+    last_focus_regained_at: Option<f64>,
     pub(crate) error_seq: u64,
     pub active_errors: Vec<crate::debug_log::ActiveError>,
     pub(crate) debug_log_errors_only: bool,
@@ -207,6 +210,9 @@ pub struct AppState {
     last_exit_check: f64,
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
+    /// Brief perimeter glow when focus moves to another terminal: `(terminal_id, seq, until_clock)`.
+    pub(crate) switch_flash: Option<(usize, u64, Option<f64>)>,
+    switch_flash_seq: u64,
     pub pending_paste: Option<PendingPaste>,
     pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
@@ -254,8 +260,9 @@ pub struct AppState {
     pub search: Option<Search>,
     /// A work page being renamed in the sidebar.
     pub renaming: Option<(String, TextEdit)>,
-    /// A terminal tab being renamed inline in the tab bar.
+    /// A terminal tab being renamed (or having its `@handle` edited) inline in the tab bar.
     pub tab_renaming: Option<(usize, TextEdit)>,
+    pub(crate) tab_renaming_handle: bool,
     /// Unsaved `~/.ssh/config` aliases loaded asynchronously for the Connect Omnibox.
     pub(crate) ssh_candidates: Vec<crate::config::Machine>,
     pub(crate) ssh_picker_rx: Option<std::sync::mpsc::Receiver<Vec<crate::config::Machine>>>,
@@ -270,8 +277,6 @@ pub struct AppState {
     pub control_modal: Option<ControlModal>,
     /// Preserve sibling modal while switching between Quick Connect and SSH Import.
     pub(crate) server_other_modal: Option<ControlModal>,
-    /// Remember Settings when opening the Permissions view from inside Settings.
-    pub(crate) permissions_return_settings: Option<Box<crate::manage::SettingsForm>>,
     /// Resizable width ratio for the right-side inspector card in Overview Graph.
     pub(crate) overview_detail_ratio: f32,
     /// Active drag anchor `(start_window_x, start_ratio)` for the Overview split divider.
@@ -327,6 +332,7 @@ pub struct AppState {
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
+    #[cfg(any(target_os = "macos", test))]
     pub permissions: crate::permissions::PermissionsRuntime,
     pub(crate) net_ui: crate::network_state::AppNetworkState,
     last_tools_tick: f64,
@@ -541,6 +547,7 @@ pub enum Panel {
     TerminalMenu(usize),
     SplitComposer,
     Settings(Box<crate::manage::SettingsForm>),
+    #[cfg(any(target_os = "macos", test))]
     Permissions {
         onboarding: bool,
     },
@@ -560,6 +567,7 @@ impl AppState {
             }
         });
         state.updater = crate::update::Manager::new(true);
+        #[cfg(target_os = "macos")]
         state.start_permissions_startup_probe();
         state
     }
@@ -585,6 +593,7 @@ impl AppState {
         {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
+        #[cfg(any(target_os = "macos", test))]
         state.permissions.set_waker(wake.clone());
         state.wake = wake;
         state.persistence = Some(persistence);
@@ -669,6 +678,7 @@ impl AppState {
         let notify_focused_sound = config.notify_focused_sound;
         let notify_delay_secs = config.notify_delay_secs;
         let notify_scope = config.notify_scope;
+        #[cfg(any(target_os = "macos", test))]
         let permissions_checked_version = config.permissions_checked_version.clone();
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
@@ -717,6 +727,9 @@ impl AppState {
             #[cfg(unix)]
             upload_cancels: HashMap::new(),
             notice: None,
+            notice_seq: 0,
+            last_copy_toast_at: None,
+            last_focus_regained_at: None,
             error_seq: 0,
             active_errors: Vec::new(),
             debug_log_errors_only: false,
@@ -736,6 +749,8 @@ impl AppState {
             tab_title_cache: std::cell::RefCell::new(crate::tab_title::TabTitleCache::default()),
             last_exit_check: -1.0,
             bell_flash: HashMap::new(),
+            switch_flash: None,
+            switch_flash_seq: 0,
             pending_paste: None,
             closing: None,
             #[cfg(unix)]
@@ -771,6 +786,7 @@ impl AppState {
             search: None,
             renaming: None,
             tab_renaming: None,
+            tab_renaming_handle: false,
             ssh_candidates: Vec::new(),
             ssh_picker_rx: None,
             ssh_loading: false,
@@ -778,7 +794,6 @@ impl AppState {
             panel: Panel::None,
             control_modal: None,
             server_other_modal: None,
-            permissions_return_settings: None,
             overview_detail_ratio: 0.36,
             overview_detail_drag: None,
             overview_detail_at_limit: false,
@@ -821,6 +836,7 @@ impl AppState {
             last_clock: 0.0,
             scratch: TextEdit::new(""),
             updater: crate::update::Manager::new(false),
+            #[cfg(any(target_os = "macos", test))]
             permissions: crate::permissions::PermissionsRuntime::new(
                 crate::permissions::current_platform(),
                 env!("CARGO_PKG_VERSION"),
@@ -880,10 +896,23 @@ impl AppState {
         } else {
             (self.config.font_size + delta).clamp(8.0, 32.0)
         };
-        if size != self.config.font_size {
+        let changed = size != self.config.font_size;
+        if changed {
             self.config.font_size = size;
             self.reapply_terminal_metrics();
             self.save();
+        }
+        if changed || delta == 0.0 {
+            let formatted = if (size - size.round()).abs() < 0.05 {
+                format!("{}", size.round() as i32)
+            } else {
+                format!("{size:.1}")
+            };
+            if delta == 0.0 {
+                self.inform(tr!("terminal.fontSizeReset", size = formatted));
+            } else {
+                self.inform(tr!("terminal.fontSize", size = formatted));
+            }
         }
     }
 
@@ -1375,6 +1404,7 @@ impl AppState {
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn acknowledge(&mut self, message: impl Into<String>) {
+        self.last_copy_toast_at = Some(self.last_clock);
         self.show_status(ToastCue::Confirmed, message);
     }
 
@@ -1385,12 +1415,69 @@ impl AppState {
     pub(crate) fn show_status(&mut self, cue: ToastCue, message: impl Into<String>) {
         let message = message.into();
         crate::debug_log::log(retty_net::diag::LogLevel::Info, "app.notice", &message);
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
         self.notice = Some(Toast {
             message,
             warning: false,
             cue,
             until: None,
         });
+    }
+
+    pub(crate) fn trigger_switch_flash(&mut self, id: usize) {
+        self.switch_flash_seq = self.switch_flash_seq.wrapping_add(1).max(1);
+        self.switch_flash = Some((id, self.switch_flash_seq, None));
+    }
+
+    /// Handles window activation/deactivation from the host OS.
+    pub(crate) fn on_window_focus_changed(&mut self, focused: bool, clock: f64) {
+        let regained = focused && !self.window_focused;
+        self.window_focused = focused;
+        if !focused {
+            self.selection_scroll = None;
+            self.pointer_cell = None;
+            self.pane_modifiers(rune::Mods::NONE);
+        }
+        if regained {
+            self.last_focus_regained_at = Some(clock);
+            #[cfg(unix)]
+            self.network_changed();
+            #[cfg(any(target_os = "macos", test))]
+            self.permissions_window_focused();
+            if self.pane_unobscured()
+                && self.machine_home.is_none()
+                && let Some(id) = self.focused_id()
+            {
+                self.trigger_switch_flash(id);
+            }
+        }
+    }
+
+    /// Captures OS clipboard writes occurring while Retty is focused (such as `⌘C` inside
+    /// text inputs or local CLI/TUI tools calling `pbcopy`), while ignoring background copies
+    /// from other apps and preserving specific toasts emitted by Retty's own `tx.copy`.
+    pub(crate) fn handle_clipboard_change(&mut self, clock: f64) {
+        if !self.window_focused {
+            return;
+        }
+        if self
+            .last_focus_regained_at
+            .is_some_and(|at| (clock - at) < 0.45)
+        {
+            return;
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| !n.warning && n.until.is_none())
+            || self
+                .last_copy_toast_at
+                .is_some_and(|at| (clock - at) >= 0.0 && (clock - at) < 0.65)
+        {
+            return;
+        }
+        self.last_copy_toast_at = Some(clock);
+        self.show_status(ToastCue::Confirmed, tr!("terminal.copied"));
     }
 
     pub fn warn(&mut self, message: impl Into<String>) {
@@ -1424,6 +1511,7 @@ impl AppState {
             source,
             &message,
         );
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
         self.notice = Some(Toast {
             message,
             warning: true,
@@ -1541,6 +1629,7 @@ impl AppState {
 
     pub fn clear_debug_logs(&mut self) {
         crate::debug_log::clear_ring();
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
         self.notice = Some(Toast {
             message: tr!("logs.cleared").into(),
             warning: false,
@@ -1595,6 +1684,9 @@ impl AppState {
 
     pub(crate) fn purge_session_state(&mut self, id: usize, clear_notifications: bool) {
         self.net_ui.remove_terminal(id);
+        if self.switch_flash.is_some_and(|(sid, _, _)| sid == id) {
+            self.switch_flash = None;
+        }
         if self.closing.as_ref().is_some_and(|r| r.id == id) {
             self.closing = None;
         }
@@ -1611,6 +1703,7 @@ impl AppState {
             .is_some_and(|(tid, _)| *tid == id)
         {
             self.tab_renaming = None;
+            self.tab_renaming_handle = false;
         }
         if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
             self.cancel_ime();
@@ -1798,7 +1891,10 @@ impl AppState {
             changed |= form.poll(&self.config);
         }
         changed |= self.poll_settings_live();
-        changed |= self.poll_permissions();
+        #[cfg(any(target_os = "macos", test))]
+        {
+            changed |= self.poll_permissions();
+        }
         changed |= self.poll_board(tx);
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
@@ -1910,11 +2006,15 @@ impl AppState {
                     round_more |= session_more;
                     // Programs may set the clipboard (OSC 52), as in other terminals.
                     if let Some(text) = session.take_clipboard()
-                        && self.config.allow_clipboard
                         && !text.is_empty()
                     {
-                        tx.copy(text);
-                        self.acknowledge(tr!("terminal.copied"));
+                        if self.config.allow_clipboard {
+                            tx.copy(text);
+                            self.acknowledge(tr!("terminal.copied"));
+                        } else {
+                            self.inform(tr!("terminal.clipboardBlocked"));
+                        }
+                        changed = true;
                     }
                 }
                 self.drain_cursor = (self.drain_cursor + 1) % session_count;
@@ -2071,6 +2171,28 @@ impl AppState {
             changed |= self.bell_flash.len() != before;
         }
         wake::set_deadline(tx, wake::BELL_FLASH, bell_wake);
+        let mut switch_wake = None;
+        if let Some((id, seq, deadline)) = self.switch_flash {
+            let duration = if self.reduce_motion() || self.system_reduced_motion.get() {
+                0.28
+            } else {
+                0.52
+            };
+            let until = deadline.unwrap_or(clock + duration);
+            if clock >= until
+                || self.focused_id() != Some(id)
+                || !self.pane_unobscured()
+                || self.machine_home.is_some()
+            {
+                self.switch_flash = None;
+                changed = true;
+            } else {
+                changed |= deadline.is_none();
+                self.switch_flash = Some((id, seq, Some(until)));
+                switch_wake = Some(until);
+            }
+        }
+        wake::set_deadline(tx, wake::SWITCH_FLASH, switch_wake);
         let mut resize_wake = None;
         if let Some((id, deadline)) = self.resize_hint {
             let until = deadline.unwrap_or(clock + 0.7);
