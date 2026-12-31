@@ -290,12 +290,20 @@ fn focused_terminal_bell_triggers_inner_pulse_and_tab_switch_flies_pill() {
 
 #[test]
 fn tooltip_governance_rules_hold_across_work_and_control_views() {
+    use crate::i18n::Language;
+
     let mut rt = runtime(state_with_terminal());
     rt.set_viewport((1280.0, 820.0), 2.0);
     rt.update(|s, _| {
-        if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == "desktop-zh") {
-            init(s);
-        }
+        // The multi-host desktop fixture is Unix-only. Set the language
+        // independently so a Windows runner never inherits its system locale.
+        s.config.appearance.language = Language::Chinese;
+        #[cfg(unix)]
+        SCENES
+            .iter()
+            .find(|(name, _)| *name == "desktop-zh")
+            .expect("Chinese desktop scene")
+            .1(s);
     });
     rt.frame(0.0);
     rt.frame(0.1);
@@ -341,13 +349,35 @@ fn tooltip_governance_rules_hold_across_work_and_control_views() {
     assert_eq!(close_help, "返回终端  Esc");
     assert!(!close_help.contains("(Esc)"));
 
+    rt.update(|s, _| s.config.appearance.language = Language::English);
+    rt.frame(0.2);
+    let english_help = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("close-panel"))
+        .and_then(|el| el.help)
+        .expect("English close-panel tooltip");
+    assert_eq!(english_help, "Back to terminal  Esc");
+
     // 3. No element across Overview / Settings → Help / Permissions may have trailing newlines or double Esc.
-    for scene in ["overview-zh", "help-zh", "permissions-zh", "inbox"] {
+    for scene in [
+        #[cfg(unix)]
+        "overview-zh",
+        #[cfg(not(unix))]
+        "overview",
+        "help-zh",
+        "permissions-zh",
+        #[cfg(unix)]
+        "inbox",
+    ] {
         rt.update(|s, _| {
             s.close_panel();
-            if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == scene) {
-                init(s);
-            }
+            s.config.appearance.language = Language::Chinese;
+            SCENES
+                .iter()
+                .find(|(name, _)| *name == scene)
+                .unwrap_or_else(|| panic!("missing scene {scene}"))
+                .1(s);
         });
         rt.frame(0.3);
         let elements = rt.elements();

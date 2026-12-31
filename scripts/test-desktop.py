@@ -157,17 +157,21 @@ def remote_delivery(ui, home, config, env):
     def workspace():
         return json.loads((config / "config.json").read_text())
 
+    def open_history():
+        ui.keys("Control_L", "Shift_L", "i")
+        ui.click(90, 104)  # Files can reopen on the selected machine's browser.
+
     assert not path.exists()
     ui.keys("Control_L", "comma")
     ui.capture("before-servers")
-    ui.click(326, 28)  # Servers
+    ui.click(83, 116)  # Servers in the Settings sidebar.
     ui.capture("servers")
-    ui.click(975, 111)  # Import SSH config
+    ui.click(1050, 104)  # Import SSH config
     ui.capture("import")
-    ui.click(115, 401)  # Exclude the separate retty-transfer fixture.
-    ui.click(1112, 339)  # Inspect the first entry's identity hints.
+    ui.click(109, 336)  # Exclude the separate retty-transfer fixture.
+    ui.click(1120, 276)  # Inspect the first entry's identity hints.
     ui.capture("key-picker")
-    ui.click(991, 407)  # Choose the temporary test key explicitly.
+    ui.click(990, 344)  # Choose the temporary test key explicitly.
     ui.capture("key-selected")
     ui.click(1143, 766)
     ui.capture("imported")
@@ -183,7 +187,7 @@ def remote_delivery(ui, home, config, env):
     # and a key suggestion, never its connection policy or ProxyCommand.
     port = next(line.split()[1] for line in (home.parent / "client").read_text().splitlines()
                 if line.strip().startswith("Port "))
-    ui.click(1100, 350)
+    ui.click(1160, 343)  # Port in the primary channel row.
     ui.keys("Control_L", "a")
     ui.type_text(port)
     ui.capture("channel")
@@ -192,7 +196,7 @@ def remote_delivery(ui, home, config, env):
              "save Retty channel")
     ui.keys("Escape")
     ui.capture("inactive-server")
-    ui.click(210, 74)  # + opens saved destinations, without adding a server.
+    ui.keys("Control_L", "Shift_L", "o")  # Connect to a saved destination.
     time.sleep(0.3)
     ui.type_text("retty test")
     ui.capture("switch-server")
@@ -202,13 +206,17 @@ def remote_delivery(ui, home, config, env):
     ui.capture("machine-home")
     assert workspace()["active_page_id"] == settings["active_page_id"]
     assert not request(path, "list")["sessions"], "entering a server must not create a PTY"
-    ui.click(205, 159)
+    ui.click(223, 473)  # Remote machine inspector in Overview.
     ui.capture("machine-network")
-    ui.click(155, 159)
+    ui.click(410, 22)  # Files
+    ui.click(94, 222)  # Remote file browser
     ui.capture("machine-files")
     assert not request(path, "list")["sessions"], "utilities must not create a PTY"
-    ui.keys("Escape")
-    ui.click(892, 426)  # Explicit temporary terminal
+    ui.click(326, 22)  # Overview
+    ui.click(714, 472)  # Add a terminal to the remote workspace.
+    wait_for(lambda: request(path, "list")["sessions"], "create remote terminal")
+    assert workspace()["active_page_id"] == settings["active_page_id"]
+    ui.keys("Return")  # Enter the selected terminal.
     wait_for(lambda: workspace()["active_page_id"] != settings["active_page_id"], "connect machine")
     sessions = wait_for(lambda: request(path, "list")["sessions"], "remote shell")
     assert len(sessions) == 1
@@ -244,27 +252,30 @@ def remote_delivery(ui, home, config, env):
         assert (home / item["name"]).read_bytes() == local.read_bytes()
     wait_for(lambda: not request(path, "outbox", watch=False)["files"], "remote receipt ACK")
     assert len(list((config / "inbox").glob("*/files/features.bin"))) == 2
-    ui.click(1255, 22)  # Bell → transfer history
-    ui.click(1080, 126)
+    open_history()
     ui.capture("remote-inbox")
     ui.keys("Control_L", "Shift_L", "f")
+    ui.keys("Control_L", "a")  # Replace any preserved local search.
     for name in "result":
         ui.keys(name)
     ui.capture("remote-find")
     result = next(item for item in sent if item["name"] == "result.csv")
     marker = config / "inbox" / result["id"] / "read"
     assert not marker.exists(), "searching must not open the file"
-    ui.click(550, 655)  # Mark the filtered result without opening it.
+    ui.click(1122, 234)  # More on the one matching row.
+    ui.click(994, 115)  # Copy path to mark it read without opening it.
     wait_for(marker.exists, "mark remote search result read")
     for item in sent:
         if item["id"] != result["id"]:
             assert not (config / "inbox" / item["id"] / "read").exists(), item["name"]
     ui.capture("remote-read")
-    ui.click(623, 82)  # Close inbox, not the underlying session.
+    ui.keys("Escape")  # Clear the filter before testing the active queue.
+    ui.keys("Escape")  # Close the search field.
+    ui.click(30, 22)  # Back to the same remote terminal.
     if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
         # Under a reproducible bandwidth cap there is enough time to
         # exercise the progress row using real pointer clicks.
-        payload = bytes(range(256)) * 65536
+        payload = os.urandom(16 * 1024 * 1024)  # Keep compressed links busy too.
         name = "checkpoint-08.bin"
         (home / name).write_bytes(payload)
         command = 'cd "$HOME" && .retty/remote/daemon send --json -- ' + name
@@ -276,9 +287,9 @@ def remote_delivery(ui, home, config, env):
         local = folder / "files" / name
         wait_for(lambda: part.exists() and part.stat().st_size > 524288, "partial download")
         ui.capture("pending")
-        ui.click(1200, 22)  # Active transfer → Received
+        open_history()
         ui.capture("receiving")
-        ui.click(595, 194)  # Pause the active row.
+        ui.click(1124, 182)  # Pause the active row.
         wait_for(marker.exists, "pause marker")
         ui.capture("paused")
         before = part.stat()
@@ -286,7 +297,7 @@ def remote_delivery(ui, home, config, env):
         assert request(path, "outbox", watch=False)["files"] == [queued]
         time.sleep(0.35)
         assert part.stat().st_size == before.st_size
-        ui.click(550, 194)  # Continue
+        ui.click(1090, 182)  # Resume beside the cancel button.
         wait_for(local.is_file, "resume", seconds=24)
         assert local.stat().st_ino == before.st_ino and local.read_bytes() == payload
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "final ACK")
