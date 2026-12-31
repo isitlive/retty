@@ -46,7 +46,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # 安装指定版本
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.8.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.9.0
 
 # 卸载 Retty.app 与 CLI 软链（不删除配置、文件传输记录或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -58,8 +58,8 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --unin
 
 | Mac | 校验命令 |
 | --- | --- |
-| Apple 芯片 | `shasum -a 256 -c Retty-2.8.0-arm64.dmg.sha256` |
-| Intel | `shasum -a 256 -c Retty-2.8.0-x86_64.dmg.sha256` |
+| Apple 芯片 | `shasum -a 256 -c Retty-2.9.0-arm64.dmg.sha256` |
+| Intel | `shasum -a 256 -c Retty-2.9.0-x86_64.dmg.sha256` |
 
 确认输出为 `OK` 后，打开磁盘映像，将 `Retty.app` 拖入「应用程序」。当前版本使用本地签名，未经过 Apple 公证。如果首次打开提示无法验证开发者，请先确认下载来源和校验结果，再运行以下命令。
 
@@ -77,8 +77,8 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
-  sha256sum -c retty_2.8.0_amd64.deb.sha256
-  sudo apt install ./retty_2.8.0_amd64.deb
+  sha256sum -c retty_2.9.0_amd64.deb.sha256
+  sudo apt install ./retty_2.9.0_amd64.deb
   ```
 - **通用发行版（`.tar.gz`）**：
   ```bash
@@ -98,7 +98,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 在 PowerShell 中计算安装包的 SHA-256 值，与同名 `.sha256` 文件中的值核对。两者一致后再安装。
 
 ```powershell
-Get-FileHash .\Retty-2.8.0-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-2.9.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info 自动更新与调试启动
