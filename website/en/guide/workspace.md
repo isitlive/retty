@@ -50,6 +50,12 @@ Retty reads `OSC 7501`, `OSC 9;4`, `OSC 9 / 777 / 99`, and `BEL`, routing all si
 - **Settle-delay denoising**: background completions wait `5 s` by default (`1 s` debounce for `Blocked` / `Error`) and cancel silently if the session resumes working or you switch to it.
 - **Security**: desktop HUD cards render only trusted machine names, tab titles, and typed status badges—never raw untrusted terminal text. Optional webhook and local command hooks are supported.
 
+### Return after opening a notification
+
+When you open a notification or use **Next alert** to switch terminals, **Back** appears in the top bar. Hover over it to highlight the destination pane or tab in the current workspace. You can keep typing in the active terminal until you click. Receiving a notification or switching tabs or panes yourself adds no return step.
+
+Suppose you pause halfway through a command to open a deployment prompt, then open a test failure. Click **Back** once to resume the deployment prompt and again to finish the command. Retty tracks each session even if several panes share a name and skips terminals you've closed.
+
 ---
 
 ## Paste Protection & Clipboard Upload

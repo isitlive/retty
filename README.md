@@ -75,7 +75,7 @@ retty peers --json && retty exec NODE -- CMD
 ## 文档与参与贡献
 
 - **用户文档**：[在线文档站（中英双语）](https://isitlive.github.io/retty/)（安装更新、工作区指南、远端托管、eBPF/Mesh、CLI 与 FAQ）
-- **工程文档**：[架构与状态约束](docs/architecture.md) · [产品设计](docs/design.md) · [实现与验证](docs/progress.md) · [Daemon 协议](daemon/README.md) · [网络算子库](net/README.md)
+- **工程文档**：[架构与状态约束](docs/architecture.md) · [产品设计](docs/design.md) · [切换与提醒](docs/interaction.md) · [实现与验证](docs/progress.md) · [Daemon 协议](daemon/README.md) · [网络算子库](net/README.md)
 - **参与贡献**：欢迎提交 Issue 与 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 许可证

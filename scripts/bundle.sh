@@ -208,11 +208,11 @@ cp assets/icon.svg assets/icon.png assets/brand.md assets/tray.svg assets/tray-1
 cp vt/LICENSE-APACHE.txt "$stage/$name/licenses/alacritty_terminal-LICENSE-APACHE.txt"
 cp assets/fonts/Manrope-OFL.txt assets/Lucide-LICENSE.txt "$stage/$name/licenses/"
 cp assets/fonts/OFL.txt assets/fonts/README.md "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono/"
-cp docs/design.md docs/progress.md docs/terminal-compatibility.md "$stage/$name/docs/"
+cp docs/architecture.md docs/design.md docs/interaction.md docs/progress.md docs/terminal-compatibility.md "$stage/$name/docs/"
 cp -R docs/screenshots "$stage/$name/docs/"
 cp daemon/README.md "$stage/$name/daemon/"
 cp net/README.md "$stage/$name/net/"
-cp "$bin_dir/retty" "$bin_dir/retty-daemon" LICENSE README.md "$stage/$name/"
+cp "$bin_dir/retty" "$bin_dir/retty-daemon" LICENSE README.md CONTRIBUTING.md "$stage/$name/"
 if [ "$os" = linux ]; then
     cp "$bin_dir/retty-net-helper" "$stage/$name/"
     chmod 755 "$stage/$name/retty-net-helper"

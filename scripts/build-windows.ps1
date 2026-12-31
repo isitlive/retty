@@ -65,7 +65,12 @@ try {
     Invoke-BuildTool cargo @('rustc','--locked','--release','--package','retty','--bin','retty',
         '--target','x86_64-pc-windows-msvc','--','-C',"link-arg=$resource")
     Copy-Item "$target\x86_64-pc-windows-msvc\release\retty.exe" $root
-    Copy-Item LICENSE, README.md, assets/retty.ico, assets/fonts/Manrope-OFL.txt, assets/Lucide-LICENSE.txt $root
+    Copy-Item LICENSE, README.md, CONTRIBUTING.md, assets/retty.ico, assets/fonts/Manrope-OFL.txt, assets/Lucide-LICENSE.txt $root
+    New-Item -ItemType Directory -Path "$root\docs", "$root\assets", "$root\daemon", "$root\net" | Out-Null
+    Copy-Item docs/architecture.md, docs/design.md, docs/interaction.md, docs/progress.md, docs/terminal-compatibility.md "$root\docs"
+    Copy-Item assets/icon.png "$root\assets"
+    Copy-Item daemon/README.md "$root\daemon"
+    Copy-Item net/README.md "$root\net"
     Copy-Item assets/fonts/OFL.txt "$root\JetBrainsMono-OFL.txt"
     Compress-Archive -Path $root -DestinationPath "$work\$base.zip"
     Invoke-BuildTool "$wix\candle.exe" @('-nologo','-arch','x64',"-dSource=$root","-dVersion=$version",
