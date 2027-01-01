@@ -206,6 +206,7 @@ pub(super) fn layout_violations(elements: &[ElementInfo], viewport: (f32, f32)) 
                 && a.parent.is_some()
                 && a.parent == b.parent
                 && overlap_area(a.visible, b.visible) > 1.5
+                && !loader_layers(elements, a, b)
             {
                 let kind = if a.focusable && b.focusable {
                     "interactive siblings overlap"
@@ -309,11 +310,24 @@ fn audit_plane(elements: &[ElementInfo], mut idx: usize) -> AuditPlane {
     AuditPlane { raised, layer_root }
 }
 
+// Rune's Loader paints its track and arc as two full-size passive icons.
+// Audit the progressbar against its neighbours and keep checking any offset layers.
+fn loader_layers(elements: &[ElementInfo], a: &ElementInfo, b: &ElementInfo) -> bool {
+    a.role == "icon"
+        && b.role == "icon"
+        && !a.focusable
+        && !b.focusable
+        && a.rect == b.rect
+        && a.parent
+            .and_then(|idx| elements.get(idx))
+            .is_some_and(|parent| parent.role == "progressbar" && parent.rect == a.rect)
+}
+
 fn auditable_leaf(el: &ElementInfo) -> bool {
     (el.focusable
         || matches!(
             el.role,
-            "text" | "button" | "menuitem" | "option" | "tab" | "textbox" | "icon"
+            "text" | "button" | "menuitem" | "option" | "tab" | "textbox" | "icon" | "progressbar"
         ))
         && !el.exiting
         && !el.inert
@@ -478,6 +492,34 @@ fn audit_detects_text_overflow_parent_escape_and_cross_tree_overlap() {
         floating_issues.is_empty(),
         "floating scroll-bottom overlay should not conflict with terminal output: {floating_issues:?}"
     );
+}
+
+#[test]
+fn audit_treats_loader_as_one_icon_but_catches_real_overlaps() {
+    let mut nodes = ["row", "loader", "track", "arc", "neighbour"].map(ElementInfo::stub);
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        node.parent = [None, Some(0), Some(1), Some(1), Some(0)][idx];
+        node.role = ["row", "progressbar", "icon", "icon", "icon"][idx];
+        node.rect = [0., 0., 16., 16.];
+        node.visible = node.rect;
+    }
+    let audit = |tree: &[ElementInfo]| layout_violations(tree, (100., 100.));
+    let overlaps =
+        |tree: &[ElementInfo]| audit(tree).iter().any(|s| s.contains("siblings overlap"));
+    assert!(audit(&nodes[..4]).is_empty());
+    assert!(overlaps(&nodes), "loader collides with adjacent icon");
+    nodes[3].focusable = true;
+    assert!(overlaps(&nodes[..4]), "interactive icon inside loader");
+    nodes[3].focusable = false;
+    nodes[1].role = "row";
+    assert!(
+        overlaps(&nodes[..4]),
+        "ordinary icons occupy the same space"
+    );
+    nodes[1].role = "progressbar";
+    nodes[3].rect[0] += 2.;
+    nodes[3].visible = nodes[3].rect;
+    assert!(overlaps(&nodes[..4]), "misaligned loader layers");
 }
 
 #[test]

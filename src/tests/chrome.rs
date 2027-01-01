@@ -439,8 +439,10 @@ fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_o
     cfg.pages.push(page);
     let mut state = AppState::with_config(cfg);
     state.config.reduce_motion = true;
-    let s1 =
+    let mut s1 =
         terminal::TerminalSession::pending(1, page_id.clone(), "/tmp".into(), "ssh".into(), None);
+    // A dormant session has no probe target without a Unix daemon socket.
+    s1.disconnect(terminal::SessionStatus::Connecting("connecting".into()));
     let s2 =
         terminal::TerminalSession::pending(2, page_id.clone(), "/tmp".into(), "ssh".into(), None);
     state.sessions.push(s1);
@@ -515,6 +517,13 @@ fn vertical_tabs_two_card_layout_clears_traffic_lights_and_places_status_below_o
         let (status, _) = rt.presented("work-machine-status").unwrap();
         let (net_chip, _) = rt.presented("work-status-net-chip").unwrap();
         let (lat_chip, _) = rt.presented("work-status-latency-chip").unwrap();
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|el| el.key.as_deref() == Some("work-status-latency"))
+                .and_then(|el| el.text.as_deref()),
+            Some("12 ms")
+        );
         let (tab1, _) = rt.presented("terminal-tab-1").unwrap();
         let (tab2, _) = rt.presented("terminal-tab-2").unwrap();
         assert!(
@@ -732,6 +741,7 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
     let mut rt = runtime(state);
     let inset = ui::CHROME.titlebar_inset();
     rt.set_viewport((1280.0, 800.0), 2.0);
+    rt.set_chrome_insets(rune::ChromeInsets::new(inset, 0.0, 0.0));
     rt.set_titlebar_inset(inset);
     rt.frame(0.2);
 
@@ -858,6 +868,8 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
     // 4. Verify Linux/Windows (no left traffic lights: inset = 0.0) renders full-width workspace
     //    switcher at the top, followed by aligned proxy/latency telemetry on the vertical spine.
     rt.set_viewport((1280.0, 800.0), 1.0);
+    // Rune tracks the host's native controls separately from the titlebar fallback.
+    rt.set_chrome_insets(rune::ChromeInsets::default());
     rt.set_titlebar_inset(0.0);
     rt.frame(0.7);
     assert!(rt.find("vertical-rail-toggle").is_none());
@@ -866,6 +878,10 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
     let (ctx_linux, _) = rt.presented("work-context-label").unwrap();
     let (net_linux, _) = rt.presented("work-status-net-label").unwrap();
     let (tab1_linux, _) = rt.presented("tab-label-1").unwrap();
+    assert!(
+        net_linux[1] >= qs_linux[1] + qs_linux[3] && tab1_linux[1] >= net_linux[1] + net_linux[3],
+        "telemetry sits between the workspace switcher and the first tab"
+    );
     assert!(
         (qs_linux[1] - (rail_linux[1] + 8.0)).abs() <= 2.0 && qs_linux[2] >= rail_linux[2] - 20.0,
         "without traffic lights, full-width workspace switcher sits directly at top of card: rail={rail_linux:?} qs={qs_linux:?}"
