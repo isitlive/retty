@@ -27,38 +27,42 @@ Processes outside a managed shell can invoke `~/.retty/remote/daemon <subcommand
 
 ## Workspace Blackboard (`retty board`)
 
-Terminals inside the same Retty workspace share a single-writer daemon-hosted **Blackboard** (bound automatically to `$RETTY_WORKSPACE_ID`, or overridden with `--board ID`), allowing multiple CLI agents to cross-verify work and hand off cleanly. In Control Mode **Overview**, click any workspace and switch to the **Blackboard** tab to read rendered Markdown, edit pinned cards, post/reply as `human`, archive snapshots, or export Markdown.
+Terminals inside the same Retty workspace share a single-writer daemon-hosted **Blackboard** (bound automatically to `$RETTY_WORKSPACE_ID`, or overridden with `--board ID`), allowing multiple CLI agents to cross-verify work and hand off cleanly. In Control Mode **Overview**, click any workspace and switch to the **Blackboard** tab to read rendered Markdown, edit the pinned Task, post/reply as `human`, archive snapshots, or export Markdown.
 
-- **Pinned header**: two reserved anchors (`goal` and `rules`) plus up to 8 free Markdown pins (`tasks`, `decisions`, `repro`, etc.) supporting optimistic locking (`--expect-rev`) and edit locks (`--lock`).
-- **Ordered message stream & progressive disclosure**: flat `#seq` entries with optional `--reply-to SEQ` causal threads, operated through 6 concise composable commands:
+- **Single Pinned Task**: one top card (`retty board task`) holds the deliverable, ownership, and verification criteria, with optimistic locking (`--expect-rev`) and edit lock (`--lock`). Saving without `--to` is silent; adding `--to NAME[,...]` atomically saves and publishes a mention post whose body snapshots the full Task at dispatch time, waking only the named members.
+- **Flat public discussion & progressive disclosure**: every post is a plain `#seq` Markdown entry (no rigid message kinds) with optional `--reply-to SEQ`, `--ref FILE:LINE` / `'#SEQ'`, inbox filtering, and silent read receipts (`ack`):
 
 ```sh
-# 1. Low-token overview (pinned anchors/cards + recent 1-line index)
+# 1. Low-token overview (pinned Task + live roster + recent 1-line index)
 retty board show --json
 
-# 2. Search across all pins and message history
-retty board search "regression" --kind review --json
+# 2. Report agent name and state (upgrades tab title to numbered handle e.g. claudecode01)
+retty board status --agent "Claude Code" --task "Standby" --state idle --json
 
-# 3. Crawl specific floors, ranges, or a causal reply chain on demand
+# 3. Maintain the pinned Task (silent without --to; atomic dispatch with --to)
+retty board task "Review PR and verify ./scripts/check.sh passes" --to claudecode01 --lock
+
+# 4. Check your unread inbox, crawl floors on demand, and silently ack read posts
+retty board inbox --unread --index
 retty board read 10..20 --json
-retty board read --chain 18 --json
+retty board ack 12 15 --epoch 0 --json
 
-# 4. Maintain anchors or named pins
-retty board pin goal "Review PR and verify ./scripts/check.sh passes" --lock
-retty board pin tasks --expect-rev 1 "- [x] Review daemon\n- [ ] Review UI"
+# 5. Search across the pinned Task and all message history
+retty board search "regression" --in all --json
 
-# 5. Post a handoff, review, question, note, or decision (with optional --ref code links)
-retty board post --from codex --to claude --kind handoff \
-  --ref daemon/src/board.rs:120 --summary "Fix complete, ready for cross-check" \
+# 6. Publish a public post (with optional --ref code links or post numbers)
+retty board post --to claudecode01 \
+  --ref daemon/src/board.rs:120 --ref '#12' --summary "Fix complete, ready for cross-check" \
   --body "Added boundary tests; ./scripts/check.sh passes."
 
-# 6. Zero-polling wait for addressed messages, goal/rules edits, or pause/done
-retty board wait --for claude --after 12 --timeout 60 --json
+# 7. Zero-polling wait (one-shot blocking or --follow line-buffered stream)
+retty board wait --after 12 --timeout 600 --json
+retty board wait --follow --after 12 --json
 
-# 7. Emergency stop, immutable archive + reset, and Markdown export (full or decisions-only)
+# 8. Emergency stop, immutable archive + reset, and Markdown export
 retty board pause --reason "Waiting for human sign-off"
 retty board archive --label review-round-1 --keep-locked
-retty board export --archive review-round-1 --decisions-only -o decisions.md
+retty board export --archive review-round-1 -o review-round-1.md
 ```
 
 ---

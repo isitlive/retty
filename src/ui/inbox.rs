@@ -2,7 +2,7 @@
 //! of the selected device. No receipt opens an application on its own.
 use super::*;
 mod actions;
-use crate::inbox::{Delivery, Dispatch, Entry, Filter, Phase as FilePhase};
+use crate::inbox::{Delivery, Dispatch, Entry, FileNotice, Filter, Phase as FilePhase};
 use chrono::{DateTime, Local, NaiveDate};
 use retty_daemon::TransferId;
 
@@ -250,6 +250,21 @@ fn format_eta(ui: &Ui, remaining: u64, rate: u64) -> Option<String> {
     }
 }
 
+/// Rune observes the actual scroll clip, so mounting a page of 40 rows does
+/// not mark the rows below the fold as seen.
+fn observe_notice(row: El, state: &AppState, notice: Option<FileNotice>) -> El {
+    let Some(notice) = notice else { return row };
+    if !state.window_focused || !state.inbox.query.text.trim().is_empty() {
+        return row;
+    }
+    row.on_visible(move |s: &mut AppState, visible, tx| {
+        if visible && s.inbox_open() && s.window_focused && s.inbox.query.text.trim().is_empty() {
+            s.inbox.note_viewed(notice);
+        }
+        tx.live_only();
+    })
+}
+
 fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
     let id = file.id;
@@ -268,7 +283,17 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
             .cursor(rune::Cursor::Grab)
             .help(tr!(ui, "file.drag"))
             .drag_out(move |_: &AppState| Some(rune::DragItem::new().file(&path)))
-            .child(file_icon_tile(ui, file_icon(&file.name), false, false));
+            .child(file_icon_tile(ui, file_icon(&file.name), false, false))
+            .children(entry.unread.then(|| {
+                el().key(format!("file-unread-{id}"))
+                    .inert()
+                    .absolute(26., 0.)
+                    .size(8., 8.)
+                    .radius(4.)
+                    .fill(ui.accent)
+                    .border(1., ui.panel_bg)
+                    .label(tr!(ui, "inbox.unreadLabel"))
+            }));
 
         let details = col()
             .key(format!("receipt-file-{id}"))
@@ -364,7 +389,11 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
         if selected || checked {
             line = line.fill(ui.accent.alpha(if ui.dark { 0.08 } else { 0.06 }));
         }
-        return col().key(format!("file-{id}")).w_full().child(line);
+        return observe_notice(
+            col().key(format!("file-{id}")).w_full().child(line),
+            state,
+            state.inbox.incoming_notice(entry),
+        );
     }
 
     // Active / paused / waiting / failed row inside the unified Active Queue container.
@@ -530,7 +559,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     if is_failed {
         row_wrap = row_wrap.fill(ui.danger.alpha(if ui.dark { 0.045 } else { 0.03 }));
     }
-    row_wrap
+    observe_notice(row_wrap, state, state.inbox.incoming_notice(entry))
 }
 
 fn sync_button(ui: &Ui, state: &AppState, host: String, key: String) -> El {
@@ -814,7 +843,7 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
     if is_failed {
         wrap = wrap.fill(ui.danger.alpha(if ui.dark { 0.045 } else { 0.03 }));
     }
-    wrap
+    observe_notice(wrap, state, state.inbox.outgoing_notice(item))
 }
 
 fn search(ui: &Ui, state: &AppState) -> El {
@@ -896,8 +925,9 @@ fn filters(ui: &Ui, state: &AppState) -> El {
         .fill(ui.field_bg)
         .border(1., ui.hairline)
         .radius(8.);
-    let recv_count = inbox.incoming_pending();
-    let sent_count = inbox.uploading_count() + inbox.failed_uploads();
+    let counts = inbox.notification_summary();
+    let recv_count = counts.incoming_badge_count();
+    let sent_count = counts.failed_uploads;
     for (id, label, choice) in [
         (
             "inbox-all",
@@ -1598,10 +1628,6 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
         .map(str::to_owned)
         .unwrap_or_else(|| active_fetch_host(state));
 
-    let queue_count = state.inbox.incoming_pending()
-        + state.inbox.uploading_count()
-        + state.inbox.failed_uploads();
-
     let mut nav = col()
         .key("inbox-source-strip")
         .role("group")
@@ -1677,23 +1703,15 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState, compact_rail: bool, sidebar_w: 
     if compact_rail {
         history_item = history_item.center();
     } else {
-        history_item = history_item
-            .child(
-                text(tr!(ui, "inbox.history"))
-                    .key("inbox-mode-history-label")
-                    .font(label_font(13., if in_history { 620. } else { 510. }))
-                    .color(if in_history { ui.foreground } else { ui.muted })
-                    .min_w(0.)
-                    .grow(1.)
-                    .truncate_fade(),
-            )
-            .children((queue_count > 0).then(|| {
-                text(queue_count.to_string())
-                    .key("inbox-mode-history-count")
-                    .font(label_font(11.5, 560.).mono())
-                    .color(if in_history { ui.accent } else { ui.muted })
-                    .nowrap()
-            }));
+        history_item = history_item.child(
+            text(tr!(ui, "inbox.history"))
+                .key("inbox-mode-history-label")
+                .font(label_font(13., if in_history { 620. } else { 510. }))
+                .color(if in_history { ui.foreground } else { ui.muted })
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        );
     }
     nav = nav
         .child(history_item)
@@ -1899,7 +1917,38 @@ fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
         _ => None,
     };
 
-    let mut actions = row().shrink_by(0.).center_y().gap(4.).child(glyph_button(
+    let mut actions = row().shrink_by(0.).center_y().gap(4.);
+    let targets = inbox.read_targets();
+    if !targets.is_empty() {
+        let count = targets.len();
+        let label = if inbox.query.text.trim().is_empty() {
+            tr!(ui, "inbox.readAll", count = count)
+        } else {
+            tr!(ui, "inbox.readResults", count = count)
+        };
+        let mut read = button(ui, row())
+            .key("inbox-read")
+            .role("button")
+            .label(label.clone())
+            .help(label.clone())
+            .h(30.)
+            .px(7.)
+            .gap(5.)
+            .center()
+            .radius(7.)
+            .on_press(move |s: &mut AppState| s.inbox.mark_notices_read(&targets))
+            .child(symbol(&CHECK_CIRCLE, 16., ui.body));
+        if ui.panel.width >= 720. {
+            read = read.child(
+                text(label)
+                    .font(label_font(12., 540.))
+                    .color(ui.body)
+                    .nowrap(),
+            );
+        }
+        actions = actions.child(read);
+    }
+    actions = actions.child(glyph_button(
         ui,
         "inbox-search-toggle",
         tr!(ui, "inbox.search"),

@@ -39,9 +39,11 @@ Retty 的主角是正在工作的终端。用户临时离开时，需要知道�
 | 终端响铃 | 强调色铃铛 | 在来源终端和提醒中标明响铃，与等待输入分开 |
 | 工作中 | 活动指示，减少动态效果时静止 | 终端和总览。无须用户响应时不在入口叠加告警 |
 | 机器在线 | 小圆点 | 只表明连接状态。同一台机器上的程序出错另列图形与数量 |
-| 文件待接收或传输失败 | 琥珀或红色角标 | 文件传输入口与对应记录。成功接收的普通未读文件留在文件页 |
+| 文件未读、待接收或失败 | 收件箱图标与数量 | 失败用红色，待接收用琥珀色，普通未读用强调色。暂停、离线和传输中另行展示 |
 
-工作区入口只提示需要处理的事项。终端优先显示等待，再显示错误。文件优先显示失败，再显示待接收。入口空间只够一个点时，终端优先，悬停与可访问名称给出分类和数量。运行中、完成、响铃不会点亮这个总入口。
+工作模态的总览入口只提示**其他工作区**的终端等待与错误，等待优先。当前工作区的状态留在标签与分屏上。横向和竖向布局都把文件计数放在总览旁边，汇总所有机器，超过 99 显示 `99+`，归零时收起。点击直接进入相应的传输记录。
+
+离开传输记录或切换收发方向时，自动确认本次在聚焦窗口、无搜索过滤且至少一半进入可视区域的收件与失败记录。搜索时用「标为已读」明确确认当前方向与筛选范围内的记录。新到达、未展示的记录保持未读。失败项仍能重试，等待用户接收的文件会保留提醒直到处理。
 
 **桌面通知**的第一行放终端名和状态，第二行放机器与工作区。长机器名从中间省略，给关闭按钮留出 28 点热区。最多同时展示三张，点击「另有未读」后总览优先选中未展示的终端。浮窗不获取键盘焦点。X11 下使用实底，窗口高度随卡片数量变化。
 
@@ -77,6 +79,7 @@ Retty 的主角是正在工作的终端。用户临时离开时，需要知道�
 ```sh
 cargo test --locked -p retty continuity
 cargo test --locked -p retty notify::hud
+cargo test --locked --bin retty -- tests::board:: tests::workspace::workspace_blackboard
 cargo build --locked -p retty --features tooling --bin retty
 out="$(mktemp -d)"
 cat > "$out/navigation.json" <<'JSON'
@@ -91,6 +94,12 @@ target/debug/retty --scene desktop-zh --scale 1 --size 1000x630 \
   --script "$out/navigation.json" --fps 30 --frames 64 --out "$out/frames"
 target/debug/retty --scene overview-zh --scale 1 --size 520x408 --snap "$out/narrow.png"
 target/debug/retty --scene notice-zh --size 1000x630 --scale 2 --crop notice --snap "$out/error.png"
+for scene in vertical-zh history-zh board-zh board-en task-zh assign-zh setup-zh members-zh reply-zh
+do
+  target/debug/retty --scene "$scene" --size 1100x740 --scale 1 --snap "$out/$scene.png"
+done
+target/debug/retty --scene board-zh --size 520x408 --scale 1 --snap "$out/board-narrow.png"
+target/debug/retty --scene assign-zh --size 520x408 --scale 1 --snap "$out/assign-narrow.png"
 for scene in hud-zh hud-en hud-forest
 do
   target/debug/retty --scene "$scene" --size 360x304 --scale 2 --snap "$out/$scene.png"
@@ -101,6 +110,10 @@ printf '%s\n' "$out"
 原生浮窗的焦点和窗口尺寸由 [Linux 桌面接缝测试](../scripts/test-desktop.py) 复核。它使用独立的 Xvfb、配置目录和本地守护进程，检查半条命令经控制页和提醒跳转后仍能接着输入。真实桌面的合成效果与多显示器定位还要分别确认。
 
 ```sh
-cargo build --locked -p retty -p retty-daemon --bins
-RETTY_TEST_BUILD_DIR=target/debug python3 scripts/test-desktop.py
+python3 -I scripts/test-desktop.py
+python3 -I scripts/test-board-desktop.py
+RETTY_TEST_NATIVE_SSH=1 sh scripts/test-ssh.sh
+RETTY_TEST_NATIVE_SSH=1 RETTY_TEST_SLOW_LINK=1 sh scripts/test-ssh.sh
 ```
+
+以上命令默认构建并测试当前工作树。[黑板桌面测试](../scripts/test-board-desktop.py) 会实际复制待命说明、粘贴到任务编辑框、静默保存，再点名派发并核对收件人。SSH 用例会把本次构建的 daemon 嵌入桌面程序，从独立目录启动，再核对隔离主机上实际部署的构建指纹。要验证现成的安装包，可将 `RETTY_TEST_BUILD_DIR` 指向含有 `retty` 和 `retty-daemon` 的目录。

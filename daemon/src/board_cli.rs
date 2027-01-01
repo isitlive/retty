@@ -1,11 +1,11 @@
 //! CLI subcommands for the workspace-scoped Blackboard (`retty board ...`).
 use crate::Client;
 use crate::board::{
-    BoardControlAction, BoardControlOp, BoardExportMode, BoardLifecycle, BoardMessage,
-    BoardMessageView, BoardPin, BoardPinOp, BoardPostRequest, BoardReadQuery, BoardSearchQuery,
-    BoardSearchScope, BoardSnapshot, BoardWaitReason, BoardWaitRequest, DEFAULT_WAIT_TIMEOUT_SECS,
-    MAX_BODY_BYTES, MAX_SUMMARY_BYTES, MessageKind, WILDCARD_RECIPIENT, check_archive_id,
-    check_board_id, check_pin_key, render_board_markdown,
+    BoardActivity, BoardControlAction, BoardControlOp, BoardLifecycle, BoardMember,
+    BoardMemberStatus, BoardMessage, BoardMessageView, BoardPostRequest, BoardReadQuery,
+    BoardSearchQuery, BoardSearchScope, BoardSnapshot, BoardTask, BoardTaskOp, BoardWaitReason,
+    BoardWaitRequest, DEFAULT_WAIT_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_SUMMARY_BYTES,
+    WILDCARD_RECIPIENT, check_archive_id, check_board_id, render_board_markdown,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -13,32 +13,38 @@ use std::io::{self, Error, ErrorKind, IsTerminal, Read, Write};
 use std::path::Path;
 
 pub(crate) const BOARD_HELP: &str = "Workspace Blackboard (`retty board <subcommand>`):
-  retty board show [--board ID] [--archive ID] [--tail N] [--pin KEY] [--full] [--json]
-                                   show goal, rules, pins, and recent message index (live or archived)
-  retty board search [QUERY...] [--from NAME] [--to NAME] [--kind KIND] [--ref SUBSTR]
-                     [--in all|pins|messages] [--archive ID] [--limit N] [--board ID] [--json]
-                                   search all pins and message history (compact hits)
-  retty board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --pin KEY]
+  retty board show [--board ID] [--archive ID] [--tail N] [--task] [--full] [--json]
+                                   show pinned task, online members, and recent message index (live or archived)
+  retty board status (--agent NAME --task TEXT [--state working|blocked|review|done|idle] | --clear)
+                     [--board ID] [--json]
+                                   report this live terminal's agent and task without posting a message
+  retty board task [BODY] [--to NAME[,...]] [--from NAME] [--file PATH] [--expect-rev N]
+                   [--lock | --unlock] [--force] [--rm] [--epoch N] [--board ID] [--json]
+                                   set or update the single pinned task (silent without --to; --to dispatches atomically)
+  retty board inbox [--unread] [--for NAME] [--before SEQ | --after SEQ] [--limit N] [--index] [--board ID] [--json]
+                                   read public posts addressed to this member or everyone, without marking them read
+  retty board ack SEQ... [--epoch N] [--board ID] [--json]
+                                   silently mark listed inbox posts read (use the inbox epoch after a reset)
+  retty board search [QUERY...] [--from NAME] [--to NAME] [--ref SUBSTR]
+                     [--in all|task|messages] [--archive ID] [--limit N] [--board ID] [--json]
+                                   search pinned task and message history (compact hits)
+  retty board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --task]
                    [--archive ID] [--limit N] [--index] [--board ID] [--json]
-                                   read specific floors, ranges, pagination windows, or reply chains
-  retty board pin KEY [BODY] [--from NAME] [--file PATH] [--expect-rev N]
-                  [--lock | --unlock] [--clear] [--force] [--rm] [--board ID] [--json]
-                                   set or update reserved anchors (`goal`, `rules`) or custom pins
-  retty board post --to NAME[,...] [--from NAME] [--kind handoff|review|question|note|decision]
-                   [--reply-to SEQ] [--ref PATH]... [--summary TEXT] [--body TEXT | --file PATH]
+                                   read specific floors, ranges, pagination windows, reply chains, or pinned task
+  retty board post --to NAME[,...] [--from NAME] [--reply-to SEQ] [--ref PATH:LINE|#SEQ]...
+                   [--epoch N] [--summary TEXT] [--body TEXT | --file PATH] [--board ID] [--json]
+                                   publish a public post, notifying @NAME or @all
+  retty board wait [--for NAME] [--after SEQ] [--epoch N] [--timeout SECS] [--include-task] [-f|--follow]
                    [--board ID] [--json]
-                                   append a message with Markdown body (stdin supported)
-  retty board wait [--for NAME] [--after SEQ] [--timeout SECS] [--include-pins]
-                   [--board ID] [--json]
-                                   block without polling until matching updates arrive (exit 124 on timeout)
+                                   block without polling until matching updates arrive (exit 124 on timeout; --follow streams)
   retty board pause|resume|done|clear [--keep-locked] [--reason TEXT] [--from NAME] [--board ID] [--json]
   retty board delete SEQ [--from NAME] [--board ID] [--json]
   retty board archive [--label NAME] [--keep-locked] [--list | --delete ID] [--from NAME] [--board ID] [--json]
-  retty board export [--archive ID] [--decisions-only] [--format md|json] [-o|--output FILE] [--board ID]
+  retty board export [--archive ID] [--format md|json] [-o|--output FILE] [--board ID]
   retty board limit N [--from NAME] [--board ID] [--json]
-  retty board tail [-f|--follow] [--tail N] [--include-pins] [--board ID]
+  retty board tail [-f|--follow] [--tail N] [--include-task] [--board ID]
 
-Defaults: --board uses $RETTY_WORKSPACE_ID (fallback `default`); --from / --for default to this terminal's handle ($RETTY_HANDLE / $RETTY_AGENT_NAME).";
+Defaults: --board uses $RETTY_WORKSPACE_ID (fallback `default`); --from / --for default to this terminal's live handle.";
 
 const WAIT_TIMEOUT_EXIT_CODE: i32 = 124;
 
@@ -121,28 +127,56 @@ fn resolve_board_id(explicit: Option<String>) -> io::Result<String> {
     Ok(id)
 }
 
+fn member_name(raw: &str) -> io::Result<String> {
+    crate::handles::normalize_handle_token(raw).map_err(invalid)
+}
+
 fn env_agent_name() -> Option<String> {
     std::env::var("RETTY_HANDLE")
         .ok()
         .or_else(|| std::env::var("RETTY_AGENT_NAME").ok())
-        .map(|s| s.trim().trim_start_matches('@').to_owned())
-        .filter(|s| !s.is_empty())
+        .and_then(|s| member_name(&s).ok())
+}
+
+fn live_terminal(client: &mut Client) -> Option<crate::SessionInfo> {
+    let id = env_session_id()?.parse::<crate::SessionId>().ok()?;
+    client
+        .list_cached()
+        .ok()?
+        .into_iter()
+        .find(|s| s.id == id && s.status == crate::Status::Running)
 }
 
 fn resolve_live_identity(client: &mut Client) -> Option<String> {
-    if let Some(sid) = env_session_id()
-        && let Ok(parsed) = uuid::Uuid::parse_str(&sid)
-        && let Ok(sessions) = client.list()
-        && let Some(handle) = sessions
-            .into_iter()
-            .find(|s| s.id == parsed)
-            .and_then(|s| s.handle)
-            .map(|h| h.trim().trim_start_matches('@').to_owned())
-            .filter(|h| !h.is_empty())
-    {
-        return Some(handle);
+    live_terminal(client)
+        .and_then(|s| s.handle)
+        .or_else(env_agent_name)
+}
+
+/// Follow this PTY across a rename. An explicit different name, a broadcast
+/// observer, or a request for another workspace must retain its own address.
+fn reader_identity(
+    client: &mut Client,
+    board: &str,
+    requested: Option<String>,
+) -> io::Result<(String, Option<crate::SessionId>)> {
+    if requested.as_deref() == Some(WILDCARD_RECIPIENT) {
+        return Ok((WILDCARD_RECIPIENT.to_owned(), None));
     }
-    env_agent_name()
+    let terminal = live_terminal(client);
+    let name = requested
+        .or_else(|| terminal.as_ref()?.handle.clone())
+        .or_else(env_agent_name)
+        .ok_or_else(|| {
+            invalid("missing --for NAME (or run inside a Retty terminal / set RETTY_HANDLE)")
+        })?;
+    let session = terminal
+        .filter(|s| {
+            s.workspace_id.as_deref().unwrap_or("default") == board
+                && s.handle.as_deref() == Some(&name)
+        })
+        .map(|s| s.id);
+    Ok((name, session))
 }
 
 fn env_session_id() -> Option<String> {
@@ -216,31 +250,30 @@ fn format_recipients(to: &[String]) -> String {
     }
 }
 
-fn print_pin_block(pin: &BoardPin, heading_prefix: &str, collapse: bool) {
-    let lock_tag = if pin.locked { " · locked" } else { "" };
+fn print_task_block(task: &BoardTask, heading_prefix: &str, collapse: bool) {
+    let lock_tag = if task.locked { " · locked" } else { "" };
     println!(
-        "{heading_prefix} {} (rev {} · by {}{lock_tag})",
-        pin.key, pin.rev, pin.updated_by
+        "{heading_prefix} Task (rev {} · by {}{lock_tag})",
+        task.rev, task.updated_by
     );
-    if pin.body.trim().is_empty() {
+    if task.body.trim().is_empty() {
         println!("(empty)");
         return;
     }
     if collapse {
-        let lines: Vec<&str> = pin.body.lines().collect();
-        if lines.len() > 10 || pin.body.len() > 800 {
+        let lines: Vec<&str> = task.body.lines().collect();
+        if lines.len() > 10 || task.body.len() > 800 {
             for line in lines.iter().take(8) {
                 println!("{line}");
             }
             println!(
-                "... ({} bytes total; run `retty board read --pin {}`)",
-                pin.body.len(),
-                pin.key
+                "... ({} bytes total; run `retty board read --task`)",
+                task.body.len()
             );
             return;
         }
     }
-    println!("{}", pin.body);
+    println!("{}", task.body);
 }
 
 fn print_message_index_line(m: &BoardMessageView) {
@@ -258,12 +291,16 @@ fn print_message_index_line(m: &BoardMessageView) {
     } else {
         String::new()
     };
+    let receipts = if m.read_by.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} read", m.read_by.len())
+    };
     println!(
-        "- #{} [{} -> {}] {}{reply}{refs} — {}{size}",
+        "- #{} [{} -> {}]{reply}{refs} — {}{size}{receipts}",
         m.seq,
         m.from,
         format_recipients(&m.to),
-        m.kind.as_str(),
         m.summary
     );
 }
@@ -272,9 +309,9 @@ struct FullMessage<'a> {
     seq: u64,
     from: &'a str,
     to: &'a [String],
-    kind: MessageKind,
     reply_to: Option<u64>,
     refs: &'a [String],
+    read_by: &'a [String],
     summary: &'a str,
     body: &'a str,
 }
@@ -285,15 +322,17 @@ fn print_message_full(msg: FullMessage<'_>) {
         .map(|r| format!(" (re:#{r})"))
         .unwrap_or_default();
     println!(
-        "### #{} [{} -> {}] {}{reply} — {}",
+        "### #{} [{} -> {}]{reply} — {}",
         msg.seq,
         msg.from,
         format_recipients(msg.to),
-        msg.kind.as_str(),
         msg.summary
     );
     if !msg.refs.is_empty() {
         println!("refs: {}", msg.refs.join(", "));
+    }
+    if !msg.read_by.is_empty() {
+        println!("read by: {}", msg.read_by.join(", "));
     }
     if !msg.body.trim().is_empty() {
         println!();
@@ -334,10 +373,31 @@ fn write_export_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn print_snapshot(snap: &BoardSnapshot, full: bool) {
+fn format_member(member: &BoardMember) -> String {
+    let presence = match (member.online, member.waiting) {
+        (true, true) => "online, listening",
+        (true, false) => "online",
+        (false, true) => "listening",
+        (false, false) => "offline",
+    };
+    let mut line = format!("@{} ({presence})", member.handle);
+    if let Some(status) = &member.status {
+        use std::fmt::Write as _;
+        let _ = write!(
+            line,
+            "  {} [{}]  {}",
+            status.agent,
+            status.state.as_str(),
+            status.task
+        );
+    }
+    line
+}
+
+fn print_snapshot(snap: &BoardSnapshot, full: bool, task_only: bool) {
     let rounds = match snap.max_rounds {
-        Some(limit) => format!("{}/{}", snap.handoff_rounds, limit),
-        None => format!("{}", snap.handoff_rounds),
+        Some(limit) => format!("{}/{}", snap.agent_rounds, limit),
+        None => format!("{}", snap.agent_rounds),
     };
     if let Some(archive_id) = snap.archive.as_deref() {
         println!(
@@ -359,38 +419,19 @@ fn print_snapshot(snap: &BoardSnapshot, full: bool) {
         );
     }
     if !snap.members.is_empty() {
-        let formatted: Vec<String> = snap
-            .members
-            .iter()
-            .map(|m| {
-                if m.waiting {
-                    format!("@{} (waiting)", m.handle)
-                } else if m.online {
-                    format!("@{} (online)", m.handle)
-                } else {
-                    format!("@{}", m.handle)
-                }
-            })
-            .collect();
-        println!("members: {}", formatted.join(", "));
+        println!("members:");
+        for member in &snap.members {
+            println!("  {}", format_member(member));
+        }
     }
     if let Some(warn) = &snap.round_warning {
         println!("\n> WARNING: {warn}");
     }
-    if let Some(goal) = &snap.goal {
+    if let Some(task) = &snap.task {
         println!();
-        print_pin_block(goal, "##", false);
-    }
-    if let Some(rules) = &snap.rules {
-        println!();
-        print_pin_block(rules, "##", false);
-    }
-    if !snap.pins.is_empty() {
-        println!("\n## Pins");
-        for pin in &snap.pins {
-            println!();
-            print_pin_block(pin, "###", !full);
-        }
+        print_task_block(task, "##", !full);
+    } else if task_only {
+        println!("\n(no task set)");
     }
     if !snap.messages.is_empty() {
         println!(
@@ -405,9 +446,9 @@ fn print_snapshot(snap: &BoardSnapshot, full: bool) {
                     seq: m.seq,
                     from: &m.from,
                     to: &m.to,
-                    kind: m.kind,
                     reply_to: m.reply_to,
                     refs: &m.refs,
+                    read_by: &m.read_by,
                     summary: &m.summary,
                     body,
                 });
@@ -415,11 +456,7 @@ fn print_snapshot(snap: &BoardSnapshot, full: bool) {
                 print_message_index_line(m);
             }
         }
-    } else if snap.total_messages == 0
-        && snap.goal.is_none()
-        && snap.rules.is_none()
-        && snap.pins.is_empty()
-    {
+    } else if snap.total_messages == 0 && snap.task.is_none() {
         println!("\n(empty board)");
     }
     if !snap.archives.is_empty() {
@@ -433,13 +470,159 @@ fn print_wait_messages(messages: &[BoardMessage]) {
             seq: m.seq,
             from: &m.from,
             to: &m.to,
-            kind: m.kind,
             reply_to: m.reply_to,
             refs: &m.refs,
+            read_by: &m.read_by,
             summary: &m.summary,
             body: &m.body,
         });
     }
+}
+
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print_follow_event(res: &crate::BoardWaitResult, json: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::to_string(res)?)?;
+    } else {
+        for m in &res.messages {
+            let reply = m
+                .reply_to
+                .map(|r| format!(" (re:#{r})"))
+                .unwrap_or_default();
+            let refs = if m.refs.is_empty() {
+                String::new()
+            } else {
+                format!(" [refs: {}]", m.refs.join(", "))
+            };
+            writeln!(
+                out,
+                "#{} [{} -> {}]{reply}{refs} (epoch:{}) — {}",
+                m.seq,
+                m.from,
+                format_recipients(&m.to),
+                res.epoch,
+                single_line(&m.summary)
+            )?;
+        }
+        if res.task_changed {
+            writeln!(
+                out,
+                "task_changed (epoch:{}, seq:{})",
+                res.epoch, res.latest_seq
+            )?;
+        }
+        if let Some(warn) = &res.round_warning {
+            writeln!(out, "warning (epoch:{}): {}", res.epoch, single_line(warn))?;
+        }
+        if res.reason == BoardWaitReason::LifecycleChanged {
+            writeln!(
+                out,
+                "lifecycle: {} (epoch:{}, seq:{})",
+                res.lifecycle.as_str(),
+                res.epoch,
+                res.latest_seq
+            )?;
+        }
+    }
+    out.flush()
+}
+
+fn print_unknown_recipients_warning(unknown: &[String], active: &[String]) {
+    if unknown.is_empty() {
+        return;
+    }
+    let roster = active
+        .iter()
+        .map(|h| format!("@{h}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "warning: recipient(s) not currently on active roster: {} (active: {})",
+        unknown.join(", "),
+        roster
+    );
+}
+
+fn print_wait_result(recipient: &str, res: &crate::BoardWaitResult, json: bool) -> io::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(res)?);
+    } else {
+        println!("epoch: {}", res.epoch);
+        match res.reason {
+            BoardWaitReason::Messages => {
+                if res.messages.is_empty() && res.task_changed {
+                    println!(
+                        "Woke up for {} (task updated, latest_seq: {}, lifecycle: {})",
+                        recipient,
+                        res.latest_seq,
+                        res.lifecycle.as_str()
+                    );
+                } else {
+                    println!(
+                        "Woke up for {} ({} message(s), latest_seq: {}, lifecycle: {})",
+                        recipient,
+                        res.messages.len(),
+                        res.latest_seq,
+                        res.lifecycle.as_str()
+                    );
+                }
+                if res.task_changed {
+                    println!("task_changed: true (run `retty board read --task` for latest)");
+                }
+                if let Some(warn) = &res.round_warning {
+                    println!("warning: {warn}");
+                }
+                if !res.messages.is_empty() {
+                    println!();
+                    print_wait_messages(&res.messages);
+                }
+                if res.has_more {
+                    println!(
+                        "... more unread messages queued; re-run `retty board wait --for {} --after {} --epoch {}`",
+                        recipient, res.latest_seq, res.epoch
+                    );
+                }
+            }
+            BoardWaitReason::LifecycleChanged => {
+                if res.lifecycle == BoardLifecycle::Active {
+                    println!(
+                        "Board reset to epoch {} (lifecycle: {}, latest_seq: {})",
+                        res.epoch,
+                        res.lifecycle.as_str(),
+                        res.latest_seq
+                    );
+                } else {
+                    println!(
+                        "Board lifecycle changed: {} (latest_seq: {})",
+                        res.lifecycle.as_str(),
+                        res.latest_seq
+                    );
+                }
+                if !res.messages.is_empty() {
+                    println!();
+                    print_wait_messages(&res.messages);
+                }
+            }
+            BoardWaitReason::Timeout => {
+                println!(
+                    "timeout: no new messages for {} (latest_seq: {}, lifecycle: {})",
+                    recipient,
+                    res.latest_seq,
+                    res.lifecycle.as_str()
+                );
+            }
+        }
+    }
+    io::stdout().flush()
 }
 
 pub(crate) fn run_board_cli(
@@ -472,13 +655,14 @@ pub(crate) fn run_board_cli(
                 format!("Retty daemon handshake at {} failed: {e}", socket.display()),
             )
         })?;
-        if info.protocol < 22 {
+        if info.protocol != crate::PROTOCOL_VERSION {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "Retty daemon at {} runs protocol {} (Workspace Blackboard requires protocol 22+); restart daemon with `retty-daemon --ensure --restart {}`",
+                    "Retty daemon at {} runs protocol {} (Workspace Blackboard requires protocol {}); restart daemon with `retty-daemon --ensure --restart {}`",
                     socket.display(),
                     info.protocol,
+                    crate::PROTOCOL_VERSION,
                     socket.display()
                 ),
             ));
@@ -491,7 +675,7 @@ pub(crate) fn run_board_cli(
             let mut board: Option<String> = None;
             let mut archive: Option<String> = None;
             let mut tail: Option<usize> = None;
-            let mut pin: Option<String> = None;
+            let mut task_only = false;
             let mut full = false;
             let mut json = false;
             while let Some(arg) = args.next() {
@@ -499,7 +683,7 @@ pub(crate) fn run_board_cli(
                 match s.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board show [--board ID] [--archive ID] [--tail N] [--pin KEY] [--full] [--json]"
+                            "usage: retty board show [--board ID] [--archive ID] [--tail N] [--task] [--full] [--json]"
                         );
                         return Ok(0);
                     }
@@ -516,35 +700,333 @@ pub(crate) fn run_board_cli(
                                 .map_err(|_| invalid("--tail requires a non-negative integer"))?,
                         );
                     }
-                    "--pin" => {
-                        let key = next_str(&mut args, "--pin")?.to_ascii_lowercase();
-                        check_pin_key(&key)?;
-                        pin = Some(key);
-                    }
+                    "--task" => task_only = true,
                     "--full" => full = true,
                     "--json" => json = true,
                     _ => return Err(invalid(format!("unknown option for `board show`: {s}"))),
                 }
             }
             let board_id = resolve_board_id(board)?;
-            let snap = connect()?.board_show_archive(board_id, tail, pin, full, archive)?;
+            let snap = connect()?.board_show_archive(board_id, tail, task_only, full, archive)?;
             if json {
                 println!("{}", serde_json::to_string(&snap)?);
             } else {
-                print_snapshot(&snap, full);
+                print_snapshot(&snap, full || task_only, task_only);
             }
             Ok(0)
         }
-        "read" => {
+        "status" => {
+            let (mut board, mut agent, mut task, mut state) = (None, None, None, None);
+            let (mut clear, mut json) = (false, false);
+            while let Some(arg) = args.next() {
+                let key = arg.to_string_lossy();
+                match key.as_ref() {
+                    "-h" | "--help" => {
+                        println!(
+                            "usage: retty board status (--agent NAME --task TEXT [--state working|blocked|review|done|idle] | --clear) [--board ID] [--json]"
+                        );
+                        return Ok(0);
+                    }
+                    "--board" => board = Some(next_str(&mut args, "--board")?),
+                    "--agent" => agent = Some(next_str(&mut args, "--agent")?),
+                    "--task" => task = Some(next_str(&mut args, "--task")?),
+                    "--state" => {
+                        state = Some(match next_str(&mut args, "--state")?.as_str() {
+                            "working" => BoardActivity::Working,
+                            "blocked" => BoardActivity::Blocked,
+                            "review" => BoardActivity::Review,
+                            "done" => BoardActivity::Done,
+                            "idle" => BoardActivity::Idle,
+                            _ => {
+                                return Err(invalid(
+                                    "--state expects working, blocked, review, done or idle",
+                                ));
+                            }
+                        });
+                    }
+                    "--clear" => clear = true,
+                    "--json" => json = true,
+                    _ => return Err(invalid(format!("unknown option for `board status`: {key}"))),
+                }
+            }
+            let status = if clear {
+                if agent.is_some() || task.is_some() || state.is_some() {
+                    return Err(invalid(
+                        "--clear cannot be combined with --agent, --task or --state",
+                    ));
+                }
+                None
+            } else {
+                let report = BoardMemberStatus {
+                    agent: agent.ok_or_else(|| invalid("missing --agent NAME"))?,
+                    task: task.ok_or_else(|| invalid("missing --task TEXT"))?,
+                    state: state.unwrap_or_default(),
+                };
+                report.validate()?;
+                Some(report)
+            };
+            let id = env_session_id()
+                .and_then(|value| uuid::Uuid::parse_str(&value).ok())
+                .ok_or_else(|| {
+                    invalid("board status requires RETTY_SESSION_ID from a live Retty terminal")
+                })?;
+            let board = resolve_board_id(board)?;
+            let mut client = connect()?;
+            let member = client.board_status(board, id, status)?;
+            if json {
+                println!("{}", serde_json::to_string(&member)?);
+            } else {
+                println!("{}", format_member(&member));
+            }
+            Ok(0)
+        }
+        "task" => {
+            let mut board: Option<String> = None;
+            let mut from: Option<String> = None;
+            let mut to: Vec<String> = Vec::new();
+            let mut body: Option<String> = None;
+            let mut file: Option<String> = None;
+            let mut expect_rev: Option<u64> = None;
+            let mut epoch: Option<u64> = None;
+            let mut lock: Option<bool> = None;
+            let mut force = false;
+            let mut remove = false;
+            let mut json = false;
+            let mut options = true;
+            while let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if options && s == "--" {
+                    options = false;
+                    continue;
+                }
+                if options {
+                    match s.as_ref() {
+                        "-h" | "--help" => {
+                            println!(
+                                "usage: retty board task [BODY] [--to NAME[,...]] [--from NAME] [--file PATH] [--expect-rev N] [--lock | --unlock] [--force] [--rm] [--epoch N] [--board ID] [--json]"
+                            );
+                            return Ok(0);
+                        }
+                        "--board" => {
+                            board = Some(next_str(&mut args, "--board")?);
+                            continue;
+                        }
+                        "--from" => {
+                            from = Some(member_name(&next_str(&mut args, "--from")?)?);
+                            continue;
+                        }
+                        "--to" => {
+                            let raw = next_str(&mut args, "--to")?;
+                            for part in raw.split(',') {
+                                if !part.trim().is_empty() {
+                                    to.push(member_name(part)?);
+                                }
+                            }
+                            continue;
+                        }
+                        "--file" => {
+                            file = Some(next_str(&mut args, "--file")?);
+                            continue;
+                        }
+                        "--expect-rev" => {
+                            let raw = next_str(&mut args, "--expect-rev")?;
+                            expect_rev = Some(
+                                raw.parse::<u64>()
+                                    .map_err(|_| invalid("--expect-rev expects an integer"))?,
+                            );
+                            continue;
+                        }
+                        "--epoch" => {
+                            epoch = Some(parse_seq(&next_str(&mut args, "--epoch")?, "--epoch")?);
+                            continue;
+                        }
+                        "--lock" => {
+                            lock = Some(true);
+                            continue;
+                        }
+                        "--unlock" => {
+                            lock = Some(false);
+                            continue;
+                        }
+                        "--force" => {
+                            force = true;
+                            continue;
+                        }
+                        "--rm" | "--remove" => {
+                            remove = true;
+                            continue;
+                        }
+                        "--json" => {
+                            json = true;
+                            continue;
+                        }
+                        _ if s.starts_with('-') => {
+                            return Err(invalid(format!("unknown option for `board task`: {s}")));
+                        }
+                        _ => {}
+                    }
+                }
+                if body.is_none() {
+                    body = Some(s.into_owned());
+                } else {
+                    return Err(invalid(
+                        "unexpected extra positional argument to `board task`",
+                    ));
+                }
+            }
+            if remove && (body.is_some() || file.is_some() || lock.is_some() || !to.is_empty()) {
+                return Err(invalid(
+                    "--rm cannot be combined with body, --file, --lock/--unlock, or --to",
+                ));
+            }
+            if body.is_some() && file.is_some() {
+                return Err(invalid("pass at most one of positional BODY or --file"));
+            }
+            let resolved_body = if remove {
+                None
+            } else if let Some(path) = file {
+                Some(read_body_from_file(Path::new(&path))?)
+            } else if let Some(inline) = body {
+                Some(inline)
+            } else if !io::stdin().is_terminal() {
+                let piped = read_body_from_stdin()?;
+                if piped.is_empty() {
+                    if lock.is_some() || !to.is_empty() {
+                        None
+                    } else {
+                        return Err(invalid(
+                            "stdin body is empty; pass BODY, --file PATH, or --rm",
+                        ));
+                    }
+                } else {
+                    Some(piped)
+                }
+            } else if lock.is_some() || !to.is_empty() {
+                None
+            } else {
+                return Err(invalid(
+                    "provide BODY as an argument, via --file PATH, via stdin, or pass --rm",
+                ));
+            };
+            let mut client = connect()?;
+            let actor = from
+                .or_else(|| resolve_live_identity(&mut client))
+                .unwrap_or_else(|| "human".to_owned());
+            let board_id = resolve_board_id(board)?;
+            let res = client.board_task_at(
+                board_id,
+                epoch,
+                BoardTaskOp {
+                    remove,
+                    body: resolved_body,
+                    actor,
+                    session_id: env_session_id(),
+                    expect_rev,
+                    lock,
+                    force,
+                    to,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string(&res)?);
+            } else if res.removed {
+                println!("removed task (board rev {})", res.board_rev);
+            } else if let Some(task) = &res.task {
+                let lock_tag = if task.locked { " [locked]" } else { "" };
+                if let Some(seq) = res.posted_seq {
+                    println!("saved task (rev {}{lock_tag}, dispatched #{seq})", task.rev);
+                } else {
+                    println!("saved task (rev {}{lock_tag})", task.rev);
+                }
+                print_unknown_recipients_warning(&res.unknown_recipients, &res.active_members);
+            }
+            Ok(0)
+        }
+        "ack" => {
+            let mut seqs = Vec::new();
+            let mut board = None;
+            let mut epoch = None;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                match s.as_ref() {
+                    "-h" | "--help" => {
+                        println!("usage: retty board ack SEQ... [--epoch N] [--board ID] [--json]");
+                        return Ok(0);
+                    }
+                    "--board" => board = Some(next_str(&mut args, "--board")?),
+                    "--epoch" => {
+                        epoch = Some(parse_seq(&next_str(&mut args, "--epoch")?, "--epoch")?)
+                    }
+                    "--json" => json = true,
+                    _ if s.starts_with('-') => {
+                        return Err(invalid(format!("unknown option for `board ack`: {s}")));
+                    }
+                    _ => seqs.push(parse_seq(&s, "ack")?),
+                }
+            }
+            if seqs.is_empty() {
+                return Err(invalid("board ack requires a list of message numbers"));
+            }
+            let board = resolve_board_id(board)?;
+            let mut client = connect()?;
+            let (reader, session_id) = reader_identity(&mut client, &board, None)?;
+            crate::handles::normalize_handle(&reader)
+                .map_err(|_| invalid("board ack requires this terminal's own handle"))?;
+            // Before the first reset the post numbers have never been reused.
+            // Afterwards only the caller knows which round they actually read.
+            if epoch.is_none()
+                && client
+                    .board_show(board.clone(), Some(0), false, false)?
+                    .epoch
+                    != 0
+            {
+                return Err(invalid(
+                    "board was reset or archived; use --epoch N from the inbox or wait result you read",
+                ));
+            }
+            let requested = seqs.len();
+            let updated = client.board_ack_for_session(
+                board.clone(),
+                reader.clone(),
+                session_id,
+                epoch.unwrap_or(0),
+                seqs,
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"board_id":board,"reader":reader,"epoch":epoch.unwrap_or(0),"updated":updated})
+                );
+            } else {
+                println!("@{reader} marked {} new messages read", updated.len());
+                if updated.len() < requested {
+                    println!("Only distinct unread posts addressed to @{reader} or @all count.");
+                }
+            }
+            Ok(0)
+        }
+        "read" | "inbox" => {
+            let inbox = sub_str == "inbox";
             let mut board: Option<String> = None;
             let mut query = BoardReadQuery::default();
             let mut json = false;
             while let Some(arg) = args.next() {
                 let s = arg.to_string_lossy();
                 match s.as_ref() {
+                    "-h" | "--help" if inbox => {
+                        println!(
+                            "usage: retty board inbox [--for NAME] [--unread] [--before SEQ | --after SEQ] [--limit N] [--index] [--board ID] [--json]"
+                        );
+                        return Ok(0);
+                    }
+                    "--unread" if inbox => query.unread_only = true,
+                    "--for" if inbox => {
+                        query.inbox_for = Some(member_name(&next_str(&mut args, "--for")?)?)
+                    }
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --pin KEY] [--archive ID] [--limit N] [--index] [--board ID] [--json]"
+                            "usage: retty board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --task] [--archive ID] [--limit N] [--index] [--board ID] [--json]"
                         );
                         return Ok(0);
                     }
@@ -556,15 +1038,11 @@ pub(crate) fn run_board_cli(
                     "--after" => {
                         query.after = Some(parse_seq(&next_str(&mut args, "--after")?, "--after")?)
                     }
-                    "--chain" => {
+                    "--chain" if !inbox => {
                         query.chain = Some(parse_seq(&next_str(&mut args, "--chain")?, "--chain")?)
                     }
-                    "--pin" => {
-                        let key = next_str(&mut args, "--pin")?.to_ascii_lowercase();
-                        check_pin_key(&key)?;
-                        query.pin = Some(key);
-                    }
-                    "--archive" => {
+                    "--task" if !inbox => query.task = true,
+                    "--archive" if !inbox => {
                         let id = next_str(&mut args, "--archive")?;
                         check_archive_id(&id)?;
                         query.archive = Some(id);
@@ -578,8 +1056,10 @@ pub(crate) fn run_board_cli(
                     }
                     "--index" => query.index_only = true,
                     "--json" => json = true,
-                    _ if s.starts_with('-') => {
-                        return Err(invalid(format!("unknown option for `board read`: {s}")));
+                    _ if inbox || s.starts_with('-') => {
+                        return Err(invalid(format!(
+                            "unknown option for `board {sub_str}`: {s}"
+                        )));
                     }
                     _ => {
                         if query.seq.is_some() || query.range.is_some() {
@@ -593,11 +1073,19 @@ pub(crate) fn run_board_cli(
                 }
             }
             let board_id = resolve_board_id(board)?;
-            let res = connect()?.board_read(board_id, query.clone())?;
+            let mut client = connect()?;
+            let session_id = if inbox {
+                let (reader, id) = reader_identity(&mut client, &board_id, query.inbox_for.take())?;
+                query.inbox_for = Some(reader);
+                id
+            } else {
+                None
+            };
+            let res = client.board_read_for_session(board_id, query.clone(), session_id)?;
             if json {
                 println!("{}", serde_json::to_string(&res)?);
-            } else if let Some(pin) = &res.pin {
-                print_pin_block(pin, "##", false);
+            } else if let Some(task) = &res.task {
+                print_task_block(task, "##", false);
             } else if res.messages.is_empty() {
                 println!("(no matching messages; latest_seq: {})", res.latest_seq);
             } else {
@@ -607,9 +1095,9 @@ pub(crate) fn run_board_cli(
                             seq: m.seq,
                             from: &m.from,
                             to: &m.to,
-                            kind: m.kind,
                             reply_to: m.reply_to,
                             refs: &m.refs,
+                            read_by: &m.read_by,
                             summary: &m.summary,
                             body,
                         });
@@ -618,7 +1106,26 @@ pub(crate) fn run_board_cli(
                     }
                 }
                 if res.has_more {
-                    if query.before.is_some()
+                    if inbox {
+                        let cursor = if query.after.is_some() {
+                            "--after"
+                        } else {
+                            "--before"
+                        };
+                        let item = if query.after.is_some() {
+                            res.messages.last()
+                        } else {
+                            res.messages.first()
+                        };
+                        if let Some(m) = item {
+                            let reader = query.inbox_for.as_deref().unwrap_or_default();
+                            let unread = if query.unread_only { " --unread" } else { "" };
+                            println!(
+                                "... more inbox posts: retty board inbox --for {reader}{unread} {cursor} {} --index",
+                                m.seq
+                            );
+                        }
+                    } else if query.before.is_some()
                         && let Some(first) = res.messages.first()
                     {
                         println!(
@@ -632,6 +1139,9 @@ pub(crate) fn run_board_cli(
                         );
                     }
                 }
+            }
+            if inbox && !json {
+                println!("epoch: {}", res.epoch);
             }
             Ok(0)
         }
@@ -651,7 +1161,7 @@ pub(crate) fn run_board_cli(
                     match s.as_ref() {
                         "-h" | "--help" => {
                             println!(
-                                "usage: retty board search [QUERY...] [--from NAME] [--to NAME] [--kind KIND] [--ref SUBSTR] [--in all|pins|messages] [--archive ID] [--limit N] [--board ID] [--json]"
+                                "usage: retty board search [QUERY...] [--from NAME] [--to NAME] [--ref SUBSTR] [--in all|task|messages] [--archive ID] [--limit N] [--board ID] [--json]"
                             );
                             return Ok(0);
                         }
@@ -660,16 +1170,11 @@ pub(crate) fn run_board_cli(
                             continue;
                         }
                         "--from" => {
-                            query.from = Some(next_str(&mut args, "--from")?);
+                            query.from = Some(member_name(&next_str(&mut args, "--from")?)?);
                             continue;
                         }
                         "--to" => {
-                            query.to = Some(next_str(&mut args, "--to")?);
-                            continue;
-                        }
-                        "--kind" => {
-                            let raw = next_str(&mut args, "--kind")?;
-                            query.kind = Some(MessageKind::parse_filter_kind(&raw)?);
+                            query.to = Some(member_name(&next_str(&mut args, "--to")?)?);
                             continue;
                         }
                         "--ref" => {
@@ -721,11 +1226,11 @@ pub(crate) fn run_board_cli(
                     "Matches: {} (latest_seq: {})",
                     res.total_hits, res.latest_seq
                 );
-                for p in &res.pin_hits {
-                    let lock = if p.locked { " · locked" } else { "" };
+                if let Some(t) = &res.task_hit {
+                    let lock = if t.locked { " · locked" } else { "" };
                     println!(
-                        "- pin:{} (rev {} · by {}{lock}): {}",
-                        p.key, p.rev, p.updated_by, p.snippet
+                        "- task (rev {} · by {}{lock}): {}",
+                        t.rev, t.updated_by, t.snippet
                     );
                 }
                 for m in &res.message_hits {
@@ -739,11 +1244,10 @@ pub(crate) fn run_board_cli(
                         format!(" [refs: {}]", m.refs.join(", "))
                     };
                     println!(
-                        "- #{} [{} -> {}] {}{reply}{refs} — {} ({}B)",
+                        "- #{} [{} -> {}]{reply}{refs} — {} ({}B)",
                         m.seq,
                         m.from,
                         format_recipients(&m.to),
-                        m.kind.as_str(),
                         m.summary,
                         m.body_bytes
                     );
@@ -754,174 +1258,12 @@ pub(crate) fn run_board_cli(
             }
             Ok(0)
         }
-        "pin" => {
-            let mut board: Option<String> = None;
-            let mut from: Option<String> = None;
-            let mut key: Option<String> = None;
-            let mut body: Option<String> = None;
-            let mut file: Option<String> = None;
-            let mut expect_rev: Option<u64> = None;
-            let mut lock: Option<bool> = None;
-            let mut clear_body = false;
-            let mut force = false;
-            let mut remove = false;
-            let mut json = false;
-            let mut options = true;
-            while let Some(arg) = args.next() {
-                let s = arg.to_string_lossy();
-                if options && s == "--" {
-                    options = false;
-                    continue;
-                }
-                if options {
-                    match s.as_ref() {
-                        "-h" | "--help" => {
-                            println!(
-                                "usage: retty board pin KEY [BODY] [--from NAME] [--file PATH] [--expect-rev N] [--lock | --unlock] [--clear] [--force] [--rm] [--board ID] [--json]"
-                            );
-                            return Ok(0);
-                        }
-                        "--board" => {
-                            board = Some(next_str(&mut args, "--board")?);
-                            continue;
-                        }
-                        "--from" => {
-                            from = Some(next_str(&mut args, "--from")?);
-                            continue;
-                        }
-                        "--file" => {
-                            file = Some(next_str(&mut args, "--file")?);
-                            continue;
-                        }
-                        "--expect-rev" => {
-                            let raw = next_str(&mut args, "--expect-rev")?;
-                            expect_rev = Some(
-                                raw.parse::<u64>()
-                                    .map_err(|_| invalid("--expect-rev expects an integer"))?,
-                            );
-                            continue;
-                        }
-                        "--lock" => {
-                            lock = Some(true);
-                            continue;
-                        }
-                        "--unlock" => {
-                            lock = Some(false);
-                            continue;
-                        }
-                        "--clear" => {
-                            clear_body = true;
-                            continue;
-                        }
-                        "--force" => {
-                            force = true;
-                            continue;
-                        }
-                        "--rm" | "--remove" => {
-                            remove = true;
-                            continue;
-                        }
-                        "--json" => {
-                            json = true;
-                            continue;
-                        }
-                        _ if s.starts_with('-') => {
-                            return Err(invalid(format!("unknown option for `board pin`: {s}")));
-                        }
-                        _ => {}
-                    }
-                }
-                if key.is_none() {
-                    let normalized = s.to_ascii_lowercase();
-                    check_pin_key(&normalized)?;
-                    key = Some(normalized);
-                } else if body.is_none() {
-                    body = Some(s.into_owned());
-                } else {
-                    return Err(invalid(
-                        "unexpected extra positional argument to `board pin`",
-                    ));
-                }
-            }
-            let key =
-                key.ok_or_else(|| invalid("missing pin KEY (e.g. `goal`, `rules`, `tasks`)"))?;
-            if remove && (body.is_some() || file.is_some() || lock.is_some() || clear_body) {
-                return Err(invalid(
-                    "--rm cannot be combined with body, --file, --clear, or --lock/--unlock",
-                ));
-            }
-            if usize::from(body.is_some()) + usize::from(file.is_some()) + usize::from(clear_body)
-                > 1
-            {
-                return Err(invalid(
-                    "pass at most one of positional BODY, --file, or --clear",
-                ));
-            }
-            let resolved_body = if remove {
-                None
-            } else if clear_body {
-                Some(String::new())
-            } else if let Some(path) = file {
-                Some(read_body_from_file(Path::new(&path))?)
-            } else if let Some(inline) = body {
-                Some(inline)
-            } else if !io::stdin().is_terminal() {
-                let piped = read_body_from_stdin()?;
-                if piped.is_empty() {
-                    if lock.is_some() {
-                        None
-                    } else {
-                        return Err(invalid(
-                            "stdin body is empty; pass BODY, --file PATH, or --clear to clear an anchor",
-                        ));
-                    }
-                } else {
-                    Some(piped)
-                }
-            } else if lock.is_some() {
-                None
-            } else {
-                return Err(invalid(
-                    "provide BODY as an argument, via --file PATH, via stdin, or pass --clear",
-                ));
-            };
-            let mut client = connect()?;
-            let actor = from
-                .or_else(|| resolve_live_identity(&mut client))
-                .unwrap_or_else(|| "human".to_owned());
-            let board_id = resolve_board_id(board)?;
-            let res = client.board_pin(
-                board_id,
-                BoardPinOp {
-                    key,
-                    remove,
-                    body: resolved_body,
-                    actor,
-                    session_id: env_session_id(),
-                    expect_rev,
-                    lock,
-                    force,
-                },
-            )?;
-            if json {
-                println!("{}", serde_json::to_string(&res)?);
-            } else if res.removed {
-                println!("unpinned {} (audit #{})", res.key, res.audit_seq);
-            } else if let Some(pin) = &res.pin {
-                let lock_tag = if pin.locked { " [locked]" } else { "" };
-                println!(
-                    "pinned {} (rev {}{lock_tag}, audit #{})",
-                    pin.key, pin.rev, res.audit_seq
-                );
-            }
-            Ok(0)
-        }
         "post" => {
             let mut board: Option<String> = None;
             let mut from: Option<String> = None;
             let mut to: Vec<String> = Vec::new();
-            let mut kind = MessageKind::Note;
             let mut reply_to: Option<u64> = None;
+            let mut epoch = None;
             let mut refs: Vec<String> = Vec::new();
             let mut summary: Option<String> = None;
             let mut body: Option<String> = None;
@@ -932,30 +1274,28 @@ pub(crate) fn run_board_cli(
                 match s.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board post --to NAME[,...] [--from NAME] [--kind handoff|review|question|note|decision] [--reply-to SEQ] [--ref PATH]... [--summary TEXT] [--body TEXT | --file PATH] [--board ID] [--json]"
+                            "usage: retty board post --to NAME[,...] [--from NAME] [--reply-to SEQ] [--ref PATH:LINE|#SEQ]... [--epoch N] [--summary TEXT] [--body TEXT | --file PATH] [--board ID] [--json]"
                         );
                         return Ok(0);
                     }
                     "--board" => board = Some(next_str(&mut args, "--board")?),
-                    "--from" => from = Some(next_str(&mut args, "--from")?),
+                    "--from" => from = Some(member_name(&next_str(&mut args, "--from")?)?),
                     "--to" => {
                         let raw = next_str(&mut args, "--to")?;
                         for part in raw.split(',') {
-                            let trimmed = part.trim().trim_start_matches('@');
-                            if !trimmed.is_empty() {
-                                to.push(trimmed.to_owned());
+                            if !part.trim().is_empty() {
+                                to.push(member_name(part)?);
                             }
                         }
-                    }
-                    "--kind" => {
-                        let raw = next_str(&mut args, "--kind")?;
-                        kind = MessageKind::parse_user_kind(&raw)?;
                     }
                     "--reply-to" => {
                         reply_to = Some(parse_seq(
                             &next_str(&mut args, "--reply-to")?,
                             "--reply-to",
                         )?);
+                    }
+                    "--epoch" => {
+                        epoch = Some(parse_seq(&next_str(&mut args, "--epoch")?, "--epoch")?)
                     }
                     "--ref" => refs.push(next_str(&mut args, "--ref")?),
                     "--summary" => summary = Some(next_str(&mut args, "--summary")?),
@@ -977,7 +1317,9 @@ pub(crate) fn run_board_cli(
                     )
                 })?;
             if to.is_empty() {
-                return Err(invalid("missing --to NAME (e.g. --to mochi or --to all)"));
+                return Err(invalid(
+                    "missing --to NAME (e.g. --to review01 or --to all)",
+                ));
             }
             let resolved_body = if let Some(path) = file {
                 read_body_from_file(Path::new(&path))?
@@ -996,13 +1338,13 @@ pub(crate) fn run_board_cli(
                     invalid("provide --summary TEXT or a non-empty Markdown body via --body/--file/stdin")
                 })?;
             let board_id = resolve_board_id(board)?;
-            let res = client.board_post(
+            let res = client.board_post_at(
                 board_id,
+                epoch,
                 BoardPostRequest {
                     from,
                     session_id: env_session_id(),
                     to,
-                    kind,
                     reply_to,
                     refs,
                     summary: resolved_summary,
@@ -1013,29 +1355,16 @@ pub(crate) fn run_board_cli(
                 println!("{}", serde_json::to_string(&res)?);
             } else {
                 println!(
-                    "#{} posted [{} -> {}] {}: {}",
+                    "#{} posted [{} -> {}]: {}",
                     res.message.seq,
                     res.message.from,
                     format_recipients(&res.message.to),
-                    res.message.kind.as_str(),
                     res.message.summary
                 );
                 if res.lifecycle == BoardLifecycle::Paused {
                     println!("note: board is currently paused");
                 }
-                if !res.unknown_recipients.is_empty() {
-                    let active = res
-                        .active_members
-                        .iter()
-                        .map(|h| format!("@{h}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    println!(
-                        "warning: recipient(s) not currently on active roster: {} (active: {})",
-                        res.unknown_recipients.join(", "),
-                        active
-                    );
-                }
+                print_unknown_recipients_warning(&res.unknown_recipients, &res.active_members);
                 if let Some(warn) = &res.round_warning {
                     println!("warning: {warn}");
                 }
@@ -1046,25 +1375,34 @@ pub(crate) fn run_board_cli(
             let mut board: Option<String> = None;
             let mut recipient: Option<String> = None;
             let mut after: Option<u64> = None;
+            let mut epoch: Option<u64> = None;
             let mut timeout_secs = DEFAULT_WAIT_TIMEOUT_SECS;
-            let mut include_pins = false;
+            let mut include_task = false;
+            let mut follow = false;
             let mut json = false;
             while let Some(arg) = args.next() {
                 let s = arg.to_string_lossy();
                 match s.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board wait [--for NAME] [--after SEQ] [--timeout SECS] [--include-pins] [--board ID] [--json]"
+                            "usage: retty board wait [--for NAME] [--after SEQ] [--epoch N] [--timeout SECS] [--include-task] [-f|--follow] [--board ID] [--json]"
                         );
                         return Ok(0);
                     }
                     "--board" => board = Some(next_str(&mut args, "--board")?),
                     "--for" => {
                         let raw = next_str(&mut args, "--for")?;
-                        recipient = Some(raw.trim().trim_start_matches('@').to_owned());
+                        recipient = Some(if raw.trim() == "*" {
+                            "*".to_owned()
+                        } else {
+                            member_name(&raw)?
+                        });
                     }
                     "--after" => {
                         after = Some(parse_seq(&next_str(&mut args, "--after")?, "--after")?)
+                    }
+                    "--epoch" => {
+                        epoch = Some(parse_seq(&next_str(&mut args, "--epoch")?, "--epoch")?)
                     }
                     "--timeout" => {
                         let raw = next_str(&mut args, "--timeout")?;
@@ -1072,77 +1410,74 @@ pub(crate) fn run_board_cli(
                             .parse::<u64>()
                             .map_err(|_| invalid("--timeout requires a positive integer"))?;
                     }
-                    "--include-pins" => include_pins = true,
+                    "--include-task" => include_task = true,
+                    "-f" | "--follow" => follow = true,
                     "--json" => json = true,
                     _ => return Err(invalid(format!("unknown option for `board wait`: {s}"))),
                 }
             }
+            if follow && timeout_secs == 0 {
+                return Err(invalid(
+                    "--follow requires --timeout >= 1 (blocking wait; polling is disabled)",
+                ));
+            }
             let mut client = connect()?;
-            let recipient = recipient
-                .or_else(|| resolve_live_identity(&mut client))
-                .ok_or_else(|| {
-                    invalid(
-                        "missing --for NAME (or run inside a Retty terminal / set RETTY_HANDLE)",
-                    )
-                })?;
             let board_id = resolve_board_id(board)?;
-            let res = client.board_wait(
+            let (recipient, session_id) = reader_identity(&mut client, &board_id, recipient)?;
+            if follow {
+                let mut cursor = after;
+                let mut wait_epoch = epoch;
+                loop {
+                    let res = client.board_wait_for_session(
+                        board_id.clone(),
+                        BoardWaitRequest {
+                            recipient: recipient.clone(),
+                            after: cursor,
+                            epoch: wait_epoch,
+                            timeout_secs,
+                            include_task,
+                        },
+                        session_id,
+                    )?;
+                    wait_epoch = Some(res.epoch);
+                    // Re-anchor to 0 on an active epoch reset (clear/archive) so messages
+                    // posted immediately after the reset are never skipped.
+                    cursor = if res.reason == BoardWaitReason::LifecycleChanged
+                        && res.lifecycle == BoardLifecycle::Active
+                    {
+                        Some(0)
+                    } else {
+                        Some(res.latest_seq)
+                    };
+                    if res.reason == BoardWaitReason::Timeout {
+                        if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    if let Err(err) = print_follow_event(&res, json) {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            return Ok(0);
+                        }
+                        return Err(err);
+                    }
+                    if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                        return Ok(0);
+                    }
+                }
+            }
+            let res = client.board_wait_for_session(
                 board_id,
                 BoardWaitRequest {
                     recipient: recipient.clone(),
                     after,
+                    epoch,
                     timeout_secs,
-                    include_pins,
+                    include_task,
                 },
+                session_id,
             )?;
-            if json {
-                println!("{}", serde_json::to_string(&res)?);
-            } else {
-                match res.reason {
-                    BoardWaitReason::Messages => {
-                        println!(
-                            "Woke up for {} ({} message(s), latest_seq: {}, lifecycle: {})",
-                            recipient,
-                            res.messages.len(),
-                            res.latest_seq,
-                            res.lifecycle.as_str()
-                        );
-                        if !res.pins_changed.is_empty() {
-                            println!("pins_changed: {}", res.pins_changed.join(", "));
-                        }
-                        if let Some(warn) = &res.round_warning {
-                            println!("warning: {warn}");
-                        }
-                        println!();
-                        print_wait_messages(&res.messages);
-                        if res.has_more {
-                            println!(
-                                "... more unread messages queued; re-run `retty board wait --for {} --after {}`",
-                                recipient, res.latest_seq
-                            );
-                        }
-                    }
-                    BoardWaitReason::LifecycleChanged => {
-                        println!(
-                            "Board lifecycle changed: {} (latest_seq: {})",
-                            res.lifecycle.as_str(),
-                            res.latest_seq
-                        );
-                        if !res.messages.is_empty() {
-                            println!();
-                            print_wait_messages(&res.messages);
-                        }
-                    }
-                    BoardWaitReason::Timeout => {
-                        println!(
-                            "timeout: no new messages for {} (latest_seq: {}, lifecycle: {})",
-                            recipient,
-                            res.latest_seq,
-                            res.lifecycle.as_str()
-                        );
-                    }
-                }
-            }
+            print_wait_result(&recipient, &res, json)?;
             Ok(if res.reason == BoardWaitReason::Timeout {
                 WAIT_TIMEOUT_EXIT_CODE
             } else {
@@ -1165,7 +1500,7 @@ pub(crate) fn run_board_cli(
                 }
             }
             let board_id = resolve_board_id(board)?;
-            let snap = connect()?.board_show_archive(board_id, Some(0), None, false, None)?;
+            let snap = connect()?.board_show_archive(board_id, Some(0), false, false, None)?;
             if json {
                 println!("{}", serde_json::to_string(&snap.archives)?);
             } else if snap.archives.is_empty() {
@@ -1180,7 +1515,6 @@ pub(crate) fn run_board_cli(
         "export" => {
             let mut board: Option<String> = None;
             let mut archive: Option<String> = None;
-            let mut decisions_only = false;
             let mut format = "md".to_owned();
             let mut output: Option<String> = None;
             while let Some(arg) = args.next() {
@@ -1188,7 +1522,7 @@ pub(crate) fn run_board_cli(
                 match s.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board export [--archive ID] [--decisions-only] [--format md|json] [-o|--output FILE] [--board ID]"
+                            "usage: retty board export [--archive ID] [--format md|json] [-o|--output FILE] [--board ID]"
                         );
                         return Ok(0);
                     }
@@ -1198,7 +1532,6 @@ pub(crate) fn run_board_cli(
                         check_archive_id(&id)?;
                         archive = Some(id);
                     }
-                    "--decisions-only" => decisions_only = true,
                     "--format" => {
                         let raw = next_str(&mut args, "--format")?.to_ascii_lowercase();
                         match raw.as_str() {
@@ -1216,20 +1549,11 @@ pub(crate) fn run_board_cli(
                 }
             }
             let board_id = resolve_board_id(board)?;
-            let mut snap = connect()?.board_export_snapshot(board_id.clone(), archive.clone())?;
+            let snap = connect()?.board_export_snapshot(board_id.clone(), archive.clone())?;
             let rendered = if format == "json" {
-                if decisions_only {
-                    snap.messages.retain(|m| m.kind == MessageKind::Decision);
-                    snap.total_messages = snap.messages.len();
-                }
                 format!("{}\n", serde_json::to_string_pretty(&snap)?)
             } else {
-                let mode = if decisions_only {
-                    BoardExportMode::DecisionsOnly
-                } else {
-                    BoardExportMode::Full
-                };
-                render_board_markdown(&snap, mode)
+                render_board_markdown(&snap)
             };
             if let Some(out_path) = output {
                 let target = Path::new(&out_path);
@@ -1274,7 +1598,7 @@ pub(crate) fn run_board_cli(
                         return Ok(0);
                     }
                     "--board" => board = Some(next_str(&mut args, "--board")?),
-                    "--from" => from = Some(next_str(&mut args, "--from")?),
+                    "--from" => from = Some(member_name(&next_str(&mut args, "--from")?)?),
                     "--reason" if matches!(action, "pause" | "resume" | "done") => {
                         reason = Some(next_str(&mut args, "--reason")?);
                     }
@@ -1311,7 +1635,7 @@ pub(crate) fn run_board_cli(
                     ));
                 }
                 let board_id = resolve_board_id(board)?;
-                let snap = connect()?.board_show_archive(board_id, Some(0), None, false, None)?;
+                let snap = connect()?.board_show_archive(board_id, Some(0), false, false, None)?;
                 if json {
                     println!("{}", serde_json::to_string(&snap.archives)?);
                 } else if snap.archives.is_empty() {
@@ -1403,18 +1727,18 @@ pub(crate) fn run_board_cli(
             let mut board: Option<String> = None;
             let mut tail: Option<usize> = None;
             let mut follow = false;
-            let mut include_pins = false;
+            let mut include_task = false;
             while let Some(arg) = args.next() {
                 let s = arg.to_string_lossy();
                 match s.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board tail [-f|--follow] [--tail N] [--include-pins] [--board ID]"
+                            "usage: retty board tail [-f|--follow] [--tail N] [--include-task] [--board ID]"
                         );
                         return Ok(0);
                     }
                     "-f" | "--follow" => follow = true,
-                    "--include-pins" => include_pins = true,
+                    "--include-task" => include_task = true,
                     "--board" => board = Some(next_str(&mut args, "--board")?),
                     "--tail" => {
                         let raw = next_str(&mut args, "--tail")?;
@@ -1428,46 +1752,79 @@ pub(crate) fn run_board_cli(
             }
             let board_id = resolve_board_id(board)?;
             let mut client = connect()?;
-            let snap = client.board_show(board_id.clone(), tail, None, true)?;
-            print_snapshot(&snap, true);
-            if !follow {
+            let snap = client.board_show(board_id.clone(), tail, false, true)?;
+            print_snapshot(&snap, true, false);
+            io::stdout().flush()?;
+            if !follow
+                || matches!(
+                    snap.lifecycle,
+                    BoardLifecycle::Paused | BoardLifecycle::Done
+                )
+            {
                 return Ok(0);
             }
             let mut cursor = snap.latest_seq;
             let mut last_lifecycle = snap.lifecycle;
+            let mut last_epoch = snap.epoch;
             loop {
                 let res = client.board_wait(
                     board_id.clone(),
                     BoardWaitRequest {
                         recipient: WILDCARD_RECIPIENT.to_owned(),
                         after: Some(cursor),
+                        epoch: Some(last_epoch),
                         timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
-                        include_pins,
+                        include_task,
                     },
                 )?;
+                if res.reason == BoardWaitReason::Timeout {
+                    last_epoch = res.epoch;
+                    if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                        break;
+                    }
+                    continue;
+                }
+                if res.reason == BoardWaitReason::LifecycleChanged
+                    && res.lifecycle == BoardLifecycle::Active
+                {
+                    if res.epoch != last_epoch {
+                        println!(
+                            "--- board reset (epoch: {}, seq: {}) ---",
+                            res.epoch, res.latest_seq
+                        );
+                        last_epoch = res.epoch;
+                    }
+                    cursor = 0;
+                    io::stdout().flush()?;
+                    continue;
+                }
+                last_epoch = res.epoch;
+                if res.task_changed {
+                    println!("--- task updated (seq: {}) ---", res.latest_seq);
+                }
                 if !res.messages.is_empty() {
                     print_wait_messages(&res.messages);
                 }
                 cursor = res.latest_seq;
-                if res.reason == BoardWaitReason::LifecycleChanged {
-                    if res.lifecycle != last_lifecycle {
-                        println!(
-                            "--- board lifecycle: {} (seq: {}) ---",
-                            res.lifecycle.as_str(),
-                            res.latest_seq
-                        );
-                        last_lifecycle = res.lifecycle;
-                    }
-                    if res.lifecycle == BoardLifecycle::Done {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                if res.reason == BoardWaitReason::LifecycleChanged
+                    && res.lifecycle != last_lifecycle
+                {
+                    println!(
+                        "--- board lifecycle: {} (seq: {}) ---",
+                        res.lifecycle.as_str(),
+                        res.latest_seq
+                    );
+                    last_lifecycle = res.lifecycle;
+                }
+                io::stdout().flush()?;
+                if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                    break;
                 }
             }
             Ok(0)
         }
         other => Err(invalid(format!(
-            "unknown `retty board` subcommand '{other}' (run `retty board --help`)"
+            "unknown `retty board` subcommand: {other}\n\n{BOARD_HELP}"
         ))),
     }
 }

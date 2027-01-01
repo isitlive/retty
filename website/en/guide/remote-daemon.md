@@ -1,6 +1,6 @@
 # Remote Sessions & Updates
 
-Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 22**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
+Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 23**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
 
 ---
 
@@ -23,7 +23,7 @@ Because `retty-daemon` splits the **public control core** from **`pty-holder` ch
 | Missing or stale socket | Upload matching static musl daemon, verify SHA-256, install atomically, and start |
 | Current build running | Reuse directly with zero upload |
 | Older build idle (no active terminals/transfers) | Atomically replace and switch cleanly |
-| Protocol 7–22 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new process while existing tabs stay alive on their original `pty-holder`** |
+| Protocol 7–23 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new process while existing tabs stay alive on their original `pty-holder`** |
 | Manual **Reinstall daemon** action | Verify & overwrite binary, then run `retty-daemon --ensure --restart <sock>` to replace the public core in place while keeping active `pty-holder` sessions running |
 | Incompatible protocol with active tasks | Keep the running daemon and warn rather than killing user tasks |
 
@@ -69,11 +69,11 @@ Observation uses credit-paced frame streaming (at most 2 frames in flight), ensu
 
 ---
 
-## Protocol 22 Features
+## Protocol 23 Features
 
 Control frames use a `1-byte version + 4-byte big-endian length + payload` envelope (version `1` for UTF-8 JSON with a 300 KiB max request; version `0x82` for binary `Input` frames carrying a 16-byte `SessionId` plus up to 64 KiB of raw bytes; 16 MiB max response):
 
-- **Workspace Blackboard (Protocol 22+)**: built-in `board_*` RPCs (`show`, `read`, `search`, `pin`, `post`, `wait`, `control`) persisted by a single writer under `.boards/<id>/board.json` with reserved anchors, free pins, full-board search, zero-polling wakeups, immutable archives, and Markdown export.
+- **Workspace Blackboard (Protocol 23)**: built-in `board_*` RPCs (`show`, `read`, `search`, `task`, `post`, `wait`, `control`, `status`, `watch`, `ack`) persisted by a single writer under `.boards/<id>/board.json` (schema v2) with a single pinned Task (supporting atomic `--to` dispatch with full-body snapshots), flat public discussion, live member status and numbered handles, inbox filtering with silent read receipts, full-board search, cross-epoch zero-polling wakeups (including `--follow` streaming), immutable archives, and Markdown export. *Upgrade note: schema v1 board files do not auto-migrate (the daemon refuses reads/writes without overwriting original bytes); export existing boards with the previous CLI before upgrading.*
 - **Configurable scrollback (Protocol 21+)**: `create` accepts optional `scrollback` (`500–100,000` lines, automatically omitted for older peers).
 - **Multiplexing & zero-drop handoff**: `HostMux` keeps 1 socket and 2 threads per remote host, and `SCM_RIGHTS` FD handoff keeps active `pty-holder` sessions alive across daemon restarts and upgrades.
 - **Binary dirty-row grid codec & throttling**: initial `attach` sends a full snapshot; subsequent updates coalesce at `16 ms` in foreground and throttle up to `5 s` in background tabs using compact `ViewportGrid` dirty-row frames.

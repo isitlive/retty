@@ -26,7 +26,7 @@ Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远�
 
 ### 更新 Retty 会杀掉我后台正在运行的 Shell 吗？
 
-不会。关闭桌面窗口更新 `Retty.app` 或 Linux `.deb` 时，后台的 `retty --daemon` 与远端 `~/.retty/remote/daemon` 继续保持所有 Shell 运行。新版启动重连后，若旧 daemon 为协议 `7–22` 且仍有活跃终端，Retty 会平滑替换主控核心进程，原有活跃终端继续留在 `pty-holder` 上完全不断线。
+不会。关闭桌面窗口更新 `Retty.app` 或 Linux `.deb` 时，后台的 `retty --daemon` 与远端 `~/.retty/remote/daemon` 继续保持所有 Shell 运行。新版启动重连后，若旧 daemon 为协议 `7–23` 且仍有活跃终端，Retty 会平滑替换主控核心进程，原有活跃终端继续留在 `pty-holder` 上完全不断线。
 
 ---
 

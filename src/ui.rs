@@ -12,6 +12,7 @@ mod home;
 pub(crate) mod icons;
 #[cfg(unix)]
 mod inbox;
+#[cfg(any(unix, test))]
 mod markdown;
 mod panes;
 mod switcher;

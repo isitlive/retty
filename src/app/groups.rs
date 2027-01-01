@@ -326,6 +326,55 @@ impl AppState {
         true
     }
 
+    /// Reorders a terminal up (`-1`) or down (`+1`) among its visible non-dormant siblings inside
+    /// `page_id`, reading live order from `view.tabs` and preserving the pinned/unpinned partition.
+    pub fn move_terminal_in_page(&mut self, page_id: &str, id: usize, dir: isize) -> bool {
+        if dir == 0 {
+            return false;
+        }
+        let is_visible = |sid: usize| {
+            self.session(sid)
+                .is_some_and(|s| !matches!(s.status(), SessionStatus::Dormant))
+        };
+        let pin_self = self
+            .pages
+            .get(page_id)
+            .is_some_and(|view| view.tab_meta.get(&id).is_some_and(|meta| meta.pinned));
+        let visible_indices: Vec<usize> = self
+            .pages
+            .get(page_id)
+            .map(|view| {
+                view.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &sid)| {
+                        is_visible(sid)
+                            && view.tab_meta.get(&sid).is_some_and(|meta| meta.pinned) == pin_self
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(view) = self.pages.get_mut(page_id) else {
+            return false;
+        };
+        let Some(pos) = visible_indices.iter().position(|&i| view.tabs[i] == id) else {
+            return false;
+        };
+        let Some(target_pos) = pos.checked_add_signed(dir) else {
+            return false;
+        };
+        let Some(&idx_b) = visible_indices.get(target_pos) else {
+            return false;
+        };
+        let idx_a = visible_indices[pos];
+        if idx_a == idx_b {
+            return false;
+        }
+        view.tabs.swap(idx_a, idx_b);
+        true
+    }
+
     /// Computes the live split drop target and highlight rectangle `[x, y, w, h]` (in `panes`
     /// local coordinates) for either an active pane-header drag or a top-bar standalone tab drag.
     ///

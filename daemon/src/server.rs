@@ -28,6 +28,9 @@ struct Shared {
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
     boards: crate::board::BoardStore,
+    /// Serialize allocating an address with installing it in the owning PTY.
+    /// No blocking mutex is held while crossing a holder socket.
+    identities: tokio::sync::Mutex<()>,
     relay: crate::relay_host::RelayHost,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -108,6 +111,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         } else {
             crate::transfer::Outbox::open(path)
         },
+        identities: Default::default(),
         boards: if private {
             crate::board::BoardStore::disabled()
         } else {
@@ -309,6 +313,22 @@ fn clamp_interval(ms: Option<u64>) -> Duration {
     )
 }
 
+/// Roster invalidation stays off the transport thread and never opens a
+/// board on behalf of a PTY. Ignore private holders with no board store.
+fn terminal_changed(state: &State, workspace: Option<String>, closed: Option<SessionId>) {
+    if state.private || !state.boards.has_open_boards() {
+        return;
+    }
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || st.boards.terminal_changed(workspace.as_deref(), closed));
+}
+
+fn terminal_workspace(info: &crate::SessionInfo) -> String {
+    info.workspace_id
+        .clone()
+        .unwrap_or_else(|| "default".into())
+}
+
 async fn handle(mut stream: UnixStream, state: State) -> io::Result<()> {
     if state.private {
         let Some((header, handed)) =
@@ -399,24 +419,28 @@ async fn handle_with_first(
         if state.private
             && let Ok(req) = &request
             && !crate::holder::terminal(req)
-            && !matches!(req, Request::Hello | Request::Shutdown { .. })
+            && !matches!(
+                req,
+                Request::Hello | Request::Shutdown { .. } | Request::SetSessionHandle { .. }
+            )
         {
             return Err(protocol::invalid("invalid holder request"));
         }
         let response = match request {
-            Ok(Request::List) if state.holder.as_ref().is_some_and(|p| p.has_previous()) => {
+            Ok(Request::List { cached })
+                if state.holder.as_ref().is_some_and(|p| p.has_previous()) =>
+            {
                 let mut sessions = Vec::new();
                 for h in state.holder.as_ref().unwrap().all() {
                     let mut stream = UnixStream::connect(&h.path).await?;
                     let Response::Sessions(list) =
-                        crate::holder::request(&mut stream, &Request::List).await?
+                        crate::holder::request(&mut stream, &Request::List { cached }).await?
                     else {
                         return Err(protocol::invalid("holder list failed"));
                     };
                     sessions.extend(list);
                 }
                 sessions.sort_by_key(|s| s.pid);
-                state.boards.apply_handle_overrides(&mut sessions);
                 Ok(Response::Sessions(sessions))
             }
             Ok(Request::CachePut { name, bytes, inbox }) => {
@@ -488,9 +512,24 @@ async fn handle_with_first(
                 write_response(&mut writer, &Response::Ack).await?;
                 return serve_mux(state, reader, writer).await;
             }
+            Ok(req @ Request::Create { .. }) if !state.private => {
+                create_terminal(&state, req).await
+            }
             Ok(mut req) if state.holder.is_some() && crate::holder::terminal(&req) => {
                 let pool = state.holder.as_ref().unwrap();
                 let h = pool.owner(&req);
+                let closing_workspace = if let Request::Close { id } = &req
+                    && state.boards.has_open_boards()
+                {
+                    holder_sessions(&h.path).await.ok().and_then(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|s| s.id == *id)
+                            .map(terminal_workspace)
+                    })
+                } else {
+                    None
+                };
                 if matches!(req, Request::Attach { .. } | Request::Observe { .. })
                     && h.protocol >= 20
                 {
@@ -537,9 +576,7 @@ async fn handle_with_first(
                     tokio::io::copy_bidirectional(&mut socket, upstream).await?;
                     return Ok(());
                 }
-                if h.protocol >= 9
-                    && !(matches!(req, Request::List) && state.boards.has_handle_overrides())
-                {
+                if h.protocol >= 9 {
                     upstream.write_all(&raw).await?;
                     let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
                         .await?
@@ -550,6 +587,7 @@ async fn handle_with_first(
                             Ok(Response::Ack)
                         )
                     {
+                        terminal_changed(&state, closing_workspace, Some(*id));
                         let pool = Arc::clone(pool);
                         let id = *id;
                         tokio::task::spawn_blocking(move || pool.closed(id));
@@ -557,13 +595,11 @@ async fn handle_with_first(
                     writer.write_all(&raw_resp).await?;
                     continue;
                 }
-                let mut response = crate::holder::request(upstream, &req).await?;
-                if let Response::Sessions(list) = &mut response {
-                    state.boards.apply_handle_overrides(list);
-                }
+                let response = crate::holder::request(upstream, &req).await?;
                 if let Request::Close { id } = &req
                     && matches!(response, Response::Ack)
                 {
+                    terminal_changed(&state, closing_workspace, Some(*id));
                     reclaim = Some((Arc::clone(pool), *id));
                 }
                 Ok(response)
@@ -596,16 +632,50 @@ async fn handle_with_first(
                     }
                 }
             }
-            Ok(Request::BoardWait { board, wait }) => {
-                match wait_for_board(&state, &board, wait, &mut reader).await {
-                    Ok(Some(resp)) => {
-                        write_response(&mut writer, &resp).await?;
-                        continue;
+            Ok(Request::BoardWatch { board, revision }) => {
+                use crate::board::BoardChange;
+                let st = Arc::clone(&state);
+                let id = board.clone();
+                match blocking(move || st.boards.subscribe_live(&id)).await {
+                    Ok(mut live) => {
+                        // Compare under the watch cursor before parking. A change
+                        // between show and watch must wake this request immediately.
+                        if live.borrow_and_update().0 == revision {
+                            tokio::select! {
+                                _ = reader.read_u8() => return Ok(()),
+                                _ = live.changed() => {}
+                            }
+                        }
+                        let (current, change) = live.borrow_and_update().clone();
+                        let change = if current != revision.wrapping_add(1) {
+                            BoardChange::Refresh
+                        } else if matches!(change, BoardChange::Members(_)) {
+                            let sessions = list_all_sessions(&state).await;
+                            let st = Arc::clone(&state);
+                            BoardChange::Members(
+                                blocking(move || Ok(st.boards.collect_members(&board, &sessions)))
+                                    .await?,
+                            )
+                        } else {
+                            change
+                        };
+                        Ok(Response::BoardChange(change))
                     }
-                    Ok(None) => return Ok(()),
                     Err(error) => Err(error),
                 }
             }
+            Ok(Request::BoardWait {
+                board,
+                wait,
+                session_id,
+            }) => match wait_for_board(&state, &board, wait, session_id, &mut reader).await {
+                Ok(Some(resp)) => {
+                    write_response(&mut writer, &resp).await?;
+                    continue;
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => Err(error),
+            },
             Ok(req @ (Request::Attach { id, .. } | Request::Observe { id, .. })) => {
                 match find(&state, id) {
                     Ok(session) => {
@@ -715,63 +785,206 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         Request::BoardShow {
             board,
             tail,
-            pin,
+            task_only,
             full,
             archive,
         } => {
             let board_for_members = board.clone();
-            let is_live = archive.is_none();
+            let is_live = archive.is_none() && !task_only;
             let st = state.clone();
             let mut snapshot = blocking(move || {
                 st.boards
-                    .show(&board, tail, pin.as_deref(), full, archive.as_deref())
+                    .show(&board, tail, task_only, full, archive.as_deref())
             })
             .await?;
             if is_live {
                 let sessions = list_all_sessions(state).await;
-                snapshot.members = state.boards.collect_members(&board_for_members, &sessions);
+                let st = state.clone();
+                snapshot.members =
+                    blocking(move || Ok(st.boards.collect_members(&board_for_members, &sessions)))
+                        .await?;
             }
             Response::BoardSnapshot(snapshot)
         }
-        Request::BoardRead { board, query } => {
+        Request::BoardRead {
+            board,
+            mut query,
+            session_id,
+        } => {
+            let session = if let Some(name) = &mut query.inbox_for {
+                resolve_member(state, &board, name, session_id).await?
+            } else {
+                None
+            };
             let state = state.clone();
-            let result = blocking(move || state.boards.read(&board, &query)).await?;
+            let result = blocking(move || state.boards.read_for(&board, &query, session)).await?;
             Response::BoardRead(result)
         }
-        Request::BoardSearch { board, query } => {
+        Request::BoardSearch { board, mut query } => {
+            for name in [&mut query.from, &mut query.to].into_iter().flatten() {
+                *name = crate::handles::normalize_handle_token(name).map_err(protocol::invalid)?;
+            }
             let state = state.clone();
             let result = blocking(move || state.boards.search(&board, &query)).await?;
             Response::BoardSearch(result)
         }
-        Request::BoardPin { board, pin } => {
-            let state = state.clone();
-            let result = blocking(move || state.boards.pin(&board, pin)).await?;
-            Response::BoardPin(result)
-        }
-        Request::BoardPost { board, post } => {
-            let board_for_roster = board.clone();
+        Request::BoardTask {
+            board,
+            expect_epoch,
+            task,
+        } => {
             let st = state.clone();
-            let mut result = blocking(move || st.boards.post(&board, post)).await?;
-            let sessions = list_all_sessions(state).await;
-            state
-                .boards
-                .annotate_post_roster(&board_for_roster, &mut result, &sessions);
+            let _guard = state.identities.lock().await;
+            let sessions = if task.to.is_empty() {
+                Vec::new()
+            } else {
+                identity_sessions(state).await?
+            };
+            let result =
+                blocking(move || st.boards.task_at(&board, expect_epoch, task, &sessions)).await?;
+            Response::BoardTask(result)
+        }
+        Request::BoardPost {
+            board,
+            expect_epoch,
+            post,
+        } => {
+            let st = state.clone();
+            let _guard = state.identities.lock().await;
+            let sessions = identity_sessions(state).await?;
+            let result = blocking(move || {
+                let mut result = st.boards.post_at(&board, expect_epoch, post, &sessions)?;
+                st.boards
+                    .annotate_post_roster(&board, &mut result, &sessions);
+                Ok(result)
+            })
+            .await?;
             Response::BoardPosted(result)
         }
-        Request::BoardControl { board, control } => {
-            if let crate::board::BoardControlAction::SetHandle {
-                ref target_session_id,
-                ref handle,
-            } = control.action
-                && let Ok(parsed) = uuid::Uuid::parse_str(target_session_id.trim())
-                && let Ok(norm) = crate::handles::normalize_handle(handle)
-                && let Some(session) = state.sessions.lock().unwrap().get(&parsed).cloned()
-            {
-                session.set_handle(norm);
+        Request::BoardAck {
+            board,
+            mut reader,
+            session_id,
+            epoch,
+            seqs,
+        } => {
+            let session = resolve_member(state, &board, &mut reader, session_id).await?;
+            let st = state.clone();
+            let updated = blocking(move || {
+                st.boards
+                    .acknowledge_for(&board, &reader, session, epoch, &seqs)
+            })
+            .await?;
+            Response::BoardAck(updated)
+        }
+        Request::BoardStatus {
+            board,
+            session_id,
+            status,
+        } => {
+            let _guard = state.identities.lock().await;
+            let sessions = identity_sessions(state).await?;
+            let session = sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .ok_or_else(|| not_found(session_id))?
+                .clone();
+            let st = state.clone();
+            let (board, status, handle) = blocking(move || {
+                let handle =
+                    st.boards
+                        .status_handle(&board, session_id, status.as_ref(), &sessions)?;
+                Ok((board, status, handle))
+            })
+            .await?;
+            let renamed = session.handle.as_deref() != Some(handle.as_str());
+            if renamed || session.agent_active != status.is_some() {
+                sync_handle(
+                    state,
+                    session_id,
+                    handle.clone(),
+                    session.handle_manual,
+                    status.is_some(),
+                )
+                .await?;
             }
-            let state = state.clone();
-            let result = blocking(move || state.boards.control(&board, control)).await?;
+            let st = state.clone();
+            let member = blocking(move || {
+                st.boards
+                    .report_status(&board, session_id, handle, renamed, status)
+            })
+            .await?;
+            Response::BoardMember(member)
+        }
+        Request::BoardControl {
+            board,
+            expect_epoch,
+            mut control,
+        } => {
+            control.actor = crate::handles::normalize_handle_token(&control.actor)
+                .map_err(protocol::invalid)?;
+            // A clear/archive cannot race the two phases of publishing a report.
+            let _guard = state.identities.lock().await;
+            let rename = if let crate::board::BoardControlAction::SetHandle {
+                target_session_id,
+                handle,
+            } = &mut control.action
+            {
+                let id = uuid::Uuid::parse_str(target_session_id.trim())
+                    .map_err(|_| protocol::invalid("invalid session ID for rename"))?;
+                *target_session_id = id.to_string();
+                let name = crate::handles::normalize_handle(handle).map_err(protocol::invalid)?;
+                let sessions = identity_sessions(state).await?;
+                let mut members = sessions.iter().filter(|s| {
+                    s.status == Status::Running
+                        && s.workspace_id.as_deref().unwrap_or("default") == board
+                });
+                if members.clone().any(|s| {
+                    s.id != id
+                        && s.handle
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&name))
+                }) {
+                    return Err(protocol::invalid(
+                        "handle already used by another terminal in this workspace",
+                    ));
+                }
+                let session = members
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| not_found(id))?
+                    .clone();
+                Some((session, name))
+            } else {
+                None
+            };
+            let st = state.clone();
+            let result =
+                blocking(move || st.boards.control_at(&board, expect_epoch, control)).await?;
+            if let Some((session, name)) = rename {
+                sync_handle(state, session.id, name.clone(), true, session.agent_active).await?;
+                let st = state.clone();
+                let board_id = result.board_id.clone();
+                blocking(move || {
+                    st.boards.handle_changed(&board_id, session.id, &name);
+                    Ok(())
+                })
+                .await?;
+            }
             Response::BoardControl(result)
+        }
+        Request::SetSessionHandle {
+            id,
+            handle,
+            manual,
+            agent_active,
+        } => {
+            if !state.private {
+                return Err(protocol::invalid(
+                    "only a private PTY holder accepts session updates",
+                ));
+            }
+            find(state, id)?.set_handle(handle, manual, agent_active);
+            Response::Ack
         }
         Request::ListDir { path } => {
             let listing = blocking(move || list_dir_blocking(path)).await?;
@@ -840,20 +1053,21 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             Response::MeshExec(result)
         }
         Request::Inspect { id } => Response::Busy(find(state, id)?.busy()),
-        Request::List => {
+        Request::List { cached } => {
             let all: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
             let mut list = blocking(move || {
                 Ok(all
                     .iter()
                     .map(|s| {
-                        s.refresh_cwd();
+                        if !cached {
+                            s.refresh_cwd();
+                        }
                         s.info()
                     })
                     .collect::<Vec<_>>())
             })
             .await?;
             list.sort_by_key(|info| info.pid);
-            state.boards.apply_handle_overrides(&mut list);
             Response::Sessions(list)
         }
         Request::Palette { id, colors } => {
@@ -911,6 +1125,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             .await?;
             let info = session.info();
             state.sessions.lock().unwrap().insert(info.id, session);
+            terminal_changed(state, Some(terminal_workspace(&info)), None);
             Response::Created(info)
         }
         Request::Input { id, bytes } => {
@@ -954,6 +1169,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         Request::Close { id } => {
             let session =
                 (state.sessions.lock().unwrap().remove(&id)).ok_or_else(|| not_found(id))?;
+            terminal_changed(state, Some(terminal_workspace(&session.info())), Some(id));
             session.close();
             Response::Ack
         }
@@ -982,21 +1198,37 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::MuxCredit { .. }
         | Request::MuxInterval { .. }
         | Request::BoardWait { .. }
+        | Request::BoardWatch { .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }
     })
 }
 
-async fn list_all_sessions(state: &State) -> Vec<crate::protocol::SessionInfo> {
-    let mut sessions = if let Some(pool) = &state.holder {
+async fn holder_sessions(path: &Path) -> io::Result<Vec<crate::SessionInfo>> {
+    let mut stream = UnixStream::connect(path).await?;
+    match crate::holder::request(&mut stream, &Request::List { cached: true }).await? {
+        Response::Sessions(list) => Ok(list),
+        _ => Err(protocol::invalid("holder list failed")),
+    }
+}
+
+async fn sessions_from_holders(
+    state: &State,
+    require_complete: bool,
+) -> io::Result<Vec<crate::SessionInfo>> {
+    let sessions = if let Some(pool) = &state.holder {
         let mut all = Vec::new();
         for h in pool.all() {
-            if let Ok(mut stream) = UnixStream::connect(&h.path).await
-                && let Ok(Response::Sessions(list)) =
-                    crate::holder::request(&mut stream, &Request::List).await
-            {
-                all.extend(list);
+            match holder_sessions(&h.path).await {
+                Ok(list) => all.extend(list),
+                // A retiring holder may have left the pool during this request.
+                Err(err)
+                    if require_complete && pool.all().iter().any(|live| live.path == h.path) =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
         all
@@ -1009,32 +1241,182 @@ async fn list_all_sessions(state: &State) -> Vec<crate::protocol::SessionInfo> {
             .map(|s| s.info())
             .collect()
     };
-    state.boards.apply_handle_overrides(&mut sessions);
-    sessions
+    Ok(sessions)
+}
+
+async fn list_all_sessions(state: &State) -> Vec<crate::SessionInfo> {
+    sessions_from_holders(state, false)
+        .await
+        .unwrap_or_default()
+}
+
+/// Never allocate a duplicate handle from an incomplete holder list.
+async fn identity_sessions(state: &State) -> io::Result<Vec<crate::SessionInfo>> {
+    sessions_from_holders(state, true).await
+}
+
+async fn resolve_member(
+    state: &State,
+    board: &str,
+    name: &mut String,
+    id: Option<SessionId>,
+) -> io::Result<Option<SessionId>> {
+    *name = crate::handles::normalize_handle_token(name).map_err(protocol::invalid)?;
+    if matches!(name.as_str(), "human" | "all" | "system") {
+        return Ok(None);
+    }
+    let sessions = identity_sessions(state).await?;
+    if let Some(id) = id {
+        *name = sessions
+            .iter()
+            .find(|s| {
+                s.id == id
+                    && s.status == Status::Running
+                    && s.workspace_id.as_deref().unwrap_or("default") == board
+            })
+            .and_then(|s| s.handle.clone())
+            .ok_or_else(|| not_found(id))?;
+        return Ok(Some(id));
+    }
+    Ok(crate::board::member_session(&sessions, board, name))
+}
+
+async fn create_terminal(state: &State, mut request: Request) -> io::Result<Response> {
+    let Request::Create { env, .. } = &mut request else {
+        unreachable!()
+    };
+    let _guard = state.identities.lock().await;
+    let sessions = identity_sessions(state).await?;
+    let value = |key: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+    let workspace = value("RETTY_WORKSPACE_ID").unwrap_or("default");
+    let requested = value("RETTY_HANDLE")
+        .or_else(|| value("RETTY_AGENT_NAME"))
+        .map(crate::handles::normalize_handle)
+        .transpose()
+        .map_err(protocol::invalid)?;
+    let manual = requested.is_some() && value("RETTY_HANDLE_MANUAL") == Some("1");
+    let used: Vec<_> = sessions
+        .iter()
+        .filter(|s| {
+            s.status == Status::Running
+                && s.workspace_id.as_deref().unwrap_or("default") == workspace
+        })
+        .filter_map(|s| s.handle.as_deref())
+        .collect();
+    let handle = match requested {
+        Some(name) if !used.contains(&name.as_str()) => name,
+        Some(_) if manual => {
+            return Err(protocol::invalid(
+                "handle already used by another terminal in this workspace",
+            ));
+        }
+        _ => crate::handles::allocate_handle(None, used),
+    };
+    env.retain(|(key, _)| !matches!(key.as_str(), "RETTY_HANDLE" | "RETTY_HANDLE_MANUAL"));
+    env.push(("RETTY_HANDLE".into(), handle));
+    env.push((
+        "RETTY_HANDLE_MANUAL".into(),
+        if manual { "1" } else { "0" }.into(),
+    ));
+    if let Some(pool) = &state.holder {
+        let mut stream = UnixStream::connect(&pool.current.path).await?;
+        let response = crate::holder::request(&mut stream, &request).await?;
+        if let Response::Created(info) = &response {
+            terminal_changed(state, Some(terminal_workspace(info)), None);
+        }
+        Ok(response)
+    } else {
+        dispatch(state, request).await
+    }
+}
+
+async fn sync_handle(
+    state: &State,
+    id: SessionId,
+    handle: String,
+    manual: bool,
+    agent_active: bool,
+) -> io::Result<()> {
+    if let Some(pool) = &state.holder {
+        let h = pool.owner_by_id(&id);
+        let mut stream = UnixStream::connect(&h.path).await?;
+        match crate::holder::request(
+            &mut stream,
+            &Request::SetSessionHandle {
+                id,
+                handle,
+                manual,
+                agent_active,
+            },
+        )
+        .await?
+        {
+            Response::Ack => Ok(()),
+            Response::Error { code, message } => Err(io::Error::new(code.into(), message)),
+            _ => Err(protocol::invalid(
+                "unexpected PTY holder response to session update",
+            )),
+        }
+    } else {
+        find(state, id)?.set_handle(handle, manual, agent_active);
+        Ok(())
+    }
 }
 
 async fn wait_for_board(
     state: &State,
     board: &str,
     mut wait: crate::board::BoardWaitRequest,
+    session_id: Option<SessionId>,
     reader: &mut OwnedReadHalf,
 ) -> io::Result<Option<Response>> {
+    // Register against one consistent name, then release the identity lock
+    // before the long wait so renames and posts can proceed immediately.
+    let guard = if session_id.is_some() {
+        Some(state.identities.lock().await)
+    } else {
+        None
+    };
+    let session_id = if wait.recipient == crate::board::WILDCARD_RECIPIENT {
+        None
+    } else if session_id.is_some() {
+        resolve_member(state, board, &mut wait.recipient, session_id).await?
+    } else {
+        wait.recipient =
+            crate::handles::normalize_handle_token(&wait.recipient).map_err(protocol::invalid)?;
+        None
+    };
     wait.timeout_secs = wait.timeout_secs.min(crate::board::MAX_WAIT_TIMEOUT_SECS);
     let board_owned = board.to_owned();
-    let _waiter_guard = state.boards.enter_waiter(&board_owned, &wait.recipient);
-    let (baseline, baseline_epoch, mut updates) = {
+    let ((baseline, baseline_epoch, mut updates), _waiter_guard) = {
         let st = Arc::clone(state);
         let b = board_owned.clone();
         let w = wait.clone();
-        blocking(move || st.boards.subscribe_wait(&b, &w)).await?
+        blocking(move || {
+            let cursor = st.boards.subscribe_wait(&b, &w)?;
+            let waiter = st.boards.enter_waiter(&b, &w.recipient, session_id);
+            Ok((cursor, waiter))
+        })
+        .await?
     };
+    drop(guard);
     let deadline = Instant::now() + Duration::from_secs(wait.timeout_secs);
     loop {
         let polled = {
             let st = Arc::clone(state);
             let b = board_owned.clone();
             let w = wait.clone();
-            blocking(move || st.boards.poll_wait(&b, &w, baseline, baseline_epoch)).await?
+            blocking(move || {
+                st.boards
+                    .poll_wait(&b, &w, session_id, baseline, baseline_epoch)
+            })
+            .await?
         };
         if let Some(res) = polled {
             return Ok(Some(Response::BoardWait(res)));
@@ -1042,7 +1424,8 @@ async fn wait_for_board(
         if wait.timeout_secs == 0 {
             let st = Arc::clone(state);
             let b = board_owned.clone();
-            let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+            let res =
+                blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
             return Ok(Some(Response::BoardWait(res)));
         }
         tokio::select! {
@@ -1052,7 +1435,7 @@ async fn wait_for_board(
                 if changed.is_err() {
                     let st = Arc::clone(state);
                     let b = board_owned.clone();
-                    let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+                    let res = blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
                     return Ok(Some(Response::BoardWait(res)));
                 }
             }
@@ -1062,14 +1445,14 @@ async fn wait_for_board(
                     let st = Arc::clone(state);
                     let b = board_owned.clone();
                     let w = wait.clone();
-                    blocking(move || st.boards.poll_wait(&b, &w, baseline, baseline_epoch)).await?
+                    blocking(move || st.boards.poll_wait(&b, &w, session_id, baseline, baseline_epoch)).await?
                 };
                 if let Some(res) = final_poll {
                     return Ok(Some(Response::BoardWait(res)));
                 }
                 let st = Arc::clone(state);
                 let b = board_owned.clone();
-                let res = blocking(move || st.boards.timeout_wait(&b, baseline)).await?;
+                let res = blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
                 return Ok(Some(Response::BoardWait(res)));
             }
         }
@@ -1512,6 +1895,11 @@ async fn serve_mux(
             Request::Close { id } => {
                 let res = match state.sessions.lock().unwrap().remove(&id) {
                     Some(session) => {
+                        terminal_changed(
+                            &state,
+                            Some(terminal_workspace(&session.info())),
+                            Some(id),
+                        );
                         session.close();
                         Ok(())
                     }

@@ -2298,3 +2298,1024 @@ fn list_dir_returns_sorted_directories_and_files_with_parent() {
     assert!(client.list_dir(Some(Path::new("relative/path"))).is_err());
     client.shutdown(true).unwrap();
 }
+
+#[test]
+fn board_status_and_live_watch_follow_the_pty_without_consuming_messages() {
+    use retty_daemon::{
+        BoardActivity, BoardControlAction, BoardControlOp, BoardMember, BoardMemberStatus,
+        BoardWaitReason, BoardWaitRequest,
+    };
+
+    let d = Daemon::start();
+    let mut client = d.client();
+    let mut spec = spec(d._dir.path());
+    spec.env.extend([
+        ("RETTY_WORKSPACE_ID".into(), "ws-team".into()),
+        ("RETTY_HANDLE".into(), "otter".into()),
+        ("RETTY_HANDLE_MANUAL".into(), "1".into()),
+    ]);
+    let session = client.create(spec.clone()).unwrap();
+    let board = "ws-team";
+    let command = |args: &[&str]| {
+        daemon_cmd(&d)
+            .env("RETTY_WORKSPACE_ID", board)
+            .env("RETTY_SESSION_ID", session.id.to_string())
+            .env("RETTY_HANDLE", "outdated")
+            .arg("board")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let show = |c: &mut Client| c.board_show(board.into(), Some(10), false, true).unwrap();
+    let initial = show(&mut client);
+    assert_eq!(initial.latest_seq, 0);
+    assert_eq!(initial.members.len(), 1);
+    assert_eq!(initial.members[0].handle, "otter");
+    assert!(initial.members[0].status.is_none());
+
+    // Absence of a report must never be interpreted as an idle agent.
+    let legacy: BoardMember = serde_json::from_str(r#"{"handle":"legacy","online":true}"#).unwrap();
+    assert!(legacy.status.is_none());
+    let mut old = serde_json::to_value(&initial).unwrap();
+    old.as_object_mut().unwrap().remove("live_revision");
+    old.as_object_mut().unwrap().remove("epoch");
+    assert!(serde_json::from_value::<retty_daemon::BoardSnapshot>(old).is_err());
+    let watch = |revision| {
+        let mut observer = d.client();
+        let stop = observer.shutdown_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(observer.board_watch(board.into(), revision));
+        });
+        (stop, rx)
+    };
+    let (stop, rx) = watch(initial.live_revision);
+    let args = [
+        "status",
+        "--agent=Test Runner",
+        "--task",
+        "验证分流与重试",
+        "--state",
+        "review",
+        "--json",
+    ];
+    let report = command(&args);
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let delta = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+    drop(stop);
+    let member: BoardMember = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(
+        delta,
+        retty_daemon::BoardChange::Members(vec![member.clone()])
+    );
+    assert_eq!(member.handle, "otter");
+    assert_eq!(member.status.as_ref().unwrap().agent, "Test Runner");
+    assert_eq!(member.status.as_ref().unwrap().task, "验证分流与重试");
+    assert_eq!(member.status.as_ref().unwrap().state, BoardActivity::Review);
+    let current = show(&mut client);
+    assert_ne!(current.live_revision, initial.live_revision);
+    assert_eq!(current.members, vec![member.clone()]);
+    assert_eq!(current.latest_seq, 0);
+    assert!(current.messages.is_empty());
+    assert!(
+        !d.socket
+            .with_added_extension("boards")
+            .join(board)
+            .join("board.json")
+            .exists()
+    );
+    let text = String::from_utf8(command(&["show"]).stdout).unwrap();
+    assert!(
+        text.contains("@otter")
+            && text.contains("Test Runner [review]")
+            && text.contains("验证分流与重试"),
+        "{text}"
+    );
+
+    // Even if the edit predated subscribe, its cursor must be noticed.
+    let (_stop, immediate) = watch(initial.live_revision);
+    immediate.recv_timeout(TIMEOUT).unwrap().unwrap();
+    let (cancel, parked) = watch(current.live_revision);
+    assert!(command(&args).status.success());
+    assert_eq!(show(&mut client).live_revision, current.live_revision);
+    for bad in [
+        vec!["status", "--clear", "--task", "a"],
+        vec!["status", "--agent", "X", "--task", "bad\nline"],
+        vec!["status", "--agent", "X", "--task", "a", "--state", "typing"],
+        vec!["status", "--clear", "--from", "otter"],
+        vec!["status", "--clear", "--board", "ws-other"],
+    ] {
+        assert!(!command(&bad).status.success(), "{bad:?}");
+    }
+    let bad = BoardMemberStatus {
+        agent: " ".into(),
+        task: "x".into(),
+        state: BoardActivity::Idle,
+    };
+    assert!(
+        client
+            .board_status(board.into(), session.id, Some(bad))
+            .is_err()
+    );
+    assert!(
+        client
+            .board_status(board.into(), SessionId::new_v4(), None)
+            .is_err()
+    );
+    assert_eq!(show(&mut client).members, vec![member.clone()]);
+    assert!(parked.try_recv().is_err());
+    cancel.shutdown().unwrap();
+    assert!(parked.recv_timeout(TIMEOUT).unwrap().is_err());
+
+    let waited = client
+        .board_wait(
+            board.into(),
+            BoardWaitRequest {
+                recipient: "otter".into(),
+                epoch: None,
+                after: Some(0),
+                timeout_secs: 0,
+                include_task: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(waited.reason, BoardWaitReason::Timeout);
+    let op = |action| BoardControlOp {
+        action,
+        actor: "human".into(),
+        session_id: None,
+        reason: None,
+    };
+    client
+        .board_control(
+            board.into(),
+            op(BoardControlAction::SetHandle {
+                target_session_id: session.id.to_string(),
+                handle: "jade".into(),
+            }),
+        )
+        .unwrap();
+    let renamed = show(&mut client);
+    assert_eq!(renamed.members[0].handle, "jade");
+    assert_eq!(renamed.members[0].status, member.status);
+    assert!(command(&["status", "--clear"]).status.success());
+    assert!(show(&mut client).members[0].status.is_none());
+    assert!(command(&args).status.success());
+
+    let archive = client
+        .board_control(
+            board.into(),
+            op(BoardControlAction::Archive {
+                label: Some("end".into()),
+                keep_locked: false,
+            }),
+        )
+        .unwrap()
+        .archived_id
+        .unwrap();
+    let archived = client
+        .board_export_snapshot(board.into(), Some(archive))
+        .unwrap();
+    assert!(archived.members.is_empty() && archived.live_revision == 0);
+    assert_ne!(show(&mut client).epoch, initial.epoch);
+    assert!(show(&mut client).members[0].status.is_none());
+    assert!(command(&args).status.success());
+    let (_stop, departed) = watch(show(&mut client).live_revision);
+    client.close(session.id).unwrap();
+    assert_eq!(
+        departed.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        retty_daemon::BoardChange::Members(Vec::new()),
+    );
+    assert!(!command(&args).status.success());
+    let (_stop, joined) = watch(show(&mut client).live_revision);
+    let replacement = client.create(spec).unwrap();
+    let retty_daemon::BoardChange::Members(members) =
+        joined.recv_timeout(TIMEOUT).unwrap().unwrap()
+    else {
+        panic!("joining a workspace should update just its roster");
+    };
+    let fresh = show(&mut client);
+    assert_eq!(members, fresh.members);
+    assert_eq!(fresh.members.len(), 1);
+    assert_eq!(
+        fresh.members[0].session_id,
+        Some(replacement.id.to_string())
+    );
+    assert!(fresh.members[0].status.is_none());
+    client.close(replacement.id).unwrap();
+}
+
+#[test]
+fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
+    use retty_daemon::{BoardWaitReason, BoardWaitRequest};
+    let d = Daemon::start();
+    let mut c = d.client();
+    let board = "ws-notes";
+    let spawn = |client: &mut Client, name: &str| {
+        let mut shell = spec(d._dir.path());
+        shell.env.extend([
+            ("RETTY_HANDLE".into(), name.into()),
+            ("RETTY_WORKSPACE_ID".into(), board.into()),
+        ]);
+        client.create(shell).unwrap().id
+    };
+    let jade = spawn(&mut c, "jade");
+    let otter = spawn(&mut c, "otter");
+    let call = |sid: SessionId, args: &[&str]| {
+        daemon_cmd(&d)
+            .env("RETTY_WORKSPACE_ID", board)
+            .env("RETTY_SESSION_ID", sid.to_string())
+            .env("RETTY_HANDLE", "outdated")
+            .arg("board")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = |sid, args: &[&str]| {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let out = call(sid, &a);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let post = |to: &str| {
+        json(
+            otter,
+            &["post", "--to", to, "--body", "Verify narrow layout"],
+        )
+    };
+    post("@jade");
+    post("fern");
+    post("@all");
+    let mailbox = json(jade, &["inbox", "--index", "--unread"]);
+    let plain = String::from_utf8(call(jade, &["inbox", "--index"]).stdout).unwrap();
+    assert!(plain.contains("epoch: 0"), "{plain}");
+    let invalid = call(jade, &["ack", "--unknown"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown option"));
+    assert_eq!(mailbox["total_messages"], 2);
+    assert_eq!(mailbox["messages"][0]["seq"], 1);
+    assert_eq!(mailbox["messages"][1]["seq"], 3);
+    assert!(mailbox["messages"][0].get("body").is_none());
+    // Other people's posts remain searchable and readable by choice.
+    assert_eq!(
+        json(jade, &["read", "2"])["messages"][0]["body"],
+        "Verify narrow layout"
+    );
+    assert_eq!(json(jade, &["read", "1"])["messages"][0]["seq"], 1);
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 2);
+
+    let mut watcher = d.client();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let wait = watcher.board_wait(
+            board.into(),
+            BoardWaitRequest {
+                recipient: "otter".into(),
+                epoch: None,
+                after: Some(3),
+                timeout_secs: 5,
+                include_task: true,
+            },
+        );
+        let _ = tx.send(wait);
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while !c
+        .board_show(board.into(), Some(0), false, false)
+        .unwrap()
+        .members
+        .iter()
+        .any(|m| m.handle == "otter" && m.waiting)
+    {
+        assert!(Instant::now() < deadline, "wait never parked");
+        sleep(Duration::from_millis(10));
+    }
+    let ack = json(jade, &["ack", "#3", "3", "2"]);
+    assert_eq!(ack["updated"], serde_json::json!([3]));
+    assert_eq!(json(jade, &["ack", "3"])["updated"], serde_json::json!([]));
+    assert_eq!(json(jade, &["inbox", "--unread"])["messages"][0]["seq"], 1);
+    assert_eq!(
+        json(otter, &["show", "--tail", "1"])["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
+    );
+    assert!(!call(jade, &["ack", "1..3"]).status.success());
+    assert!(!call(jade, &["ack", "--epoch", "999", "1"]).status.success());
+    let indexed = String::from_utf8(call(otter, &["show"]).stdout).unwrap();
+    assert!(indexed.contains("1 read"), "{indexed}");
+    assert!(rx.try_recv().is_err(), "receipt sent a notification");
+    assert_eq!(json(otter, &["show"])["latest_seq"], 3);
+
+    let reply = json(
+        jade,
+        &[
+            "post",
+            "--to",
+            "otter",
+            "--reply-to",
+            "1",
+            "--ref",
+            "#3",
+            "--ref",
+            "src/ui/board.rs:42",
+            "--body",
+            "Verified",
+        ],
+    );
+    let wake = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+    assert_eq!(wake.reason, BoardWaitReason::Messages);
+    assert_eq!(wake.messages.len(), 1);
+    assert_eq!(wake.messages[0].seq, 4);
+    assert_eq!(wake.messages[0].refs, ["#3", "src/ui/board.rs:42"]);
+    assert!(reply["message"].get("kind").is_none());
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
+    assert_eq!(
+        json(otter, &["read", "1"])["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
+    );
+    assert_eq!(json(otter, &["search", "--ref", "#3"])["total_hits"], 1);
+    assert!(
+        String::from_utf8(call(otter, &["read", "1"]).stdout)
+            .unwrap()
+            .contains("read by: jade")
+    );
+    json(otter, &["clear"]);
+    let next = post("jade")["message"]["seq"].to_string();
+    assert!(!call(jade, &["ack", &next]).status.success());
+    assert!(!call(jade, &["ack", &next, "--epoch", "0"]).status.success());
+    assert!(
+        !call(
+            jade,
+            &[
+                "post",
+                "--to",
+                "otter",
+                "--reply-to",
+                &next,
+                "--epoch",
+                "0",
+                "--body",
+                "Stale"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(json(jade, &["show"])["latest_seq"], 1);
+    let round = json(jade, &["inbox", "--unread"]);
+    assert_eq!(round["total_messages"], 1);
+    let epoch = round["epoch"].to_string();
+    for args in [
+        &["wait", "--timeout", "0", "--after", "0"][..],
+        &["inbox", "--index"],
+        &["inbox", "--after", "100"],
+    ] {
+        let result = call(jade, args);
+        assert!(result.status.success());
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(output.contains(&format!("epoch: {epoch}")), "{output}");
+    }
+    let cursor = c
+        .board_show(board.into(), Some(0), false, false)
+        .unwrap()
+        .live_revision;
+    assert_eq!(
+        json(jade, &["ack", &next, "--epoch", &epoch])["updated"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        c.board_watch(board.into(), cursor).unwrap(),
+        retty_daemon::BoardChange::Receipts(vec![(1, "jade".into(), 1)])
+    );
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
+    // Only the posts addressed before a rename follow this terminal.
+    let rename = |handle: &str| retty_daemon::BoardControlOp {
+        action: retty_daemon::BoardControlAction::SetHandle {
+            target_session_id: jade.to_string(),
+            handle: handle.into(),
+        },
+        actor: "human".into(),
+        session_id: None,
+        reason: None,
+    };
+    assert!(c.board_control("ws-other".into(), rename("ember")).is_err());
+    assert!(c.board_control(board.into(), rename("otter")).is_err());
+    post("jade");
+    c.board_control(board.into(), rename("fern")).unwrap();
+    post("fern");
+    c.board_control(board.into(), rename("walnut")).unwrap();
+    c.board_control(board.into(), rename("nebula")).unwrap();
+    let replacement = spawn(&mut c, "jade");
+    let reused = post("jade");
+    let fresh = post("nebula");
+    let inbox = json(jade, &["inbox", "--unread"]);
+    let seqs: Vec<_> = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [2, 3, 5]);
+    assert_eq!(reused["message"]["seq"], 4);
+    assert_eq!(fresh["message"]["seq"], 5);
+    assert_eq!(
+        json(jade, &["ack", "2", "3", "4", "--epoch", &epoch])["updated"],
+        serde_json::json!([2, 3])
+    );
+    assert_eq!(
+        json(otter, &["read", "2"])["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
+    );
+    assert_eq!(
+        json(otter, &["read", "3"])["messages"][0]["read_by"],
+        serde_json::json!(["fern"])
+    );
+    assert_eq!(
+        json(replacement, &["inbox", "--unread"])["messages"][0]["seq"],
+        4
+    );
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 1);
+    assert_eq!(
+        c.board_watch(board.into(), cursor).unwrap(),
+        retty_daemon::BoardChange::Refresh
+    );
+    c.close(replacement).unwrap();
+    c.close(jade).unwrap();
+    c.close(otter).unwrap();
+}
+
+/// Reads individual flushed events and reaps the CLI even if an assertion fails.
+struct BoardStream {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+impl BoardStream {
+    fn start(daemon: &Daemon, board: &str, args: &[&str]) -> Self {
+        use std::io::{BufRead, BufReader};
+        let mut child = daemon_cmd(daemon)
+            .env("RETTY_WORKSPACE_ID", board)
+            .arg("board")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::sync_channel(8);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn next(&self) -> String {
+        self.lines.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    fn finish(mut self) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut output = String::new();
+        loop {
+            assert!(Instant::now() < deadline, "board stream did not stop");
+            match self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) => {
+                    output.push_str(&line);
+                    output.push('\n');
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("board stream did not stop"),
+            }
+        }
+        assert!(self.child.wait().unwrap().success());
+        output
+    }
+}
+
+impl Drop for BoardStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn board_tail_and_wait_follow_stop_when_paused_before_or_during_the_stream() {
+    use retty_daemon::{BoardControlAction, BoardControlOp, BoardLifecycle, BoardWaitResult};
+    let daemon = Daemon::start();
+    let board = "ws-pause";
+    let mut client = daemon.client();
+    let tail = || BoardStream::start(&daemon, board, &["tail", "-f"]);
+    let active = tail();
+    assert!(active.next().contains("[active"));
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Pause,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(active.finish().contains("paused"));
+    assert!(tail().finish().contains("[paused"));
+    let stream = BoardStream::start(
+        &daemon,
+        board,
+        &["wait", "--for", "worker01", "--follow", "--json"],
+    );
+    let event: BoardWaitResult = serde_json::from_str(&stream.finish()).unwrap();
+    assert_eq!(event.lifecycle, BoardLifecycle::Paused);
+}
+
+#[test]
+fn board_follow_streams_task_edits_dispatches_and_new_rounds_without_losing_posts() {
+    use retty_daemon::{
+        BoardControlAction, BoardControlOp, BoardLifecycle, BoardTaskOp, BoardWaitReason,
+        BoardWaitRequest, BoardWaitResult,
+    };
+    let daemon = Daemon::start();
+    let board = "ws-follow";
+    let mut client = daemon.client();
+    let stream = BoardStream::start(
+        &daemon,
+        board,
+        &[
+            "wait",
+            "--for",
+            "worker01",
+            "--after",
+            "0",
+            "--epoch",
+            "0",
+            "--include-task",
+            "--follow",
+            "--json",
+            "--timeout",
+            "1",
+        ],
+    );
+    let event = || serde_json::from_str::<BoardWaitResult>(&stream.next()).unwrap();
+    let task = |body: &str, to| BoardTaskOp {
+        actor: "human".into(),
+        session_id: None,
+        body: Some(body.into()),
+        to,
+        remove: false,
+        expect_rev: None,
+        lock: None,
+        force: false,
+    };
+    let control = |action| BoardControlOp {
+        action,
+        actor: "human".into(),
+        session_id: None,
+        reason: None,
+    };
+    let poll = |epoch, after| BoardWaitRequest {
+        recipient: "worker01".into(),
+        epoch: Some(epoch),
+        after: Some(after),
+        timeout_secs: 0,
+        include_task: true,
+    };
+
+    client.board_task(board.into(), task("A", vec![])).unwrap();
+    let edit = event();
+    assert_eq!(edit.reason, BoardWaitReason::Messages);
+    assert!(edit.task_changed && edit.messages.is_empty());
+    assert_eq!((edit.epoch, edit.latest_seq), (0, 1));
+    let idle = client.board_wait(board.into(), poll(0, 1)).unwrap();
+    assert_eq!(idle.reason, BoardWaitReason::Timeout);
+    assert!(!idle.task_changed);
+
+    client
+        .board_task(board.into(), task("A", vec!["worker01".into()]))
+        .unwrap();
+    let dispatch = event();
+    assert_eq!(dispatch.reason, BoardWaitReason::Messages);
+    assert!(!dispatch.task_changed);
+    assert_eq!(dispatch.latest_seq, 2);
+    assert_eq!(dispatch.messages.len(), 1);
+    assert_eq!(dispatch.messages[0].body, "A");
+
+    client
+        .board_control(
+            board.into(),
+            control(BoardControlAction::Clear { keep_locked: false }),
+        )
+        .unwrap();
+    client
+        .board_task(board.into(), task("B\nnew round", vec!["worker01".into()]))
+        .unwrap();
+    let reset = event();
+    assert_eq!(reset.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!((reset.epoch, reset.latest_seq), (1, 0));
+    let fresh = event();
+    assert_eq!((fresh.epoch, fresh.latest_seq), (1, 1));
+    assert!(fresh.task_changed);
+    assert_eq!(fresh.messages.len(), 1);
+    assert_eq!(fresh.messages[0].body, "B\nnew round");
+
+    // A disconnected listener can resume after the same sequence number has
+    // already been reused. The epoch must force a rewind in this case too.
+    let stale = client.board_wait(board.into(), poll(0, 1)).unwrap();
+    assert_eq!(stale.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!((stale.epoch, stale.latest_seq), (1, 0));
+    assert!(stale.has_more);
+    let replay = client
+        .board_wait(board.into(), poll(stale.epoch, stale.latest_seq))
+        .unwrap();
+    assert_eq!(replay, fresh);
+
+    client
+        .board_control(board.into(), control(BoardControlAction::Done))
+        .unwrap();
+    let done = event();
+    assert_eq!(done.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(done.lifecycle, BoardLifecycle::Done);
+    assert!(stream.finish().is_empty());
+}
+
+#[test]
+fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_restart() {
+    use retty_daemon::{BoardControlAction, BoardControlOp};
+    let daemon = Daemon::start();
+    let board = "ws-numbered";
+    let mut client = daemon.client();
+    let mut launch = spec(daemon._dir.path());
+    launch.env.push(("RETTY_WORKSPACE_ID".into(), board.into()));
+    let first = client.create(launch.clone()).unwrap();
+    assert_eq!(first.handle.as_deref(), Some("term01"));
+    assert!(!first.agent_active && !first.handle_manual);
+
+    let cli = |d: &Daemon, id: Option<SessionId>, args: &[&str]| {
+        let mut cmd = daemon_cmd(d);
+        cmd.env("RETTY_WORKSPACE_ID", board)
+            .env_remove("RETTY_SESSION_ID")
+            .env("RETTY_HANDLE", "term01");
+        if let Some(id) = id {
+            cmd.env("RETTY_SESSION_ID", id.to_string());
+        }
+        cmd.arg("board").args(args).arg("--json");
+        cmd
+    };
+    let json = |d: &Daemon, id: Option<SessionId>, args: &[&str]| {
+        let out = cli(d, id, args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let post = |d: &Daemon, to: &str| {
+        json(
+            d,
+            None,
+            &[
+                "post",
+                "--from",
+                "HuMan",
+                "--to",
+                to,
+                "--body",
+                "public note",
+            ],
+        )
+    };
+    let inbox = |d: &Daemon, id: SessionId| {
+        json(d, Some(id), &["inbox", "--unread"])["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let report = |d: &Daemon, id: SessionId| {
+        json(
+            d,
+            Some(id),
+            &[
+                "status",
+                "--agent",
+                "Build Team",
+                "--task",
+                "Verify numbering",
+            ],
+        )
+    };
+    assert_eq!(
+        post(&daemon, "@Term 01, term01")["message"]["to"],
+        serde_json::json!(["term01"])
+    );
+    post(&daemon, "ALL");
+    assert_eq!(
+        json(&daemon, Some(first.id), &["ack", "2"])["updated"],
+        serde_json::json!([2])
+    );
+    let mut wait = cli(
+        &daemon,
+        Some(first.id),
+        &[
+            "wait",
+            "--for",
+            "@Term 01",
+            "--after",
+            "2",
+            "--timeout",
+            "5",
+        ],
+    );
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(wait.output().unwrap());
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while !client
+        .board_show(board.into(), Some(0), false, false)
+        .unwrap()
+        .members
+        .iter()
+        .any(|m| m.waiting)
+    {
+        assert!(Instant::now() < deadline, "wait did not park");
+        sleep(Duration::from_millis(10));
+    }
+    let member = report(&daemon, first.id);
+    assert_eq!(member["handle"], "buildteam01");
+    assert_eq!(member["waiting"], true);
+    let frame = client.snapshot(first.id, 0).unwrap();
+    assert_eq!(frame.session.handle.as_deref(), Some("buildteam01"));
+    assert!(frame.session.agent_active && !frame.session.handle_manual);
+    let replacement = client.create(launch.clone()).unwrap();
+    assert_eq!(replacement.handle.as_deref(), Some("term01"));
+    post(&daemon, "TERM 01");
+    post(&daemon, "@Build Team 01");
+    let output = rx.recv_timeout(TIMEOUT).unwrap();
+    let wake: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{wake}");
+    assert_eq!(wake["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(wake["messages"][0]["seq"], 4);
+    assert_eq!(inbox(&daemon, first.id), [1, 4]);
+    assert_eq!(inbox(&daemon, replacement.id), [2, 3]);
+    assert_eq!(
+        json(&daemon, Some(replacement.id), &["ack", "1", "2"])["updated"],
+        serde_json::json!([2])
+    );
+    assert_eq!(
+        json(&daemon, Some(first.id), &["ack", "2"])["updated"],
+        serde_json::json!([])
+    );
+    // The search filter includes the public broadcast as well as the specific mention.
+    let hits = json(
+        &daemon,
+        Some(first.id),
+        &["search", "--from", "@Hu Man", "--to", "Build Team 01"],
+    );
+    assert_eq!(hits["total_hits"], 2);
+    let mut seqs = hits["message_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    seqs.sort();
+    assert_eq!(seqs, [2, 4]);
+    assert_eq!(
+        json(
+            &daemon,
+            Some(first.id),
+            &["wait", "--for", "*", "--after", "0", "--timeout", "0"]
+        )["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        json(
+            &daemon,
+            Some(first.id),
+            &["wait", "--for", "TERM 01", "--after", "2", "--timeout", "0"]
+        )["messages"][0]["seq"],
+        3
+    );
+
+    // This is a new control process and the same physical PTYs.
+    client.retire().unwrap();
+    let daemon = Daemon::start_in(daemon.into_dir());
+    let mut client = daemon.client();
+    assert_eq!(
+        client
+            .snapshot(first.id, 0)
+            .unwrap()
+            .session
+            .handle
+            .as_deref(),
+        Some("buildteam01")
+    );
+    assert_eq!(inbox(&daemon, first.id), [1, 4]);
+    assert_eq!(inbox(&daemon, replacement.id), [3]);
+    assert_eq!(
+        json(&daemon, Some(first.id), &["ack", "1", "2", "3"])["updated"],
+        serde_json::json!([1])
+    );
+    assert_eq!(inbox(&daemon, replacement.id), [3]);
+    let renamed = BoardControlOp {
+        actor: "human".into(),
+        session_id: None,
+        reason: None,
+        action: BoardControlAction::SetHandle {
+            target_session_id: first.id.to_string().to_ascii_uppercase(),
+            handle: " @Review Lead 07 ".into(),
+        },
+    };
+    client.board_control(board.into(), renamed).unwrap();
+    assert_eq!(report(&daemon, first.id)["handle"], "reviewlead07");
+    let info = client.snapshot(first.id, 0).unwrap().session;
+    assert!(info.handle_manual && info.agent_active);
+    assert_eq!(info.handle.as_deref(), Some("reviewlead07"));
+    json(&daemon, Some(first.id), &["status", "--clear"]);
+    let info = client.snapshot(first.id, 0).unwrap().session;
+    assert!(info.handle_manual && !info.agent_active);
+    assert_eq!(info.handle.as_deref(), Some("reviewlead07"));
+    assert_eq!(report(&daemon, replacement.id)["handle"], "buildteam01");
+    assert_eq!(inbox(&daemon, replacement.id), [3]);
+    assert_eq!(inbox(&daemon, first.id), [4]);
+    json(
+        &daemon,
+        Some(first.id),
+        &[
+            "post",
+            "--to",
+            "human",
+            "--reply-to",
+            "4",
+            "--body",
+            "Reviewed",
+        ],
+    );
+    assert!(inbox(&daemon, first.id).is_empty());
+    assert_eq!(
+        json(&daemon, None, &["read", "4"])["messages"][0]["read_by"],
+        serde_json::json!(["buildteam01"])
+    );
+    let broadcast = json(
+        &daemon,
+        Some(first.id),
+        &[
+            "post",
+            "--to",
+            "all",
+            "--body",
+            "Broadcast from the original owner",
+        ],
+    );
+    let seq = broadcast["message"]["seq"].as_u64().unwrap();
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+                action: BoardControlAction::SetHandle {
+                    target_session_id: first.id.to_string(),
+                    handle: "lead08".into(),
+                },
+            },
+        )
+        .unwrap();
+    launch
+        .env
+        .push(("RETTY_HANDLE".into(), "reviewlead07".into()));
+    let successor = client.create(launch).unwrap();
+    assert!(!inbox(&daemon, first.id).contains(&seq));
+    assert!(inbox(&daemon, successor.id).contains(&seq));
+    assert_eq!(
+        json(&daemon, Some(successor.id), &["ack", &seq.to_string()])["updated"],
+        serde_json::json!([seq])
+    );
+    client.close(successor.id).unwrap();
+    client.close(first.id).unwrap();
+    client.close(replacement.id).unwrap();
+}
+
+#[test]
+fn board_concurrent_create_and_status_allocate_distinct_names_in_each_workspace() {
+    use retty_daemon::{BoardActivity, BoardMemberStatus};
+    let d = Daemon::start();
+    let board = "ws-team";
+    let mut launch = spec(d._dir.path());
+    launch.env.extend([
+        ("RETTY_WORKSPACE_ID".into(), board.into()),
+        ("RETTY_HANDLE".into(), "Term 01".into()),
+        ("RETTY_HANDLE_MANUAL".into(), "0".into()),
+    ]);
+    let report = || BoardMemberStatus {
+        agent: "Review Agent 01".into(),
+        task: "Review the release".into(),
+        state: BoardActivity::Review,
+    };
+    let group = (0..6)
+        .map(|_| {
+            let mut c = d.client();
+            let spec = launch.clone();
+            std::thread::spawn(move || c.create(spec).unwrap())
+        })
+        .collect::<Vec<_>>();
+    let sessions = group
+        .into_iter()
+        .map(|task| task.join().unwrap())
+        .collect::<Vec<_>>();
+    let mut names: Vec<_> = sessions
+        .iter()
+        .map(|s| s.handle.as_deref().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["term01", "term02", "term03", "term04", "term05", "term06"]
+    );
+    let group = sessions
+        .iter()
+        .map(|s| {
+            let mut c = d.client();
+            let id = s.id;
+            let status = report();
+            std::thread::spawn(move || {
+                (
+                    id,
+                    c.board_status(board.into(), id, Some(status))
+                        .unwrap()
+                        .handle,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut names = group
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        names
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "reviewagent01",
+            "reviewagent02",
+            "reviewagent03",
+            "reviewagent04",
+            "reviewagent05",
+            "reviewagent06"
+        ]
+    );
+    let mut c = d.client();
+    c.close(names[0].0).unwrap();
+    assert_eq!(
+        c.board_status(board.into(), names[1].0, Some(report()))
+            .unwrap()
+            .handle,
+        "reviewagent02"
+    );
+    let fresh = c.create(launch.clone()).unwrap();
+    assert_eq!(
+        c.board_status(board.into(), fresh.id, Some(report()))
+            .unwrap()
+            .handle,
+        "reviewagent01"
+    );
+    launch
+        .env
+        .push(("RETTY_WORKSPACE_ID".into(), "ws-other".into()));
+    let other = c.create(launch).unwrap();
+    assert_eq!(other.handle.as_deref(), Some("term01"));
+    assert_eq!(
+        c.board_status("ws-other".into(), other.id, Some(report()))
+            .unwrap()
+            .handle,
+        "reviewagent01"
+    );
+}

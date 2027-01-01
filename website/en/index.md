@@ -18,7 +18,7 @@ hero:
 
 features:
   - title: Survive disconnects and live upgrades
-    details: Automatically deploys an embedded static musl daemon (Protocol 22) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
+    details: Automatically deploys an embedded static musl daemon (Protocol 23) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
     link: /en/guide/remote-daemon
     linkText: Remote sessions
   - title: Dual-plane workspace, vertical tabs & blackboard
@@ -47,9 +47,9 @@ Inside any managed terminal on macOS or Linux, scripts and CLI agents can use Re
 # Inspect session environment, daemon protocol, and proxy status
 retty context --json
 
-# Collaborate across agents in the same workspace via the shared Blackboard
+# Collaborate across agents in the same workspace via the shared Blackboard (pinned Task + public posts)
 retty board show
-retty board post --from codex --to claude --kind handoff --summary "Fix ready for review"
+retty board post --to claudecode01 --summary "Fix ready for review"
 
 # Queue files to the desktop inbox (offline-safe, SHA-256 verified resume)
 retty send ./report.pdf

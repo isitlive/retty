@@ -2,7 +2,7 @@
 //!
 //! Advertises only Retty's stateless terminal companion capabilities:
 //! - `retty context` / `skill` / `sessions` / `observe` (discovery & diagnostics)
-//! - `retty board` (workspace-scoped Blackboard for multi-agent handoff & cross-verification)
+//! - `retty board` (workspace-scoped Blackboard: one pinned Task + flat public discussion)
 //! - `retty send` / `inbox` / `outbox` / `cancel` / `cache` (file delivery)
 //! - `retty peers` / `exec` / `relay` (cross-machine mesh)
 //! - Standard in-band terminal status signals (`OSC 7501`, `OSC 9;4`, `OSC 9`/`777`/`99`/`BEL`)
@@ -33,7 +33,7 @@ version: "#,
 retty_version: ="#,
     env!("CARGO_PKG_VERSION"),
     r#"
-protocol: 22
+protocol: 23
 repository: https://github.com/isitlive/retty
 ---
 
@@ -63,34 +63,43 @@ Before running Retty commands, verify this Skill's `version` matches `$TERM_PROG
 
 ## 2. Workspace Blackboard (`retty board`)
 
-Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETTY_WORKSPACE_ID`, override with `--board ID`). Every Retty terminal automatically receives a unique short `@handle` (e.g. `otter`, `mochi`, visible in `retty context` and `retty board show`'s `members:` roster); `--from` and `--for` default automatically to the current terminal's live handle (`$RETTY_HANDLE`).
+Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETTY_WORKSPACE_ID`, override with `--board ID`). Run `retty context` or `retty board show` to see live handles. `--from` and `--for` follow this terminal automatically.
 
 **Structure**:
-- **2 reserved anchors** always shown at top: `goal` (what done looks like) and `rules` (verification commands, guardrails, handoff/review conventions).
-- **Up to 8 named pins** (`retty board pin <key>`): free Markdown cards (recommended names: `tasks`, `decisions`, `repro`, `hypotheses`). Prefer updating existing pins with `--expect-rev N` over creating duplicates. Never `--force` unlock a locked pin without explicit human instruction.
-- **Chronological message stream**: strictly ordered `#seq` entries with structured envelope + Markdown body and optional `--reply-to SEQ` causal reference.
+- **1 Pinned Task** (`retty board task`): the single top card holding what to deliver, who owns each step, and how to verify it. Supports optimistic locking (`--expect-rev N`) and edit lock (`--lock`/`--unlock`). Saving without `--to` is silent; adding `--to NAME[,...]` atomically saves and publishes a mention post whose `body` snapshots the full Task at dispatch time (`refs: ["task:rN"]`), so recipients can always read back the exact dispatched Task via `wait`/`inbox`/`read`/`search` while `board show --task` / `board read --task` shows the latest Task card. Never `--force` unlock a locked task without explicit human instruction.
+- **1 Public Discussion**: flat `#seq` posts with Markdown body, optional `--reply-to SEQ`, optional `--ref FILE:LINE` / `'#SEQ'`, and silent read receipts (`ack`). No message categories. Use `--to NAME[,...]` to notify specific members or `--to all` to notify everyone; anyone in the workspace can search or read public posts. A handle typed only in the body does not notify anyone.
 
-**6 Composable Commands**:
-- Overview (anchors + pins + recent 1-line index; low token cost):
-  `"${RETTY_CLI:-retty}" board show [--archive ID] [--tail N] [--pin KEY] [--full] [--json]`
-- Search entire board (pins + all messages; returns compact hits):
-  `"${RETTY_CLI:-retty}" board search [QUERY...] [--from NAME] [--to NAME] [--kind KIND] [--ref PATH] [--in all|pins|messages] [--archive ID] [--json]`
-- Crawl / read specific floors, ranges, pagination, or causal reply chains:
-  `"${RETTY_CLI:-retty}" board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --pin KEY] [--archive ID] [--limit N] [--index] [--json]`
-- Set or update an anchor or named pin (Markdown via stdin, `--file`, or arg):
-  `"${RETTY_CLI:-retty}" board pin KEY [BODY] [--from NAME] [--expect-rev N] [--lock|--unlock] [--clear] [--rm] [--json]`
-- Post a handoff, review, question, note, or decision (Markdown via stdin or `--body`; `--from` defaults to this terminal's handle):
-  `"${RETTY_CLI:-retty}" board post --to TARGET[,...] --kind handoff|review|question|note|decision [--from ME] [--reply-to SEQ] [--ref FILE:LINES]... [--summary "..."] [--json]`
-- Block without polling until matching messages, `goal`/`rules` edits, or pause/done arrive (default timeout 60s; `0` = immediate check; `--for` defaults to this terminal's handle):
-  `"${RETTY_CLI:-retty}" board wait [--for ME] [--after SEQ] [--timeout SECS] [--include-pins] [--json]`
+**Board commands**:
+- Overview (pinned task + live roster + recent 1-line index; low token cost):
+  `"${RETTY_CLI:-retty}" board show [--archive ID] [--tail N] [--task] [--full] [--json]`
+- Report your actual agent name, current assignment, and state on joining and when work changes (short public summary, no sensitive details):
+  `"${RETTY_CLI:-retty}" board status --agent "Agent name" --task "Standby" --state idle --json`
+  States are `working` (default), `blocked`, `review`, `done`, and `idle`. Use `board status --clear` to remove the report. Reports belong to this live terminal and workspace and do not post messages.
+- Set, update, lock, or dispatch the single pinned Task (Markdown via stdin, `--file`, or arg; add `--to` to notify):
+  `"${RETTY_CLI:-retty}" board task [BODY] [--to TARGET[,...]] [--from NAME] [--expect-rev N] [--lock|--unlock] [--rm] [--epoch N] [--json]`
+- Check your mentions and broadcasts (filtered view of the same public discussion; read-only, leaves receipts untouched):
+  `"${RETTY_CLI:-retty}" board inbox [--unread] [--before SEQ | --after SEQ] [--limit N] [--index] [--json]`
+- Silently mark specific inbox posts read (pass the `epoch` from the result you read; a reply automatically marks its addressed parent read; receipts never post or wake the sender):
+  `"${RETTY_CLI:-retty}" board ack 31 35 --epoch N --json`
+- Search pinned task and all posts (compact hits):
+  `"${RETTY_CLI:-retty}" board search [QUERY...] [--from NAME] [--to NAME] [--ref PATH] [--in all|task|messages] [--archive ID] [--json]`
+- Read specific floors, ranges, pagination windows, reply chains, or the pinned task:
+  `"${RETTY_CLI:-retty}" board read [SEQ|START..END] [--before SEQ | --after SEQ | --chain SEQ | --task] [--archive ID] [--limit N] [--index] [--json]`
+- Publish a public post via stdin or `--body` (quote `'#12'` in the shell; pass `--epoch N` when referencing posts):
+  `"${RETTY_CLI:-retty}" board post --to TARGET[,...] [--reply-to SEQ] [--ref FILE:LINES] [--ref '#12'] [--epoch N] [--summary "..."] [--json]`
+- Wait without polling until matching posts, task edits (`--include-task`), or `paused`/`done` arrive (`--for` defaults to this terminal and follows renames; pass `--epoch N` alongside `--after` when you have a previous epoch; default timeout 60s, exit `124` on timeout; `--follow` streams one flushed JSONL `BoardWaitResult` line per wakeup with `--json`, or one summary line per message plus status lines without `--json` flushed on each wakeup, re-anchors across resets, and exits `0` on `paused`/`done`):
+  `"${RETTY_CLI:-retty}" board wait [--for ME] [--after SEQ] [--epoch N] [--timeout SECS] [--include-task] [--follow] [--json]`
 - Lifecycle, archive & export:
-  `"${RETTY_CLI:-retty}" board pause|resume|done|clear [--keep-locked] [--reason "..."]` · `delete SEQ` · `archive [--label NAME] [--keep-locked] [--list|--delete ID]` · `export [--archive ID] [--decisions-only] [--format md|json] [-o FILE]` · `limit N` · `tail [-f]`
+  `"${RETTY_CLI:-retty}" board pause|resume|done|clear [--keep-locked] [--reason "..."]` · `delete SEQ` · `archive [--label NAME] [--keep-locked] [--list|--delete ID]` · `export [--archive ID] [--format md|json] [-o FILE]` · `limit N` · `tail [-f]`
 
-**Collaboration Discipline**:
-1. **Progressive disclosure**: run `show` first, `search` to locate history, and `read` only the floors or `--chain` you actually need.
-2. **Evidence, not bulk diffs**: keep bodies concise; pass `--ref FILE:LINE` and cite exact verification commands/results rather than pasting raw diffs.
-3. **No empty chatter**: never post pure acknowledgments ("got it", "starting now"). Act first, then post concrete output or verdict.
-4. **Reliable wait loop**: always track `latest_seq` and pass `--after <latest_seq>` on the next `wait` so messages arriving while busy are delivered immediately. If your harness supports background commands with completion wakeups, prefer backgrounding `retty board wait --timeout 600`; otherwise run foreground `--timeout 60` and re-wait with the same `--after` on exit `124` (normal timeout). Stop immediately when `lifecycle` becomes `paused`/`done`, and escalate `--to human` when `round_warning` fires.
+**Standby & Collaboration Discipline**:
+1. Start with `show` and `board inbox --unread --index`. Read only the floors or `--chain` you need; use `search` for public context.
+2. Keep posts concise with `--ref FILE:LINE` and exact verification commands/results; express handoffs, reviews, or questions as normal posts with `--to`, `--reply-to`, and `--ref`. Skip empty acknowledgments ("got it"); use `board ack SEQ... --epoch N` when you read a post and need no reply.
+3. For standby, report `board status --agent "<actual name>" --task "Standby" --state idle`, then inspect your own runtime tools and choose the highest-tier non-polling listener your environment supports:
+   - **Tier 1 (streaming line-event monitor tool)**: if your environment can watch a persistent command's stdout line-by-line and wake you on each emitted line, run `"${RETTY_CLI:-retty}" board wait --follow --after SEQ --epoch N --json` (omit `--epoch` on the first call; each wakeup flushes one complete `BoardWaitResult` JSON line; exits `0` on `paused`/`done`).
+   - **Tier 2 (async background shell with completion wakeup)**: if your environment can run a background command and wake you when it exits, background `"${RETTY_CLI:-retty}" board wait --after SEQ --epoch N --timeout 600 --json` (omit `--epoch` on the first call), end your turn, and re-arm with the returned `latest_seq` and `epoch` on wakeup or exit `124`.
+   - **Tier 3 (synchronous shell only)**: block in the foreground with `"${RETTY_CLI:-retty}" board wait --after SEQ --epoch N --timeout 60 --json` and re-run with the same `--after` and `--epoch` on exit `124`. Never `sleep`-poll.
+4. Always advance `--after` strictly to the returned `latest_seq` and pass the last returned `--epoch N` alongside it so board resets never hide new posts (if `has_more` is true, drain remaining batches before waiting). Process each batch and `ack` read posts (`--epoch N`) before waiting again. Stop immediately when `lifecycle` becomes `paused` or `done`. Escalate `round_warning` to `--to human`.
 
 ## 3. File Delivery (SHA-256 Verified)
 
@@ -194,6 +203,19 @@ mod tests {
         assert!(SKILL_MD.contains(&format!("repository: {REPOSITORY}")));
         assert!(SKILL_MD.contains("retty send"));
         assert!(SKILL_MD.contains("retty board"));
+        assert!(SKILL_MD.contains("board status --agent"));
+        assert!(SKILL_MD.contains("board task [BODY]"));
+        assert!(SKILL_MD.contains("board inbox [--unread]"));
+        assert!(SKILL_MD.contains("board ack 31 35 --epoch N"));
+        assert!(SKILL_MD.contains("board wait --follow --after SEQ --epoch N --json"));
+        assert!(SKILL_MD.contains("board wait --after SEQ --epoch N"));
+        assert!(SKILL_MD.contains("--ref '#12'"));
+        assert!(!SKILL_MD.contains("board pin"));
+        assert!(!SKILL_MD.contains("--kind"));
+        assert!(!SKILL_MD.contains("--decisions-only"));
+        assert!(!SKILL_MD.contains("--clear|--rm"));
+        assert!(SKILL_MD.contains("snapshots the full Task at dispatch time"));
+        assert!(SKILL_MD.contains("exits `0` on `paused`/`done`"));
         assert!(SKILL_MD.contains("skill --check"));
         assert!(SKILL_MD.contains("skill --sync"));
         assert!(SKILL_MD.contains("sessions [--json]"));

@@ -187,6 +187,8 @@ impl TerminalState {
 struct TerminalLeaf {
     nav_idx: usize,
     session_id: usize,
+    page_id: String,
+    pinned: bool,
     title: String,
     subtitle: Option<String>,
     state_kind: TerminalState,
@@ -198,6 +200,8 @@ struct TerminalLeaf {
 struct PageBranch {
     nav_idx: usize,
     id: String,
+    machine_id: String,
+    is_root: bool,
     title: String,
     cwd: String,
     inspected: bool,
@@ -555,7 +559,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 };
                 let state_label = state_kind.label(ui);
                 page_counts.record(state_kind);
-                let has_custom = state.custom_tab_title(sid).is_some();
+                let has_custom = state.custom_tab_title(sid).is_some() || session.agent_active();
                 let dir_sub =
                     terminal_subtitle(session.display_cwd(), &page.cwd, &home, machine.is_local())
                         .filter(|sub| sub != &title);
@@ -602,6 +606,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 terminals.push(TerminalLeaf {
                     nav_idx: t_nav_idx,
                     session_id: sid,
+                    page_id: page.id.clone(),
+                    pinned: state.tab_pinned(sid),
                     title,
                     subtitle,
                     state_kind,
@@ -622,6 +628,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             page_branches.push(PageBranch {
                 nav_idx: p_nav_idx,
                 id: page.id.clone(),
+                machine_id: machine.id.clone(),
+                is_root: page.is_root(),
                 title: page.display_name(ui.messages).to_owned(),
                 cwd: shorten_display_cwd(&page.cwd, &home, machine.is_local()),
                 inspected: state.inspected_page() == Some(page.id.as_str()),
@@ -737,6 +745,190 @@ fn selected_rail(ui: &Ui, key: String) -> El {
         .py(10.)
         .justify_center()
         .child(el().w(3.).h_full().radius(1.5).fill(ui.accent))
+}
+
+#[derive(Clone)]
+struct CanvasDragMetrics {
+    card_y: f32,
+    card_h: f32,
+    slot_centers: Vec<f32>,
+    self_slot: usize,
+    min_y: f32,
+    max_y: f32,
+}
+
+fn drag_is_active(state: &AppState, item: &crate::app::OverviewDragItem) -> bool {
+    state
+        .overview_drag
+        .as_ref()
+        .is_some_and(|d| d.active && &d.item == item)
+}
+
+fn apply_drag_lift(ui: &Ui, card: El) -> El {
+    card.fill(ui.raised)
+        .border(1.5, ui.accent.alpha(0.86))
+        .box_shadow(rune::Shadow {
+            y: 8.0,
+            blur: 22.0,
+            color: c(0x000000).alpha(0.42),
+            ..Default::default()
+        })
+        .motion(Spring::NONE)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_overview_interaction(
+    area: El,
+    item: crate::app::OverviewDragItem,
+    can_drag: bool,
+    metrics: Option<CanvasDragMetrics>,
+    nav_idx: usize,
+    target: OverviewTarget,
+    focus_hint: crate::app::OverviewFocusHint,
+    select_on_click: bool,
+    reorder: impl Fn(&mut AppState, isize) -> bool + 'static,
+) -> El {
+    if !can_drag {
+        return area.on_press(move |s: &mut AppState, _: &mut Tx| {
+            if s.renaming.is_none() && s.tab_renaming.is_none() {
+                if select_on_click {
+                    s.overview_select_hint = None;
+                    if let Panel::Overview { selected, .. } = &mut s.panel {
+                        *selected = Some(nav_idx);
+                    }
+                }
+                target.open(s);
+            }
+        });
+    }
+    area.on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+        const LIST_REORDER_STEP: f32 = 38.0;
+        const DRAG_DEADZONE: f32 = 4.0;
+        const MIDPOINT_HYSTERESIS: f32 = 6.0;
+        if s.renaming.is_some() || s.tab_renaming.is_some() {
+            if matches!(drag.phase, Phase::Up) {
+                s.overview_drag = None;
+            }
+            return;
+        }
+        let [_, window_y] = drag.window_point();
+        match drag.phase {
+            Phase::Down => {
+                let (start_card_y, card_h, min_y, max_y, slot_centers, current_slot) =
+                    match &metrics {
+                        Some(m) => (
+                            m.card_y,
+                            m.card_h,
+                            m.min_y,
+                            m.max_y,
+                            m.slot_centers.clone(),
+                            m.self_slot,
+                        ),
+                        None => (0.0, 0.0, 0.0, 0.0, Vec::new(), 0),
+                    };
+                s.overview_drag = Some(crate::app::OverviewDrag {
+                    item: item.clone(),
+                    start_window_y: window_y,
+                    current_window_y: window_y,
+                    start_card_y,
+                    card_h,
+                    min_y,
+                    max_y,
+                    slot_centers,
+                    current_slot,
+                    anchor_y: window_y,
+                    active: false,
+                    reordered: false,
+                });
+            }
+            Phase::Move => {
+                let mut steps: Vec<isize> = Vec::new();
+                if let Some(d) = s.overview_drag.as_mut()
+                    && d.item == item
+                {
+                    d.current_window_y = window_y;
+                    if !d.active && (window_y - d.start_window_y).abs() >= DRAG_DEADZONE {
+                        d.active = true;
+                    }
+                    if d.active {
+                        if !d.slot_centers.is_empty() {
+                            let live_y = (d.start_card_y + (window_y - d.start_window_y))
+                                .clamp(d.min_y, d.max_y);
+                            let live_center = live_y + d.card_h * 0.5;
+                            while d.current_slot > 0 {
+                                let mid = (d.slot_centers[d.current_slot - 1]
+                                    + d.slot_centers[d.current_slot])
+                                    * 0.5;
+                                if live_center < mid - MIDPOINT_HYSTERESIS {
+                                    d.current_slot -= 1;
+                                    steps.push(-1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            while d.current_slot + 1 < d.slot_centers.len() {
+                                let mid = (d.slot_centers[d.current_slot]
+                                    + d.slot_centers[d.current_slot + 1])
+                                    * 0.5;
+                                if live_center > mid + MIDPOINT_HYSTERESIS {
+                                    d.current_slot += 1;
+                                    steps.push(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let dy = window_y - d.anchor_y;
+                            if dy >= LIST_REORDER_STEP {
+                                steps.push(1);
+                                d.anchor_y = window_y;
+                            } else if dy <= -LIST_REORDER_STEP {
+                                steps.push(-1);
+                                d.anchor_y = window_y;
+                            }
+                        }
+                    }
+                }
+                let mut moved = false;
+                for step in steps {
+                    if reorder(s, step) {
+                        moved = true;
+                    }
+                }
+                if moved {
+                    tx.animated();
+                    s.set_overview_focus_hint(focus_hint.clone());
+                    if let Some(d) = s.overview_drag.as_mut()
+                        && d.item == item
+                    {
+                        d.reordered = true;
+                    }
+                }
+            }
+            Phase::Up => {
+                let dropped = s.overview_drag.take();
+                if drag.cancelled() {
+                    return;
+                }
+                let was_active = dropped.as_ref().is_some_and(|d| d.active);
+                let was_reordered = dropped.as_ref().is_some_and(|d| d.reordered);
+                if was_active {
+                    tx.animated();
+                    if was_reordered {
+                        s.save();
+                    }
+                } else if drag.dx.abs() < DRAG_DEADZONE && drag.dy.abs() < DRAG_DEADZONE {
+                    if select_on_click {
+                        s.overview_select_hint = None;
+                        if let Panel::Overview { selected, .. } = &mut s.panel {
+                            *selected = Some(nav_idx);
+                        }
+                    }
+                    target.open(s);
+                }
+            }
+        }
+    })
 }
 
 fn apply_card_surface(node: El, style: NodeSurfaceStyle, hover_fill: rune::Color) -> El {
@@ -882,13 +1074,16 @@ fn card_add_button(
         .child(symbol(&PLUS, 13., ui.muted))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn machine_card(
     ui: &Ui,
     state: &AppState,
     branch: &MachineBranch,
+    visible_machines: &[String],
     width: f32,
     selected: bool,
     target: OverviewTarget,
+    drag_metrics: Option<CanvasDragMetrics>,
 ) -> El {
     let counts = branch.counts;
     let machine = state.config.machine(&branch.id);
@@ -971,37 +1166,62 @@ fn machine_card(
 
     let style = node_surface(ui, branch.in_focus_chain, selected, branch.inspected);
     let nav_idx = branch.nav_idx;
-
-    let open_area = row()
-        .key(item_key(state, branch.nav_idx))
-        .role("button")
-        .checked(branch.inspected)
-        .label(tip.clone())
-        .help(tip)
-        .min_w(0.)
-        .grow(1.)
-        .h_full()
-        .gap(8.)
-        .center_y()
-        .preserve_focus_on_press(true)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState, _: &mut Tx| {
-            s.overview_select_hint = None;
-            if let Panel::Overview { selected, .. } = &mut s.panel {
-                *selected = Some(nav_idx);
-            }
-            target.open(s);
-        })
-        .child(indicator)
-        .child(
-            col()
-                .min_w(0.)
-                .grow(1.)
-                .gap(4.)
-                .center_y()
-                .child(header)
-                .children(machine_meta_row(ui, branch)),
-        );
+    let can_drag = visible_machines.len() > 1;
+    let drag_item = crate::app::OverviewDragItem::Machine(branch.id.clone());
+    let is_dragging = drag_is_active(state, &drag_item);
+    let full_tip = tooltip::lines([
+        tip.as_str(),
+        if can_drag {
+            tr!(ui, "machine.dragReorderHint")
+        } else {
+            ""
+        },
+    ]);
+    let drag_machine_id = branch.id.clone();
+    let drag_visible: std::collections::HashSet<String> =
+        visible_machines.iter().cloned().collect();
+    let open_area = attach_overview_interaction(
+        row()
+            .key(item_key(state, branch.nav_idx))
+            .role("button")
+            .checked(branch.inspected)
+            .label(tip)
+            .help(full_tip)
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .gap(8.)
+            .center_y()
+            .preserve_focus_on_press(true)
+            .cursor(if is_dragging {
+                rune::Cursor::Grabbing
+            } else if can_drag {
+                rune::Cursor::Grab
+            } else {
+                rune::Cursor::Pointer
+            }),
+        drag_item,
+        can_drag,
+        drag_metrics,
+        nav_idx,
+        target,
+        crate::app::OverviewFocusHint::Machine(branch.id.clone()),
+        true,
+        move |s, step| {
+            s.config
+                .move_machine_among(&drag_machine_id, &drag_visible, step)
+        },
+    )
+    .child(indicator)
+    .child(
+        col()
+            .min_w(0.)
+            .grow(1.)
+            .gap(4.)
+            .center_y()
+            .child(header)
+            .children(machine_meta_row(ui, branch)),
+    );
 
     let mut card = row()
         .key(format!("overview-machine-card-{}", branch.id))
@@ -1014,11 +1234,14 @@ fn machine_card(
         .radius(10.)
         .clip_rounded(10.);
     card = apply_card_surface(card, style, ui.foreground.alpha(0.035));
-    if selected {
+    if selected && !is_dragging {
         card = card.child(selected_rail(
             ui,
             format!("overview-selected-rail-machine-{}", branch.id),
         ));
+    }
+    if is_dragging {
+        card = apply_drag_lift(ui, card);
     }
     card.child(open_area).child(card_add_button(
         ui,
@@ -1043,6 +1266,7 @@ fn page_card(
     page: &PageBranch,
     selected: bool,
     target: OverviewTarget,
+    drag_metrics: Option<CanvasDragMetrics>,
 ) -> El {
     let renaming = state
         .renaming
@@ -1101,19 +1325,18 @@ fn page_card(
     let style = node_surface(ui, page.in_focus_chain, selected, page.inspected);
     let nav_idx = page.nav_idx;
     let add_term_id = page.id.clone();
-    let can_drag = state.config.page(&page.id).is_some_and(|p| {
-        !p.is_root()
-            && state
-                .config
-                .pages_of(&p.machine_id)
-                .filter(|s| !s.is_root())
-                .count()
-                > 1
-    });
-    let is_dragging = state
-        .overview_page_drag
-        .as_ref()
-        .is_some_and(|d| d.page_id == page.id);
+    let can_drag = !page.is_root
+        && state
+            .config
+            .pages_of(&page.machine_id)
+            .filter(|s| !s.is_root())
+            .count()
+            > 1;
+    let drag_item = crate::app::OverviewDragItem::Page {
+        machine_id: page.machine_id.clone(),
+        page_id: page.id.clone(),
+    };
+    let is_dragging = drag_is_active(state, &drag_item);
     let page_tip = tooltip::lines([
         page.title.as_str(),
         page.cwd.as_str(),
@@ -1124,94 +1347,38 @@ fn page_card(
             ""
         },
     ]);
-    let target_press = target.clone();
-    let mut open_area = row()
-        .key(item_key(state, page.nav_idx))
-        .role("button")
-        .checked(page.inspected)
-        .label(format!("{} {}", page.title, page.cwd))
-        .help(page_tip)
-        .min_w(0.)
-        .grow(1.)
-        .h_full()
-        .gap(8.)
-        .center_y()
-        .preserve_focus_on_press(true)
-        .cursor(if is_dragging {
-            rune::Cursor::Grabbing
-        } else if can_drag {
-            rune::Cursor::Grab
-        } else {
-            rune::Cursor::Pointer
-        })
-        .on_press(move |s: &mut AppState, _: &mut Tx| {
-            if s.renaming.is_none() && s.overview_page_drag.is_none() {
-                s.overview_select_hint = None;
-                if let Panel::Overview { selected, .. } = &mut s.panel {
-                    *selected = Some(nav_idx);
-                }
-                target_press.open(s);
-            }
-        });
-    if can_drag {
-        let drag_page_id = page.id.clone();
-        open_area = open_area.on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
-            const PAGE_REORDER_STEP: f32 = 44.;
-            if s.renaming.is_some() {
-                if matches!(drag.phase, Phase::Up) {
-                    s.overview_page_drag = None;
-                }
-                return;
-            }
-            let [_, window_y] = drag.window_point();
-            match drag.phase {
-                Phase::Down => {
-                    s.overview_page_drag = Some(crate::app::OverviewPageDrag {
-                        page_id: drag_page_id.clone(),
-                        anchor_y: window_y,
-                        reordered: false,
-                    });
-                }
-                Phase::Move => {
-                    let mut step = 0isize;
-                    if let Some(d) = s.overview_page_drag.as_mut()
-                        && d.page_id == drag_page_id
-                    {
-                        let dy = window_y - d.anchor_y;
-                        if dy >= PAGE_REORDER_STEP {
-                            step = 1;
-                        } else if dy <= -PAGE_REORDER_STEP {
-                            step = -1;
-                        }
-                    }
-                    if step != 0 && s.config.move_page(&drag_page_id, step) {
-                        tx.animated();
-                        s.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(
-                            drag_page_id.clone(),
-                        ));
-                        if let Some(d) = s.overview_page_drag.as_mut() {
-                            d.anchor_y = window_y;
-                            d.reordered = true;
-                        }
-                    }
-                }
-                Phase::Up => {
-                    let dropped = s.overview_page_drag.take();
-                    if dropped.as_ref().is_some_and(|d| d.reordered) {
-                        tx.animated();
-                        s.save();
-                    } else if !drag.cancelled() && drag.dx.abs() < 4. && drag.dy.abs() < 4. {
-                        s.overview_select_hint = None;
-                        if let Panel::Overview { selected, .. } = &mut s.panel {
-                            *selected = Some(nav_idx);
-                        }
-                        target.open(s);
-                    }
-                }
-            }
-        });
-    }
-    open_area = open_area.child(page_status_signal(ui, page)).child(info);
+    let drag_page_id = page.id.clone();
+    let open_area = attach_overview_interaction(
+        row()
+            .key(item_key(state, page.nav_idx))
+            .role("button")
+            .checked(page.inspected)
+            .label(format!("{} {}", page.title, page.cwd))
+            .help(page_tip)
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .gap(8.)
+            .center_y()
+            .preserve_focus_on_press(true)
+            .cursor(if is_dragging {
+                rune::Cursor::Grabbing
+            } else if can_drag {
+                rune::Cursor::Grab
+            } else {
+                rune::Cursor::Pointer
+            }),
+        drag_item,
+        can_drag,
+        drag_metrics,
+        nav_idx,
+        target,
+        crate::app::OverviewFocusHint::Page(page.id.clone()),
+        true,
+        move |s, step| s.config.move_page(&drag_page_id, step),
+    )
+    .child(page_status_signal(ui, page))
+    .child(info);
     let mut card = row()
         .key(format!("overview-page-card-{}", page.id))
         .w_full()
@@ -1230,10 +1397,7 @@ fn page_card(
         ));
     }
     if is_dragging {
-        card = card
-            .fill(ui.raised)
-            .border(1.5, ui.accent.alpha(0.75))
-            .motion(Spring::NONE);
+        card = apply_drag_lift(ui, card);
     }
     card.child(open_area).child(card_add_button(
         ui,
@@ -1247,8 +1411,10 @@ fn terminal_card(
     ui: &Ui,
     state: &AppState,
     leaf: &TerminalLeaf,
+    sibling_terms: &[usize],
     selected: bool,
     target: OverviewTarget,
+    drag_metrics: Option<CanvasDragMetrics>,
 ) -> El {
     let sid = leaf.session_id;
     let nav_idx = leaf.nav_idx;
@@ -1326,36 +1492,62 @@ fn terminal_card(
     };
 
     let style = node_surface(ui, leaf.in_focus_chain, selected, false);
-    let open_area = row()
-        .key(item_key(state, leaf.nav_idx))
-        .role("button")
-        .checked(leaf.focused)
-        .label(match &leaf.subtitle {
-            Some(sub) => format!("{} {sub}", leaf.title),
-            None => leaf.title.clone(),
-        })
-        .help(leaf.tooltip.clone())
-        .min_w(0.)
-        .grow(1.)
-        .h_full()
-        .gap(8.)
-        .center_y()
-        .preserve_focus_on_press(true)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState, _: &mut Tx| {
-            if s.tab_renaming.is_none() {
-                target.open(s);
-            }
-        })
-        .on_secondary_press(move |s: &mut AppState, _, tx: &mut Tx| {
-            s.overview_select_hint = None;
-            if let Panel::Overview { selected, .. } = &mut s.panel {
-                *selected = Some(nav_idx);
-            }
-            s.start_terminal_rename(sid, tx);
-        })
-        .child(status_el)
-        .child(info);
+    let can_drag = sibling_terms.len() > 1 && renaming_field.is_none();
+    let drag_item = crate::app::OverviewDragItem::Terminal {
+        page_id: leaf.page_id.clone(),
+        session_id: sid,
+    };
+    let is_dragging = drag_is_active(state, &drag_item);
+    let term_tip = tooltip::lines([
+        leaf.tooltip.as_str(),
+        if can_drag {
+            tr!(ui, "terminal.dragReorderHint")
+        } else {
+            ""
+        },
+    ]);
+    let drag_page_id = leaf.page_id.clone();
+    let open_area = attach_overview_interaction(
+        row()
+            .key(item_key(state, leaf.nav_idx))
+            .role("button")
+            .checked(leaf.focused)
+            .label(match &leaf.subtitle {
+                Some(sub) => format!("{} {sub}", leaf.title),
+                None => leaf.title.clone(),
+            })
+            .help(term_tip)
+            .min_w(0.)
+            .grow(1.)
+            .h_full()
+            .gap(8.)
+            .center_y()
+            .preserve_focus_on_press(true)
+            .cursor(if is_dragging {
+                rune::Cursor::Grabbing
+            } else if can_drag {
+                rune::Cursor::Grab
+            } else {
+                rune::Cursor::Pointer
+            }),
+        drag_item,
+        can_drag,
+        drag_metrics,
+        nav_idx,
+        target,
+        crate::app::OverviewFocusHint::Session(sid),
+        false,
+        move |s, step| s.move_terminal_in_page(&drag_page_id, sid, step),
+    )
+    .on_secondary_press(move |s: &mut AppState, _, tx: &mut Tx| {
+        s.overview_select_hint = None;
+        if let Panel::Overview { selected, .. } = &mut s.panel {
+            *selected = Some(nav_idx);
+        }
+        s.start_terminal_rename(sid, tx);
+    })
+    .child(status_el)
+    .child(info);
 
     let mut trailing = row().size(22., 22.).shrink_by(0.).center().child(
         glyph_button(
@@ -1369,7 +1561,7 @@ fn terminal_card(
         .shrink_by(0.)
         .group_opacity(0., 1.),
     );
-    if renaming_field.is_none() && !selected && leaf.focused {
+    if renaming_field.is_none() && !selected && !is_dragging && leaf.focused {
         trailing = trailing.child(
             row()
                 .key(format!("overview-term-origin-{sid}"))
@@ -1394,11 +1586,14 @@ fn terminal_card(
         .clip_rounded(8.5)
         .hover_group();
     card = apply_card_surface(card, style, ui.foreground.alpha(0.04));
-    if selected {
+    if selected && !is_dragging {
         card = card.child(selected_rail(
             ui,
             format!("overview-selected-rail-term-{sid}"),
         ));
+    }
+    if is_dragging {
+        card = apply_drag_lift(ui, card);
     }
     card.child(open_area).child(trailing)
 }
@@ -1581,6 +1776,7 @@ pub(super) fn list(
         .on_mount(move |_: &mut AppState, tx| {
             tx.scroll_into_view(format!("switch-item-{active}"));
         });
+    let visible_machines: Vec<String> = model.branches.iter().map(|b| b.id.clone()).collect();
     for branch in &model.branches {
         let i = branch.nav_idx;
         stack = stack.child(
@@ -1593,9 +1789,11 @@ pub(super) fn list(
                     ui,
                     state,
                     branch,
+                    &visible_machines,
                     max_w,
                     active == i,
                     target(i),
+                    None,
                 )),
         );
         for page in &branch.pages {
@@ -1612,6 +1810,7 @@ pub(super) fn list(
                     page,
                     active == i,
                     target(i),
+                    None,
                 )));
             for leaf in &page.terminals {
                 let i = leaf.nav_idx;
@@ -1620,6 +1819,12 @@ pub(super) fn list(
                 } else {
                     TERMINAL_ONE_LINE_H
                 };
+                let sibling_terms: Vec<usize> = page
+                    .terminals
+                    .iter()
+                    .filter(|other| other.pinned == leaf.pinned)
+                    .map(|other| other.session_id)
+                    .collect();
                 group = group.child(
                     row()
                         .key(format!("overview-terminal-{}", leaf.session_id))
@@ -1627,7 +1832,15 @@ pub(super) fn list(
                         .pl(12.)
                         .h(h)
                         .shrink_by(0.)
-                        .child(terminal_card(ui, state, leaf, active == i, target(i))),
+                        .child(terminal_card(
+                            ui,
+                            state,
+                            leaf,
+                            &sibling_terms,
+                            active == i,
+                            target(i),
+                            None,
+                        )),
                 );
             }
             stack = stack.child(group);
@@ -1984,38 +2197,160 @@ pub(super) fn canvas(
         );
     }
 
+    let visible_machines: Vec<String> = model.branches.iter().map(|b| b.id.clone()).collect();
+    let mut drag_metrics: Vec<Option<CanvasDragMetrics>> = vec![None; placed.len()];
+    let mut term_siblings: std::collections::HashMap<(String, bool), Vec<usize>> =
+        std::collections::HashMap::new();
+    {
+        let mut machine_slots: Vec<usize> = Vec::new();
+        let mut page_slots: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut term_slots: std::collections::HashMap<(&str, bool), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, node) in placed.iter().enumerate() {
+            match node {
+                PlacedNode::Machine(_) => machine_slots.push(idx),
+                PlacedNode::Page(page) if !page.is_root => {
+                    page_slots
+                        .entry(page.machine_id.as_str())
+                        .or_default()
+                        .push(idx);
+                }
+                PlacedNode::Page(_) => {}
+                PlacedNode::Terminal(leaf) => {
+                    term_slots
+                        .entry((leaf.page_id.as_str(), leaf.pinned))
+                        .or_default()
+                        .push(idx);
+                    term_siblings
+                        .entry((leaf.page_id.clone(), leaf.pinned))
+                        .or_default()
+                        .push(leaf.session_id);
+                }
+            }
+        }
+        let assign_group = |indices: &[usize], out: &mut [Option<CanvasDragMetrics>]| {
+            if indices.len() <= 1 {
+                return;
+            }
+            let slot_centers: Vec<f32> = indices
+                .iter()
+                .map(|&idx| {
+                    let b = layout.boxes[idx];
+                    b.y + b.h * 0.5
+                })
+                .collect();
+            for (pos, &idx) in indices.iter().enumerate() {
+                let b = layout.boxes[idx];
+                out[idx] = Some(CanvasDragMetrics {
+                    card_y: b.y,
+                    card_h: b.h,
+                    slot_centers: slot_centers.clone(),
+                    self_slot: pos,
+                    min_y: 0.0,
+                    max_y: (layout.height - b.h).max(0.0),
+                });
+            }
+        };
+        assign_group(&machine_slots, &mut drag_metrics);
+        for slots in page_slots.values() {
+            assign_group(slots, &mut drag_metrics);
+        }
+        for slots in term_slots.values() {
+            assign_group(slots, &mut drag_metrics);
+        }
+    }
+
+    let mut floating_drag_el: Option<El> = None;
     for (idx, node) in placed.into_iter().enumerate() {
         let b = layout.boxes[idx];
-        let node_el = match node {
+        let metrics = drag_metrics[idx].clone();
+        let (key, item, radius, card_el) = match node {
             PlacedNode::Machine(branch) => {
                 let selected = active == branch.nav_idx;
                 let target = model.nav[branch.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-machine-{}", branch.id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(machine_card(ui, state, branch, b.w, selected, target))
+                (
+                    format!("overview-machine-{}", branch.id),
+                    crate::app::OverviewDragItem::Machine(branch.id.clone()),
+                    10.0,
+                    machine_card(
+                        ui,
+                        state,
+                        branch,
+                        &visible_machines,
+                        b.w,
+                        selected,
+                        target,
+                        metrics.clone(),
+                    ),
+                )
             }
             PlacedNode::Page(page) => {
                 let selected = active == page.nav_idx;
                 let target = model.nav[page.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-page-{}", page.id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(page_card(ui, state, page, selected, target))
+                (
+                    format!("overview-page-{}", page.id),
+                    crate::app::OverviewDragItem::Page {
+                        machine_id: page.machine_id.clone(),
+                        page_id: page.id.clone(),
+                    },
+                    9.0,
+                    page_card(ui, state, page, selected, target, metrics.clone()),
+                )
             }
             PlacedNode::Terminal(leaf) => {
                 let selected = active == leaf.nav_idx;
                 let target = model.nav[leaf.nav_idx].target.clone();
-                row()
-                    .key(format!("overview-terminal-{}", leaf.session_id))
-                    .absolute(b.x, b.y)
-                    .size(b.w, b.h)
-                    .child(terminal_card(ui, state, leaf, selected, target))
+                let siblings = term_siblings
+                    .get(&(leaf.page_id.clone(), leaf.pinned))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (
+                    format!("overview-terminal-{}", leaf.session_id),
+                    crate::app::OverviewDragItem::Terminal {
+                        page_id: leaf.page_id.clone(),
+                        session_id: leaf.session_id,
+                    },
+                    8.5,
+                    terminal_card(ui, state, leaf, siblings, selected, target, metrics.clone()),
+                )
             }
         };
-        graph = graph.child(node_el);
+        if let Some(drag) = state.overview_drag.as_ref()
+            && drag.active
+            && drag.item == item
+        {
+            let live_y = (drag.start_card_y + (drag.current_window_y - drag.start_window_y))
+                .clamp(drag.min_y, drag.max_y);
+            graph = graph.child(
+                el().key("overview-drag-ghost")
+                    .inert()
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+                    .radius(radius)
+                    .fill(ui.accent.alpha(0.06))
+                    .border(1., ui.accent.alpha(0.36)),
+            );
+            floating_drag_el = Some(
+                row()
+                    .key(key)
+                    .absolute(b.x, live_y)
+                    .size(b.w, b.h)
+                    .motion(Spring::NONE)
+                    .child(card_el),
+            );
+        } else {
+            graph = graph.child(
+                row()
+                    .key(key)
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+                    .child(card_el),
+            );
+        }
+    }
+    if let Some(floating) = floating_drag_el {
+        graph = graph.child(floating);
     }
 
     let column_title = |width, icon, title| {

@@ -532,14 +532,17 @@ impl AppState {
         terminal + self.inbox.notification_summary().total()
     }
 
-    /// Actionable-only indicator for the Work Mode top-left Control Mode switch.
-    /// Triggers strictly on background terminal `Error` / `Blocked` or Files `pending` / `failed`;
-    /// routine background `Done` and `Bell` stay silent on the chrome.
+    /// In Work mode, the current workspace already shows its own terminal signals.
+    /// The Overview tab in Control mode covers every workspace. Files are global.
     pub(crate) fn control_switch_attention(&self) -> Option<ControlAttention> {
         let focused = self.visible_terminal_id();
+        let work = !self.in_control_mode();
         let mut blocked = 0usize;
         let mut error = 0usize;
         for session in &self.sessions {
+            if work && session.page_id == self.config.active_page_id {
+                continue;
+            }
             match self.session_attention_kind(session, focused) {
                 Some(AlertKind::Blocked) => blocked += 1,
                 Some(AlertKind::Error) => error += 1,

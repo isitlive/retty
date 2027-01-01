@@ -1292,10 +1292,12 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
 
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
-    state.add_terminal();
+    // A blocked tab in another workspace belongs on the Overview switch.
+    state.new_page("local");
     let second = state.focused_id().unwrap();
-    state.activate_terminal(first);
     let page_id = state.active_page_id();
+    let first_page = state.session(first).unwrap().page_id.clone();
+    state.select_page(&first_page);
     for sid in [901, 902, 903, 904] {
         state.sessions.push(terminal::TerminalSession::pending(
             sid,
@@ -1510,10 +1512,15 @@ fn notification_badge_unifies_terminal_attention_and_file_transfers_without_dele
     let mut rt = runtime(state);
     rt.set_viewport((1280.0, 800.0), 2.0);
     rt.frame(0.1);
-    // 2 unfocused attention terminals (blocked + error) + 3 file items (unread + waiting + failed upload)
+    // Same-workspace signals already have their own tab markers. Files get a separate button.
     assert_eq!(rt.state.notification_bell_count(), 5);
     assert!(rt.find("unread-count").is_none());
+    assert!(rt.find("control-attention-dot").is_none());
+    assert!(rt.find("work-inbox-badge").is_some());
+    rt.update(|s, _| s.new_page("local"));
+    rt.frame(0.4);
     assert!(rt.find("control-attention-dot").is_some());
+    assert!(rt.find("work-inbox-badge").is_some());
 
     // Opening Control Mode -> Files shows clean top toolbar controls with zero layout violations.
     rt.update(|s, _| s.open_inbox());
@@ -3098,7 +3105,7 @@ fn overview_workspace_drag_reorders_without_inspector_arrow_buttons() {
 #[cfg(unix)]
 #[test]
 fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
-    use retty_daemon::{BoardLifecycle, BoardPinOp, BoardPostRequest, Client, MessageKind};
+    use retty_daemon::{BoardLifecycle, BoardPostRequest, BoardTaskOp, Client};
 
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
@@ -3117,13 +3124,13 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
     cfg.save(&dir.path().join("config.json")).unwrap();
     let page_id = cfg.pages[0].id.clone();
 
-    // Seed goal pin and a rich Markdown message from an agent.
+    // Seed the task and a rich Markdown message from an agent.
     {
         let mut c = Client::connect(&sock).unwrap();
-        c.board_pin(
+        c.board_task(
             page_id.clone(),
-            BoardPinOp {
-                key: "goal".into(),
+            BoardTaskOp {
+                to: Vec::new(),
                 remove: false,
                 body: Some("# Ship Blackboard\n- [x] Engine\n- [ ] UI".into()),
                 actor: "human".into(),
@@ -3140,7 +3147,6 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
                 from: "codex".into(),
                 session_id: None,
                 to: vec!["claude".into()],
-                kind: MessageKind::Handoff,
                 reply_to: None,
                 refs: vec!["daemon/src/board.rs:42".into()],
                 summary: "Ready for cross-review".into(),
@@ -3171,7 +3177,13 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
     assert!(rt.find("board-lifecycle-badge").is_some());
-    assert!(rt.find("board-pin-card-goal").is_some());
+    assert!(rt.find("board-task-preview").is_some());
+    assert!(rt.find("board-task-card").is_none());
+    press_button(&mut rt, "board-task-preview");
+    rt.frame(0.2);
+    assert!(rt.find("board-task-card").is_some());
+    press_button(&mut rt, "board-section-discussion");
+    rt.frame(0.2);
 
     let msg_seq = rt
         .state
@@ -3199,6 +3211,7 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
     rt.update(|s, _| {
         s.board_composer_body_field().text = "Looks good, proceeding.".into();
     });
+    rt.frame(0.1);
     press_button(&mut rt, "board-composer-send");
     assert!(wait(&mut rt, |s| {
         s.board_ui.snapshot.as_ref().is_some_and(|snap| {
@@ -3220,6 +3233,9 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
 
     // Pause, then clear board via inline confirmation.
     rt.frame(0.2);
+    assert!(rt.find("board-pause").is_none());
+    press_button(&mut rt, "board-more");
+    rt.frame(0.1);
     press_button(&mut rt, "board-pause");
     assert!(wait(&mut rt, |s| {
         s.board_ui
@@ -3236,7 +3252,7 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
         s.board_ui
             .snapshot
             .as_ref()
-            .is_some_and(|snap| snap.total_messages == 0 && snap.goal.is_none())
+            .is_some_and(|snap| snap.total_messages == 0 && snap.task.is_none())
     }));
 
     if let Ok(mut c) = Client::connect(&sock) {
@@ -3248,7 +3264,7 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
 #[cfg(unix)]
 #[test]
 fn workspace_blackboard_archive_preview_export_and_delete() {
-    use retty_daemon::{BoardPinOp, BoardPostRequest, Client, MessageKind};
+    use retty_daemon::{BoardPostRequest, BoardTaskOp, Client};
 
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
@@ -3268,10 +3284,10 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     let page_id = cfg.pages[0].id.clone();
     {
         let mut c = Client::connect(&sock).unwrap();
-        c.board_pin(
+        c.board_task(
             page_id.clone(),
-            BoardPinOp {
-                key: "rules".into(),
+            BoardTaskOp {
+                to: Vec::new(),
                 remove: false,
                 body: Some("Keep locked workspace rules.".into()),
                 actor: "human".into(),
@@ -3288,11 +3304,10 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
                 from: "codex".into(),
                 session_id: None,
                 to: vec!["all".into()],
-                kind: MessageKind::Decision,
                 reply_to: None,
                 refs: vec!["src/board.rs:1".into()],
                 summary: "Archive and export verified".into(),
-                body: "Exported Markdown includes pins and decisions.".into(),
+                body: "Exported Markdown includes the task and timeline.".into(),
             },
         )
         .unwrap();
@@ -3312,6 +3327,9 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     rt.frame(0.2);
 
     // Archive with optional label + keep_locked enabled.
+    assert!(rt.find("board-archive").is_none());
+    press_button(&mut rt, "board-more");
+    rt.frame(0.1);
     press_button(&mut rt, "board-archive");
     rt.frame(0.1);
     rt.update(|s, _| {
@@ -3323,7 +3341,7 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     assert!(wait(&mut rt, |s| {
         s.board_ui.snapshot.as_ref().is_some_and(|snap| {
             snap.total_messages == 0
-                && snap.rules.as_ref().is_some_and(|p| p.locked)
+                && snap.task.as_ref().is_some_and(|p| p.locked)
                 && snap.archives.len() == 1
         })
     }));
@@ -3342,6 +3360,7 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     }));
     rt.frame(0.2);
     assert!(rt.find("board-archive-banner").is_some());
+    assert!(!rt.state.board_ui.watching());
     assert!(rt.find("board-composer").is_none());
 
     // Export archived snapshot directly to a Markdown file.
@@ -3349,12 +3368,14 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     let export_clone = export_path.clone();
     let arch_for_export = archive_id.clone();
     rt.update(|s, _| {
-        s.board_export_markdown(export_clone.clone(), Some(arch_for_export.clone()), false);
+        s.board_export_markdown(export_clone.clone(), Some(arch_for_export.clone()));
     });
     assert!(wait(&mut rt, |_| export_path.exists()));
     let md = std::fs::read_to_string(&export_path).unwrap();
     assert!(md.contains("Archive and export verified"));
-    assert!(md.contains("## Decisions"));
+    assert!(md.contains("## Task"));
+    assert!(md.contains("## Timeline"));
+    assert!(!md.contains("## Decisions"));
     assert!(md.contains("Keep locked workspace rules."));
 
     // Return to live board and delete the archive cleanly.
@@ -3385,7 +3406,7 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
 #[test]
 fn workspace_blackboard_live_roster_and_recipient_chips() {
     use retty_daemon::{
-        BoardControlAction, BoardControlOp, BoardPostRequest, Client, CreateSpec, MessageKind, Size,
+        BoardControlAction, BoardControlOp, BoardPostRequest, Client, CreateSpec, Size,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -3415,6 +3436,7 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
             env: vec![
                 ("RETTY_WORKSPACE_ID".into(), page_id.clone()),
                 ("RETTY_HANDLE".into(), handle.into()),
+                ("RETTY_HANDLE_MANUAL".into(), "1".into()),
             ],
             scrollback: None,
         };
@@ -3431,7 +3453,6 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
                     from: "otter".into(),
                     session_id: Some(s1.id.to_string()),
                     to: vec!["nobody".into()],
-                    kind: MessageKind::Note,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "Check roster warning".into(),
@@ -3458,18 +3479,43 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
 
-    // Live roster bar and composer recipient quick-select chips both render.
+    assert!(rt.state.board_ui.watching());
+    assert!(rt.find("board-roster").is_none());
+    assert!(rt.find("board-to-chips").is_none());
+    press_button(&mut rt, "board-section-members");
+    rt.frame(0.1);
     assert!(rt.find("board-roster").is_some());
     assert!(rt.find("board-roster-member-otter").is_some());
     assert!(rt.find("board-roster-member-mochi").is_some());
-    assert!(rt.find("board-to-chips").is_some());
-    assert!(rt.find("board-to-chip-all").is_some());
-    assert!(rt.find("board-to-chip-mochi").is_some());
 
-    // Clicking a roster member or composer chip updates composer_to cleanly.
+    let mut reporter = Client::connect(&sock).unwrap();
+    reporter
+        .board_status(
+            page_id.clone(),
+            otter_id,
+            Some(retty_daemon::BoardMemberStatus {
+                agent: "Review Agent".into(),
+                task: "Check roster updates".into(),
+                state: retty_daemon::BoardActivity::Review,
+            }),
+        )
+        .unwrap();
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.as_ref().is_some_and(
+        |snap| snap.members.iter().any(|m| m
+            .status
+            .as_ref()
+            .is_some_and(|r| r.task == "Check roster updates"))
+    )));
+    assert!(rt.find("board-task-otter").is_some());
     press_button(&mut rt, "board-roster-member-mochi");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "mochi");
+    assert!(rt.find("board-composer-body").is_some());
+    press_button(&mut rt, "board-compose-options");
+    rt.frame(0.1);
+    assert!(rt.find("board-to-chips").is_some());
+    assert!(rt.find("board-to-chip-all").is_some());
+    assert!(rt.find("board-to-chip-mochi").is_some());
     press_button(&mut rt, "board-to-chip-otter");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "otter");
@@ -3497,18 +3543,211 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
         let renamed = list.iter().find(|s| s.id == otter_id).unwrap();
         assert_eq!(renamed.handle.as_deref(), Some("nebula"));
     }
-    press_button(&mut rt, "board-refresh");
+    // No refresh click needed, and the recipient draft stays intact.
     assert!(wait(&mut rt, |s| {
         s.board_ui.snapshot.as_ref().is_some_and(|snap| {
-            snap.members.iter().any(|m| m.handle == "nebula")
+            snap.members
+                .iter()
+                .any(|m| m.handle == "nebula" && m.status.is_some())
                 && !snap.members.iter().any(|m| m.handle == "otter")
         })
     }));
     rt.frame(0.2);
+    assert_eq!(rt.state.board_ui.composer_to.text, "all");
+    press_button(&mut rt, "board-section-members");
+    rt.frame(0.2);
     assert!(rt.find("board-roster-member-nebula").is_some());
+    press_button(&mut rt, "board-refresh");
+    assert!(wait(&mut rt, |s| s.board_ui.watching()));
+    press_button(&mut rt, "workspace-tab-settings");
+    rt.frame(0.2);
+    assert!(!rt.state.board_ui.watching());
+    reporter
+        .board_status(page_id.clone(), otter_id, None)
+        .unwrap();
+    rt.frame(0.2);
+    assert!(
+        rt.state
+            .board_ui
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.status.is_some())
+    );
+    press_button(&mut rt, "workspace-tab-board");
+    assert!(wait(&mut rt, |s| s.board_ui.watching()
+        && s.board_ui
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.status.is_none())));
+    rt.update(|s, _| s.close_panel());
+    rt.frame(0.2);
+    assert!(!rt.state.board_ui.watching());
 
     if let Ok(mut c) = Client::connect(&sock) {
         let _ = c.shutdown(true);
     }
     let _ = server.join();
+}
+
+#[test]
+fn overview_drag_reorders_machines_workspaces_and_terminals_with_live_ghost() {
+    let mut cfg = local_config();
+    let local = cfg.machines[0].clone();
+    let gpu_a = config::Machine::ssh("GPU-A", "gpu-a.example.invalid");
+    let offline_mid = config::Machine::ssh("Offline-Mid", "offline.example.invalid");
+    let gpu_b = config::Machine::ssh("GPU-B", "gpu-b.example.invalid");
+    let gpu_a_id = gpu_a.id.clone();
+    let offline_id = offline_mid.id.clone();
+    let gpu_b_id = gpu_b.id.clone();
+    cfg.upsert_machine(gpu_a);
+    cfg.upsert_machine(offline_mid);
+    cfg.upsert_machine(gpu_b);
+
+    let alpha = config::WorkPage::new("Alpha", &local);
+    let beta = config::WorkPage::new("Beta", &local);
+    let alpha_id = alpha.id.clone();
+    let beta_id = beta.id.clone();
+    cfg.pages.push(alpha);
+    cfg.pages.push(beta);
+
+    let mut state = AppState::with_config(cfg);
+    state.opened_machines.insert(gpu_a_id.clone());
+    state.opened_machines.insert(gpu_b_id.clone());
+    state.select_page(&alpha_id);
+    state.add_terminal();
+    let t1 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t3 = state.focused_id().unwrap();
+    state.open_switcher();
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280.0, 820.0), 1.0);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    // 1. Drag GPU-B upward past GPU-A (skipping hidden Offline-Mid) and verify live ghost renders.
+    let ([mx, my, mw, mh], _) = rt
+        .presented(&format!("overview-machine-card-{gpu_b_id}"))
+        .unwrap();
+    let ([_ax, ay, _, ah], _) = rt
+        .presented(&format!("overview-machine-card-{gpu_a_id}"))
+        .unwrap();
+    let start_x = mx + mw * 0.35;
+    let start_y = my + mh * 0.5;
+    let target_y = ay + ah * 0.5 - 24.0;
+    rt.pointer_move(start_x, start_y);
+    rt.pointer_down(start_x, start_y);
+    rt.pointer_move(start_x, target_y);
+    rt.frame(0.05);
+    assert!(
+        rt.find("overview-drag-ghost").is_some(),
+        "actively dragging a machine card should render its landing ghost slot"
+    );
+    rt.pointer_up(start_x, target_y);
+    rt.frame(0.2);
+    assert!(rt.find("overview-drag-ghost").is_none());
+    let visible_order: Vec<String> = rt
+        .state
+        .config
+        .machines
+        .iter()
+        .filter(|m| m.id != offline_id)
+        .map(|m| m.id.clone())
+        .collect();
+    let pos_a = visible_order.iter().position(|id| id == &gpu_a_id).unwrap();
+    let pos_b = visible_order.iter().position(|id| id == &gpu_b_id).unwrap();
+    assert!(
+        pos_b < pos_a,
+        "GPU-B should reorder above GPU-A: {visible_order:?}"
+    );
+
+    // 2. Drag terminal t3 upward past t2 and t1 inside Alpha workspace.
+    let ([tx3, ty3, tw3, th3], _) = rt
+        .presented(&format!("overview-terminal-card-{t3}"))
+        .unwrap();
+    let ([_, ty1, _, th1], _) = rt
+        .presented(&format!("overview-terminal-card-{t1}"))
+        .unwrap();
+    let t_start_x = tx3 + tw3 * 0.35;
+    let t_start_y = ty3 + th3 * 0.5;
+    let t_target_y = ty1 + th1 * 0.5 - 12.0;
+    rt.pointer_move(t_start_x, t_start_y);
+    rt.pointer_down(t_start_x, t_start_y);
+    rt.pointer_move(t_start_x, t_target_y);
+    rt.frame(0.05);
+    assert!(
+        rt.find("overview-drag-ghost").is_some(),
+        "actively dragging a terminal card should render its landing ghost slot"
+    );
+    rt.pointer_up(t_start_x, t_target_y);
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.pages.get(&alpha_id).unwrap().tabs,
+        vec![t3, t1, t2]
+    );
+
+    // 3. Plain click (<4px drag) on a draggable terminal card still opens that terminal cleanly.
+    let ([tx2, ty2, tw2, th2], _) = rt
+        .presented(&format!("overview-terminal-card-{t2}"))
+        .unwrap();
+    rt.pointer_down(tx2 + tw2 * 0.35, ty2 + th2 * 0.5);
+    rt.pointer_up(tx2 + tw2 * 0.35, ty2 + th2 * 0.5);
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(t2));
+    assert!(!rt.state.in_control_mode());
+    let _ = beta_id;
+}
+
+#[cfg(unix)]
+#[test]
+fn unconnected_machine_on_overview_can_reconnect_or_disconnect_cleanly() {
+    use crate::core::host_lifecycle::HostPhase;
+
+    let mut cfg = local_config();
+    let remote = config::Machine::ssh("Broken-Box", "broken.example.invalid");
+    let host_id = remote.id.clone();
+    cfg.upsert_machine(remote);
+
+    let mut state = AppState::with_config(cfg);
+    // Simulate a machine added to Overview whose SSH connection failed (stays Idle & offline).
+    state.opened_machines.insert(host_id.clone());
+    state
+        .hosts
+        .set_host_error_for_test(&host_id, "Connection refused");
+    state.open_switcher();
+    state.inspect_machine_in_overview(&host_id);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.2);
+    assert_eq!(rt.state.host_phase(&host_id), HostPhase::Idle);
+    assert!(rt.find(&format!("overview-machine-{host_id}")).is_some());
+    assert!(
+        rt.find("tools-reattach").is_some(),
+        "failed/unconnected remote machine should offer Reconnect"
+    );
+    assert!(
+        rt.find("tools-disconnect").is_some(),
+        "failed/unconnected remote machine should offer Disconnect to leave Overview"
+    );
+
+    // Clicking Disconnect clears opened state & error and removes the machine from Overview graph.
+    press_button(&mut rt, "tools-disconnect");
+    rt.frame(0.2);
+    assert!(!rt.state.opened_machines.contains(&host_id));
+    assert_eq!(rt.state.host_phase(&host_id), HostPhase::Idle);
+    assert!(rt.state.hosts.last_host_error_for(&host_id).is_none());
+    assert!(rt.find(&format!("overview-machine-{host_id}")).is_none());
+    assert!(
+        rt.state.config.machine(&host_id).is_some(),
+        "disconnecting must keep the saved server entry intact"
+    );
 }

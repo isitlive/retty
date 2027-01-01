@@ -19,6 +19,22 @@ impl TerminalSession {
         }
     }
 
+    fn sync_session_identity(&mut self, info: &retty_daemon::SessionInfo) -> bool {
+        let normalized = info
+            .handle
+            .as_deref()
+            .and_then(|h| crate::handles::normalize_handle(h).ok());
+        let handle_changed = normalized.is_some() && self.daemon_handle != normalized;
+        let manual_changed = self.daemon_handle_manual != info.handle_manual;
+        let agent_changed = self.daemon_agent_active != info.agent_active;
+        if handle_changed {
+            self.daemon_handle = normalized;
+        }
+        self.daemon_handle_manual = info.handle_manual;
+        self.daemon_agent_active = info.agent_active;
+        handle_changed || manual_changed || agent_changed
+    }
+
     pub(super) fn consume_live_frame(&mut self, frame: &retty_daemon::Frame, b: &mut DrainBudget) {
         if frame.session.revision < self.live_revision {
             return;
@@ -57,7 +73,11 @@ impl TerminalSession {
                 .min(self.history);
         }
         self.note_frame_clipboard(&frame.clipboard);
+        let identity_changed = self.sync_session_identity(&frame.session);
         let t = self.parser.callbacks_mut();
+        if identity_changed {
+            t.title_revision = t.title_revision.wrapping_add(1);
+        }
         (t.bell, t.program) = (frame.bell, frame.program);
         if !(frame.incremental && frame.clipboard.is_none()) {
             t.clipboard.clone_from(&frame.clipboard);
@@ -88,6 +108,11 @@ impl TerminalSession {
         let prev_cwd = self.parser.callbacks().cwd.clone();
         let prev_title_rev = self.parser.callbacks().title_revision;
         let prev_clipboard = self.parser.callbacks().clipboard.clone();
+        let identity_changed = if frame.offset == 0 {
+            self.sync_session_identity(&frame.session)
+        } else {
+            false
+        };
         if !frame.grid_patch.is_empty() {
             if frame.incremental && self.live_diverged {
                 if let Backend::Daemon(d) = &mut self.backend
@@ -149,11 +174,12 @@ impl TerminalSession {
         } else {
             frame.cwd.clone().or_else(|| frame.session.cwd.clone())
         };
-        tracker.title_revision = if tracker.title != prev_title || tracker.cwd != prev_cwd {
-            prev_title_rev.wrapping_add(1)
-        } else {
-            prev_title_rev
-        };
+        tracker.title_revision =
+            if tracker.title != prev_title || tracker.cwd != prev_cwd || identity_changed {
+                prev_title_rev.wrapping_add(1)
+            } else {
+                prev_title_rev
+            };
         tracker.clipboard = if frame.incremental && frame.clipboard.is_none() {
             prev_clipboard
         } else {

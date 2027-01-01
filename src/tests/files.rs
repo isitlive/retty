@@ -92,8 +92,8 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
         "Work Mode chrome must not display an ambiguous numeric unread badge"
     );
     assert!(
-        rt.find("control-attention-dot").is_some(),
-        "newly received unread files surface on top-left Overview switch"
+        rt.find("control-attention-dot").is_none(),
+        "file notifications must not also light the Overview switch"
     );
     assert!(
         rt.find("work-inbox-badge").is_some(),
@@ -568,28 +568,17 @@ fn filtered_inbox_marks_only_the_displayed_scope_before_an_explicit_global_actio
     rt.frame(0.6);
     rt.frame(0.4);
     assert_eq!(rt.state.inbox.matching().count(), 1);
-    // Mark-all-read UI clutter was intentionally removed; verify backend batch API still works cleanly.
-    assert!(rt.find("inbox-read").is_none());
-    let matched_ids: Vec<_> = rt
-        .state
-        .inbox
-        .matching()
-        .map(|e| e.record.file.id)
-        .collect();
-    rt.update(|s, _| s.inbox.mark_read_batch(&matched_ids));
+    press_button(&mut rt, "inbox-read");
     rt.frame(0.2);
     assert_eq!(rt.state.inbox.unread(), 2);
     assert!(rt.state.inbox.matching().all(|e| !e.unread));
-    let all_ids: Vec<_> = rt
-        .state
-        .inbox
-        .entries
-        .iter()
-        .map(|e| e.record.file.id)
-        .collect();
-    rt.update(|s, _| s.inbox.mark_read_batch(&all_ids));
+    assert!(rt.find("inbox-read").is_none());
+    rt.update(|s, _| s.inbox.clear_search());
+    rt.frame(0.4);
+    press_button(&mut rt, "inbox-read");
     rt.frame(0.2);
     assert_eq!(rt.state.inbox.unread(), 0);
+    assert!(rt.find("inbox-read").is_none());
 }
 
 #[cfg(unix)]
@@ -932,9 +921,18 @@ fn unread_inbox_badge_shows_on_files_tab_and_persists_across_workspaces() {
     let mut rt = runtime(state);
     rt.frame(0.1);
 
-    // Horizontal Work Mode shows the unread inbox badge & Overview attention dot.
-    assert!(rt.find("work-inbox-badge").is_some());
-    assert!(rt.find("control-attention-dot").is_some());
+    let check_file_position = |rt: &Runtime<AppState>| {
+        let (context, _) = rt.presented("quick-switch").unwrap();
+        let (badge, _) = rt.presented("work-inbox-badge").unwrap();
+        let gap = badge[0] - context[0] - context[2];
+        assert!(
+            (0.0..=8.0).contains(&gap),
+            "context={context:?}, badge={badge:?}"
+        );
+        assert!((context[1] + context[3] / 2. - badge[1] - badge[3] / 2.).abs() <= 1.);
+        assert!(rt.find("control-attention-dot").is_none());
+    };
+    check_file_position(&rt);
 
     // Open Overview: File Transfer tab carries its own numeric badge pill.
     press_button(&mut rt, "quick-switch");
@@ -945,14 +943,15 @@ fn unread_inbox_badge_shows_on_files_tab_and_persists_across_workspaces() {
     press_button(&mut rt, &format!("overview-terminal-{second_term}"));
     rt.frame(0.2);
     assert_eq!(rt.state.active_page_id(), second_page);
-    assert!(rt.find("work-inbox-badge").is_some());
-    assert!(rt.find("control-attention-dot").is_some());
+    check_file_position(&rt);
 
     // Vertical tab layout also displays the global File Transfer badge pill.
     rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Vertical);
     rt.frame(0.2);
-    assert!(rt.find("work-inbox-badge").is_some());
-    assert!(rt.find("control-attention-dot").is_some());
+    check_file_position(&rt);
+    rt.set_titlebar_inset(78.);
+    rt.frame(0.4);
+    check_file_position(&rt);
 
     // Clicking the badge jumps straight to File Transfer; marking read clears all badges.
     press_button(&mut rt, "work-inbox-badge");
@@ -960,13 +959,303 @@ fn unread_inbox_badge_shows_on_files_tab_and_persists_across_workspaces() {
     assert!(rt.state.inbox_open());
     assert!(rt.find("control-files-badge").is_some());
 
-    rt.update(|s, _| {
-        s.inbox.entries[0].unread = false;
-    });
-    rt.frame(0.2);
-    assert!(rt.find("control-files-badge").is_none());
+    assert_eq!(
+        rt.state.inbox.unread(),
+        1,
+        "keep new items marked during the visit"
+    );
+    assert!(rt.find("inbox-read").is_some());
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.2);
+    assert_eq!(rt.state.inbox.unread(), 0);
     assert!(rt.find("work-inbox-badge").is_none());
     assert!(rt.find("control-attention-dot").is_none());
+}
+
+fn unread_receipt(root: &std::path::Path, index: usize) -> inbox::Entry {
+    let id = retty_daemon::TransferId::new_v4();
+    std::fs::create_dir_all(root.join(id.to_string())).unwrap();
+    inbox::Entry {
+        phase: inbox::Phase::Received,
+        unread: true,
+        record: inbox::Record {
+            host: "local".into(),
+            machine: "Local".into(),
+            file: retty_daemon::Transfer {
+                id,
+                name: format!("report-{index}.txt"),
+                bytes: 1,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            received_at: Some(1),
+        },
+    }
+}
+
+#[test]
+fn leaving_inbox_acknowledges_only_rows_seen_before_the_last_frame() {
+    use crate::inbox::PAGE_SIZE;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries = (0..=PAGE_SIZE)
+        .map(|i| unread_receipt(dir.path(), i))
+        .collect();
+    let first = state.inbox.entries[0].record.file.id;
+    let last = state.inbox.entries[PAGE_SIZE - 1].record.file.id;
+    state.open_inbox();
+    let mut rt = runtime(state);
+    rt.set_viewport((760., 420.), 1.);
+    rt.frame(0.3);
+    rt.frame(0.3);
+    assert!(rt.presented(&format!("file-unread-{first}")).is_some());
+    assert_eq!(rt.state.inbox.unread(), PAGE_SIZE + 1);
+    rt.update(|s, _| s.switch_control_tab(app::OverviewTab::Graph));
+    rt.frame(0.3);
+    assert!(!rt.state.inbox.entries[0].unread);
+    assert!(
+        rt.state.inbox.entries[PAGE_SIZE - 1].unread,
+        "below the fold"
+    );
+    assert!(rt.state.inbox.entries[PAGE_SIZE].unread, "not paged in");
+    assert!(wait(&mut rt, |_| dir
+        .path()
+        .join(first.to_string())
+        .join("read")
+        .is_file()));
+
+    rt.update(|s, _| s.open_inbox());
+    rt.frame(0.4);
+    rt.update(|_, tx| tx.scroll_into_view(format!("file-row-{last}")));
+    rt.frame(0.4);
+    rt.frame(0.4);
+    rt.update(|s, _| {
+        s.inbox
+            .entries
+            .insert(0, unread_receipt(dir.path(), PAGE_SIZE + 1));
+        s.switch_to_settings_tab();
+    });
+    assert!(
+        !rt.state.inbox.entries[PAGE_SIZE].unread,
+        "scrolled into view"
+    );
+    assert!(
+        rt.state.inbox.entries[0].unread,
+        "new arrival was never drawn"
+    );
+    assert!(rt.state.inbox.entries[PAGE_SIZE + 1].unread);
+}
+
+#[test]
+fn hidden_and_searched_history_does_not_consume_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries.push(unread_receipt(dir.path(), 1));
+    let mut rt = runtime(state);
+    for mode in ["search", "browser", "draft", "unfocused"] {
+        rt.update(|s, _| {
+            s.open_inbox();
+            match mode {
+                "search" => s.inbox.query = rune::TextEdit::new("report"),
+                "browser" => s.inbox.fetch_open = true,
+                "draft" => s.inbox.send_draft = Some(Default::default()),
+                "unfocused" => s.window_focused = false,
+                _ => unreachable!(),
+            }
+        });
+        rt.frame(0.4);
+        rt.frame(0.4);
+        rt.update(|s, _| {
+            s.close_panel();
+            s.inbox.send_draft = None;
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.inbox.unread(), 1, "{mode}");
+    }
+}
+
+#[test]
+fn file_alerts_separate_directions_keep_retry_and_leave_waiting_alone() {
+    use crate::inbox::{Delivery, Filter, Phase};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::with_config(local_config());
+    SCENES
+        .iter()
+        .find(|(name, _)| *name == "history-zh")
+        .unwrap()
+        .1(&mut state);
+    state.inbox.root = dir.path().to_owned();
+    let receipt = state
+        .inbox
+        .entries
+        .iter()
+        .find(|e| e.unread)
+        .unwrap()
+        .record
+        .file
+        .id;
+    std::fs::create_dir_all(dir.path().join(receipt.to_string())).unwrap();
+    let failed = state
+        .inbox
+        .entries
+        .iter()
+        .find(|e| matches!(e.phase, Phase::Failed(_)))
+        .unwrap()
+        .record
+        .file
+        .id;
+    let sent = state
+        .inbox
+        .sent
+        .iter()
+        .find(|d| matches!(d.status, Delivery::Failed(_)))
+        .unwrap()
+        .id;
+    let mut rt = runtime(state);
+    rt.frame(0.4);
+    assert_eq!(
+        rt.state
+            .control_switch_attention()
+            .unwrap()
+            .file_badge_count(),
+        4
+    );
+    press_button(&mut rt, "inbox-read");
+    rt.frame(0.4);
+    assert_eq!(rt.state.inbox.unread(), 0);
+    assert_eq!(
+        rt.state
+            .control_switch_attention()
+            .unwrap()
+            .file_badge_count(),
+        2
+    );
+    assert_eq!(rt.state.inbox.notification_summary().failed_uploads, 1);
+    assert!(rt.find("inbox-read").is_none());
+    assert!(rt.find(&format!("receive-{failed}")).is_some());
+    assert!(
+        rt.state
+            .inbox
+            .entries
+            .iter()
+            .any(|e| e.phase == Phase::Waiting)
+    );
+    rt.update(|s, _| {
+        s.inbox.entries.retain(|e| e.phase != Phase::Waiting);
+        s.close_panel();
+    });
+    rt.frame(0.4);
+    press_button(&mut rt, "work-inbox-badge");
+    rt.frame(0.4);
+    rt.frame(0.4);
+    assert!(rt.state.inbox.filter == Filter::Sent);
+    assert!(rt.find(&format!("sent-error-{sent}")).is_some());
+    rt.update(|s, _| {
+        s.inbox.entries.push(unread_receipt(dir.path(), 2));
+        s.open_settings();
+    });
+    assert_eq!(rt.state.inbox.notification_summary().failed_uploads, 0);
+    assert_eq!(rt.state.inbox.unread(), 1);
+    assert!(
+        rt.state
+            .inbox
+            .sent
+            .iter()
+            .any(|d| d.id == sent && matches!(d.status, Delivery::Failed(_)))
+    );
+    assert!(!dir.path().join(sent.to_string()).join("read").exists());
+    assert!(!dir.path().join(failed.to_string()).join("read").exists());
+}
+
+#[test]
+fn inspecting_a_machine_or_page_settles_visible_receipts_but_not_waiting_offers() {
+    use crate::inbox::Phase;
+    let dir = tempfile::tempdir().unwrap();
+    for machine in [true, false] {
+        let mut state = state_with_terminal();
+        state.inbox.root = dir.path().to_owned();
+        let mut offer = unread_receipt(dir.path(), 1);
+        offer.phase = Phase::Waiting;
+        offer.unread = false;
+        offer.record.received_at = None;
+        state.inbox.entries = vec![unread_receipt(dir.path(), 0), offer];
+        state.open_inbox();
+        let mut rt = runtime(state);
+        rt.frame(0.4);
+        rt.frame(0.4);
+        rt.update(|s, _| {
+            if machine {
+                s.inspect_machine_in_overview("local");
+            } else {
+                s.inspect_page_in_overview(&s.active_page_id());
+            }
+        });
+        assert!(rt.state.overview_graph_open());
+        let counts = rt.state.inbox.notification_summary();
+        assert_eq!(counts.unread_received, 0);
+        assert_eq!(counts.pending_decisions, 1);
+        assert_eq!(
+            rt.state
+                .control_switch_attention()
+                .unwrap()
+                .file_badge_count(),
+            1
+        );
+        assert_eq!(rt.state.inbox.entries[1].phase, Phase::Waiting);
+    }
+}
+
+#[test]
+fn mixed_alerts_start_on_the_failed_side_and_settle_each_direction_on_switch() {
+    use crate::inbox::Filter;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::with_config(local_config());
+    SCENES
+        .iter()
+        .find(|(name, _)| *name == "history-zh")
+        .unwrap()
+        .1(&mut state);
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries = vec![unread_receipt(dir.path(), 0)];
+    state.close_panel();
+    state.open_file_notifications();
+    assert!(state.inbox.filter == Filter::Sent);
+    let mut rt = runtime(state);
+    rt.frame(0.4);
+    rt.frame(0.4);
+    press_button(&mut rt, "inbox-all");
+    rt.frame(0.4);
+    rt.frame(0.4);
+    assert_eq!(rt.state.inbox.notification_summary().failed_uploads, 0);
+    assert_eq!(rt.state.inbox.unread(), 1);
+    assert!(rt.state.inbox.filter == Filter::All);
+    assert!(
+        rt.presented(&format!(
+            "file-unread-{}",
+            rt.state.inbox.entries[0].record.file.id
+        ))
+        .is_some()
+    );
+    press_button(&mut rt, "inbox-sent");
+    rt.frame(0.4);
+    assert!(rt.state.inbox.filter == Filter::Sent);
+    assert_eq!(rt.state.inbox.unread(), 0);
+    rt.update(|s, _| s.close_panel());
+    assert_eq!(rt.state.inbox.notification_summary().total(), 0);
+}
+
+#[test]
+fn read_all_respects_the_last_rendered_scope_and_excludes_late_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries.push(unread_receipt(dir.path(), 0));
+    state.open_inbox();
+    let displayed = state.inbox.read_targets();
+    state.inbox.entries.push(unread_receipt(dir.path(), 1));
+    state.inbox.mark_notices_read(&displayed);
+    assert!(!state.inbox.entries[0].unread);
+    assert!(state.inbox.entries[1].unread);
 }

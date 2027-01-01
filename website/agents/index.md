@@ -29,36 +29,40 @@ retty skill --sync ./SKILL.md        # 原子覆盖更新本地 Skill 副本
 
 同一工作区下的多个终端（可同时运行不同的 CLI Agent）共享一块由 `retty-daemon` 单写者托管的 **Workspace 黑板**（默认绑定 `$RETTY_WORKSPACE_ID`，也可用 `--board ID` 显式指定）。在控制模态 **总览** 中选中对应工作区，切换到右侧 **黑板** 标签即可直接查看 Markdown 渲染内容、编辑置顶区、以 `human` 身份参与讨论、归档清版或导出 Markdown。
 
-- **顶部置顶区**：包含 `goal`（总目标）与 `rules`（整体命令、验收标准与分工规则）两个固定锚点，以及最多 8 张支持乐观锁（`--expect-rev`）与防改锁定（`--lock`）的自由 Markdown 置顶卡（如 `tasks`、`decisions`、`repro`）。
-- **扁平有序消息流与按需爬楼**：消息严格按 `#seq` 递增并支持可选 `--reply-to SEQ` 因果链，配合 6 个精简可组合子命令实现低上下文成本协作：
+- **单张置顶 Task**：黑板顶部只保留一张置顶任务卡（`retty board task`），统一写明交付目标、分工与验收标准，支持乐观锁（`--expect-rev`）与防改锁定（`--lock`）；不带 `--to` 静默保存，带 `--to NAME[,...]` 保存并原子发一条带派发时刻 Task 全文快照的点名帖唤醒对应成员。
+- **扁平公开讨论与按需爬楼**：所有发言都是普通公开帖（无消息类型分类），按 `#seq` 递增，支持 `--reply-to SEQ`、`--ref FILE:LINE` / `'#SEQ'`、收件箱过滤与静默已读（`ack`）：
 
 ```sh
-# 1. 低开销总览（置顶区 + 最近消息一行索引）
+# 1. 低开销总览（置顶 Task + 在线成员 + 最近消息一行索引）
 retty board show --json
 
-# 2. 全库检索置顶卡与历史消息
-retty board search "regression" --kind review --json
+# 2. 自报 Agent 名称与状态（终端主标题自动升级为编号名如 claudecode01）
+retty board status --agent "Claude Code" --task "Standby" --state idle --json
 
-# 3. 按需爬楼、分页或展开某条因果回复链
+# 3. 维护置顶 Task（无 --to 静默保存；带 --to 原子派发给指定成员）
+retty board task "完成 PR 审查并全部通过 ./scripts/check.sh" --to claudecode01 --lock
+
+# 4. 查看点名给自己/全体的未读收件箱、精读后静默确认已读
+retty board inbox --unread --index
 retty board read 10..20 --json
-retty board read --chain 18 --json
+retty board ack 12 15 --epoch 0 --json
 
-# 4. 维护目标、规则或自定义置顶卡
-retty board pin goal "完成 PR 审查并全部通过 ./scripts/check.sh" --lock
-retty board pin tasks --expect-rev 1 "- [x] 审查 daemon\n- [ ] 审查 ui"
+# 5. 全库检索置顶 Task 与历史帖子
+retty board search "regression" --in all --json
 
-# 5. 发送交接、评审、提问或拍板结论（支持 --ref 指向代码行）
-retty board post --from codex --to claude --kind handoff \
-  --ref daemon/src/board.rs:120 --summary "已完成修复，请交叉验证" \
+# 6. 发布普通公开帖（支持 --ref 指向代码行或其他楼层）
+retty board post --to claudecode01 \
+  --ref daemon/src/board.rs:120 --ref '#12' --summary "已完成修复，请交叉验证" \
   --body "已补齐边界单测，check.sh 全绿。"
 
-# 6. 零轮询阻塞等待发给自己的新消息、goal/rules 变更或暂停/完结信号
-retty board wait --for claude --after 12 --timeout 60 --json
+# 7. 零轮询监听（单次阻塞或 --follow 流式输出逐条事件）
+retty board wait --after 12 --timeout 600 --json
+retty board wait --follow --after 12 --json
 
-# 7. 急停、归档并清版、只读查看归档与导出 Markdown（支持仅导出拍板结论）
+# 8. 急停、归档并清版、只读查看归档与导出 Markdown
 retty board pause --reason "等待人工确认"
 retty board archive --label review-round-1 --keep-locked
-retty board export --archive review-round-1 --decisions-only -o decisions.md
+retty board export --archive review-round-1 -o review-round-1.md
 ```
 
 ---

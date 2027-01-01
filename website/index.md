@@ -18,7 +18,7 @@ hero:
 
 features:
   - title: 关窗不掉线，升级不断连
-    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 22），双进程隔离保留活跃 Shell、目录与最高 10 万行滚回历史。
+    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 23），双进程隔离保留活跃 Shell、目录与最高 10 万行滚回历史。
     link: /guide/remote-daemon
     linkText: 了解远端托管
   - title: 双模态工作区、双模式标签与黑板
@@ -47,9 +47,9 @@ features:
 # 探测当前会话、daemon 协议与网络代理状态
 retty context --json
 
-# 同工作区多 Agent 通过共享黑板交接、检索与阻塞等待
+# 同工作区多 Agent 通过共享黑板（置顶 Task + 公开讨论）协作与零轮询监听
 retty board show
-retty board post --from codex --to claude --kind handoff --summary "完成实现，请评审"
+retty board post --to claudecode01 --summary "完成实现，请评审"
 
 # 远端向桌面发送文件（离线自动排队，重连校验 SHA-256 续传）
 retty send ./report.pdf

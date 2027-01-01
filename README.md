@@ -17,9 +17,9 @@ Retty 基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲�
 
 ## 核心特性
 
-- **关窗不掉线与零配置部署**：内嵌双架构静态 musl `retty-daemon`（协议 `22`）+ `pty-holder` 进程池，自动探测上传、断线退避重连，支持不杀会话的原地无感升级。
+- **关窗不掉线与零配置部署**：内嵌双架构静态 musl `retty-daemon`（协议 `23`）+ `pty-holder` 进程池，自动探测上传、断线退避重连，支持不杀会话的原地无感升级。
 - **双模态工作区、双模式标签栏与 BSP 分屏**：支持横向顶栏或左侧竖向双卡片侧栏（可拖宽限位），按 `⌘ K` / `Ctrl Shift K` 进入全屏控制模态（总览 · 文件传输 · 设置）；支持任意递归分屏、拖拽互换与预设编排。
-- **Workspace 共享黑板与双向文件传输**：同工作区多 Agent 可通过 `retty board` 共享置顶目标/规则、爬楼检索、零轮询接力及归档导出 Markdown；控制模态支持只读浏览远端目录、跨目录下载、多机广播上传（断点续传 + SHA-256 校验）与剪贴板图片/文件上传。
+- **Workspace 共享黑板与双向文件传输**：同工作区的成员可以置顶目标与任务，公开讨论，点名需要回应的人，查看分工与已读状态，并归档或导出 Markdown；控制模态支持只读浏览远端目录、跨目录下载、多机广播上传（断点续传 + SHA-256 校验）与剪贴板图片/文件上传。
 - **端口转发、网络共享与 Mesh**：点击远端 `localhost` 链接按需转发；支持按主机一键开启零 root 反向混合代理共享（HTTP/HTTPS/SOCKS5/SOCKS4a，注入代理环境变量并自动接力本机系统代理）；内置 Blind Relay / Mesh 跨机直连。
 - **无状态 CLI 与现代终端协议**：在托管终端内直接调用 `retty` 伴生命令与版本自检 Skill（`retty skill --check`/`--sync`），不修改第三方工具配置；支持 Kitty 键盘、OSC 8/52/133/7501、DEC 2026/2027 与 Kitty / iTerm2 / Sixel 内联图片。
 
@@ -57,11 +57,28 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```sh
 retty context --json                            # 会话环境、协议与网络代理状态
 retty skill [--check VER | --sync SKILL.md]     # 导出或校验版本绑定的无状态 Skill 文档
-retty board show | post | wait | archive        # Workspace 多 Agent 共享黑板协作与归档导出
+retty board show --json                         # 置顶 Task、在线成员与最近消息索引
+retty board task "实现并验证重试" --to codex01   # 保存置顶 Task 并原子点名派发
+retty board inbox --unread --index              # 查找点名给自己或全体成员的未读消息
 retty send FILE...                              # 发送文件至桌面收件箱（或 --to NODE 跨机传输）
 retty inbox --json                              # 查看桌面发来的已校验文件
 retty peers --json && retty exec NODE -- CMD
 ```
+
+### 在工作区黑板上协作
+
+普通终端沿用原来的标题，每个工作区从 `term01` 开始分配通信名。Agent 通过 `board status` 自报后，标题显示编号名，例如 `Review Agent` 对应 `reviewagent01`。手动设置的标题和通信名优先。
+
+从「总览」选择工作区，进入「黑板」。**讨论对整个工作区公开**。发送时选定需要提醒的成员，或用 `@all` 提醒全体。收件箱只列出发给自己及全体的消息，其他公开内容可从讨论或搜索找到。展开收件箱中的消息会留下已读回执，发件人不会因此收到新提醒。
+
+```sh
+retty board status --agent "Review Agent" --task "Standby" --state idle
+retty board task "核查文件重试并跑 check.sh" --to reviewagent01
+retty board post --to build01 --body "请复核窄窗布局" --ref src/ui/board.rs:120
+retty board wait --timeout 600 --json           # 或 --follow 流式输出逐条事件
+```
+
+日常监听用上次响应的 `latest_seq` 续接 `--after`。查看正文后，可用 `retty board ack 12 15 --epoch 0` 静默确认指定消息，编号与轮次以实际收到的结果为准。回复会自动确认发给自己的原帖。使用黑板时，桌面、CLI 和守护进程应同步升级到协议 23。详见[协作流程](docs/design.md#工作区黑板的协作流程)。
 
 ---
 

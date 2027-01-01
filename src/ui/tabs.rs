@@ -81,13 +81,29 @@ pub(super) fn page_titles(
         h.finish()
     };
     let tab_meta = state.pages.get(page_id).map(|view| &view.tab_meta);
-    let hash_custom = |sid: usize| -> u64 {
+    fn effective_title<'a>(
+        tab_meta: Option<&'a std::collections::HashMap<usize, crate::config::TabMetadata>>,
+        session: &'a crate::terminal::TerminalSession,
+    ) -> Option<&'a str> {
+        let meta = tab_meta.and_then(|m| m.get(&session.id));
+        // Priority 1: explicit user custom tab title always wins.
+        if let Some(custom) = meta.and_then(|m| m.title.as_deref()) {
+            return Some(custom);
+        }
+        // Priority 2: active self-reported Agent uses its numbered handle directly as tab title.
+        if session.agent_active() {
+            return meta
+                .and_then(|m| m.handle.as_deref())
+                .or_else(|| session.daemon_handle());
+        }
+        // Priority 3: ordinary non-Agent terminal falls back to automatic `tab_title` rules.
+        None
+    }
+    let hash_custom = |session: &crate::terminal::TerminalSession| -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         machine_hash.hash(&mut h);
-        tab_meta
-            .and_then(|m| m.get(&sid))
-            .and_then(|meta| meta.title.as_deref())
-            .hash(&mut h);
+        session.agent_active().hash(&mut h);
+        effective_title(tab_meta, session).hash(&mut h);
         h.finish()
     };
     {
@@ -99,7 +115,7 @@ pub(super) fn page_titles(
                 let entry_key = (
                     session.id,
                     session.tab_title_revision(),
-                    hash_custom(session.id),
+                    hash_custom(session),
                 );
                 if cache.key.get(count) != Some(&entry_key) {
                     matched = false;
@@ -116,9 +132,7 @@ pub(super) fn page_titles(
     let mut key = Vec::new();
     let mut entries = Vec::new();
     for session in state.sessions.iter().filter(|s| s.page_id == *page_id) {
-        let custom = tab_meta
-            .and_then(|m| m.get(&session.id))
-            .and_then(|meta| meta.title.as_deref());
+        let custom = effective_title(tab_meta, session);
         let program = if custom.is_some() {
             session.program_title()
         } else {
@@ -127,7 +141,7 @@ pub(super) fn page_titles(
         key.push((
             session.id,
             session.tab_title_revision(),
-            hash_custom(session.id),
+            hash_custom(session),
         ));
         entries.push(crate::tab_title::entry(
             session.id,
@@ -289,39 +303,6 @@ pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
     }
 }
 
-fn handle_badge(ui: &Ui, id: usize, handle: &str, active: bool, max_w: f32) -> El {
-    row()
-        .key(format!("tab-handle-{id}"))
-        .shrink_by(0.)
-        .max_w(max_w)
-        .h(17.)
-        .px(5.)
-        .center()
-        .radius(4.5)
-        .fill(if active {
-            ui.accent.alpha(if ui.dark { 0.16 } else { 0.12 })
-        } else {
-            ui.foreground.alpha(0.055)
-        })
-        .border(
-            1.,
-            if active {
-                ui.accent.alpha(if ui.dark { 0.34 } else { 0.28 })
-            } else {
-                ui.foreground.alpha(0.08)
-            },
-        )
-        .help(tr!(ui, "terminal.handleHelp", handle = handle))
-        .child(
-            text(format!("@{handle}"))
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(10.5, if active { 600. } else { 520. }).mono())
-                .color(if active { ui.accent } else { ui.muted })
-                .nowrap(),
-        )
-}
-
 fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
@@ -474,9 +455,6 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             .on_press(move |s: &mut AppState| s.request_close(id))
             .child(symbol(&CLOSE, 13., ui.muted))
     };
-    let handle = (!grouped && max_w >= 168.)
-        .then(|| state.terminal_handle(id))
-        .flatten();
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
@@ -691,18 +669,6 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         }
     }
     tab = tab.child(leading_slot).child(title);
-    if let Some(handle) = handle {
-        // Reserve a constant slot width in horizontal tabs so varying handle lengths
-        // never shift adjacent tab close buttons during consecutive mouse-click closes.
-        tab = tab.child(
-            row()
-                .w(68.)
-                .shrink_by(0.)
-                .justify_end()
-                .center_y()
-                .child(handle_badge(ui, id, handle, active, 68.)),
-        );
-    }
     let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
         let resolved = state.terminal_network_state(member);
         resolved.is_stale_proxy().then(|| {
@@ -900,14 +866,23 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             |state, id, tx| state.start_terminal_rename(id, tx),
         ));
     if !grouped {
-        menu = menu.child(menu_item(
+        let mut handle_item = menu_item(
             ui,
             id,
             format!("edit-handle-{id}"),
             tr!(ui, "terminal.handleEdit"),
             &AT_SIGN,
             |state, id, tx| state.start_terminal_handle_edit(id, tx),
-        ));
+        );
+        if let Some(handle) = state.terminal_handle(id) {
+            handle_item = handle_item.child(
+                text(format!("@{handle}"))
+                    .font(label_font(11.5, 500.).mono())
+                    .color(ui.muted)
+                    .nowrap(),
+            );
+        }
+        menu = menu.child(handle_item);
     }
     menu = menu.child(menu_item(
         ui,
@@ -1934,6 +1909,25 @@ fn vertical_short_cwd(
     raw.into_owned()
 }
 
+/// Collapses generic `<Tool Name> · <Task Topic>` raw program titles so line 2 surfaces
+/// the distinguishing task topic instead of repeating the same leading CLI tool name across
+/// every card. Full raw program titles remain intact in hover tooltips.
+fn compact_program_subtitle(raw: &str, primary_title: &str) -> String {
+    if let Some((head, tail)) = raw.split_once(" · ") {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() {
+            if tail.eq_ignore_ascii_case(primary_title) {
+                return head.to_owned();
+            }
+            if !tail.starts_with('/') && !tail.starts_with("~/") {
+                return tail.to_owned();
+            }
+        }
+    }
+    raw.to_owned()
+}
+
 /// Splits a vertical terminal card into a crisp primary headline (distinguishing project/tab
 /// name) and a rich secondary subtitle (program/task context or cwd) so repeated program
 /// prefixes like `Antigravity · ` never crowd out the session identifier.
@@ -2009,8 +2003,12 @@ fn vertical_tab_copy(
     .and_then(|n| n.to_str())
     .unwrap_or(&session.shell_name);
 
-    if state.custom_tab_title(id).is_some() {
+    if state.custom_tab_title(id).is_some()
+        || (session.agent_active()
+            && (state.terminal_handle(id).is_some() || session.daemon_handle().is_some()))
+    {
         let subtitle = rich_program
+            .map(|p| compact_program_subtitle(&p, first_name))
             .filter(|p| !p.eq_ignore_ascii_case(first_name))
             .unwrap_or_else(|| {
                 if short_cwd != first_name {
@@ -2027,6 +2025,7 @@ fn vertical_tab_copy(
         && !dir.is_empty()
     {
         let subtitle = rich_program
+            .map(|p| compact_program_subtitle(&p, dir))
             .filter(|p| !p.eq_ignore_ascii_case(dir))
             .unwrap_or_else(|| {
                 if prog.eq_ignore_ascii_case(shell_base) && short_cwd != dir && short_cwd != "~" {
@@ -2039,6 +2038,7 @@ fn vertical_tab_copy(
     }
 
     let subtitle = rich_program
+        .map(|p| compact_program_subtitle(&p, first_name))
         .filter(|p| !p.eq_ignore_ascii_case(first_name))
         .unwrap_or_else(|| {
             if short_cwd != first_name {
@@ -2325,13 +2325,19 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
 
     let (primary_title, raw_subtitle) =
         vertical_tab_copy(ui, state, session, id, members, &first_name, grouped);
+    // Left icons already communicate Bell, Done, and Working unambiguously; only prepend a
+    // line-2 status word for actionable/connection states or when no subtitle text exists.
     let status_prefix: Option<(&str, rune::Color)> = if let Some((badge, _)) = signal {
         match badge {
             SignalBadge::Blocked => Some((signal_visuals(ui, badge).2, ui.warning)),
             SignalBadge::Error => Some((signal_visuals(ui, badge).2, ui.danger)),
-            SignalBadge::Done => Some((signal_visuals(ui, badge).2, ui.online)),
-            SignalBadge::Bell => Some((signal_visuals(ui, badge).2, ui.accent)),
-            SignalBadge::Working => None,
+            SignalBadge::Done if raw_subtitle.is_empty() => {
+                Some((signal_visuals(ui, badge).2, ui.online))
+            }
+            SignalBadge::Bell if raw_subtitle.is_empty() => {
+                Some((signal_visuals(ui, badge).2, ui.accent))
+            }
+            SignalBadge::Done | SignalBadge::Bell | SignalBadge::Working => None,
         }
     } else if ended {
         Some((tr!(ui, "switch.treeExited"), ui.muted))
@@ -2434,10 +2440,6 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .gap(4.)
         .center_y()
         .child(title_el);
-
-    if !grouped && let Some(handle) = state.terminal_handle(id) {
-        top_row = top_row.child(handle_badge(ui, id, handle, active, 84.));
-    }
 
     let stale_proxy_reason: Option<String> = members.iter().find_map(|&member| {
         let resolved = state.terminal_network_state(member);
@@ -2606,7 +2608,7 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
                     )
                     .children(top_right_info),
             )
-            // Row 2: full-width workspace switcher card below traffic lights (zero truncation).
+            // Row 2: workspace switcher and global file notifications below the traffic lights.
             .child(
                 row()
                     .key("vertical-rail-context-wrap")
@@ -2614,7 +2616,7 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
                     .px(8.)
                     .pb(4.)
                     .shrink_by(0.)
-                    .child(chrome::vertical_context_button(
+                    .child(chrome::vertical_context_controls(
                         ui,
                         state,
                         (rail_w - 16.).max(0.),
@@ -2635,7 +2637,7 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
                     .shrink_by(0.)
                     .window_drag()
                     .preserve_focus_on_press(true)
-                    .child(chrome::vertical_context_button(
+                    .child(chrome::vertical_context_controls(
                         ui,
                         state,
                         (rail_w - 16.).max(0.),
@@ -2775,64 +2777,6 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
                     ),
             );
         }
-    }
-
-    #[cfg(unix)]
-    if let Some((count, tone)) = chrome::file_badge(ui) {
-        let title = tr!(ui, "control.tabInbox");
-        let summary = chrome::attention_summary(ui, false, true);
-        let help = tooltip::lines([
-            tooltip::action_for(title, state, crate::shortcuts::ShortcutAction::OpenInbox),
-            summary.clone(),
-        ]);
-        let badge_text = chrome::badge_count_text(count);
-        footer = footer.child(
-            button(ui, row())
-                .key("work-inbox-badge")
-                .role("button")
-                .label(tooltip::lines([title, summary.as_str()]))
-                .help(help)
-                .w_full()
-                .h(30.)
-                .pl(9.)
-                .pr(8.)
-                .gap(8.)
-                .center_y()
-                .radius(8.)
-                .fill(tone.alpha(if ui.dark { 0.13 } else { 0.10 }))
-                .border(1., tone.alpha(0.32))
-                .hover(tone.alpha(if ui.dark { 0.20 } else { 0.16 }))
-                .on_press(|s: &mut AppState| s.open_inbox())
-                .child(row().size(20., 20.).shrink_by(0.).center().child(symbol(
-                    &INBOX,
-                    icon_size::INLINE,
-                    tone,
-                )))
-                .child(
-                    text(title)
-                        .font(label_font(12.2, 580.))
-                        .color(ui.foreground)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade(),
-                )
-                .child(
-                    row()
-                        .shrink_by(0.)
-                        .h(18.)
-                        .min_w(18.)
-                        .px(5.)
-                        .center()
-                        .radius(9.)
-                        .fill(tone.alpha(if ui.dark { 0.22 } else { 0.16 }))
-                        .child(
-                            text(badge_text)
-                                .font(label_font(10.5, 650.).mono())
-                                .color(tone)
-                                .nowrap(),
-                        ),
-                ),
-        );
     }
 
     if let Some(update) = state.updater.available() {
@@ -3213,40 +3157,6 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
                     ),
             );
         }
-    }
-    #[cfg(unix)]
-    if let Some((count, tone)) = chrome::file_badge(ui) {
-        let title = tr!(ui, "control.tabInbox");
-        let summary = chrome::attention_summary(ui, false, true);
-        let help = tooltip::lines([
-            tooltip::action_for(title, state, crate::shortcuts::ShortcutAction::OpenInbox),
-            summary.clone(),
-        ]);
-        let badge_text = chrome::badge_count_text(count);
-        bar = bar.child(
-            button(ui, row())
-                .key("work-inbox-badge")
-                .role("button")
-                .label(tooltip::lines([title, summary.as_str()]))
-                .help(help)
-                .shrink_by(0.)
-                .h(26.)
-                .px(7.)
-                .gap(4.)
-                .center_y()
-                .radius(7.)
-                .fill(tone.alpha(if ui.dark { 0.14 } else { 0.11 }))
-                .border(1., tone.alpha(0.34))
-                .hover(tone.alpha(if ui.dark { 0.22 } else { 0.17 }))
-                .on_press(|s: &mut AppState| s.open_inbox())
-                .child(symbol(&INBOX, 13., tone).shrink_by(0.))
-                .child(
-                    text(badge_text)
-                        .font(label_font(11.5, 650.).mono())
-                        .color(tone)
-                        .nowrap(),
-                ),
-        );
     }
     if let Some(update) = state.updater.available() {
         let label = format!("v{}", update.version);

@@ -16,6 +16,14 @@ fn inactive_tab_menu_preserves_input_and_keyboard_uses_the_same_actions() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
+    // The PTY may echo keystrokes before the interactive shell prints its
+    // first prompt. Let the shell complete a command before starting the
+    // unfinished input that this menu test follows across IME composition.
+    rt.state
+        .session(active)
+        .unwrap()
+        .send("printf 'MENU_%s\\n' READY\n");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "MENU_READY")));
     type_text(&mut rt, "printf MENU_PENDING");
     rt.ime(rune::Ime::Preedit("编辑".into(), None, Vec::new()));
     rt.frame(0.01);
@@ -25,11 +33,15 @@ fn inactive_tab_menu_preserves_input_and_keyboard_uses_the_same_actions() {
     assert_eq!(rt.state.focused_id(), Some(active));
     // Rune finishes the native composition before dispatching a secondary press.
     assert!(rt.state.preedit.is_empty());
-    assert!(wait(&mut rt, |s| s
-        .session(active)
-        .unwrap()
-        .contents()
-        .contains("MENU_PENDING编辑")));
+    assert!(
+        wait(&mut rt, |s| s
+            .session(active)
+            .unwrap()
+            .contents()
+            .contains("MENU_PENDING编辑")),
+        "active terminal after the secondary press: {:?}",
+        rt.state.session(active).unwrap().contents()
+    );
     let version = rt.state.session(active).unwrap().input_version();
     assert!(!rt.state.session(first).unwrap().contents().contains("编辑"));
     rt.key(Key::Escape.into());
@@ -444,7 +456,8 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
         10,
         config::TabMetadata {
             title: Some("Trainer".into()),
-            handle: Some("otter".into()),
+            handle: Some("claude01".into()),
+            handle_manual: true,
             pinned: true,
             restart_cmd: Some("tmux attach -t train".into()),
         },
@@ -611,41 +624,24 @@ fn terminal_handles_auto_assign_uniquely_render_and_edit_inline() {
 
     let ids = rt.state.active_view().tabs;
     assert_eq!(ids.len(), 3);
-    let handles: Vec<String> = ids
+    let handles: Vec<&str> = ids
         .iter()
-        .map(|&id| {
-            rt.state
-                .terminal_handle(id)
-                .expect("auto handle")
-                .to_owned()
-        })
+        .map(|&id| rt.state.terminal_handle(id).expect("auto handle"))
         .collect();
-    let unique: std::collections::HashSet<&str> = handles.iter().map(String::as_str).collect();
-    assert_eq!(
-        unique.len(),
-        3,
-        "workspace terminals must receive distinct handles: {handles:?}"
-    );
+    assert_eq!(handles, ["term01", "term02", "term03"]);
+    assert!(ids.iter().all(|&id| !rt.state.terminal_handle_manual(id)));
 
-    // Horizontal tab cards display lightweight @handle badges.
+    // Neither horizontal nor vertical tab cards duplicate `@handle` on the right edge.
     for &id in &ids {
-        assert!(
-            rt.find(&format!("tab-handle-{id}")).is_some(),
-            "horizontal tab {id} should render @handle badge"
-        );
+        assert!(rt.find(&format!("tab-handle-{id}")).is_none());
     }
-
-    // Vertical tab cards also display lightweight @handle badges.
     rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Vertical);
     rt.frame(0.2);
     for &id in &ids {
-        assert!(
-            rt.find(&format!("tab-handle-{id}")).is_some(),
-            "vertical tab {id} should render @handle badge"
-        );
+        assert!(rt.find(&format!("tab-handle-{id}")).is_none());
     }
 
-    // Edit handle inline from the right-click tab context menu (normalizing `@CustomFox` -> `customfox`).
+    // Edit handle inline from the right-click tab context menu (auto-downgrading `@Claude 01` -> `claude01`).
     let first = ids[0];
     let second = ids[1];
     secondary_click(&mut rt, &format!("terminal-tab-{first}"));
@@ -653,24 +649,26 @@ fn terminal_handles_auto_assign_uniquely_render_and_edit_inline() {
     rt.frame(0.1);
     assert!(rt.state.tab_renaming_handle);
     assert!(matches!(&rt.state.tab_renaming, Some((id, _)) if *id == first));
-    type_text(&mut rt, "@CustomFox");
+    type_text(&mut rt, "@Claude 01");
     rt.key(Key::Enter.into());
     rt.frame(0.2);
     assert!(!rt.state.tab_renaming_handle);
-    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
+    assert_eq!(rt.state.terminal_handle(first), Some("claude01"));
+    assert!(rt.state.terminal_handle_manual(first));
 
-    // Reject duplicate handle in the same workspace and preserve tab 2's handle.
+    // Reject duplicate handle in the same workspace (case/space-insensitive) and preserve tab 2.
     let second_before = rt.state.terminal_handle(second).unwrap().to_owned();
     secondary_click(&mut rt, &format!("terminal-tab-{second}"));
     press_button(&mut rt, &format!("edit-handle-{second}"));
     rt.frame(0.1);
-    type_text(&mut rt, "CUSTOMFOX");
+    type_text(&mut rt, "CLAUDE 01");
     rt.key(Key::Enter.into());
     rt.frame(0.2);
     assert_eq!(
         rt.state.terminal_handle(second),
         Some(second_before.as_str())
     );
+    assert!(!rt.state.terminal_handle_manual(second));
     assert!(rt.state.notice.is_some());
 
     // Reject reserved handle (`all`).
@@ -685,7 +683,7 @@ fn terminal_handles_auto_assign_uniquely_render_and_edit_inline() {
         Some(second_before.as_str())
     );
 
-    // Setting and restoring a custom tab title must never erase the terminal's @handle.
+    // Setting and restoring a custom tab title must never erase the terminal's handle or manual flag.
     secondary_click(&mut rt, &format!("terminal-tab-{first}"));
     press_button(&mut rt, &format!("rename-tab-{first}"));
     rt.frame(0.1);
@@ -694,8 +692,156 @@ fn terminal_handles_auto_assign_uniquely_render_and_edit_inline() {
     rt.key(Key::Enter.into());
     rt.frame(0.2);
     assert_eq!(rt.state.custom_tab_title(first), Some("Builder"));
-    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
+    assert_eq!(rt.state.terminal_handle(first), Some("claude01"));
+    assert!(rt.state.terminal_handle_manual(first));
     rt.update(|s, _| s.restore_terminal_title(first));
     assert!(rt.state.custom_tab_title(first).is_none());
-    assert_eq!(rt.state.terminal_handle(first), Some("customfox"));
+    assert_eq!(rt.state.terminal_handle(first), Some("claude01"));
+    assert!(rt.state.terminal_handle_manual(first));
+
+    // Adding a new terminal reuses the smallest unused `termNN` slot (`term01`, since tab 1 became `claude01`).
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.1);
+    let newest = *rt.state.active_view().tabs.last().unwrap();
+    assert_eq!(rt.state.terminal_handle(newest), Some("term01"));
+    assert!(!rt.state.terminal_handle_manual(newest));
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_active_frames_drive_terminal_title_and_restore_on_clear_without_blackboard() {
+    let mut state = AppState::with_config(config::AppConfig::default());
+    let page_id = state.config.active_page_id.clone();
+    let daemon_id = retty_daemon::SessionId::new_v4();
+    let mut session = terminal::TerminalSession::preview(
+        1,
+        page_id.clone(),
+        "zsh",
+        "/work/retty",
+        b"\x1b]0;Antigravity CLI \xc2\xb7 Review board\x07",
+    );
+    let make_frame =
+        |rev: u64, handle: &str, manual: bool, agent_active: bool| retty_daemon::Frame {
+            session: retty_daemon::SessionInfo {
+                id: daemon_id,
+                pid: 1,
+                shell: "zsh".into(),
+                args: vec![],
+                initial_cwd: "/work/retty".into(),
+                size: retty_daemon::Size { rows: 24, cols: 80 },
+                status: retty_daemon::Status::Running,
+                revision: rev,
+                cwd: Some("/work/retty".into()),
+                capabilities: retty_daemon::SessionCapabilities::CURRENT,
+                network: None,
+                handle: Some(handle.into()),
+                handle_manual: manual,
+                agent_active,
+                workspace_id: Some(page_id.clone()),
+            },
+            offset: 0,
+            history_rows: 0,
+            alternate_screen: false,
+            title: "Antigravity CLI · Review board".into(),
+            application_cursor: false,
+            bracketed_paste: false,
+            grid_patch: Vec::new(),
+            vt: String::new(),
+            incremental: false,
+            links: vec![],
+            pictures: vec![],
+            cwd: Some("/work/retty".into()),
+            clipboard: None,
+            bell: 0,
+            program: None,
+            shell: None,
+        };
+    session.push_test_frame(&make_frame(1, "term01", false, false));
+    state.sessions.push(session);
+    state.next_id = 2;
+    state.config.tab_bar_layout = config::TabBarLayout::Vertical;
+    let view = state.pages.entry(page_id.clone()).or_default();
+    view.tabs = vec![1];
+    view.active = Some(1);
+    view.tab_meta.entry(1).or_default().handle = Some("term01".into());
+
+    let mut rt = runtime(state);
+    rt.frame(0.1);
+    assert!(!rt.state.overview_graph_open());
+
+    let label_of = |rt: &mut rune::Runtime<AppState>| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tab-label-1"))
+            .and_then(|e| e.text)
+    };
+
+    // 1. Ordinary non-Agent terminal: degrades to normal tab_title (`retty`), no right `@term01`.
+    assert_eq!(label_of(&mut rt).as_deref(), Some("retty"));
+    assert!(rt.find("tab-handle-1").is_none());
+
+    // 2. Self-reported Agent frame arrives (Blackboard closed): title becomes `claudecode01`,
+    //    handle syncs automatically, and no duplicate `@claudecode01` badge appears.
+    rt.update(|s, _| {
+        s.session_mut(1)
+            .unwrap()
+            .push_test_frame(&make_frame(2, "claudecode01", false, true));
+    });
+    rt.frame(0.1);
+    assert_eq!(rt.state.terminal_handle(1), Some("claudecode01"));
+    assert!(!rt.state.terminal_handle_manual(1));
+    assert_eq!(label_of(&mut rt).as_deref(), Some("claudecode01"));
+    assert!(rt.find("tab-handle-1").is_none());
+    // Horizontal layout mirrors the same primary title without duplicate handle badges.
+    rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Horizontal);
+    rt.frame(0.1);
+    assert_eq!(label_of(&mut rt).as_deref(), Some("claudecode01"));
+    assert!(rt.find("tab-handle-1").is_none());
+    rt.update(|s, _| s.config.tab_bar_layout = config::TabBarLayout::Vertical);
+    rt.frame(0.1);
+
+    // 3. User manually renames handle (`Lead 01` -> `lead01`) while Agent is active:
+    //    manual handle takes precedence and stale non-manual frames cannot overwrite it.
+    secondary_click(&mut rt, "terminal-tab-1");
+    press_button(&mut rt, "edit-handle-1");
+    rt.frame(0.1);
+    type_text(&mut rt, "Lead 01");
+    rt.key(Key::Enter.into());
+    rt.frame(0.1);
+    assert_eq!(rt.state.terminal_handle(1), Some("lead01"));
+    assert!(rt.state.terminal_handle_manual(1));
+    assert_eq!(label_of(&mut rt).as_deref(), Some("lead01"));
+
+    rt.update(|s, _| {
+        s.session_mut(1)
+            .unwrap()
+            .push_test_frame(&make_frame(3, "claudecode01", false, true));
+    });
+    rt.frame(0.1);
+    assert_eq!(rt.state.terminal_handle(1), Some("lead01"));
+    assert_eq!(label_of(&mut rt).as_deref(), Some("lead01"));
+
+    // Custom manual tab title ALWAYS outranks even an active Agent handle.
+    secondary_click(&mut rt, "terminal-tab-1");
+    press_button(&mut rt, "rename-tab-1");
+    rt.frame(0.1);
+    type_text(&mut rt, "Release Lead");
+    rt.key(Key::Enter.into());
+    rt.frame(0.1);
+    assert_eq!(label_of(&mut rt).as_deref(), Some("Release Lead"));
+    rt.update(|s, _| s.restore_terminal_title(1));
+    rt.frame(0.1);
+    assert_eq!(label_of(&mut rt).as_deref(), Some("lead01"));
+
+    // 4. `board status --clear` clears `agent_active`: primary title immediately restores to
+    //    ordinary `retty`, while the pinned communication handle (`lead01`) is preserved.
+    rt.update(|s, _| {
+        s.session_mut(1)
+            .unwrap()
+            .push_test_frame(&make_frame(4, "lead01", true, false));
+    });
+    rt.frame(0.1);
+    assert_eq!(label_of(&mut rt).as_deref(), Some("retty"));
+    assert_eq!(rt.state.terminal_handle(1), Some("lead01"));
+    assert!(rt.state.terminal_handle_manual(1));
 }

@@ -5,6 +5,8 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+import re
+import runpy
 import shutil
 import socket
 import struct
@@ -12,6 +14,43 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def desktop_build(local_daemon=None):
+    """Use the checkout by default. Only an explicit path selects packaged binaries."""
+    root = Path(__file__).resolve().parents[1]
+    selection = os.environ.get("RETTY_TEST_BUILD_DIR")
+    if selection:
+        build = Path(selection).resolve()
+    else:
+        subprocess.run(["cargo", "build", "--locked", "-p", "retty", "-p", "retty-daemon",
+                        "--bins"], cwd=root, check=True)
+        build = (root / os.environ.get("CARGO_TARGET_DIR", "target") / "debug").resolve()
+    # Both binaries in a package may be from the same older checkout. Compare
+    # to the sources which define the UI and protocol exercised by this script.
+    versions = runpy.run_path(str(root / "scripts/check_skill_version.py"))
+    release, errors = versions["parse_workspace_version"](root / "Cargo.toml")
+    source = (root / "daemon/src/skill.rs").read_text(encoding="utf-8")
+    protocol = re.search(r"^protocol: (\d+)$", source, re.M)
+    if errors or not protocol:
+        raise RuntimeError(errors or "No protocol version in the embedded Skill")
+    skill = json.loads(subprocess.check_output([build / "retty", "skill", "--json"], timeout=10))
+    version = f"{release}+protocol.{protocol[1]}+"
+    if (skill["version"], skill["protocol"]) != (release, int(protocol[1])):
+        raise RuntimeError(f"Stale desktop in {build}: expected {version}*, "
+                           f"got {skill['version']}+protocol.{skill['protocol']}")
+    daemon = subprocess.check_output([local_daemon or build / "retty-daemon", "--version"],
+                                     text=True, timeout=10).strip()
+    # An explicit local override can intentionally exercise an older service,
+    # but a packaged remote payload must match the desktop's exact build ID.
+    expected = os.environ.get("RETTY_TEST_EXPECT_DAEMON") or (None if local_daemon else daemon)
+    if expected:
+        info = subprocess.check_output([build / "retty", "--version"], text=True, timeout=10)
+        if not expected.startswith(version) or f"daemon {expected}" not in info.splitlines():
+            raise RuntimeError(f"Mixed desktop and daemon in {build}: "
+                               f"desktop {info.strip()!r}, daemon {expected}")
+    print(f"Testing {build} ({daemon})", flush=True)
+    return build
 
 
 def wait_for(predicate, label, seconds=12):
@@ -164,7 +203,7 @@ def remote_delivery(ui, home, config, env):
     assert not path.exists()
     ui.keys("Control_L", "comma")
     ui.capture("before-servers")
-    ui.click(83, 116)  # Servers in the Settings sidebar.
+    ui.click(83, 153)  # Servers in the Settings sidebar.
     ui.capture("servers")
     ui.click(1050, 104)  # Import SSH config
     ui.capture("import")
@@ -203,6 +242,11 @@ def remote_delivery(ui, home, config, env):
     assert not path.exists(), "search must not start SSH"
     ui.keys("Return")
     wait_for(path.is_socket, "deploy packaged daemon", seconds=30)
+    expected = os.environ.get("RETTY_TEST_EXPECT_DAEMON")
+    if expected:
+        deployed = subprocess.check_output([path.with_name("daemon"), "--version"],
+                                           text=True, timeout=10).strip()
+        assert deployed == expected, f"Expected {expected}, deployed {deployed}"
     ui.capture("machine-home")
     assert workspace()["active_page_id"] == settings["active_page_id"]
     assert not request(path, "list")["sessions"], "entering a server must not create a PTY"
@@ -367,7 +411,8 @@ def notification_roundtrip(ui, path, source, nested, origin):
 
 
 def run(tmp):
-    build = Path(os.environ.get("RETTY_TEST_BUILD_DIR", "target/release")).resolve()
+    local_daemon = os.environ.get("RETTY_TEST_LOCAL_DAEMON")
+    build = desktop_build(local_daemon)
     desktop = build / "retty"
     runtime = tmp / "run"
     runtime.mkdir(mode=0o700)
@@ -383,7 +428,7 @@ def run(tmp):
 
     home = prepare_ssh(tmp, env)
     server = subprocess.Popen([
-        os.environ.get("RETTY_TEST_LOCAL_DAEMON", build / "retty-daemon"),
+        Path(local_daemon).resolve() if local_daemon else build / "retty-daemon",
         "--socket", path,
     ], env=env, cwd=tmp)
     app = None
@@ -469,29 +514,32 @@ def run(tmp):
         # Centers in the 1280 × 800 Xvfb window. The language selector is
         # right aligned and changes width with the selected translation.
         def select_language(language):
-            ui.click(702, 624)
-            ui.click(647, {"system": 656, "zh-CN": 686, "en": 716}[language])
+            ui.click(700, 693)
+            ui.click(613, {"system": 600, "zh-CN": 630, "en": 660}[language])
 
-        def preview_light_teal():
-            ui.click(499, 178)
-            ui.click(610, 276)
+        def preview_bar_teal():
+            # The editor uses the dark theme. Test two visible controls and
+            # ensure both are persisted and reset along with the font fields.
+            ui.click(610, 140)  # Mint accent (serialized as teal).
+            ui.click(631, 247)  # Bar cursor.
 
         original = preferences()
         ui.keys("Control_L", "comma")
         ui.capture("settings")
         select_language("zh-CN")
-        preview_light_teal()
+        preview_bar_teal()
         ui.capture("appearance-preview")
         # Appearance choices apply immediately. Escape dismisses the panel
         # and discards an invalid edit without rolling back valid choices.
         live = preferences()["appearance"]
-        assert live["language"] == "zh-CN" and live["theme"] == "light" and live["accent"] == "teal", live
-        ui.click(678, 465)
+        assert live["language"] == "zh-CN" and live["theme"] == "dark" and live["accent"] == "teal", live
+        ui.click(668, 474)
         ui.keys("Control_L", "a")
         ui.type_text("x")
         ui.keys("Escape")
         ui.capture("appearance-cancel")
         assert preferences()["appearance"] == live
+        assert preferences()["cursor_shape"] == "bar"
         assert preferences()["font_size"] == original["font_size"]
 
         # Exercise actual text input, popup focus and Enter handling before changing
@@ -499,25 +547,26 @@ def run(tmp):
         ui.keys("Control_L", "comma")
         time.sleep(0.35)
         select_language("en")
-        ui.click(695, 412)
+        ui.click(695, 400)
         time.sleep(0.2)
         ui.type_text("system mono")
         time.sleep(0.15)
         ui.keys("Return")
         time.sleep(0.25)
-        ui.click(678, 465)
+        ui.click(668, 474)
         ui.keys("Control_L", "a")
         time.sleep(0.1)
         ui.type_text("18")
         time.sleep(0.15)
         select_language("zh-CN")
         time.sleep(0.5 if os.environ.get("CI") else 0.2)
-        preview_light_teal()
+        preview_bar_teal()
         ui.capture("appearance-edited")
         ui.click(30, 22)  # Return from Settings at the original mode switch.
         wait_for(lambda: preferences()["font_size"] == 18, "save font size")
         saved = preferences()["appearance"]
-        assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
+        assert saved["language"] == "zh-CN" and saved["theme"] == "dark", saved
+        assert preferences()["cursor_shape"] == "bar"
         assert saved["accent"] == "teal" and saved["fonts"]["terminal"] == "ui-monospace", saved
         wait_for(lambda: all(s["size"]["rows"] < split_rows for s in sessions()), "resize with font")
         assert {s["id"] for s in sessions()} == original_ids
@@ -539,8 +588,9 @@ def run(tmp):
         ui.click(30, 22)
         wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
         assert preferences()["font_size"] == original["font_size"]
+        assert preferences().get("cursor_shape", "block") == original.get("cursor_shape", "block")
         wait_for(lambda: all(s["size"]["rows"] == split_rows for s in sessions()), "restore PTY rows")
-        print("PASS  native language, theme, accent, font picker, cancel, save, restart, reset")
+        print("PASS  native language, dark theme, cursor, accent, font picker, cancel, save, restart, reset")
         ui.keys("Control_L", "Shift_L", "t")
         wait_for(lambda: len(sessions()) == 3, "third tab")
         ui.capture("tabs")

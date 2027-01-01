@@ -55,11 +55,17 @@ pub struct InboxNotificationSummary {
     pub failed_downloads: usize,
     pub failed_uploads: usize,
     pub pending_decisions: usize,
+    /// Still listed in the tray, but do not need a decision in the top bar.
+    paused_or_offline: usize,
 }
 
 impl InboxNotificationSummary {
+    pub fn incoming_badge_count(&self) -> usize {
+        self.unread_received + self.failed_downloads + self.pending_decisions
+    }
+
     pub fn total(&self) -> usize {
-        self.unread_received + self.failed_downloads + self.failed_uploads + self.pending_decisions
+        self.incoming_badge_count() + self.failed_uploads + self.paused_or_offline
     }
 }
 
@@ -341,6 +347,15 @@ pub enum Filter {
     Sent,
 }
 
+/// A retry can turn a failed download into an unread receipt with the same id.
+/// Only acknowledge the notification the user actually saw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FileNotice {
+    Received(TransferId),
+    DownloadFailed(TransferId),
+    UploadFailed(TransferId),
+}
+
 struct Catalog {
     sent: Vec<Dispatch>,
     sent_blocked: bool,
@@ -391,7 +406,9 @@ pub struct Inbox {
     pub confirm_clear: Option<ClearRequest>,
     removing: HashSet<TransferId>,
     paused: HashMap<TransferId, u64>,
-    pub(super) acknowledged_failures: HashSet<TransferId>,
+    acknowledged_failures: HashSet<FileNotice>,
+    /// Rows that entered the viewport during this visit to transfer history.
+    viewed: HashSet<FileNotice>,
     changes: Option<Changes>,
     pub filter: Filter,
     pub search_open: bool,
@@ -458,6 +475,7 @@ impl Inbox {
             confirm_clear: None,
             paused: HashMap::new(),
             acknowledged_failures: HashSet::new(),
+            viewed: HashSet::new(),
             removing: HashSet::new(),
             changes: None,
             filter: Filter::All,
@@ -495,6 +513,16 @@ impl Inbox {
     }
 
     pub fn select(&mut self, filter: Filter) {
+        if self.filter != filter {
+            // Changing direction leaves the current history. Narrowing the
+            // same list (e.g. to unread) must not empty it under the user.
+            let incoming = |f| matches!(f, Filter::All | Filter::Unread);
+            if incoming(self.filter) != incoming(filter) {
+                self.finish_history_visit();
+            } else {
+                self.viewed.clear();
+            }
+        }
         self.filter = filter;
         self.actions = None;
         self.clear_confirmations();
@@ -552,6 +580,7 @@ impl Inbox {
         self.entries.iter().filter(|e| e.unread).count()
     }
 
+    #[cfg(test)]
     pub fn incoming_pending(&self) -> usize {
         self.entries
             .iter()
@@ -560,6 +589,7 @@ impl Inbox {
             + self.staging_pulls.len()
     }
 
+    #[cfg(test)]
     pub fn uploading_count(&self) -> usize {
         self.sent
             .iter()
@@ -572,37 +602,28 @@ impl Inbox {
         self.uploading_count() + self.incoming_pending()
     }
 
-    /// Derived breakdown of all file items surfaced in the top-right Notification Center:
+    /// Derived breakdown of file notifications for the header and tray:
     /// - `unread_received`: newly received files already on disk (mark-read safe)
     /// - `failed_downloads` / `failed_uploads`: unacknowledged transfer failures (mark-read clears alert, preserves retry record)
-    /// - `pending_decisions`: waiting/paused/offline incoming transfers requiring explicit action
+    /// - `pending_decisions`: offers awaiting the user's decision
     pub fn notification_summary(&self) -> InboxNotificationSummary {
         let mut summary = InboxNotificationSummary::default();
         for entry in &self.entries {
             match entry.phase {
-                Phase::Received => {
-                    if entry.unread {
-                        summary.unread_received += 1;
-                    }
-                }
-                Phase::Failed(_) => {
-                    if !self.acknowledged_failures.contains(&entry.record.file.id) {
-                        summary.failed_downloads += 1;
-                    }
-                }
-                Phase::Offline | Phase::Waiting | Phase::Paused(_) => {
-                    summary.pending_decisions += 1;
-                }
-                Phase::Queued | Phase::Receiving(_) => {}
+                Phase::Waiting => summary.pending_decisions += 1,
+                Phase::Offline | Phase::Paused(_) => summary.paused_or_offline += 1,
+                _ => match self.incoming_notice(entry) {
+                    Some(FileNotice::Received(_)) => summary.unread_received += 1,
+                    Some(FileNotice::DownloadFailed(_)) => summary.failed_downloads += 1,
+                    _ => {}
+                },
             }
         }
-        for dispatch in &self.sent {
-            if matches!(dispatch.status, Delivery::Failed(_))
-                && !self.acknowledged_failures.contains(&dispatch.id)
-            {
-                summary.failed_uploads += 1;
-            }
-        }
+        summary.failed_uploads = self
+            .sent
+            .iter()
+            .filter_map(|item| self.outgoing_notice(item))
+            .count();
         summary
     }
 
@@ -611,9 +632,10 @@ impl Inbox {
     #[cfg(test)]
     pub fn incoming_attention(&self) -> usize {
         let s = self.notification_summary();
-        s.unread_received + s.failed_downloads + s.pending_decisions
+        s.total() - s.failed_uploads
     }
 
+    #[cfg(test)]
     pub fn failed_uploads(&self) -> usize {
         self.sent
             .iter()
@@ -1366,7 +1388,9 @@ impl Inbox {
                         e.record.machine.clone_from(&source.machine);
                         e.phase = Phase::Failed(tr!("inbox.missingCopy").into());
                         e.unread = false;
-                        self.acknowledged_failures.remove(&id);
+                        self.acknowledged_failures
+                            .remove(&FileNotice::DownloadFailed(id));
+                        self.viewed.remove(&FileNotice::DownloadFailed(id));
                         self.queue_chime(crate::core::notify::AlertKind::Error);
                     }
                 }
@@ -1382,7 +1406,9 @@ impl Inbox {
                     match result {
                         Ok(record) => {
                             self.paused.remove(&id);
-                            self.acknowledged_failures.remove(&id);
+                            self.acknowledged_failures
+                                .remove(&FileNotice::DownloadFailed(id));
+                            self.viewed.remove(&FileNotice::Received(id));
                             self.entries.retain(|e| e.record.file.id != id);
                             let auto_dir = self.auto_save_dir.clone();
                             let source_path = record.path(&self.root);
@@ -1426,7 +1452,9 @@ impl Inbox {
                                 // A rapid resume may already be queued.
                                 if matches!(e.phase, Phase::Receiving(_)) {
                                     e.phase = Phase::Failed(error.to_string());
-                                    self.acknowledged_failures.remove(&id);
+                                    self.acknowledged_failures
+                                        .remove(&FileNotice::DownloadFailed(id));
+                                    self.viewed.remove(&FileNotice::DownloadFailed(id));
                                     self.queue_chime(crate::core::notify::AlertKind::Error);
                                 }
                             }
@@ -1483,15 +1511,16 @@ impl Inbox {
         }
     }
 
-    /// Apply the exact set counted by the button. Newly arrived receipts and
-    /// items outside a search must remain unread.
-    #[cfg(test)]
+    /// Apply only the receipts included in the original action.
     pub fn mark_read_batch(&mut self, displayed: &[TransferId]) {
+        if displayed.is_empty() {
+            return;
+        }
         let targets: HashSet<_> = displayed.iter().copied().collect();
         let mut ids = Vec::new();
         for entry in &mut self.entries {
             let id = entry.record.file.id;
-            if entry.unread && targets.contains(&id) {
+            if entry.phase == Phase::Received && entry.unread && targets.contains(&id) {
                 entry.unread = false;
                 ids.push(id);
             }
@@ -1501,9 +1530,80 @@ impl Inbox {
         }
     }
 
+    pub(crate) fn incoming_notice(&self, entry: &Entry) -> Option<FileNotice> {
+        let id = entry.record.file.id;
+        if self.removing(id) {
+            return None;
+        }
+        match entry.phase {
+            Phase::Received if entry.unread => Some(FileNotice::Received(id)),
+            Phase::Failed(_)
+                if !self
+                    .acknowledged_failures
+                    .contains(&FileNotice::DownloadFailed(id)) =>
+            {
+                Some(FileNotice::DownloadFailed(id))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn outgoing_notice(&self, item: &Dispatch) -> Option<FileNotice> {
+        (matches!(item.status, Delivery::Failed(_))
+            && !self
+                .acknowledged_failures
+                .contains(&FileNotice::UploadFailed(item.id)))
+        .then_some(FileNotice::UploadFailed(item.id))
+    }
+
+    /// The explicit action covers the current direction and search, including
+    /// matches beyond the first page. It never accepts a pending transfer.
+    pub(crate) fn read_targets(&self) -> HashSet<FileNotice> {
+        match self.filter {
+            Filter::All | Filter::Unread => self
+                .matching()
+                .filter_map(|entry| self.incoming_notice(entry))
+                .collect(),
+            Filter::Sent => self
+                .matching_sent()
+                .filter_map(|item| self.outgoing_notice(item))
+                .collect(),
+            Filter::Pending => HashSet::new(),
+        }
+    }
+
+    pub(crate) fn mark_notices_read(&mut self, targets: &HashSet<FileNotice>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut receipts = Vec::new();
+        // Revalidate the captured set against the current filter and transfer states.
+        for notice in self.read_targets().intersection(targets) {
+            match *notice {
+                FileNotice::Received(id) => receipts.push(id),
+                FileNotice::DownloadFailed(_) | FileNotice::UploadFailed(_) => {
+                    self.acknowledged_failures.insert(*notice);
+                }
+            }
+        }
+        self.mark_read_batch(&receipts);
+    }
+
+    pub(crate) fn note_viewed(&mut self, notice: FileNotice) {
+        self.viewed.insert(notice);
+    }
+
+    pub(crate) fn finish_history_visit(&mut self) {
+        let viewed = std::mem::take(&mut self.viewed);
+        if self.query.text.trim().is_empty() && !self.fetch_open && self.send_draft.is_none() {
+            self.mark_notices_read(&viewed);
+        }
+    }
+
     fn apply_removed(&mut self, id: TransferId, partial: bool) {
         self.paused.remove(&id);
-        self.acknowledged_failures.remove(&id);
+        self.acknowledged_failures
+            .remove(&FileNotice::DownloadFailed(id));
         if partial {
             // If a new offer arrived during cleanup, leave it available.
             self.entries.retain_mut(|entry| {

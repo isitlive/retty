@@ -343,6 +343,9 @@ impl retty_vt::Callbacks for Tracker {
         #[cfg(unix)]
         {
             self.reports.osc(params);
+            if self.reports.take_query() {
+                self.replies.status(retty_daemon::program::REPLY);
+            }
             self.program = self.reports.current();
         }
         if retty_vt::is_osc_notification(params) {
@@ -474,6 +477,12 @@ pub struct TerminalSession {
     visible: Option<bool>,
     #[cfg(unix)]
     pictures: crate::pictures::Cache,
+    #[cfg(unix)]
+    daemon_handle: Option<String>,
+    #[cfg(unix)]
+    daemon_handle_manual: bool,
+    #[cfg(unix)]
+    daemon_agent_active: bool,
     last_focus: Option<bool>,
 }
 
@@ -706,6 +715,12 @@ impl TerminalSession {
             visible: None,
             #[cfg(unix)]
             pictures: Default::default(),
+            #[cfg(unix)]
+            daemon_handle: None,
+            #[cfg(unix)]
+            daemon_handle_manual: false,
+            #[cfg(unix)]
+            daemon_agent_active: false,
             last_focus: None,
         })
     }
@@ -764,6 +779,12 @@ impl TerminalSession {
             visible: None,
             #[cfg(unix)]
             pictures: Default::default(),
+            #[cfg(unix)]
+            daemon_handle: None,
+            #[cfg(unix)]
+            daemon_handle_manual: false,
+            #[cfg(unix)]
+            daemon_agent_active: false,
             last_focus: None,
         })
     }
@@ -814,6 +835,12 @@ impl TerminalSession {
             visible: None,
             #[cfg(unix)]
             pictures: Default::default(),
+            #[cfg(unix)]
+            daemon_handle: None,
+            #[cfg(unix)]
+            daemon_handle_manual: false,
+            #[cfg(unix)]
+            daemon_agent_active: false,
             last_focus: None,
         }
     }
@@ -1195,12 +1222,7 @@ impl TerminalSession {
         // appended rows so reading retained history does not drift under flood.
         let previous_history = (self.scroll != 0).then(|| self.parser.screen().scrollback_len());
         crate::queries::Replies::process(&mut self.parser, bytes, |e| &mut e.replies);
-        let tracker = self.parser.callbacks_mut();
-        #[cfg(unix)]
-        if tracker.reports.take_query() {
-            tracker.replies.status(retty_daemon::program::REPLY);
-        }
-        let replies = tracker.replies.take();
+        let replies = self.parser.callbacks_mut().replies.take();
         if !replies.is_empty()
             && let Backend::Direct(pty) = &self.backend
             && Arc::strong_count(&pty.reply_slots) <= 16
@@ -1383,9 +1405,74 @@ impl TerminalSession {
         self.parser.callbacks().title.as_deref()
     }
 
-    /// Monotonic counter bumped when OSC 0/2 title or OSC 7 cwd changes.
+    /// Monotonic counter bumped when OSC 0/2 title, OSC 7 cwd, or daemon agent identity changes.
     pub fn tab_title_revision(&self) -> u64 {
         self.parser.callbacks().title_revision
+    }
+
+    /// Latest normalized handle reported by the daemon for this session, if any.
+    pub fn daemon_handle(&self) -> Option<&str> {
+        #[cfg(unix)]
+        {
+            self.daemon_handle.as_deref()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Whether the daemon considers this session's handle manually pinned.
+    pub fn daemon_handle_manual(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.daemon_handle_manual
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Whether this terminal currently has an active self-reported agent status.
+    pub fn agent_active(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.daemon_agent_active
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Seeds daemon-reported handle and agent state upon attach/create before the first live frame.
+    #[cfg(unix)]
+    pub(crate) fn seed_daemon_identity(
+        &mut self,
+        handle: Option<String>,
+        manual: bool,
+        agent_active: bool,
+    ) {
+        let normalized = handle
+            .as_deref()
+            .and_then(|h| crate::handles::normalize_handle(h).ok());
+        if self.daemon_handle != normalized
+            || self.daemon_handle_manual != manual
+            || self.daemon_agent_active != agent_active
+        {
+            self.daemon_handle = normalized;
+            self.daemon_handle_manual = manual;
+            self.daemon_agent_active = agent_active;
+            let tracker = self.parser.callbacks_mut();
+            tracker.title_revision = tracker.title_revision.wrapping_add(1);
+        }
+    }
+
+    /// Applies a test frame through the exact production live-frame path.
+    #[cfg(all(test, unix))]
+    pub(crate) fn push_test_frame(&mut self, frame: &retty_daemon::Frame) {
+        self.apply_frame(frame);
     }
 
     #[cfg(unix)]
@@ -2173,6 +2260,8 @@ mod tests {
                 capabilities: retty_daemon::SessionCapabilities::CURRENT,
                 network: None,
                 handle: None,
+                handle_manual: false,
+                agent_active: false,
                 workspace_id: None,
             },
             offset: 0,
@@ -2541,6 +2630,44 @@ mod tests {
         parser.process(b"\x1b]99;i=7:d=0:p=title;Wait\x1b\\");
         parser.process(b"\x1b]99;i=7:d=1:p=body;Body\x1b\\");
         assert_eq!(parser.callbacks().bell, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osc_7501_query_replies_before_da1_and_rate_limits_in_direct_tracker() {
+        let mut p = parser(4, 20, 0);
+        crate::queries::Replies::process(&mut p, b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c", |e| {
+            &mut e.replies
+        });
+        let mut expected =
+            format!("\x1bP>|retty {}\x1b\\\x1b[?0u", env!("CARGO_PKG_VERSION")).into_bytes();
+        expected.extend_from_slice(retty_daemon::program::REPLY);
+        expected.extend_from_slice(b"\x1b[?1;0c");
+        assert_eq!(p.callbacks_mut().replies.take(), expected);
+
+        // Duplicate queries in the same chunk obey the 250ms rate limit.
+        let mut dup = parser(4, 20, 0);
+        crate::queries::Replies::process(
+            &mut dup,
+            b"\x1b]7501;?\x07\x1b]7501;?\x1b\\\x1b[c",
+            |e| &mut e.replies,
+        );
+        let mut once = retty_daemon::program::REPLY.to_vec();
+        once.extend_from_slice(b"\x1b[?1;0c");
+        assert_eq!(dup.callbacks_mut().replies.take(), once);
+
+        // Split-chunk BEL and ST probes preserve FIFO order before DA1.
+        for (first, second) in [
+            (&b"\x1b[>0q\x1b[?u\x1b]7501;"[..], &b"?\x07\x1b[c"[..]),
+            (&b"\x1b[>0q\x1b[?u\x1b]7501;?\x1b"[..], &b"\\\x1b[c"[..]),
+        ] {
+            let mut split = parser(4, 20, 0);
+            crate::queries::Replies::process(&mut split, first, |e| &mut e.replies);
+            let mut combined = split.callbacks_mut().replies.take();
+            crate::queries::Replies::process(&mut split, second, |e| &mut e.replies);
+            combined.extend_from_slice(&split.callbacks_mut().replies.take());
+            assert_eq!(combined, expected);
+        }
     }
 
     #[test]

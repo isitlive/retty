@@ -4,8 +4,8 @@
 //! 1. Outbox path-traversal safety, SHA-256 integrity, and sibling transfer isolation.
 
 use retty_daemon::{
-    BoardControlAction, BoardControlOp, BoardLifecycle, BoardPinOp, BoardPostRequest,
-    BoardWaitReason, BoardWaitRequest, Client, CreateSpec, MessageKind, SessionId, Size,
+    BoardControlAction, BoardControlOp, BoardLifecycle, BoardPostRequest, BoardTaskOp,
+    BoardWaitReason, BoardWaitRequest, Client, CreateSpec, SessionId, Size,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -173,31 +173,60 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
     for bad_board in ["../escape", "a/b", ".hidden", "..", "", "bad\0id"] {
         assert!(
             client
-                .board_show(bad_board.into(), None, None, false)
+                .board_show(bad_board.into(), None, false, false)
                 .is_err(),
             "unsafe board id must be rejected: {bad_board:?}"
         );
     }
+    // There is only one task. A legacy key must never be silently accepted
+    // as an edit to it, even when the unknown key appears in a wire request.
     for bad_key in ["../x", "-lead", "UPPER", "", "has space"] {
         assert!(
-            client
-                .board_pin(
-                    "ws-safe".into(),
-                    BoardPinOp {
-                        key: bad_key.into(),
-                        remove: false,
-                        body: Some("x".into()),
-                        actor: "codex".into(),
-                        session_id: None,
-                        expect_rev: None,
-                        lock: None,
-                        force: false,
-                    }
-                )
-                .is_err(),
+            serde_json::from_value::<BoardTaskOp>(serde_json::json!({
+                "key": bad_key, "body": "x", "actor": "codex"
+            }))
+            .is_err(),
             "unsafe pin key must be rejected: {bad_key:?}"
         );
+        let output = cli_cmd(&daemon)
+            .env("RETTY_WORKSPACE_ID", "ws-safe")
+            .args(["board", "pin", bad_key, "x", "--from=codex"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
     }
+    for invalid in ["../x", ".hidden", "a/b", "", "bad\0id"] {
+        let task = BoardTaskOp {
+            to: vec!["codex".into(), invalid.into()],
+            remove: false,
+            body: Some("x".into()),
+            actor: "human".into(),
+            session_id: None,
+            expect_rev: Some(0),
+            lock: None,
+            force: false,
+        };
+        assert!(client.board_task("ws-safe".into(), task.clone()).is_err());
+        assert!(
+            client
+                .board_task(
+                    "ws-safe".into(),
+                    BoardTaskOp {
+                        actor: invalid.into(),
+                        to: Vec::new(),
+                        ..task
+                    }
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        !daemon
+            .socket
+            .with_added_extension("boards")
+            .join("ws-safe/board.json")
+            .exists()
+    );
 
     // 2. Corrupted board.json MUST stay completely untouched and block all mutations.
     let corrupt_dir = daemon
@@ -210,7 +239,7 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
     fs::write(&corrupt_path, corrupt_bytes).unwrap();
     assert!(
         client
-            .board_show("ws-corrupt".into(), None, None, false)
+            .board_show("ws-corrupt".into(), None, false, false)
             .is_err()
     );
     assert!(
@@ -221,7 +250,6 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
                     from: "codex".into(),
                     session_id: None,
                     to: vec!["claude".into()],
-                    kind: MessageKind::Note,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "must fail".into(),
@@ -233,7 +261,7 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
     assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
 
     // 3. Sibling workspace boards stay isolated; event-driven wait wakes without polling,
-    //    never self-wakes, and wakes on anchor updates and lifecycle pause/done.
+    //    never self-wakes, and wakes on assigned task updates and lifecycle pause/done.
     let wait_sock = daemon.socket.clone();
     let waiter = thread::spawn(move || {
         let mut c = Client::connect(&wait_sock).unwrap();
@@ -241,9 +269,10 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
             "ws-alpha".into(),
             BoardWaitRequest {
                 recipient: "claude".into(),
+                epoch: None,
                 after: Some(0),
                 timeout_secs: 10,
-                include_pins: false,
+                include_task: false,
             },
         )
         .unwrap()
@@ -258,7 +287,6 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
                 from: "codex".into(),
                 session_id: None,
                 to: vec!["claude".into()],
-                kind: MessageKind::Handoff,
                 reply_to: None,
                 refs: Vec::new(),
                 summary: "sibling board post".into(),
@@ -273,7 +301,6 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
                 from: "claude".into(),
                 session_id: None,
                 to: vec!["claude".into()],
-                kind: MessageKind::Note,
                 reply_to: None,
                 refs: Vec::new(),
                 summary: "self note must not wake self".into(),
@@ -287,7 +314,7 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
         "sibling or self post must not wake waiter"
     );
 
-    // Targeted handoff wakes waiter immediately.
+    // Targeted post wakes waiter immediately.
     let sent = client
         .board_post(
             "ws-alpha".into(),
@@ -295,7 +322,6 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
                 from: "codex".into(),
                 session_id: Some("sess-codex".into()),
                 to: vec!["claude".into()],
-                kind: MessageKind::Handoff,
                 reply_to: None,
                 refs: vec!["src/auth.rs:10-40".into()],
                 summary: "Please cross-check auth lock".into(),
@@ -309,28 +335,29 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
     assert_eq!(woken.messages[0].seq, sent.message.seq);
     assert_eq!(woken.messages[0].body, "Verified unit tests pass.");
 
-    // Anchor (`goal`) update wakes waiting agents immediately.
+    // Task assignment wakes its recipient immediately, even without --include-task.
     let cursor = woken.latest_seq;
     let wait_sock = daemon.socket.clone();
-    let anchor_waiter = thread::spawn(move || {
+    let task_waiter = thread::spawn(move || {
         let mut c = Client::connect(&wait_sock).unwrap();
         c.board_wait(
             "ws-alpha".into(),
             BoardWaitRequest {
                 recipient: "codex".into(),
+                epoch: None,
                 after: Some(cursor),
                 timeout_secs: 10,
-                include_pins: false,
+                include_task: false,
             },
         )
         .unwrap()
     });
     thread::sleep(Duration::from_millis(80));
-    client
-        .board_pin(
+    let assignment = client
+        .board_task(
             "ws-alpha".into(),
-            BoardPinOp {
-                key: "goal".into(),
+            BoardTaskOp {
+                to: vec!["codex".into()],
                 remove: false,
                 body: Some("Tighten auth concurrency with zero regressions".into()),
                 actor: "human".into(),
@@ -341,12 +368,30 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
             },
         )
         .unwrap();
-    let anchor_res = anchor_waiter.join().unwrap();
-    assert_eq!(anchor_res.reason, BoardWaitReason::Messages);
-    assert!(anchor_res.pins_changed.iter().any(|k| k == "goal"));
+    let task_res = task_waiter.join().unwrap();
+    assert_eq!(task_res.reason, BoardWaitReason::Messages);
+    assert!(task_res.task_changed);
+    assert_eq!(task_res.messages.len(), 1);
+    assert_eq!(Some(task_res.messages[0].seq), assignment.posted_seq);
+    assert_eq!(task_res.messages[0].from, "human");
+    assert_eq!(task_res.messages[0].to, ["codex"]);
+    assert_eq!(task_res.latest_seq, task_res.messages[0].seq);
+    let assigned = assignment.task.unwrap();
+    assert!(assigned.locked);
+    assert_eq!(
+        task_res.messages[0].refs,
+        [format!("task:r{}", assigned.rev)]
+    );
+    assert_eq!(
+        client
+            .board_show("ws-alpha".into(), None, true, false)
+            .unwrap()
+            .task,
+        Some(assigned)
+    );
 
     // Pause immediately wakes blocked waiters with LifecycleChanged.
-    let cursor2 = anchor_res.latest_seq;
+    let cursor2 = task_res.latest_seq;
     let wait_sock = daemon.socket.clone();
     let pause_waiter = thread::spawn(move || {
         let mut c = Client::connect(&wait_sock).unwrap();
@@ -354,9 +399,10 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
             "ws-alpha".into(),
             BoardWaitRequest {
                 recipient: "claude".into(),
+                epoch: None,
                 after: Some(cursor2),
                 timeout_secs: 10,
-                include_pins: false,
+                include_task: false,
             },
         )
         .unwrap()
@@ -379,38 +425,47 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
 
     // Sibling board stays unaffected and active.
     let beta = client
-        .board_show("ws-beta".into(), None, None, false)
+        .board_show("ws-beta".into(), None, false, false)
         .unwrap();
     assert_eq!(beta.lifecycle, BoardLifecycle::Active);
     assert_eq!(beta.total_messages, 1);
+    assert!(beta.task.is_none());
 }
 
 #[test]
 fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
     let daemon = Daemon::start();
 
-    // 1. CLI `board pin`, `post` (stdin Markdown), `show`, `search`, `read` (range/chain/index),
+    // 1. CLI `board task`, `post` (stdin Markdown), `show`, `search`, `read` (range/chain/index),
     //    `wait` (timeout exit 124), and `archive` via RETTY_WORKSPACE_ID.
-    let mut pin_child = cli_cmd(&daemon)
+    let mut task_child = cli_cmd(&daemon)
         .env("RETTY_WORKSPACE_ID", "page-cli-1")
-        .args(["board", "pin", "goal", "--lock", "--from=human", "--json"])
+        .args(["board", "task", "--lock", "--from=human", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    pin_child
+    task_child
         .stdin
         .take()
         .unwrap()
         .write_all(b"Ship cross-verified auth refactor\n")
         .unwrap();
-    let pin_out = pin_child.wait_with_output().unwrap();
+    let task_out = task_child.wait_with_output().unwrap();
     assert!(
-        pin_out.status.success(),
+        task_out.status.success(),
         "{}",
-        String::from_utf8_lossy(&pin_out.stderr)
+        String::from_utf8_lossy(&task_out.stderr)
     );
+
+    let task_json: serde_json::Value = serde_json::from_slice(&task_out.stdout).unwrap();
+    assert_eq!(task_json["task"]["locked"], true);
+    assert_eq!(
+        task_json["task"]["body"].as_str().unwrap().trim(),
+        "Ship cross-verified auth refactor"
+    );
+    assert!(task_json["posted_seq"].is_null());
 
     let mut post1 = cli_cmd(&daemon)
         .env("RETTY_WORKSPACE_ID", "page-cli-1")
@@ -419,7 +474,6 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
             "board",
             "post",
             "--to=claude",
-            "--kind=handoff",
             "--ref",
             "src/auth.rs:42-88",
             "--json",
@@ -454,8 +508,6 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
             "claude",
             "--to",
             "codex",
-            "--kind",
-            "review",
             "--reply-to",
             &p1_seq.to_string(),
             "--ref",
@@ -485,8 +537,10 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
             "await",
             "--ref",
             "src/auth.rs",
-            "--kind",
-            "review",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
             "--json",
         ])
         .output()
@@ -495,6 +549,10 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
     let search_json: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
     assert_eq!(search_json["total_hits"], 1);
     assert_eq!(search_json["message_hits"][0]["seq"], p2_seq);
+    assert!(search_json["message_hits"][0].get("body").is_none());
+    assert!(search_json["message_hits"][0].get("kind").is_none());
+    assert!(p1_json["message"].get("kind").is_none());
+    assert!(p2_json["message"].get("kind").is_none());
 
     // `board read --chain` pulls both posts in causal order.
     let chain_out = cli_cmd(&daemon)
@@ -568,7 +626,10 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
     assert!(arch_show.status.success());
     let arch_show_json: serde_json::Value = serde_json::from_slice(&arch_show.stdout).unwrap();
     assert_eq!(arch_show_json["archive"], archive_id);
-    assert_eq!(arch_show_json["goal"]["key"], "goal");
+    assert_eq!(arch_show_json["task"], task_json["task"]);
+    for old in ["goal", "rules", "pins"] {
+        assert!(arch_show_json.get(old).is_none());
+    }
 
     let arch_list = cli_cmd(&daemon)
         .env("RETTY_WORKSPACE_ID", "page-cli-1")
@@ -599,23 +660,49 @@ fn daemon_blackboard_cli_crawl_search_timeout_and_skill_sync() {
     assert!(exported_md.contains("Cancel path leaks lock"));
     assert!(exported_md.contains("## Timeline"));
 
-    let export_dec = cli_cmd(&daemon)
+    let export_full = cli_cmd(&daemon)
         .env("RETTY_WORKSPACE_ID", "page-cli-1")
         .args([
             "board",
             "export",
             "--archive",
             &archive_id,
-            "--decisions-only",
             "--format",
             "json",
         ])
         .output()
         .unwrap();
-    assert!(export_dec.status.success());
-    let export_dec_json: serde_json::Value = serde_json::from_slice(&export_dec.stdout).unwrap();
-    assert_eq!(export_dec_json["archive"], archive_id);
-    assert_eq!(export_dec_json["messages"].as_array().unwrap().len(), 0);
+    assert!(export_full.status.success());
+    let export_full_json: serde_json::Value = serde_json::from_slice(&export_full.stdout).unwrap();
+    assert_eq!(export_full_json["archive"], archive_id);
+    assert_eq!(export_full_json["task"], task_json["task"]);
+    assert_eq!(export_full_json["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(export_full_json["messages"][0]["seq"], p1_seq);
+    assert_eq!(export_full_json["messages"][1]["seq"], p2_seq);
+    assert_eq!(export_full_json["messages"][1]["reply_to"], p1_seq);
+    assert!(exported_md.contains("## Task"));
+    assert!(exported_md.contains("Ship cross-verified auth refactor"));
+    for args in [
+        &["board", "export", "--decisions-only"][..],
+        &[
+            "board",
+            "post",
+            "--kind=handoff",
+            "--to=codex",
+            "--body=untyped",
+        ],
+        &["board", "search", "await", "--kind", "review"],
+    ] {
+        let rejected = cli_cmd(&daemon)
+            .env("RETTY_WORKSPACE_ID", "page-cli-1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !rejected.status.success(),
+            "retired selector was accepted: {args:?}"
+        );
+    }
 
     let arch_del = cli_cmd(&daemon)
         .env("RETTY_WORKSPACE_ID", "page-cli-1")

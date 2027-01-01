@@ -26,7 +26,7 @@ Windows supports native ConPTY (PowerShell / `cmd.exe`), system OpenSSH, BSP spl
 
 ### Will updating Retty kill my running background shells?
 
-No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves local `retty --daemon` and remote `~/.retty/remote/daemon` processes running. On reconnect, Protocol `7–22` daemons with active terminals swap the public control core cleanly while keeping existing shells alive inside their `pty-holder` processes.
+No. Closing the desktop window to update `Retty.app` or the Linux `.deb` leaves local `retty --daemon` and remote `~/.retty/remote/daemon` processes running. On reconnect, Protocol `7–23` daemons with active terminals swap the public control core cleanly while keeping existing shells alive inside their `pty-holder` processes.
 
 ---
 

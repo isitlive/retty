@@ -1390,8 +1390,13 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
         let actions = {
             use crate::core::host_lifecycle::HostPhase;
             let phase = state.host_phase(&m.id);
+            let on_graph_idle = !online
+                && phase == HostPhase::Idle
+                && (state.opened_machines.contains(&m.id)
+                    || state.machine_home.as_deref() == Some(m.id.as_str())
+                    || state.hosts.last_host_error_for(&m.id).is_some());
             let mut actions = actions;
-            if online && m.remote_daemon {
+            if online {
                 let id = m.id.clone();
                 actions = actions.child(
                     button(ui, row())
@@ -1433,6 +1438,51 @@ fn connections_body(ui: &Ui, state: &AppState, machine_id: &str) -> El {
                             text(tr!(ui, "host.reattach"))
                                 .font(label_font(12., 530.))
                                 .color(ui.accent),
+                        ),
+                );
+            } else if on_graph_idle {
+                if m.remote_daemon {
+                    let id = m.id.clone();
+                    actions = actions.child(
+                        button(ui, row())
+                            .key("tools-reattach")
+                            .role("button")
+                            .label(tr!(ui, "host.reattach"))
+                            .h(30.)
+                            .gap(5.)
+                            .px(7.)
+                            .center_y()
+                            .radius(6.)
+                            .on_press(move |s: &mut AppState| s.connect_machine(&id))
+                            .child(symbol(&PLUG, icon_size::INLINE, ui.accent))
+                            .child(
+                                text(tr!(ui, "host.reattach"))
+                                    .font(label_font(12., 530.))
+                                    .color(ui.accent),
+                            ),
+                    );
+                }
+                let id = m.id.clone();
+                actions = actions.child(
+                    button(ui, row())
+                        .key("tools-disconnect")
+                        .role("button")
+                        .label(tr!(ui, "host.detach"))
+                        .help(tr!(ui, "host.detachHelp"))
+                        .h(30.)
+                        .gap(5.)
+                        .px(7.)
+                        .center_y()
+                        .radius(6.)
+                        .on_press(move |s: &mut AppState| {
+                            s.clear_inspected_machine();
+                            s.detach_host(&id);
+                        })
+                        .child(symbol(&UNPLUG, icon_size::INLINE, ui.warning))
+                        .child(
+                            text(tr!(ui, "host.detach"))
+                                .font(label_font(12., 530.))
+                                .color(ui.body),
                         ),
                 );
             }

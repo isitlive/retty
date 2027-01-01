@@ -1,0 +1,743 @@
+//! Workspace inspector workflows against a real, isolated daemon and Rune viewport.
+use super::*;
+use crate::board::BoardSection;
+use retty_daemon::{BoardControlAction, BoardControlOp, BoardPostRequest, Client};
+
+struct Workspace {
+    dir: tempfile::TempDir,
+    socket: std::path::PathBuf,
+    server: Option<thread::JoinHandle<std::io::Result<()>>>,
+    page: String,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let mut cfg = local_config();
+        cfg.persist_sessions = true;
+        cfg.save(&dir.path().join("config.json")).unwrap();
+        let mut board = Self {
+            dir,
+            socket,
+            server: None,
+            page: cfg.pages[0].id.clone(),
+        };
+        board.start();
+        board
+    }
+
+    fn start(&mut self) {
+        let path = self.socket.clone();
+        self.server = Some(thread::spawn(move || retty_daemon::run_blocking(&path)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Client::connect(&self.socket).is_err() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            if let Ok(mut client) = Client::connect(&self.socket) {
+                let _ = client.shutdown(true);
+            }
+            server.join().unwrap().unwrap();
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.socket).unwrap()
+    }
+
+    fn post(&self, c: &mut Client, to: &str, refs: &[&str]) -> u64 {
+        c.board_post(
+            self.page.clone(),
+            BoardPostRequest {
+                from: "otter".into(),
+                session_id: None,
+                to: vec![to.into()],
+                reply_to: None,
+                refs: refs.iter().map(|s| s.to_string()).collect(),
+                summary: "Inspect this change".into(),
+                body: "## Scope\n- [x] Board view".into(),
+            },
+        )
+        .unwrap()
+        .message
+        .seq
+    }
+
+    fn open(&self) -> Runtime<AppState> {
+        let socket = self.socket.clone();
+        let state = AppState::open(self.dir.path().to_path_buf(), || {
+            remote::DaemonLink::connect(socket.clone()).map(Some)
+        });
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        rt.update(|s, _| s.inspect_page_in_overview(&self.page));
+        rt.frame(0.25);
+        press_button(&mut rt, "workspace-tab-board");
+        assert!(wait(&mut rt, |s| s.board_ui.watching()));
+        rt.frame(0.2);
+        rt
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[test]
+fn task_saves_silently_then_assigns_the_same_text_to_the_renamed_pty() {
+    use retty_daemon::{BoardActivity, BoardMemberStatus};
+    let board = Workspace::new();
+    let mut c = board.client();
+    let mut rt = board.open();
+    let tab = rt.state.focused_session().unwrap();
+    let id = tab.daemon_id().unwrap();
+    let original = rt.state.terminal_handle(tab.id).unwrap().to_owned();
+    let body = "# Release\n- Review the files\n- Tell the next person";
+    press_button(&mut rt, "board-section-setup");
+    rt.frame(0.2);
+    assert!(rt.find("board-standby-prompt").is_some());
+    press_button(&mut rt, "board-copy-standby");
+    rt.frame(0.2);
+    assert!(rt.state.board_ui.snapshot.as_ref().unwrap().task.is_none());
+    press_button(&mut rt, "board-section-discussion");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-preview");
+    rt.frame(0.2);
+    assert!(rt.find("board-task-editor").is_some());
+    rt.update(|s, _| s.board_task_body_field().text = body.into());
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-save");
+    assert!(wait(&mut rt, |s| s.board_ui.task_draft.is_none()
+        && s.board_ui.snapshot.as_ref().is_some_and(|snap| snap
+            .task
+            .as_ref()
+            .is_some_and(|t| t.body == body))));
+    let saved = c.board_export_snapshot(board.page.clone(), None).unwrap();
+    assert!(saved.messages.is_empty());
+    assert_eq!(saved.task.as_ref().unwrap().updated_by, "human");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-preview");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-edit");
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("board-assignee-{original}"));
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.board_ui.task_draft.as_ref().unwrap().to.text,
+        original
+    );
+    c.board_status(
+        board.page.clone(),
+        id,
+        Some(BoardMemberStatus {
+            agent: "Build Agent".into(),
+            state: BoardActivity::Working,
+            task: "Prepare the report".into(),
+        }),
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .task_draft
+        .as_ref()
+        .is_some_and(|d| d.to.text == "buildagent01")));
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-save");
+    assert!(wait(&mut rt, |s| s.board_ui.section
+        == BoardSection::Discussion
+        && s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.messages.len() == 1)));
+    let posted = c.board_export_snapshot(board.page.clone(), None).unwrap();
+    assert_eq!(posted.task, saved.task);
+    let msg = &posted.messages[0];
+    assert_eq!(msg.to, ["buildagent01"]);
+    assert_eq!(msg.from, "human");
+    assert_eq!(msg.body.as_deref(), Some(body));
+    assert_eq!(msg.recipient_sessions["buildagent01"], id);
+    assert_eq!(posted.human_unread, Some(0));
+    assert!(rt.state.board_ui.task_draft.is_none());
+}
+
+#[test]
+fn stale_task_edits_keep_the_draft_and_cannot_clobber_newer_instructions() {
+    use retty_daemon::BoardTaskOp;
+    let board = Workspace::new();
+    let mut c = board.client();
+    let mut rt = board.open();
+    press_button(&mut rt, "board-task-preview");
+    rt.frame(0.2);
+    rt.update(|s, _| {
+        s.board_task_body_field().text = "local draft".into();
+        s.board_task_to_field().text = "worker01".into();
+    });
+    c.board_task(
+        board.page.clone(),
+        BoardTaskOp {
+            to: Vec::new(),
+            body: Some("another editor".into()),
+            actor: "worker01".into(),
+            session_id: None,
+            expect_rev: Some(0),
+            remove: false,
+            force: false,
+            lock: None,
+        },
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.task.is_some())));
+    rt.frame(0.2);
+    assert!(rt.find("board-task-copy-draft").is_some());
+    rt.update(|s, _| s.board_save_task());
+    assert!(wait(&mut rt, |s| !s.board_ui.busy && s.board_ui.watching()));
+    rt.frame(0.2);
+    let draft = rt.state.board_ui.task_draft.as_ref().unwrap();
+    assert_eq!(draft.body.text, "local draft");
+    assert_eq!(draft.to.text, "worker01");
+    assert_eq!(draft.expect_rev, 0);
+    let current = c.board_export_snapshot(board.page.clone(), None).unwrap();
+    assert!(current.messages.is_empty());
+    assert_eq!(current.task.unwrap().body, "another editor");
+    press_button(&mut rt, "board-task-reload");
+    rt.frame(0.2);
+    let draft = rt.state.board_ui.task_draft.as_ref().unwrap();
+    assert_eq!(draft.body.text, "another editor");
+    assert!(draft.to.text.is_empty());
+    rt.update(|s, _| {
+        s.board_task_body_field().text = "committed".into();
+        s.board_save_task();
+        s.board_task_body_field().text = "newer edit during save".into();
+    });
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .and_then(|snap| snap.task.as_ref())
+        .is_some_and(|t| t.body == "committed")));
+    assert_eq!(
+        rt.state.board_ui.task_draft.as_ref().unwrap().body.text,
+        "newer edit during save"
+    );
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-cancel");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-task-remove");
+    rt.frame(0.2);
+    assert!(rt.find("board-task-confirm-remove").is_some());
+    press_button(&mut rt, "board-task-confirm-remove");
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.task.is_none())));
+    assert!(
+        c.board_export_snapshot(board.page.clone(), None)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+}
+
+#[test]
+fn watch_reconnects_with_a_fresh_snapshot_and_preserves_the_draft() {
+    let mut board = Workspace::new();
+    board.post(&mut board.client(), "human", &[]);
+    let mut rt = board.open();
+    rt.update(|s, _| s.board_composer_body_field().text = "Keep this while reconnecting".into());
+    board.stop();
+    assert!(wait(&mut rt, |s| s.board_ui.retry_at.is_some()));
+    assert!(rt.state.board_ui.error.is_none());
+    assert!(rt.find("board-msg-toggle-1").is_some());
+    let retry = rt.state.board_ui.retry_at;
+    rt.frame(0.05);
+    assert_eq!(rt.state.board_ui.retry_at, retry);
+    assert!(!rt.state.board_ui.watching());
+    board.start();
+    board.post(&mut board.client(), "all", &[]);
+    assert!(wait(&mut rt, |s| s.board_ui.watching()
+        && s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.latest_seq == 2)));
+    assert!(rt.state.board_ui.retry_at.is_none());
+    assert_eq!(
+        rt.state.board_ui.composer_body.text,
+        "Keep this while reconnecting"
+    );
+    board.post(&mut board.client(), "all", &[]);
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .latest_seq
+        == 3));
+}
+
+#[test]
+fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    assert_eq!(board.post(&mut c, "human", &[]), 1);
+    for _ in 0..100 {
+        board.post(&mut c, "jade", &[]);
+    }
+    let latest = board.post(&mut c, "all", &["#1", "src/app.rs:22"]);
+    assert_eq!(latest, 102);
+    let mut rt = board.open();
+    assert_eq!(
+        rt.state.board_ui.snapshot.as_ref().unwrap().messages.len(),
+        100
+    );
+    assert_eq!(
+        rt.state.board_ui.snapshot.as_ref().unwrap().human_unread,
+        Some(2)
+    );
+    assert!(rt.find("board-unread-102").is_some());
+    press_button(&mut rt, "board-msg-toggle-102");
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .human_unread
+        == Some(1)));
+    assert!(rt.find("board-unread-102").is_none());
+    assert!(rt.find("board-readers-102").is_some());
+    assert!(rt.find("board-ref-102-1").is_some());
+    press_button(&mut rt, "board-ref-102-0");
+    assert!(wait(&mut rt, |s| s.board_ui.expanded_messages.contains(&1)));
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .human_unread
+        == Some(0)));
+    rt.frame(0.4);
+    assert!(rt.find("board-msg-detail-1").is_some());
+    let rect = rt.presented("board-msg-toggle-1").unwrap().0;
+    let bottom = rt.presented("board-composer").unwrap().0[1];
+    assert!(
+        rect[1] > 0. && rect[1] + rect[3] <= bottom + 1.,
+        "{rect:?}, footer starts at {bottom}"
+    );
+    assert!(rt.find("board-msg-card-102").is_none());
+    assert!(rt.find("board-msg-card-2").is_some());
+    assert!(rt.find("board-newer").is_some());
+    press_button(&mut rt, "board-newer");
+    rt.frame(0.3);
+    assert!(rt.find("board-msg-card-1").is_none());
+    assert!(rt.find("board-msg-card-101").is_some());
+    assert!(rt.find("board-msg-card-102").is_some());
+    assert!(rt.find("board-msg-card-2").is_none());
+    rt.update(|s, _| s.board_page_through(Some(2)));
+    rt.frame(0.3);
+    assert!(rt.find("board-msg-card-2").is_some());
+    assert!(rt.find("board-msg-card-3").is_none());
+    press_button(&mut rt, "board-section-inbox");
+    rt.frame(0.3);
+    assert!(rt.find("board-msg-card-1").is_some());
+    assert!(rt.find("board-msg-card-102").is_some());
+    assert!(rt.find("board-msg-card-101").is_none());
+    let snap = c
+        .board_show(board.page.clone(), Some(2), false, true)
+        .unwrap();
+    assert_eq!(snap.total_messages, 102);
+    assert!(snap.messages[0].read_by.is_empty());
+    assert_eq!(snap.messages[1].read_by, ["human"]);
+}
+
+#[test]
+fn archive_view_preserves_live_drafts_but_never_retargets_them_to_a_new_round() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    let control = |action| BoardControlOp {
+        action,
+        actor: "human".into(),
+        session_id: None,
+        reason: None,
+    };
+    board.post(&mut c, "human", &[]);
+    let id = c
+        .board_control(
+            board.page.clone(),
+            control(BoardControlAction::Archive {
+                label: None,
+                keep_locked: false,
+            }),
+        )
+        .unwrap()
+        .archived_id
+        .unwrap();
+    assert_eq!(board.post(&mut c, "human", &[]), 1);
+    let mut rt = board.open();
+    rt.update(|s, _| {
+        s.board_reply_to(1, "otter");
+        s.board_composer_body_field().text = "pending reply".into();
+        s.board_composer_refs_field().text = "#1\nsrc/board.rs:42".into();
+        s.board_edit_task();
+        s.board_task_body_field().text = "unpublished task".into();
+        s.board_task_to_field().text = "otter".into();
+    });
+    for reset in [false, true] {
+        rt.update(|s, _| s.board_open_archive(id.clone()));
+        assert!(wait(&mut rt, |s| s.board_ui.viewing_archive.as_ref()
+            == Some(&id)));
+        if reset {
+            c.board_control(
+                board.page.clone(),
+                control(BoardControlAction::Clear { keep_locked: false }),
+            )
+            .unwrap();
+            assert_eq!(board.post(&mut c, "human", &[]), 1);
+        }
+        rt.update(|s, _| s.board_close_archive());
+        assert!(wait(&mut rt, |s| s.board_ui.viewing_archive.is_none()
+            && s.board_ui.watching()));
+        assert_eq!(rt.state.board_ui.reply_to, (!reset).then_some(1));
+        assert_eq!(rt.state.board_ui.composer_body.text, "pending reply");
+        assert_eq!(
+            rt.state.board_ui.composer_refs.text,
+            if reset {
+                "src/board.rs:42"
+            } else {
+                "#1\nsrc/board.rs:42"
+            }
+        );
+        rt.update(|s, tx| s.board_open_task(tx));
+        rt.frame(0.2);
+        assert_eq!(rt.find("board-task-copy-draft").is_some(), reset);
+        let draft = rt.state.board_ui.task_draft.as_ref().unwrap();
+        assert_eq!(draft.body.text, "unpublished task");
+        assert_eq!(draft.epoch, 1);
+    }
+    // Both rounds had no saved Task (rev 0). The original epoch must still
+    // be sent to the daemon even if the UI's disabled button is bypassed.
+    rt.update(|s, _| s.board_save_task());
+    assert!(wait(&mut rt, |s| !s.board_ui.busy && s.board_ui.watching()));
+    let live = c.board_export_snapshot(board.page.clone(), None).unwrap();
+    assert!(live.task.is_none());
+    assert_eq!(live.messages.len(), 1);
+    assert!(rt.state.board_ui.task_draft.is_some());
+}
+
+#[test]
+fn live_updates_keep_the_draft_and_reset_reply_identity_on_a_new_round() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    board.post(&mut c, "human", &[]);
+    let mut rt = board.open();
+    press_button(&mut rt, "board-msg-toggle-1");
+    rt.frame(0.1);
+    press_button(&mut rt, "board-msg-reply-1");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "otter");
+    assert_eq!(focused_key(&rt).as_deref(), Some("board-composer-body"));
+    rt.update(|s, _| s.board_composer_body_field().text = "Review complete".into());
+    board.post(&mut c, "jade", &[]);
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .latest_seq
+        == 2));
+    assert_eq!(rt.state.board_ui.reply_to, Some(1));
+    assert_eq!(rt.state.board_ui.composer_body.text, "Review complete");
+    press_button(&mut rt, "board-add-ref");
+    rt.frame(0.2);
+    assert_eq!(rt.state.board_ui.section, BoardSection::Compose);
+    assert!(rt.find("board-composer-refs").is_some());
+    rt.update(|s, _| s.board_composer_refs_field().text = "#2\nsrc/ui/board.rs:42".into());
+    rt.frame(0.2);
+    press_button(&mut rt, "board-composer-send");
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .latest_seq
+        == 3));
+    let snap = c
+        .board_show(board.page.clone(), Some(3), false, true)
+        .unwrap();
+    let reply = &snap.messages[2];
+    assert_eq!(reply.to, ["otter"]);
+    assert_eq!(reply.reply_to, Some(1));
+    assert!(serde_json::to_value(reply).unwrap().get("kind").is_none());
+    assert_eq!(reply.refs, ["#2", "src/ui/board.rs:42"]);
+    assert!(rt.state.board_ui.composer_refs.text.is_empty());
+    assert!(rt.state.board_ui.composer_body.text.is_empty());
+    c.board_ack(board.page.clone(), "otter".into(), snap.epoch, vec![3])
+        .unwrap();
+    assert!(wait(&mut rt, |s| !s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .messages[2]
+        .read_by
+        .is_empty()));
+    assert!(rt.find("board-read-3").is_some());
+
+    rt.update(|s, _| {
+        s.board_reply_to(1, "otter");
+        s.board_composer_body_field().text = "Keep my draft".into();
+        s.board_composer_refs_field().text = "#1\n src/board.rs:74\n  #2".into();
+    });
+    c.board_control(
+        board.page.clone(),
+        BoardControlOp {
+            action: BoardControlAction::Clear { keep_locked: false },
+            actor: "human".into(),
+            session_id: None,
+            reason: None,
+        },
+    )
+    .unwrap();
+    board.post(&mut c, "human", &[]);
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|b| b.epoch != snap.epoch && b.latest_seq == 1)));
+    assert!(rt.state.board_ui.reply_to.is_none());
+    assert!(rt.state.board_ui.expanded_messages.is_empty());
+    assert_eq!(rt.state.board_ui.composer_body.text, "Keep my draft");
+    assert_eq!(rt.state.board_ui.composer_refs.text, " src/board.rs:74");
+}
+
+#[test]
+fn receipts_do_not_move_actions_under_a_pressed_pointer() {
+    let mut state = AppState::with_config(local_config());
+    SCENES.iter().find(|(k, _)| *k == "reply-zh").unwrap().1(&mut state);
+    state.board_ui.reply_to = None;
+    let mut rt = runtime(state);
+    rt.frame(0.4);
+    rt.frame(0.4);
+    let key = "board-msg-reply-6";
+    // Buttons have a press scale animation around their layout center.
+    let center = |[x, y, w, h]: [f32; 4]| (x + w * 0.5, y + h * 0.5);
+    let before = center(rt.presented(key).unwrap().0);
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_down(x, y);
+    rt.update(|s, _| {
+        let snapshot = s.board_ui.snapshot.as_mut().unwrap();
+        snapshot.messages[5].read_by = (0..48).map(|n| format!("member-{n}")).collect();
+        snapshot.messages[5].read_by.push("human".into());
+        snapshot.human_unread = Some(1);
+    });
+    rt.frame(0.15);
+    assert!(rt.find("board-readers-6").is_some());
+    assert_eq!(center(rt.presented(key).unwrap().0), before);
+    rt.pointer_up(x, y);
+    rt.frame(0.15);
+    assert_eq!(rt.state.board_ui.reply_to, Some(6));
+    assert_eq!(rt.state.board_ui.composer_to.text, "review01");
+}
+
+#[test]
+fn latest_post_and_composer_fit_short_desktop_and_narrow_viewports() {
+    for (width, height) in [(520., 408.), (820., 560.), (1100., 740.), (1440., 900.)] {
+        let mut state = AppState::with_config(local_config());
+        SCENES
+            .iter()
+            .find(|(name, _)| *name == "board-zh")
+            .unwrap()
+            .1(&mut state);
+        let mut rt = runtime(state);
+        rt.set_viewport((width, height), 1.);
+        rt.frame(0.4);
+        rt.frame(0.4);
+        let rect = |key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at {width}"))
+                .0
+        };
+        let bar = rect("board-status-bar");
+        let latest = rect("board-msg-card-6");
+        let footer = rect("board-composer");
+        assert!(
+            bar[1] + bar[3] <= latest[1],
+            "bar {bar:?} latest {latest:?}"
+        );
+        assert!(
+            latest[1] + latest[3] <= footer[1],
+            "latest {latest:?} footer {footer:?}"
+        );
+        assert!(rect("board-msg-card-5")[1] > latest[1]);
+        for key in [
+            "board-section-discussion",
+            "board-section-inbox",
+            "board-section-members",
+            "board-section-setup",
+            "board-task-preview",
+            "board-more",
+            "board-composer-body",
+            "board-composer-send",
+        ] {
+            let r = rect(key);
+            assert!(
+                r[0] >= 0.
+                    && r[0] + r[2] <= width + 0.5
+                    && r[1] + r[3] <= height + 0.5
+                    && r[2] >= 22.
+                    && r[3] >= 22.,
+                "{key} {r:?} at {width} x {height}"
+            );
+        }
+        press_button(&mut rt, "board-section-members");
+        rt.frame(0.25);
+        assert!(rt.find("board-task-review01").is_some());
+        assert!(rt.find("board-agent-build01").is_some());
+        assert!(rt.find("board-listening-build01").is_some());
+        assert!(rt.find("board-listening-review01").is_none());
+        press_button(&mut rt, "board-filter-qa01");
+        rt.frame(0.25);
+        assert!(rt.find("board-msg-card-5").is_some());
+        assert!(rt.find("board-msg-card-6").is_none());
+    }
+}
+
+#[test]
+fn live_identity_updates_preserve_targeted_drafts_and_bind_replies_to_the_author() {
+    use retty_daemon::{BoardActivity, BoardMemberStatus};
+    let board = Workspace::new();
+    let mut rt = board.open();
+    let mut c = board.client();
+    let tab = rt.state.focused_session().unwrap();
+    let id = tab.id;
+    let session_id = tab.daemon_id().expect("hosted PTY");
+    let initial = rt.state.terminal_handle(id).unwrap().to_owned();
+    let summary = "Please check the file".to_owned();
+    c.board_post(
+        board.page.clone(),
+        BoardPostRequest {
+            from: initial.clone(),
+            session_id: Some(session_id.to_string()),
+            to: vec!["human".into()],
+            reply_to: None,
+            refs: vec![],
+            summary: summary.clone(),
+            body: summary,
+        },
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.latest_seq == 1)));
+    rt.update(|s, _| {
+        s.board_filter_member(&initial);
+        s.board_composer_to_field().text = format!("@{initial},other01");
+        s.board_composer_body_field().text = "in progress".into();
+    });
+    let report = BoardMemberStatus {
+        agent: "Review Agent".into(),
+        task: "Read the draft".into(),
+        state: BoardActivity::Review,
+    };
+    c.board_status(board.page.clone(), session_id, Some(report))
+        .unwrap();
+    assert!(wait(&mut rt, |s| s.board_ui.composer_to.text
+        == "reviewagent01,other01"));
+    assert_eq!(
+        rt.state.board_ui.participant.as_deref(),
+        Some("reviewagent01")
+    );
+    assert_eq!(rt.state.board_ui.composer_body.text, "in progress");
+    assert!(rt.find("board-msg-toggle-1").is_some());
+    rt.update(|s, _| s.board_reply_to(1, &initial));
+    assert_eq!(rt.state.board_ui.composer_to.text, "reviewagent01");
+    rt.update(|s, _| {
+        s.board_composer_to_field().text.clear();
+        s.board_post_message();
+    });
+    assert!(rt.state.board_ui.error.is_some());
+    assert_eq!(
+        c.board_show(board.page.clone(), Some(0), false, false)
+            .unwrap()
+            .latest_seq,
+        1
+    );
+    rt.update(|s, _| {
+        s.board_composer_to_field().text = " @Review Agent 01 ".into();
+        s.board_post_message();
+    });
+    assert!(wait(&mut rt, |s| !s.board_ui.busy));
+    let snap = c
+        .board_show(board.page.clone(), Some(2), false, true)
+        .unwrap();
+    assert_eq!(snap.messages[1].to, ["reviewagent01"]);
+    assert_eq!(
+        snap.messages[1].recipient_sessions["reviewagent01"],
+        session_id
+    );
+    assert_eq!(snap.messages[1].reply_to, Some(1));
+    rt.update(|s, _| s.board_reply_to(2, "human"));
+    assert_eq!(rt.state.board_ui.composer_to.text, "reviewagent01");
+}
+
+#[test]
+fn hosted_handle_rename_does_not_commit_on_rejection_or_require_an_open_inspector() {
+    let board = Workspace::new();
+    let mut rt = board.open();
+    let mut c = board.client();
+    let tab = rt.state.focused_session().unwrap();
+    let id = tab.id;
+    let session = tab.daemon_id().expect("hosted PTY");
+    let initial = rt.state.terminal_handle(id).unwrap().to_owned();
+    // This other PTY belongs to a separate client. The GUI cannot reject the
+    // duplicate from its tab metadata, so this exercises the actual RPC error.
+    let other = c
+        .create(retty_daemon::CreateSpec {
+            cwd: Some(board.dir.path().to_path_buf()),
+            shell: Some("/bin/sh".into()),
+            args: Vec::new(),
+            size: retty_daemon::Size { rows: 24, cols: 80 },
+            env: vec![
+                ("RETTY_WORKSPACE_ID".into(), board.page.clone()),
+                ("RETTY_HANDLE".into(), "other01".into()),
+            ],
+            scrollback: None,
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.set_workspace_inspector_tab(crate::board::WorkspaceInspectorTab::Settings);
+        s.notice = None;
+        s.tab_renaming_handle = true;
+        s.tab_renaming = Some((id, rune::TextEdit::new("Other 01")));
+        assert!(s.commit_tab_rename());
+        assert_eq!(s.terminal_handle(id), Some(initial.as_str()));
+    });
+    assert!(wait(&mut rt, |s| s.notice.is_some()));
+    assert_eq!(rt.state.terminal_handle(id), Some(initial.as_str()));
+    assert!(!rt.state.terminal_handle_manual(id));
+    assert_eq!(
+        c.snapshot(session, 0).unwrap().session.handle.as_deref(),
+        Some(initial.as_str())
+    );
+    c.close(other.id).unwrap();
+    rt.update(|s, _| {
+        s.tab_renaming_handle = true;
+        s.tab_renaming = Some((id, rune::TextEdit::new("Other 01")));
+        assert!(s.commit_tab_rename());
+    });
+    assert!(wait(&mut rt, |s| s.terminal_handle(id) == Some("other01")
+        && s.terminal_handle_manual(id)));
+    assert!(c.snapshot(session, 0).unwrap().session.handle_manual);
+}

@@ -16,8 +16,8 @@ Sessions:
   retty observe SESSION_ID         follow a read-only terminal screen (Ctrl+C to leave)
 
 Workspace Blackboard:
-  retty board <show|search|read|pin|post|wait|pause|resume|done|archive|limit|tail>
-                                   shared workspace blackboard for multi-agent handoff & review
+  retty board <show|status|task|inbox|ack|search|read|post|wait|pause|resume|done|archive|limit|tail>
+                                   shared workspace blackboard (pinned task + public discussion)
 
 File Transfer:
   retty send [--to NODE] [--json] [--] FILE...
@@ -1050,8 +1050,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let mut handle = std::env::var("RETTY_HANDLE")
         .ok()
         .or_else(|| std::env::var("RETTY_AGENT_NAME").ok())
-        .map(|s| s.trim().trim_start_matches('@').to_owned())
-        .filter(|s| !s.is_empty());
+        .and_then(|s| crate::handles::normalize_handle(&s).ok());
     let workspace_id = std::env::var("RETTY_WORKSPACE_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1078,7 +1077,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         daemon_protocol = Some(info.protocol);
         if let Some(sid) = session_id.as_deref()
             && let Ok(parsed) = uuid::Uuid::parse_str(sid)
-            && let Ok(sessions) = client.list()
+            && let Ok(sessions) = client.list_cached()
             && let Some(live) = sessions
                 .into_iter()
                 .find(|s| s.id == parsed)

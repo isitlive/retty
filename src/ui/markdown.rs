@@ -1,9 +1,10 @@
-//! Lightweight Rune-native Markdown renderer for Blackboard pins and expanded messages.
+//! Lightweight Rune-native Markdown renderer for the Blackboard task and expanded posts.
 //!
 //! Pure UI projection (zero I/O, zero WebView): renders headings, fenced code blocks,
 //! blockquotes, unordered/ordered lists, task checkboxes, horizontal rules, and clean
 //! wrapped paragraphs with inline code/bold readability.
 
+#[cfg(unix)]
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,6 +199,7 @@ pub(super) fn parse_markdown(source: &str) -> Vec<MdBlock> {
     blocks
 }
 
+#[cfg(unix)]
 fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
     let trimmed = raw.trim();
     // Standalone inline code line renders in a crisp monospace badge.
@@ -265,6 +267,7 @@ fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
         .wrap_anywhere()
 }
 
+#[cfg(unix)]
 pub(super) fn render_markdown(ui: &Ui, key_prefix: &str, source: &str) -> El {
     let blocks = parse_markdown(source);
     let mut root = col().key(format!("{key_prefix}-md")).w_full().gap(6.);

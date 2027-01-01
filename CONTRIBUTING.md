@@ -70,7 +70,7 @@ cargo check --workspace --locked
 | --- | --- |
 | `core/`（`retty-core`） | 纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`） |
 | `src/`（`retty`） | Rune 原生桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，承载 `retty-vt` 与 GPU 渲染数据面） |
-| `daemon/`（`retty-daemon`） | 协议 22 单机/远端守护进程（`HostMux` / `pty-holder` / Workspace 黑板 `boards` / `outbox` / `cache` / `inbox` / Mesh Relay / CLI 与 `retty skill`） |
+| `daemon/`（`retty-daemon`） | 协议 23 单机/远端守护进程（`HostMux` / `pty-holder` / Workspace 黑板 `boards` / `outbox` / `cache` / `inbox` / Mesh Relay / CLI 与 `retty skill`） |
 | `vt/`（`retty-vt`） | 零 UI 依赖的 VT100/ANSI/OSC 解析器与软折行重排 |
 | `net/`（`retty-net`） | `#![forbid(unsafe_code)]` 链接识别、端口转发、反向混合代理与 Blind Relay |
 | `i18n/app/` | 桌面端中英文案（`zh-CN.json`、`en.json`，`build.rs` 编译期校验键集一致） |

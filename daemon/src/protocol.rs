@@ -20,7 +20,7 @@ pub(crate) const MUX_ENDED_FRAME: u8 = 0x85;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        22
+        23
     };
 }
 
@@ -240,9 +240,16 @@ pub struct SessionInfo {
     /// `None` when served by an older daemon/holder (desktop treats as `Unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<SessionNetworkInfo>,
-    /// Terminal signature handle (e.g. `otter`, `mochi`) used as default Blackboard identity.
+    /// Terminal signature handle (e.g. `term01`, `claudecode01`) used as default Blackboard identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// True when the handle was explicitly pinned by the user (or explicit `RETTY_HANDLE`),
+    /// preventing automatic reassignment on `retty board status --agent`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handle_manual: bool,
+    /// True while this terminal currently has an active self-reported agent status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_active: bool,
     /// Retty workspace ID (`RETTY_WORKSPACE_ID`) owning this terminal session, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
@@ -338,7 +345,12 @@ pub(crate) enum Request {
         delta: bool,
     },
     Credit,
-    List,
+    /// Roster and identity queries only need the cached metadata. Avoid
+    /// probing every child process's current directory for these requests.
+    List {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cached: bool,
+    },
     /// Only metadata uses JSON. A successful offer or fetch reserves this
     /// socket for exactly the declared number of binary bytes.
     Offer {
@@ -503,46 +515,79 @@ pub(crate) enum Request {
         id: SessionId,
         ms: u64,
     },
-    /// Protocol 22: returns workspace blackboard anchors, pins, and recent message index.
+    /// Private holder update, serialized by the public daemon alongside identity allocation.
+    SetSessionHandle {
+        id: SessionId,
+        handle: String,
+        manual: bool,
+        agent_active: bool,
+    },
+    /// Returns the workspace task and recent discussion.
     BoardShow {
         board: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tail: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pin: Option<String>,
+        #[serde(default)]
+        task_only: bool,
         #[serde(default)]
         full: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archive: Option<String>,
     },
-    /// Protocol 22: reads specific messages, ranges, pagination windows, causal chains, or a pin.
+    /// Reads specific posts, pagination windows, causal chains, or the task.
     BoardRead {
         board: String,
+        session_id: Option<SessionId>,
         query: crate::board::BoardReadQuery,
     },
-    /// Protocol 22: searches pins and message history by text and structured filters.
+    /// Searches the task and post history.
     BoardSearch {
         board: String,
         query: crate::board::BoardSearchQuery,
     },
-    /// Protocol 22: updates or removes a pinned anchor (`goal`/`rules`) or named pin card.
-    BoardPin {
+    /// Edits the task and optionally dispatches it in one write.
+    BoardTask {
         board: String,
-        pin: crate::board::BoardPinOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_epoch: Option<u64>,
+        task: crate::board::BoardTaskOp,
     },
-    /// Protocol 22: appends a structured message with Markdown body to a workspace blackboard.
+    /// Publishes a post with a Markdown body.
     BoardPost {
         board: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_epoch: Option<u64>,
         post: crate::board::BoardPostRequest,
     },
-    /// Protocol 22: blocks without polling until matching board messages, anchor updates, or lifecycle stop.
+    /// Waits for addressed posts, optional task updates, or lifecycle stop.
     BoardWait {
         board: String,
+        session_id: Option<SessionId>,
         wait: crate::board::BoardWaitRequest,
+    },
+    /// Protocol 23: report activity and allocate a session name on first self-identification.
+    BoardStatus {
+        board: String,
+        session_id: SessionId,
+        status: Option<crate::board::BoardMemberStatus>,
+    },
+    /// A desktop observer never registers as a message recipient.
+    BoardWatch {
+        board: String,
+        revision: u64,
+    },
+    BoardAck {
+        board: String,
+        session_id: Option<SessionId>,
+        reader: String,
+        epoch: u64,
+        seqs: Vec<u64>,
     },
     /// Protocol 22: pauses, resumes, marks done, configures round limit, or archives a blackboard.
     BoardControl {
         board: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_epoch: Option<u64>,
         control: crate::board::BoardControlOp,
     },
 }
@@ -666,9 +711,12 @@ pub(crate) enum Response {
     BoardSnapshot(crate::board::BoardSnapshot),
     BoardRead(crate::board::BoardReadResult),
     BoardSearch(crate::board::BoardSearchResult),
-    BoardPin(crate::board::BoardPinResult),
+    BoardTask(crate::board::BoardTaskResult),
     BoardPosted(crate::board::BoardPostedResult),
     BoardWait(crate::board::BoardWaitResult),
+    BoardMember(crate::board::BoardMember),
+    BoardAck(Vec<u64>),
+    BoardChange(crate::board::BoardChange),
     BoardControl(crate::board::BoardControlResult),
     Ack,
     Error { code: ErrorCode, message: String },
@@ -985,7 +1033,7 @@ mod tests {
 
     #[test]
     fn truncated_and_malformed() {
-        let bytes = encode(&Request::List, REQUEST_LIMIT).unwrap();
+        let bytes = encode(&Request::List { cached: false }, REQUEST_LIMIT).unwrap();
         let err =
             read_message::<Request>(&mut &bytes[..bytes.len() - 1], REQUEST_LIMIT).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);

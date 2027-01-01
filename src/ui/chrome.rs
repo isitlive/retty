@@ -49,6 +49,7 @@ pub(super) fn terminal_mark(ui: &Ui) -> Option<rune::Color> {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn file_mark(ui: &Ui) -> Option<rune::Color> {
     let counts = ui.attention?;
     if counts.failed_files > 0 {
@@ -74,6 +75,39 @@ pub(super) fn badge_count_text(count: usize) -> String {
     } else {
         count.to_string()
     }
+}
+
+#[cfg(unix)]
+fn work_inbox_badge(ui: &Ui, state: &AppState) -> Option<El> {
+    let (count, tone) = file_badge(ui)?;
+    let title = tr!(ui, "control.tabInbox");
+    let summary = attention_summary(ui, false, true);
+    Some(
+        button(ui, row())
+            .key("work-inbox-badge")
+            .role("button")
+            .label(tooltip::lines([title, summary.as_str()]))
+            .help(tooltip::lines([
+                tooltip::action_for(title, state, ShortcutAction::OpenInbox),
+                summary,
+            ]))
+            .shrink_by(0.)
+            .h(28.)
+            .px(7.)
+            .gap(4.)
+            .center_y()
+            .radius(7.)
+            .fill(tone.alpha(if ui.dark { 0.14 } else { 0.10 }))
+            .hover(tone.alpha(if ui.dark { 0.22 } else { 0.17 }))
+            .on_press(|s: &mut AppState| s.open_file_notifications())
+            .child(symbol(&INBOX, 14., tone).shrink_by(0.))
+            .child(
+                text(badge_count_text(count))
+                    .font(label_font(11.5, 650.).mono())
+                    .color(tone)
+                    .nowrap(),
+            ),
+    )
 }
 
 pub(super) fn attention_summary(ui: &Ui, terminals: bool, files: bool) -> String {
@@ -187,7 +221,7 @@ fn context_button(ui: &Ui, state: &AppState, bar: Bar) -> El {
     };
     let mut label = format!("{title} · {context}");
     let (help, marker) = if work {
-        let summary = attention_summary(ui, true, true);
+        let summary = attention_summary(ui, true, false);
         let mut lines = vec![tooltip::action_for(
             title,
             state,
@@ -204,17 +238,7 @@ fn context_button(ui: &Ui, state: &AppState, bar: Bar) -> El {
                 ShortcutAction::NextAttention,
             ));
         }
-        #[cfg(unix)]
-        if file_mark(ui).is_some() {
-            lines.push(tooltip::action_for(
-                tr!(ui, "control.tabInbox"),
-                state,
-                ShortcutAction::OpenInbox,
-            ));
-        }
-        let marker = terminal_mark(ui)
-            .or_else(|| file_mark(ui))
-            .map(|tone| ("control-attention-dot", tone));
+        let marker = terminal_mark(ui).map(|tone| ("control-attention-dot", tone));
         (tooltip::lines(lines), marker)
     } else {
         if back_to.is_none()
@@ -306,7 +330,7 @@ fn context_button(ui: &Ui, state: &AppState, bar: Bar) -> El {
     action
 }
 
-pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -> El {
+pub(super) fn vertical_context_controls(ui: &Ui, state: &AppState, avail_w: f32) -> El {
     let machine_entry = state.config.machine(state.current_machine_id());
     let is_local = machine_entry.is_none_or(|m| m.is_local());
     let machine = machine_entry
@@ -319,7 +343,7 @@ pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -
         page.to_owned()
     };
     let title = tr!(ui, "control.tabGraph");
-    let summary = attention_summary(ui, true, true);
+    let summary = attention_summary(ui, true, false);
     let mut label = format!("{title} · {machine} · {page}");
     let mut lines = vec![
         tooltip::action_for(title, state, ShortcutAction::QuickSwitch),
@@ -336,17 +360,13 @@ pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -
             ShortcutAction::NextAttention,
         ));
     }
+    let marker = terminal_mark(ui).map(|tone| ("control-attention-dot", tone));
     #[cfg(unix)]
-    if file_mark(ui).is_some() {
-        lines.push(tooltip::action_for(
-            tr!(ui, "control.tabInbox"),
-            state,
-            ShortcutAction::OpenInbox,
-        ));
-    }
-    let marker = terminal_mark(ui)
-        .or_else(|| file_mark(ui))
-        .map(|tone| ("control-attention-dot", tone));
+    let files = work_inbox_badge(ui, state);
+    #[cfg(not(unix))]
+    let files: Option<El> = None;
+    // Allow for the widest count (99+) before adding the secondary machine name.
+    let avail_w = avail_w - if files.is_some() { 60. } else { 0. };
     let show_machine_tag =
         !is_local && state.machine_home.is_none() && machine != page && avail_w >= 200.;
     let mut btn = button(ui, row())
@@ -392,12 +412,18 @@ pub(super) fn vertical_context_button(ui: &Ui, state: &AppState, avail_w: f32) -
                 .truncate_fade(),
         );
     }
-    btn
+    row()
+        .grow(1.)
+        .min_w(0.)
+        .center_y()
+        .gap(5.)
+        .child(btn)
+        .children(files)
 }
 
 pub(super) fn title_bar(ui: &Ui, state: &AppState, bar: Bar) -> El {
     let chrome = ui.panel.chrome;
-    row()
+    let title = row()
         .key(if bar == Bar::Work {
             "terminal-tabs"
         } else {
@@ -414,13 +440,19 @@ pub(super) fn title_bar(ui: &Ui, state: &AppState, bar: Bar) -> El {
         .center_y()
         .gap(5.)
         .fill(ui.bg)
-        .child(context_button(ui, state, bar))
-        .child(
-            el().inert()
-                .shrink_by(0.)
-                .w(1.)
-                .h(14.)
-                .mx(2.)
-                .fill(ui.border),
-        )
+        .child(context_button(ui, state, bar));
+    #[cfg(unix)]
+    let title = if bar == Bar::Work {
+        title.children(work_inbox_badge(ui, state))
+    } else {
+        title
+    };
+    title.child(
+        el().inert()
+            .shrink_by(0.)
+            .w(1.)
+            .h(14.)
+            .mx(2.)
+            .fill(ui.border),
+    )
 }

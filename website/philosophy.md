@@ -8,7 +8,7 @@ Retty 的定位非常明确：**一个跨机器、持久化、专为「人 + 任
 
 ### 1. 跨机持久传输与零配置部署
 
-桌面端基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染，零 Electron、零 WebView。连接远端 Linux 服务器时，Retty 直接复用系统 OpenSSH，上传内嵌的静态 musl `retty-daemon`（`x86_64` / `aarch64`，协议 `22`）：
+桌面端基于 Rust 与 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染，零 Electron、零 WebView。连接远端 Linux 服务器时，Retty 直接复用系统 OpenSSH，上传内嵌的静态 musl `retty-daemon`（`x86_64` / `aarch64`，协议 `23`）：
 
 - 远端**无需预装 Rust**、无需 `root` 权限、无需注册 `systemd` 服务，也不修改用户的 `.bashrc` / `.zshrc`；
 - 守护进程只监听远端用户目录 `~/.retty/remote/` 下的私有 Unix socket，不开放任何公网端口；

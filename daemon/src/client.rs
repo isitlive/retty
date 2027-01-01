@@ -94,7 +94,15 @@ impl Client {
     }
 
     pub fn list(&mut self) -> io::Result<Vec<SessionInfo>> {
-        match self.call(&Request::List)? {
+        self.list_sessions(false)
+    }
+
+    pub(crate) fn list_cached(&mut self) -> io::Result<Vec<SessionInfo>> {
+        self.list_sessions(true)
+    }
+
+    fn list_sessions(&mut self, cached: bool) -> io::Result<Vec<SessionInfo>> {
+        match self.call(&Request::List { cached })? {
             Response::Sessions(list) => {
                 for session in &list {
                     session.size.validate()?;
@@ -315,24 +323,24 @@ impl Client {
         &mut self,
         board: String,
         tail: Option<usize>,
-        pin: Option<String>,
+        task_only: bool,
         full: bool,
     ) -> io::Result<crate::BoardSnapshot> {
-        self.board_show_archive(board, tail, pin, full, None)
+        self.board_show_archive(board, tail, task_only, full, None)
     }
 
     pub fn board_show_archive(
         &mut self,
         board: String,
         tail: Option<usize>,
-        pin: Option<String>,
+        task_only: bool,
         full: bool,
         archive: Option<String>,
     ) -> io::Result<crate::BoardSnapshot> {
         match self.call(&Request::BoardShow {
             board,
             tail,
-            pin,
+            task_only,
             full,
             archive,
         })? {
@@ -341,40 +349,56 @@ impl Client {
         }
     }
 
-    /// Fetches a complete board snapshot (anchors, pins, and all messages without truncation),
+    /// Fetches a complete board snapshot (the task and all messages without truncation),
     /// optionally targeting an immutable archive snapshot.
     pub fn board_export_snapshot(
         &mut self,
         board: String,
         archive: Option<String>,
     ) -> io::Result<crate::BoardSnapshot> {
-        let mut snap =
-            self.board_show_archive(board.clone(), Some(0), None, false, archive.clone())?;
-        let mut all_messages = Vec::with_capacity(snap.total_messages);
-        let mut cursor = 0u64;
-        for _ in 0..1024 {
-            let page = self.board_read(
-                board.clone(),
-                crate::BoardReadQuery {
-                    after: Some(cursor),
-                    archive: archive.clone(),
-                    limit: Some(50),
-                    index_only: false,
-                    ..Default::default()
-                },
-            )?;
-            let last_seq = page.messages.last().map(|m| m.seq);
-            all_messages.extend(page.messages);
-            if !page.has_more {
-                break;
+        // Bound each scan to the initial tail. Concurrent appends can be
+        // picked up by the next watch. Never splice together different rounds
+        // or silently export a partial history after a concurrent deletion.
+        for _ in 0..3 {
+            let mut snap =
+                self.board_show_archive(board.clone(), Some(0), false, false, archive.clone())?;
+            let mut cursor = 0;
+            snap.messages.clear();
+            // Silent task saves advance the wait cursor without creating a post.
+            while snap.messages.len() < snap.total_messages {
+                let page = self.board_read(
+                    board.clone(),
+                    crate::BoardReadQuery {
+                        after: Some(cursor),
+                        archive: archive.clone(),
+                        limit: Some(crate::board::MAX_QUERY_LIMIT),
+                        ..Default::default()
+                    },
+                )?;
+                if page.epoch != snap.epoch {
+                    break;
+                }
+                let previous = cursor;
+                for message in page
+                    .messages
+                    .into_iter()
+                    .take_while(|m| m.seq <= snap.latest_seq)
+                {
+                    cursor = message.seq;
+                    snap.messages.push(message);
+                }
+                if cursor <= previous || !page.has_more {
+                    break;
+                }
             }
-            match last_seq {
-                Some(seq) if seq > cursor => cursor = seq,
-                _ => break,
+            if snap.messages.len() == snap.total_messages {
+                return Ok(snap);
             }
         }
-        snap.messages = all_messages;
-        Ok(snap)
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "board changed during export, retry the operation",
+        ))
     }
 
     pub fn board_read(
@@ -382,7 +406,20 @@ impl Client {
         board: String,
         query: crate::BoardReadQuery,
     ) -> io::Result<crate::BoardReadResult> {
-        match self.call(&Request::BoardRead { board, query })? {
+        self.board_read_for_session(board, query, None)
+    }
+
+    pub fn board_read_for_session(
+        &mut self,
+        board: String,
+        query: crate::BoardReadQuery,
+        session_id: Option<SessionId>,
+    ) -> io::Result<crate::BoardReadResult> {
+        match self.call(&Request::BoardRead {
+            board,
+            query,
+            session_id,
+        })? {
             Response::BoardRead(res) => Ok(res),
             other => Err(unexpected(other)),
         }
@@ -399,13 +436,27 @@ impl Client {
         }
     }
 
-    pub fn board_pin(
+    pub fn board_task(
         &mut self,
         board: String,
-        pin: crate::BoardPinOp,
-    ) -> io::Result<crate::BoardPinResult> {
-        match self.call(&Request::BoardPin { board, pin })? {
-            Response::BoardPin(res) => Ok(res),
+        task: crate::BoardTaskOp,
+    ) -> io::Result<crate::BoardTaskResult> {
+        self.board_task_at(board, None, task)
+    }
+
+    /// Reject a stale edit if the board has been cleared or archived.
+    pub fn board_task_at(
+        &mut self,
+        board: String,
+        expect_epoch: Option<u64>,
+        task: crate::BoardTaskOp,
+    ) -> io::Result<crate::BoardTaskResult> {
+        match self.call(&Request::BoardTask {
+            board,
+            expect_epoch,
+            task,
+        })? {
+            Response::BoardTask(res) => Ok(res),
             other => Err(unexpected(other)),
         }
     }
@@ -415,7 +466,21 @@ impl Client {
         board: String,
         post: crate::BoardPostRequest,
     ) -> io::Result<crate::BoardPostedResult> {
-        match self.call(&Request::BoardPost { board, post })? {
+        self.board_post_at(board, None, post)
+    }
+
+    /// Reject a stale edit if the board has been cleared or archived.
+    pub fn board_post_at(
+        &mut self,
+        board: String,
+        expect_epoch: Option<u64>,
+        post: crate::BoardPostRequest,
+    ) -> io::Result<crate::BoardPostedResult> {
+        match self.call(&Request::BoardPost {
+            board,
+            expect_epoch,
+            post,
+        })? {
             Response::BoardPosted(res) => Ok(res),
             other => Err(unexpected(other)),
         }
@@ -424,13 +489,28 @@ impl Client {
     pub fn board_wait(
         &mut self,
         board: String,
+        wait: crate::BoardWaitRequest,
+    ) -> io::Result<crate::BoardWaitResult> {
+        self.board_wait_for_session(board, wait, None)
+    }
+
+    /// Follow a terminal through renames. Explicitly watching a different address
+    /// or the complete public timeline leaves the subscription name-based.
+    pub fn board_wait_for_session(
+        &mut self,
+        board: String,
         mut wait: crate::BoardWaitRequest,
+        session_id: Option<crate::SessionId>,
     ) -> io::Result<crate::BoardWaitResult> {
         wait.timeout_secs = wait.timeout_secs.min(crate::board::MAX_WAIT_TIMEOUT_SECS);
         let _ = self.stream.set_read_timeout(Some(Duration::from_secs(
             wait.timeout_secs.saturating_add(15),
         )));
-        let res = self.call(&Request::BoardWait { board, wait });
+        let res = self.call(&Request::BoardWait {
+            board,
+            wait,
+            session_id,
+        });
         let _ = self.stream.set_read_timeout(Some(Duration::from_secs(15)));
         match res? {
             Response::BoardWait(out) => Ok(out),
@@ -438,12 +518,90 @@ impl Client {
         }
     }
 
+    /// Mark explicit message numbers in a single round as read. Already read,
+    /// self-authored, and unrelated posts never count as new acknowledgements.
+    pub fn board_ack(
+        &mut self,
+        board: String,
+        reader: String,
+        epoch: u64,
+        seqs: Vec<u64>,
+    ) -> io::Result<Vec<u64>> {
+        self.board_ack_for_session(board, reader, None, epoch, seqs)
+    }
+
+    pub fn board_ack_for_session(
+        &mut self,
+        board: String,
+        reader: String,
+        session_id: Option<SessionId>,
+        epoch: u64,
+        seqs: Vec<u64>,
+    ) -> io::Result<Vec<u64>> {
+        match self.call(&Request::BoardAck {
+            board,
+            session_id,
+            reader,
+            epoch,
+            seqs,
+        })? {
+            Response::BoardAck(updated) => Ok(updated),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn board_status(
+        &mut self,
+        board: String,
+        session_id: SessionId,
+        status: Option<crate::BoardMemberStatus>,
+    ) -> io::Result<crate::BoardMember> {
+        match self.call(&Request::BoardStatus {
+            board,
+            session_id,
+            status,
+        })? {
+            Response::BoardMember(member) => Ok(member),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Park until either content or the roster changes. Only use a revision
+    /// advertised by a live snapshot. Closing the handle cancels this request.
+    pub fn board_watch(&mut self, board: String, revision: u64) -> io::Result<crate::BoardChange> {
+        self.stream.set_read_timeout(None)?;
+        let result = self
+            .call(&Request::BoardWatch { board, revision })
+            .and_then(|response| match response {
+                Response::BoardChange(change) => Ok(change),
+                Response::Ack => Ok(crate::BoardChange::Refresh),
+                other => Err(unexpected(other)),
+            });
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(15)))?;
+        result
+    }
+
     pub fn board_control(
         &mut self,
         board: String,
         control: crate::BoardControlOp,
     ) -> io::Result<crate::BoardControlResult> {
-        match self.call(&Request::BoardControl { board, control })? {
+        self.board_control_at(board, None, control)
+    }
+
+    /// Reject a stale edit if the board has been cleared or archived.
+    pub fn board_control_at(
+        &mut self,
+        board: String,
+        expect_epoch: Option<u64>,
+        control: crate::BoardControlOp,
+    ) -> io::Result<crate::BoardControlResult> {
+        match self.call(&Request::BoardControl {
+            board,
+            expect_epoch,
+            control,
+        })? {
             Response::BoardControl(res) => Ok(res),
             other => Err(unexpected(other)),
         }
@@ -727,7 +885,7 @@ impl Client {
         Self::connect(path)?.download(expected, offset, write)
     }
 
-    /// Allows a view to interrupt a stalled download, independent of the
+    /// Allows a view to interrupt a board watch or download, independent of the
     /// terminal or outbox subscription on the same machine.
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
         Ok(ShutdownHandle(self.stream.try_clone()?, Default::default()))

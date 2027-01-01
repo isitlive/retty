@@ -508,6 +508,10 @@ impl AppState {
     }
 
     pub fn close_panel(&mut self) {
+        #[cfg(unix)]
+        if self.inbox_open() {
+            self.inbox.finish_history_visit();
+        }
         let was_control_plane = matches!(self.panel, Panel::Overview { .. } | Panel::Settings(_));
         self.key_picker_id = self.key_picker_id.wrapping_add(1);
         self.clear_transient_overlays();
@@ -516,6 +520,7 @@ impl AppState {
         self.control_modal = None;
         self.server_other_modal = None;
         self.overview_select_hint = None;
+        self.overview_drag = None;
         self.tab_renaming = None;
         self.tab_renaming_handle = false;
         self.panel = Panel::None;
@@ -832,12 +837,17 @@ impl AppState {
     }
 
     pub(crate) fn open_control_tab(&mut self, tab: OverviewTab) {
+        #[cfg(unix)]
+        if tab != OverviewTab::Inbox && self.inbox_open() {
+            self.inbox.finish_history_visit();
+        }
         let prev_rank = self.control_tab_rank();
         let next_rank = Self::overview_tab_rank(tab);
         self.control_tab_dir = prev_rank.map_or(0, |prev| (next_rank - prev).signum());
         self.control_modal = None;
         self.server_other_modal = None;
         self.overview_select_hint = None;
+        self.overview_drag = None;
         self.tab_renaming = None;
         self.tab_renaming_handle = false;
         if let Panel::Overview {
@@ -904,11 +914,10 @@ impl AppState {
                 .unwrap_or_default(),
         ));
         let local_shell = Box::new(edit(machine.shell.clone().unwrap_or_default()));
-        if !matches!(self.panel, Panel::Overview { .. }) {
+        if !self.overview_graph_open() {
             self.open_control_tab(OverviewTab::Graph);
         }
-        if let Panel::Overview { tab, inspector, .. } = &mut self.panel {
-            *tab = OverviewTab::Graph;
+        if let Panel::Overview { inspector, .. } = &mut self.panel {
             *inspector = Some(OverviewInspector::Machine {
                 id: id.to_owned(),
                 local_cwd,
@@ -944,11 +953,10 @@ impl AppState {
             ],
             error: None,
         };
-        if !matches!(self.panel, Panel::Overview { .. }) {
+        if !self.overview_graph_open() {
             self.open_control_tab(OverviewTab::Graph);
         }
-        if let Panel::Overview { tab, inspector, .. } = &mut self.panel {
-            *tab = OverviewTab::Graph;
+        if let Panel::Overview { inspector, .. } = &mut self.panel {
             *inspector = Some(OverviewInspector::Page(Box::new(form)));
         }
         self.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(page_id.to_owned()));
@@ -1119,7 +1127,7 @@ impl AppState {
         }
         self.overview_detail_drag = None;
         self.overview_detail_at_limit = false;
-        self.overview_page_drag = None;
+        self.overview_drag = None;
         self.net_ui.close_controls();
         self.refocus_overview_graph();
     }
@@ -1195,6 +1203,16 @@ impl AppState {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn open_file_notifications(&mut self) {
+        let counts = self.inbox.notification_summary();
+        self.open_inbox();
+        // Open the direction responsible for the red badge first.
+        if counts.failed_uploads > 0 && counts.failed_downloads == 0 {
+            self.inbox.select(crate::inbox::Filter::Sent);
+        }
+    }
+
     #[cfg(all(unix, test))]
     pub fn open_inbox_with_filter(&mut self, filter: crate::inbox::Filter) {
         self.open_inbox();
@@ -1223,6 +1241,7 @@ impl AppState {
         self.control_modal = None;
         self.server_other_modal = None;
         self.overview_select_hint = None;
+        self.overview_drag = None;
         self.tab_renaming = None;
         self.tab_renaming_handle = false;
         self.open_settings_inner(false, None);
@@ -1233,6 +1252,10 @@ impl AppState {
         return_to_inbox: bool,
         return_to_overview: Option<Option<String>>,
     ) {
+        #[cfg(unix)]
+        if self.inbox_open() {
+            self.inbox.finish_history_visit();
+        }
         self.control_modal = None;
         self.server_other_modal = None;
         self.begin_panel();

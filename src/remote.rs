@@ -849,6 +849,8 @@ mod tests {
             capabilities: SessionCapabilities::default(),
             network: None,
             handle: None,
+            handle_manual: false,
+            agent_active: false,
             workspace_id: None,
         };
         let session_json = serde_json::to_value(&info).unwrap();

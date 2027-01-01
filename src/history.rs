@@ -302,6 +302,8 @@ mod tests {
                 capabilities: SessionCapabilities::CURRENT,
                 network: None,
                 handle: None,
+                handle_manual: false,
+                agent_active: false,
                 workspace_id: None,
             },
             offset,

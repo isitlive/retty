@@ -177,7 +177,12 @@ impl AppState {
                     |waker| link.open(info, waker),
                     Arc::clone(&state.wake),
                 ) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        session.seed_daemon_identity(
+                            info.handle.clone(),
+                            info.handle_manual,
+                            info.agent_active,
+                        );
                         state.sessions.push(session);
                         state.pages.entry(page.id).or_default().tabs.push(id);
                         Some(id)
@@ -264,7 +269,18 @@ impl AppState {
                             .filter(|path| path.is_dir())
                             .cloned()
                             .map_or(StartDirectory::Page, StartDirectory::Path);
-                        if let Ok(id) = self.spawn_terminal(page_id, self.grid[0], start_dir) {
+                        let preserved = runtime.tab_meta.get(daemon_id).and_then(|meta| {
+                            meta.handle_manual
+                                .then(|| meta.handle.clone().map(|h| (h, true)))
+                                .flatten()
+                        });
+                        if let Ok(id) = self.spawn_terminal_with_options(
+                            page_id,
+                            self.grid[0],
+                            start_dir,
+                            true,
+                            preserved,
+                        ) {
                             self.pages.entry(page_id.clone()).or_default().tabs.push(id);
                             by_daemon_id.insert(daemon_id.clone(), id);
                             if let Some(resume) = runtime.session_resumes.get(daemon_id)
@@ -295,15 +311,23 @@ impl AppState {
             for (key, meta) in &runtime.tab_meta {
                 if let Some(&id) = by_daemon_id.get(key) {
                     let mut restored = meta.clone();
-                    if restored.handle.is_none()
-                        && let Some(info) = infos.iter().find(|info| info.id.to_string() == *key)
-                    {
-                        restored.handle = info.handle.clone();
+                    if let Some(info) = infos.iter().find(|info| info.id.to_string() == *key) {
+                        if let Some(handle) = info
+                            .handle
+                            .as_deref()
+                            .and_then(|h| crate::handles::normalize_handle(h).ok())
+                            && (restored.handle.is_none() || !restored.handle_manual)
+                        {
+                            restored.handle = Some(handle);
+                        }
+                        if info.handle_manual {
+                            restored.handle_manual = true;
+                        }
                     }
                     view.tab_meta.insert(id, restored);
                 }
             }
-            // Ensure every restored tab has a unique readable signature handle.
+            // Ensure every restored tab has a unique lowercase numbered handle.
             let tab_ids: Vec<usize> = view.tabs.clone();
             for tab_id in tab_ids {
                 if view
@@ -314,17 +338,26 @@ impl AppState {
                 {
                     let from_daemon = infos
                         .iter()
-                        .find(|info| by_daemon_id.get(&info.id.to_string()) == Some(&tab_id))
-                        .and_then(|info| info.handle.clone());
-                    let handle = from_daemon.unwrap_or_else(|| {
-                        let used: Vec<&str> = view
-                            .tab_meta
-                            .values()
-                            .filter_map(|m| m.handle.as_deref())
-                            .collect();
-                        crate::handles::pick_unique_handle(used, crate::handles::random_seed())
-                    });
-                    view.tab_meta.entry(tab_id).or_default().handle = Some(handle);
+                        .find(|info| by_daemon_id.get(&info.id.to_string()) == Some(&tab_id));
+                    let (handle, handle_manual) = match from_daemon.and_then(|info| {
+                        info.handle
+                            .as_deref()
+                            .and_then(|h| crate::handles::normalize_handle(h).ok())
+                            .map(|h| (h, info.handle_manual))
+                    }) {
+                        Some(pair) => pair,
+                        None => {
+                            let used: Vec<&str> = view
+                                .tab_meta
+                                .values()
+                                .filter_map(|m| m.handle.as_deref())
+                                .collect();
+                            (crate::handles::allocate_handle(None, used), false)
+                        }
+                    };
+                    let meta = view.tab_meta.entry(tab_id).or_default();
+                    meta.handle = Some(handle);
+                    meta.handle_manual |= handle_manual;
                 }
             }
             // Old runtimes have no metadata and retain their exact tab order.

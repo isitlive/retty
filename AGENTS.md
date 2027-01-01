@@ -6,7 +6,7 @@
 
 - `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`）。
 - `src/`（`retty`）：Rune 桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，持有 `retty-vt` 与 GPU 渲染数据面）。
-- `daemon/`（`retty-daemon`）：协议 22 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace Blackboard）、`pty-holder`、`outbox` / `boards` / `cache` / `inbox`、Mesh Relay 与 CLI。
+- `daemon/`（`retty-daemon`）：协议 23 单机守护进程（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace Blackboard）、`pty-holder`、`outbox` / `boards` / `cache` / `inbox`、Mesh Relay 与 CLI。
 - `vt/`（`retty-vt`）：零 UI 依赖 VT100/ANSI/OSC 解析器与软折行重排（算子层）。
 - `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享与 Mesh Relay（算子层）。
 - `fuzz/`：`cargo-fuzz` 持续模糊测试目标（VT 解析、代理/Relay、协议帧解码与内联图形解析）。

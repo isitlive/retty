@@ -31,14 +31,17 @@ pub mod skill;
 mod transfer;
 
 pub use board::{
-    ANCHOR_GOAL, ANCHOR_RULES, BoardControlAction, BoardControlOp, BoardControlResult,
-    BoardExportMode, BoardLifecycle, BoardMember, BoardMessage, BoardMessageHit, BoardMessageView,
-    BoardPin, BoardPinHit, BoardPinOp, BoardPinResult, BoardPostRequest, BoardPostedResult,
-    BoardReadQuery, BoardReadResult, BoardSearchQuery, BoardSearchResult, BoardSearchScope,
-    BoardSnapshot, BoardWaitReason, BoardWaitRequest, BoardWaitResult, MessageKind,
+    BoardActivity, BoardChange, BoardControlAction, BoardControlOp, BoardControlResult,
+    BoardLifecycle, BoardMember, BoardMemberStatus, BoardMessage, BoardMessageHit,
+    BoardMessageView, BoardPostRequest, BoardPostedResult, BoardReadQuery, BoardReadResult,
+    BoardSearchQuery, BoardSearchResult, BoardSearchScope, BoardSnapshot, BoardTask, BoardTaskHit,
+    BoardTaskOp, BoardTaskResult, BoardWaitReason, BoardWaitRequest, BoardWaitResult,
     render_board_markdown,
 };
-pub use handles::{HANDLES, normalize_handle, pick_unique_handle, random_seed};
+pub use handles::{
+    DEFAULT_HANDLE_PREFIX, allocate_handle, handle_matches_preferred, normalize_handle,
+    normalize_handle_token,
+};
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{

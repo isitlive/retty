@@ -699,7 +699,8 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
         page_id.clone(),
         "zsh",
         "/home/hw/pkuhelper",
-        b"\x1b]0;Antigravity\x07",
+        // First \x07 terminates OSC 0; second \x07 is an explicit BEL that drives tab-bell-2.
+        b"\x1b]0;Antigravity\x07\x07",
     );
     let s3 = terminal::TerminalSession::preview(
         3,
@@ -713,6 +714,8 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
     let view = state.pages.entry(page_id).or_default();
     view.tabs = vec![1, 2, 3];
     view.active = Some(1);
+    view.tab_meta.entry(1).or_default().handle = Some("term01".into());
+    view.tab_meta.entry(2).or_default().handle = Some("term02".into());
     state.hosts.preview_connected(&host);
     let endpoint = state
         .connection_endpoint(state.config.machine(&host).unwrap())
@@ -741,14 +744,28 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
             .and_then(|e| e.text.as_deref())
     };
     assert_eq!(text_of("tab-label-1"), Some("retty"));
-    assert_eq!(
-        text_of("tab-sub-1"),
-        Some("Antigravity CLI · Design multi-agent")
+    assert_eq!(text_of("tab-sub-1"), Some("Design multi-agent"));
+    // Full raw OSC program title remains intact in the tab hover tooltip.
+    let tab1_help = elems
+        .iter()
+        .find(|e| e.key.as_deref() == Some("tab-label-1"))
+        .and_then(|e| e.help.as_deref())
+        .unwrap_or("");
+    assert!(
+        tab1_help.contains("Antigravity CLI · Design multi-agent"),
+        "full program title must stay in hover tooltip: {tab1_help:?}"
     );
     assert_eq!(text_of("tab-label-2"), Some("pkuhelper"));
     assert_eq!(text_of("tab-sub-2"), Some("Antigravity"));
     assert_eq!(text_of("tab-label-3"), Some("demo"));
     assert_eq!(text_of("tab-sub-3"), Some("zsh · ~/projects/demo"));
+
+    // Ordinary non-Agent tabs keep clean cards with no right-edge `@handle` pill (still in tooltip).
+    assert!(rt.find("tab-handle-1").is_none());
+    assert!(rt.presented("close-tab-1").is_some());
+    assert!(tab1_help.contains("(@term01)"));
+    // Bell on inactive tab 2 surfaces via the left bell icon without duplicating "终端响铃 · " on line 2.
+    assert!(rt.presented("tab-bell-2").is_some());
 
     // 2. Verify workspace switcher and two-line terminal cards share one calm vertical text spine.
     let (ctx_label, _) = rt.presented("work-context-label").unwrap();
@@ -815,18 +832,19 @@ fn vertical_tabs_scheme_a_aligns_vertical_spine_splits_agent_titles_and_supports
     );
     rt.pointer_up(blank_x + 16.0, blank_y + 6.0);
 
-    // Double-clicking the empty lower sidebar must NOT zoom/minimize (window_drag_only).
-    rt.frame(0.55);
-    rt.pointer_down(blank_x, blank_y);
-    rt.pointer_up(blank_x, blank_y);
-    rt.frame(0.6);
-    rt.pointer_down(blank_x, blank_y);
-    rt.pointer_up(blank_x, blank_y);
-    assert_eq!(
-        rt.take_titlebar_action(),
-        None,
-        "double-clicking empty sidebar body must not trigger titlebar zoom"
-    );
+    // AppKit takes over dragging on mouse-down. Linux waits for movement.
+    // Neither press in a stationary double-click may request titlebar zoom.
+    for elapsed in [0.55, 0.05] {
+        rt.frame(elapsed);
+        rt.pointer_down(blank_x, blank_y);
+        assert_eq!(
+            rt.take_titlebar_action(),
+            cfg!(target_os = "macos").then_some(rune::TitlebarAction::Drag),
+            "double-clicking empty sidebar body must not trigger titlebar zoom"
+        );
+        rt.pointer_up(blank_x, blank_y);
+        assert_eq!(rt.take_titlebar_action(), None);
+    }
 
     // Interactive children (tab cards) still keep their own presses without starting window drag.
     let (tab2_x, tab2_y) = rt.find("terminal-tab-2").unwrap();
@@ -909,22 +927,40 @@ fn vertical_cards_focus_highlight_switch_flash_and_action_toasts() {
     assert!(rt.presented(&format!("tab-active-bg-{first}")).is_some());
     assert!(rt.presented(&format!("tab-active-bar-{first}")).is_some());
 
-    // Flash clears cleanly once its duration elapses.
-    rt.frame(0.9);
+    // Flash clears cleanly once its crisp ~300ms duration elapses.
+    rt.frame(0.45);
     assert!(rt.state.switch_flash.is_none());
     assert!(
         rt.presented(&format!("pane-switch-pulse-{first}-{flash_seq}"))
             .is_none()
     );
 
-    // 3. Regaining window focus also flashes the active terminal perimeter.
+    // 3. Regaining OS window focus (Cmd+Tab) must NOT trigger a jarring full-pane switch flash,
+    //    while still recording focus regain for clipboard debounce.
     let now = rt.state.last_clock;
     rt.state.on_window_focus_changed(false, now);
     rt.state.on_window_focus_changed(true, now + 0.05);
     rt.frame(0.05);
-    assert_eq!(rt.state.switch_flash.map(|(id, _, _)| id), Some(first));
-    rt.frame(0.7);
     assert!(rt.state.switch_flash.is_none());
+
+    // Reduced motion keeps a brief calm static edge cue (~200ms) without sequence animation.
+    rt.state.config.reduce_motion = true;
+    press_button(&mut rt, &format!("terminal-tab-{second}"));
+    rt.frame(0.05);
+    let rm_seq = rt
+        .state
+        .switch_flash
+        .map(|(_, seq, _)| seq)
+        .expect("switch flash should still cue under reduced motion");
+    assert!(
+        rt.presented(&format!("pane-switch-pulse-{second}-{rm_seq}"))
+            .is_some()
+    );
+    rt.frame(0.25);
+    assert!(rt.state.switch_flash.is_none());
+    rt.state.config.reduce_motion = false;
+    press_button(&mut rt, &format!("terminal-tab-{first}"));
+    rt.frame(0.45);
 
     // 4. External clipboard change (e.g. text_input Cmd+C or local pbcopy) shows Copied toast
     //    only while window is focused and outside focus-regain / self-copy debounce windows.

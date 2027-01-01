@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
-pub const ANCHOR_GOAL: &str = "goal";
-pub const ANCHOR_RULES: &str = "rules";
 pub const BROADCAST_RECIPIENT: &str = "all";
 pub const WILDCARD_RECIPIENT: &str = "*";
 
@@ -26,7 +24,7 @@ pub const MAX_SUMMARY_BYTES: usize = 240;
 pub const MAX_REFS_PER_MSG: usize = 16;
 pub const MAX_REF_BYTES: usize = 256;
 pub const MAX_TO_RECIPIENTS: usize = 16;
-pub const MAX_EXTRA_PINS: usize = 8;
+const MAX_READERS_PER_MESSAGE: usize = 128;
 pub const MAX_MESSAGES_PER_BOARD: usize = 2_000;
 pub const MAX_BOARDS: usize = 128;
 pub const DEFAULT_MAX_ROUNDS: u32 = 10;
@@ -36,7 +34,7 @@ pub const MAX_QUERY_LIMIT: usize = 100;
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 60;
 pub const MAX_WAIT_TIMEOUT_SECS: u64 = 600;
 
-const BOARD_SCHEMA_VERSION: u32 = 1;
+const BOARD_SCHEMA_VERSION: u32 = 2;
 const MAX_BOARD_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BOARD_SERIALIZED_BYTES: usize = 12 * 1024 * 1024;
 const MAX_SYSTEM_AUDIT_HEADROOM: usize = 128;
@@ -68,53 +66,8 @@ impl BoardLifecycle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageKind {
-    Handoff,
-    Review,
-    Question,
-    Note,
-    Decision,
-    System,
-}
-
-impl MessageKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Handoff => "handoff",
-            Self::Review => "review",
-            Self::Question => "question",
-            Self::Note => "note",
-            Self::Decision => "decision",
-            Self::System => "system",
-        }
-    }
-
-    pub fn parse_user_kind(raw: &str) -> io::Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "handoff" => Ok(Self::Handoff),
-            "review" => Ok(Self::Review),
-            "question" => Ok(Self::Question),
-            "note" => Ok(Self::Note),
-            "decision" => Ok(Self::Decision),
-            _ => Err(invalid_input(
-                "invalid kind: expected one of handoff, review, question, note, decision",
-            )),
-        }
-    }
-
-    pub fn parse_filter_kind(raw: &str) -> io::Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" => Ok(Self::System),
-            _ => Self::parse_user_kind(raw),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardPin {
-    pub key: String,
+pub struct BoardTask {
     pub body: String,
     pub rev: u64,
     pub updated_at: u64,
@@ -134,7 +87,9 @@ pub struct BoardMessage {
     pub session_id: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
-    pub kind: MessageKind,
+    /// Bind direct mentions to the PTY that owned the address at publication.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recipient_sessions: BTreeMap<String, crate::SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,6 +97,84 @@ pub struct BoardMessage {
     pub summary: String,
     #[serde(default)]
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_by: Vec<String>,
+    /// Receipt index to session. Two successive owners of a name can each
+    /// acknowledge the same broadcast, while a renamed PTY can do so only once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    read_sessions: BTreeMap<usize, crate::SessionId>,
+}
+
+fn addressed_to(from: &str, to: &[String], recipient: &str) -> bool {
+    !from.eq_ignore_ascii_case(recipient)
+        && to.iter().any(|t| {
+            t.eq_ignore_ascii_case(recipient) || t.eq_ignore_ascii_case(BROADCAST_RECIPIENT)
+        })
+}
+
+impl BoardMessage {
+    fn in_inbox(&self, recipient: &str) -> bool {
+        addressed_to(&self.from, &self.to, recipient)
+    }
+
+    fn addressed_as<'a>(&'a self, reader: Reader<'a>) -> Option<&'a str> {
+        let Some(id) = reader.session else {
+            return addressed_to(&self.from, &self.to, reader.name).then_some(reader.name);
+        };
+        // A new holder of an author's old name can still read the public
+        // broadcasts. A renamed author cannot receive their own broadcasts.
+        let own = self
+            .session_id
+            .as_deref()
+            .and_then(|s| s.parse::<crate::SessionId>().ok())
+            .map_or_else(
+                || self.from.eq_ignore_ascii_case(reader.name),
+                |author| author == id,
+            );
+        if own {
+            return None;
+        }
+        if let Some((name, _)) = self.recipient_sessions.iter().find(|(_, sid)| **sid == id) {
+            return Some(name);
+        }
+        self.to
+            .iter()
+            .any(|name| {
+                name.eq_ignore_ascii_case(BROADCAST_RECIPIENT)
+                    || (name.eq_ignore_ascii_case(reader.name)
+                        && !self.recipient_sessions.contains_key(name))
+            })
+            .then_some(reader.name)
+    }
+
+    fn read_by_member(&self, reader: Reader<'_>) -> bool {
+        self.read_by.iter().enumerate().any(|(i, name)| {
+            match (reader.session, self.read_sessions.get(&i)) {
+                (Some(id), Some(bound)) => id == *bound,
+                _ => name.eq_ignore_ascii_case(reader.name),
+            }
+        })
+    }
+
+    fn record_read(&mut self, reader: Reader<'_>) -> io::Result<Option<String>> {
+        if self.read_by_member(reader) {
+            return Ok(None);
+        }
+        let Some(address) = self.addressed_as(reader).map(str::to_owned) else {
+            return Ok(None);
+        };
+        if self.read_by.len() >= MAX_READERS_PER_MESSAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("message #{} has reached its read receipt limit", self.seq),
+            ));
+        }
+        if let Some(id) = reader.session {
+            self.read_sessions.insert(self.read_by.len(), id);
+        }
+        self.read_by.push(address.clone());
+        Ok(Some(address))
+    }
 }
 
 /// Compact or full message projection returned by `show` and `read`.
@@ -154,7 +187,9 @@ pub struct BoardMessageView {
     pub session_id: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
-    pub kind: MessageKind,
+    /// Bind direct mentions to the PTY that owned the address at publication.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recipient_sessions: BTreeMap<String, crate::SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -163,9 +198,23 @@ pub struct BoardMessageView {
     pub body_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_by: Vec<String>,
 }
 
 impl BoardMessageView {
+    pub fn in_inbox(&self, recipient: &str) -> bool {
+        addressed_to(&self.from, &self.to, recipient)
+    }
+
+    pub fn unread_for(&self, recipient: &str) -> bool {
+        self.in_inbox(recipient)
+            && !self
+                .read_by
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(recipient))
+    }
+
     fn from_message(msg: &BoardMessage, include_body: bool) -> Self {
         Self {
             seq: msg.seq,
@@ -173,13 +222,59 @@ impl BoardMessageView {
             from: msg.from.clone(),
             session_id: msg.session_id.clone(),
             to: msg.to.clone(),
-            kind: msg.kind,
+            recipient_sessions: msg.recipient_sessions.clone(),
             reply_to: msg.reply_to,
             refs: msg.refs.clone(),
             summary: msg.summary.clone(),
             body_bytes: msg.body.len(),
             body: include_body.then(|| msg.body.clone()),
+            read_by: msg.read_by.clone(),
         }
+    }
+}
+
+/// A terminal reports its own work independently of the transport's wait state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardActivity {
+    #[default]
+    Working,
+    Blocked,
+    Review,
+    Done,
+    Idle,
+}
+
+impl BoardActivity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Review => "review",
+            Self::Done => "done",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMemberStatus {
+    pub agent: String,
+    pub task: String,
+    #[serde(default)]
+    pub state: BoardActivity,
+}
+
+impl BoardMemberStatus {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        for (label, text, limit) in [("agent", &self.agent, 80), ("task", &self.task, 512)] {
+            if text.trim().is_empty() || text.len() > limit || text.chars().any(char::is_control) {
+                return Err(invalid_input(format!(
+                    "{label} must be a nonempty single line of at most {limit} bytes"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -195,60 +290,38 @@ pub struct BoardMember {
     /// True when the backing PTY session is running on this daemon.
     #[serde(default)]
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BoardMemberStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub board_id: String,
+    /// Cursor for the live board. Immutable archives use zero and have no observers.
+    pub live_revision: u64,
+    /// Derived over the entire round, even when the inspector requested a short tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_unread: Option<usize>,
+    /// Changes on reset/archive, when old message numbers can be reused.
+    pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
     pub lifecycle: BoardLifecycle,
     pub latest_seq: u64,
     pub total_messages: usize,
-    pub handoff_rounds: u32,
+    pub agent_rounds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<BoardPin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rules: Option<BoardPin>,
-    #[serde(default)]
-    pub pins: Vec<BoardPin>,
+    pub task: Option<BoardTask>,
     #[serde(default)]
     pub messages: Vec<BoardMessageView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archives: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<BoardMember>,
-}
-
-/// Export formatting mode for [`render_board_markdown`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BoardExportMode {
-    /// Includes anchors, pins, a distilled Decisions section (when present), and full timeline.
-    #[default]
-    Full,
-    /// Includes only anchors, pins, and `decision` messages.
-    DecisionsOnly,
-}
-
-fn push_pin_markdown(out: &mut String, heading: &str, pin: &BoardPin) {
-    use std::fmt::Write as _;
-    let lock_tag = if pin.locked { " · locked" } else { "" };
-    let _ = writeln!(
-        out,
-        "{heading} {} (rev {} · by {}{lock_tag})\n",
-        pin.key, pin.rev, pin.updated_by
-    );
-    let trimmed = pin.body.trim();
-    if trimmed.is_empty() {
-        out.push_str("_(empty)_\n\n");
-    } else {
-        out.push_str(trimmed);
-        out.push_str("\n\n");
-    }
 }
 
 fn push_message_markdown(out: &mut String, msg: &BoardMessageView) {
@@ -264,12 +337,8 @@ fn push_message_markdown(out: &mut String, msg: &BoardMessageView) {
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "### #{} [{} -> {}] {}{reply} — {}\n",
-        msg.seq,
-        msg.from,
-        recipients,
-        msg.kind.as_str(),
-        msg.summary
+        "### #{} [{} -> {}]{reply} — {}\n",
+        msg.seq, msg.from, recipients, msg.summary
     );
     if !msg.refs.is_empty() {
         let _ = writeln!(out, "- Refs: `{}`\n", msg.refs.join("`, `"));
@@ -281,7 +350,7 @@ fn push_message_markdown(out: &mut String, msg: &BoardMessageView) {
 }
 
 /// Renders a live or archived [`BoardSnapshot`] into clean, portable Markdown.
-pub fn render_board_markdown(snapshot: &BoardSnapshot, mode: BoardExportMode) -> String {
+pub fn render_board_markdown(snapshot: &BoardSnapshot) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     match snapshot.archive.as_deref() {
@@ -304,59 +373,29 @@ pub fn render_board_markdown(snapshot: &BoardSnapshot, mode: BoardExportMode) ->
         snapshot.latest_seq
     );
 
-    if let Some(goal) = &snapshot.goal {
-        push_pin_markdown(&mut out, "##", goal);
+    if let Some(task) = &snapshot.task {
+        let lock = if task.locked { " · locked" } else { "" };
+        let _ = writeln!(
+            out,
+            "## Task (rev {} · by {}{lock})\n\n{}\n",
+            task.rev,
+            task.updated_by,
+            task.body.trim()
+        );
     }
-    if let Some(rules) = &snapshot.rules {
-        push_pin_markdown(&mut out, "##", rules);
-    }
-    if !snapshot.pins.is_empty() {
-        out.push_str("## Pinned Notes\n\n");
-        for pin in &snapshot.pins {
-            push_pin_markdown(&mut out, "###", pin);
-        }
-    }
-
-    let decisions: Vec<&BoardMessageView> = snapshot
-        .messages
-        .iter()
-        .filter(|m| m.kind == MessageKind::Decision)
-        .collect();
-    if !decisions.is_empty() {
-        out.push_str("## Decisions\n\n");
-        for msg in &decisions {
+    out.push_str("## Timeline\n\n");
+    if snapshot.messages.is_empty() {
+        out.push_str("_No messages recorded._\n");
+    } else {
+        for msg in &snapshot.messages {
             push_message_markdown(&mut out, msg);
         }
-    } else if mode == BoardExportMode::DecisionsOnly {
-        out.push_str("## Decisions\n\n_No decision messages recorded._\n\n");
     }
-
-    if mode == BoardExportMode::Full {
-        out.push_str("## Timeline\n\n");
-        if snapshot.messages.is_empty() {
-            out.push_str("_No messages recorded._\n");
-        } else {
-            for msg in &snapshot.messages {
-                if msg.kind == MessageKind::System {
-                    let _ = writeln!(
-                        out,
-                        "- #{} [system · {}] {}",
-                        msg.seq, msg.from, msg.summary
-                    );
-                } else {
-                    if out.ends_with('\n') && !out.ends_with("\n\n") {
-                        out.push('\n');
-                    }
-                    push_message_markdown(&mut out, msg);
-                }
-            }
-        }
-    }
-
     out.trim_end().to_owned() + "\n"
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardReadQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
@@ -368,19 +407,26 @@ pub struct BoardReadQuery {
     pub after: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<String>,
+    #[serde(default)]
+    pub task: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     #[serde(default)]
     pub index_only: bool,
+    /// Select direct mentions plus broadcasts before applying pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_for: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardReadResult {
     pub board_id: String,
+    #[serde(default)]
+    pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
     pub lifecycle: BoardLifecycle,
@@ -388,7 +434,7 @@ pub struct BoardReadResult {
     pub total_messages: usize,
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<BoardPin>,
+    pub task: Option<BoardTask>,
     #[serde(default)]
     pub messages: Vec<BoardMessageView>,
 }
@@ -398,7 +444,7 @@ pub struct BoardReadResult {
 pub enum BoardSearchScope {
     #[default]
     All,
-    Pins,
+    Task,
     Messages,
 }
 
@@ -406,16 +452,17 @@ impl BoardSearchScope {
     pub fn parse(raw: &str) -> io::Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" => Ok(Self::All),
-            "pins" | "pin" => Ok(Self::Pins),
+            "task" => Ok(Self::Task),
             "messages" | "message" | "stream" => Ok(Self::Messages),
             _ => Err(invalid_input(
-                "invalid --in scope: expected all, pins, or messages",
+                "invalid --in scope: expected all, task, or messages",
             )),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardSearchQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -423,8 +470,6 @@ pub struct BoardSearchQuery {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<MessageKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_filter: Option<String>,
     #[serde(default)]
@@ -436,8 +481,7 @@ pub struct BoardSearchQuery {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardPinHit {
-    pub key: String,
+pub struct BoardTaskHit {
     pub rev: u64,
     pub updated_by: String,
     pub locked: bool,
@@ -451,7 +495,6 @@ pub struct BoardMessageHit {
     pub from: String,
     #[serde(default)]
     pub to: Vec<String>,
-    pub kind: MessageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -468,15 +511,18 @@ pub struct BoardSearchResult {
     pub archive: Option<String>,
     pub latest_seq: u64,
     pub total_hits: usize,
-    #[serde(default)]
-    pub pin_hits: Vec<BoardPinHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hit: Option<BoardTaskHit>,
     #[serde(default)]
     pub message_hits: Vec<BoardMessageHit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardPinOp {
-    pub key: String,
+#[serde(deny_unknown_fields)]
+pub struct BoardTaskOp {
+    /// Empty saves silently. Otherwise the same transaction posts to these addresses.
+    #[serde(default)]
+    pub to: Vec<String>,
     #[serde(default)]
     pub remove: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -493,23 +539,27 @@ pub struct BoardPinOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardPinResult {
+pub struct BoardTaskResult {
     pub board_id: String,
-    pub key: String,
     pub removed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<BoardPin>,
-    pub audit_seq: u64,
+    pub task: Option<BoardTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_members: Vec<String>,
     pub board_rev: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardPostRequest {
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub to: Vec<String>,
-    pub kind: MessageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     #[serde(default)]
@@ -524,7 +574,7 @@ pub struct BoardPostedResult {
     pub board_id: String,
     pub message: BoardMessage,
     pub lifecycle: BoardLifecycle,
-    pub handoff_rounds: u32,
+    pub agent_rounds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -536,12 +586,16 @@ pub struct BoardPostedResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardWaitRequest {
     pub recipient: String,
+    /// Pair this with the previous latest_seq. A reset between calls may
+    /// already have reused the same sequence number in a different round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
     #[serde(default = "default_wait_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
-    pub include_pins: bool,
+    pub include_task: bool,
 }
 
 fn default_wait_timeout_secs() -> u64 {
@@ -559,6 +613,8 @@ pub enum BoardWaitReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardWaitResult {
     pub board_id: String,
+    #[serde(default)]
+    pub epoch: u64,
     pub reason: BoardWaitReason,
     pub lifecycle: BoardLifecycle,
     pub latest_seq: u64,
@@ -566,8 +622,7 @@ pub struct BoardWaitResult {
     pub has_more: bool,
     #[serde(default)]
     pub messages: Vec<BoardMessage>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pins_changed: Vec<String>,
+    pub task_changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_warning: Option<String>,
 }
@@ -629,7 +684,6 @@ pub struct BoardControlResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedBoard {
-    #[serde(default = "default_schema_version")]
     version: u32,
     id: String,
     #[serde(default)]
@@ -643,17 +697,12 @@ struct PersistedBoard {
     #[serde(default = "default_max_rounds")]
     max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    goal: Option<BoardPin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rules: Option<BoardPin>,
-    #[serde(default)]
-    pins: BTreeMap<String, BoardPin>,
+    task: Option<BoardTask>,
+    /// Last task update in the same cursor space as posts. Silent edits use
+    /// a cursor too, so a listener can catch up after a gap between waits.
+    task_seq: u64,
     #[serde(default)]
     messages: Vec<BoardMessage>,
-}
-
-fn default_schema_version() -> u32 {
-    BOARD_SCHEMA_VERSION
 }
 
 fn default_max_rounds() -> Option<u32> {
@@ -672,50 +721,34 @@ impl PersistedBoard {
             next_seq: 1,
             board_rev: 0,
             max_rounds: Some(DEFAULT_MAX_ROUNDS),
-            goal: None,
-            rules: None,
-            pins: BTreeMap::new(),
+            task: None,
+            task_seq: 0,
             messages: Vec::new(),
         }
     }
 
     fn latest_seq(&self) -> u64 {
-        self.messages.last().map_or(0, |m| m.seq)
+        self.next_seq.saturating_sub(1)
     }
 
     fn validate(&self, expected_id: &str) -> io::Result<()> {
-        if self.version != BOARD_SCHEMA_VERSION {
-            return Err(invalid_data("unsupported board schema version"));
-        }
+        check_board_version(self.version)?;
         if self.id != expected_id {
             return Err(invalid_data("board id mismatch in board.json"));
         }
-        if self.next_seq == 0 {
-            return Err(invalid_data("invalid next_seq=0 in board.json"));
+        if self.next_seq == 0 || self.next_seq == u64::MAX || self.task_seq >= self.next_seq {
+            return Err(invalid_data("invalid board cursor"));
         }
-        if self.pins.len() > MAX_EXTRA_PINS
-            || self.messages.len() > MAX_MESSAGES_PER_BOARD + MAX_SYSTEM_AUDIT_HEADROOM + 128
-        {
+        if self.messages.len() > MAX_MESSAGES_PER_BOARD + MAX_SYSTEM_AUDIT_HEADROOM + 128 {
             return Err(invalid_data("board exceeds capacity limits"));
         }
-        if let Some(goal) = &self.goal {
-            if goal.key != ANCHOR_GOAL {
-                return Err(invalid_data("invalid goal anchor key"));
+        if let Some(task) = &self.task {
+            if task.rev == 0 || task.rev > self.board_rev || task.body.trim().is_empty() {
+                return Err(invalid_data("invalid task revision or body"));
             }
-            check_body(&goal.body).map_err(|_| invalid_data("goal pin body exceeds limit"))?;
-        }
-        if let Some(rules) = &self.rules {
-            if rules.key != ANCHOR_RULES {
-                return Err(invalid_data("invalid rules anchor key"));
-            }
-            check_body(&rules.body).map_err(|_| invalid_data("rules pin body exceeds limit"))?;
-        }
-        for (k, pin) in &self.pins {
-            check_pin_key(k)?;
-            if k != &pin.key || is_reserved_anchor(k) {
-                return Err(invalid_data("invalid custom pin entry"));
-            }
-            check_body(&pin.body).map_err(|_| invalid_data("custom pin body exceeds limit"))?;
+            check_reader(&task.updated_by).map_err(|_| invalid_data("invalid task author"))?;
+            check_session_id(&task.session_id).map_err(|_| invalid_data("invalid task session"))?;
+            check_body(&task.body).map_err(|_| invalid_data("task body exceeds limit"))?;
         }
         let mut prev_seq = 0u64;
         for msg in &self.messages {
@@ -726,31 +759,71 @@ impl PersistedBoard {
                 .map_err(|_| invalid_data("invalid message summary in board.json"))?;
             check_body(&msg.body)
                 .map_err(|_| invalid_data("message body exceeds limit in board.json"))?;
+            let mut targets = HashSet::new();
+            if msg.recipient_sessions.iter().any(|(name, id)| {
+                !msg.to.contains(name)
+                    || crate::handles::normalize_handle(name).as_ref() != Ok(name)
+                    || !targets.insert(id)
+            }) {
+                return Err(invalid_data("invalid recipient bindings in board.json"));
+            }
+            let mut readers = HashSet::new();
+            let mut sessions = HashSet::new();
+            if msg.read_by.len() > MAX_READERS_PER_MESSAGE
+                || msg
+                    .read_sessions
+                    .keys()
+                    .any(|&idx| idx >= msg.read_by.len())
+                || msg.read_by.iter().enumerate().any(|(idx, name)| {
+                    let session = msg.read_sessions.get(&idx).copied();
+                    check_reader(name).is_err()
+                        || msg.addressed_as(Reader { name, session }) != Some(name.as_str())
+                        || match session {
+                            Some(id) => name.eq_ignore_ascii_case("human") || !sessions.insert(id),
+                            None => !readers.insert(name.to_ascii_lowercase()),
+                        }
+                })
+            {
+                return Err(invalid_data("invalid read receipts in board.json"));
+            }
             prev_seq = msg.seq;
         }
         Ok(())
     }
 
-    fn handoff_rounds(&self) -> u32 {
-        let mut rounds = 0u32;
-        for msg in self.messages.iter().rev() {
-            if msg.kind == MessageKind::Decision {
-                break;
-            }
-            if msg.kind != MessageKind::System && msg.from.eq_ignore_ascii_case("human") {
-                break;
-            }
-            if msg.kind == MessageKind::System
-                && msg
+    /// Resuming a wait after reset must begin at zero even if a new task
+    /// is already present. Returning the newest cursor would skip that post.
+    fn reset_for_wait(&self, after: u64, epoch: u64) -> Option<BoardWaitResult> {
+        (self.epoch != epoch || self.latest_seq() < after).then(|| BoardWaitResult {
+            board_id: self.id.clone(),
+            epoch: self.epoch,
+            reason: BoardWaitReason::LifecycleChanged,
+            lifecycle: self.lifecycle,
+            latest_seq: 0,
+            has_more: self.latest_seq() > 0,
+            messages: Vec::new(),
+            task_changed: false,
+            round_warning: self.round_warning(),
+        })
+    }
+
+    fn agent_rounds(&self) -> u32 {
+        let mut rounds = 0;
+        for post in self.messages.iter().rev() {
+            if post.to.is_empty() {
+                if post
                     .refs
                     .iter()
-                    .any(|r| r == "lifecycle:resumed" || r == "lifecycle:done")
-            {
+                    .any(|r| matches!(r.as_str(), "lifecycle:resumed" | "lifecycle:done"))
+                {
+                    break;
+                }
+                continue;
+            }
+            if post.from.eq_ignore_ascii_case("human") {
                 break;
             }
-            if matches!(msg.kind, MessageKind::Handoff | MessageKind::Review) {
-                rounds = rounds.saturating_add(1);
-            }
+            rounds += 1;
         }
         rounds
     }
@@ -760,35 +833,13 @@ impl PersistedBoard {
         if limit == 0 {
             return None;
         }
-        let rounds = self.handoff_rounds();
+        let rounds = self.agent_rounds();
         if rounds >= limit {
             Some(format!(
-                "round guardrail reached ({rounds}/{limit} consecutive handoff/review turns without human/decision); consider posting --to human for a check-in"
+                "round guardrail reached ({rounds}/{limit} consecutive posts without human input); consider posting --to human for a check-in"
             ))
         } else {
             None
-        }
-    }
-
-    fn all_pins(&self) -> Vec<&BoardPin> {
-        let mut out = Vec::with_capacity(2 + self.pins.len());
-        if let Some(goal) = &self.goal {
-            out.push(goal);
-        }
-        if let Some(rules) = &self.rules {
-            out.push(rules);
-        }
-        out.extend(self.pins.values());
-        out
-    }
-
-    fn get_pin(&self, key: &str) -> Option<&BoardPin> {
-        if key == ANCHOR_GOAL {
-            self.goal.as_ref()
-        } else if key == ANCHOR_RULES {
-            self.rules.as_ref()
-        } else {
-            self.pins.get(key)
         }
     }
 
@@ -814,12 +865,14 @@ impl PersistedBoard {
             ts: ev.now,
             from: ev.actor.to_owned(),
             session_id: ev.session_id,
-            to: ev.to,
-            kind: MessageKind::System,
+            to: Vec::new(),
+            recipient_sessions: BTreeMap::new(),
             reply_to: None,
             refs: ev.refs,
             summary: ev.summary,
             body: String::new(),
+            read_by: Vec::new(),
+            read_sessions: BTreeMap::new(),
         });
         Ok(seq)
     }
@@ -829,41 +882,123 @@ struct SystemEvent<'a> {
     now: u64,
     actor: &'a str,
     session_id: Option<String>,
-    to: Vec<String>,
     refs: Vec<String>,
     summary: String,
     bypass_cap: bool,
 }
+
+/// Only an immediately consecutive live event can be applied incrementally.
+/// A slow observer always gets a fresh snapshot instead of a partial delta.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardChange {
+    Refresh,
+    Members(Vec<BoardMember>),
+    /// (post number, name at delivery, committed receipt count). The count
+    /// distinguishes a repeated address from a delta already in a paged read.
+    Receipts(Vec<(u64, String, usize)>),
+}
+
+type LiveSender = watch::Sender<(u64, BoardChange)>;
 
 struct BoardSlot {
     data: PersistedBoard,
     corrupt_blocked: bool,
     persisted_on_disk: bool,
     changed: watch::Sender<u64>,
+    // Presence never enters the persisted board, audit log or archived snapshots.
+    reports: HashMap<crate::SessionId, BoardMemberStatus>,
+    live: LiveSender,
+}
+
+impl BoardSlot {
+    fn check_epoch(&self, expected: Option<u64>) -> io::Result<()> {
+        if expected.is_some_and(|epoch| epoch != self.data.epoch) {
+            return Err(invalid_input(
+                "board round changed, read the current board before continuing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn live_member_of(session: &crate::SessionInfo, board_id: &str) -> bool {
+    session.status == crate::Status::Running
+        && session.workspace_id.as_deref().unwrap_or("default") == board_id
+}
+
+fn notify_live(live: &LiveSender, change: BoardChange) {
+    live.send_modify(|(revision, last)| {
+        *revision = revision.wrapping_add(1);
+        *last = change;
+    });
+}
+
+fn notify_members(live: &LiveSender) {
+    // The server populates the roster from the current PTYs when delivering.
+    notify_live(live, BoardChange::Members(Vec::new()));
+}
+
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    name: &'a str,
+    session: Option<crate::SessionId>,
+}
+
+pub(crate) fn member_session(
+    sessions: &[crate::SessionInfo],
+    board_id: &str,
+    handle: &str,
+) -> Option<crate::SessionId> {
+    sessions
+        .iter()
+        .find(|s| {
+            live_member_of(s, board_id)
+                && s.handle
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(handle))
+        })
+        .map(|s| s.id)
 }
 
 pub(crate) struct BoardStore {
     root: Option<PathBuf>,
     boards: Mutex<HashMap<String, BoardSlot>>,
-    /// Live handle overrides keyed by `SessionId::to_string()` (for live renames across holders).
-    handle_overrides: Mutex<HashMap<String, String>>,
-    /// Active `board wait` listeners keyed by `(board_id, handle_lowercase) -> count`.
-    waiters: std::sync::Arc<Mutex<HashMap<(String, String), usize>>>,
+    waiters: WaiterCounts,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WaitTarget {
+    Session(crate::SessionId),
+    Address(String),
+}
+
+#[derive(Default)]
+struct Subscription {
+    count: usize,
+    /// Only kept while a matching wait is parked across a confirmed rename.
+    redirected: Option<String>,
+}
+
+type WaiterCounts = std::sync::Arc<Mutex<HashMap<(String, WaitTarget), Subscription>>>;
+
 pub(crate) struct WaiterGuard {
-    waiters: std::sync::Arc<Mutex<HashMap<(String, String), usize>>>,
-    key: (String, String),
+    waiters: WaiterCounts,
+    key: (String, WaitTarget),
+    live: Option<LiveSender>,
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         let mut map = self.waiters.lock().unwrap();
-        if let Some(count) = map.get_mut(&self.key) {
-            if *count <= 1 {
+        if let Some(sub) = map.get_mut(&self.key) {
+            if sub.count <= 1 {
                 map.remove(&self.key);
+                if let Some(live) = &self.live {
+                    notify_members(live);
+                }
             } else {
-                *count -= 1;
+                sub.count -= 1;
             }
         }
     }
@@ -883,10 +1018,6 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-pub fn is_reserved_anchor(key: &str) -> bool {
-    key == ANCHOR_GOAL || key == ANCHOR_RULES
-}
-
 pub fn check_board_id(id: &str) -> io::Result<()> {
     if id.is_empty()
         || id.len() > 64
@@ -898,21 +1029,6 @@ pub fn check_board_id(id: &str) -> io::Result<()> {
     {
         return Err(invalid_input(
             "invalid board id: expected 1..=64 ASCII [A-Za-z0-9._-] not starting with '.'",
-        ));
-    }
-    Ok(())
-}
-
-pub fn check_pin_key(key: &str) -> io::Result<()> {
-    if key.is_empty()
-        || key.len() > 48
-        || key.starts_with('-')
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-    {
-        return Err(invalid_input(
-            "invalid pin key: expected 1..=48 lowercase ASCII [a-z0-9_-] not starting with '-'",
         ));
     }
     Ok(())
@@ -939,6 +1055,14 @@ pub fn check_wait_recipient(name: &str) -> io::Result<()> {
         return Ok(());
     }
     check_actor(name)
+}
+
+fn check_reader(name: &str) -> io::Result<()> {
+    check_actor(name)?;
+    if name.eq_ignore_ascii_case(BROADCAST_RECIPIENT) || name.eq_ignore_ascii_case("system") {
+        return Err(invalid_input("expected a member handle or human"));
+    }
+    Ok(())
 }
 
 pub fn check_archive_id(id: &str) -> io::Result<()> {
@@ -1118,22 +1242,20 @@ fn write_immutable_archive(dir: &Path, base_name: &str, bytes: &[u8]) -> io::Res
     ))
 }
 
-fn copy_locked_pins(src: &PersistedBoard, dst: &mut PersistedBoard) {
-    if let Some(goal) = &src.goal
-        && goal.locked
-    {
-        dst.goal = Some(goal.clone());
+fn copy_locked_task(src: &PersistedBoard, dst: &mut PersistedBoard) {
+    dst.task = src.task.clone().filter(|task| task.locked);
+}
+
+fn check_board_version(version: u32) -> io::Result<()> {
+    if version == BOARD_SCHEMA_VERSION {
+        return Ok(());
     }
-    if let Some(rules) = &src.rules
-        && rules.locked
-    {
-        dst.rules = Some(rules.clone());
-    }
-    for (k, pin) in &src.pins {
-        if pin.locked {
-            dst.pins.insert(k.clone(), pin.clone());
-        }
-    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "unsupported board schema {version} (expected {BOARD_SCHEMA_VERSION}); refusing to overwrite. Export the board with a matching Retty version"
+        ),
+    ))
 }
 
 fn read_board_file(path: &Path, expected_id: &str) -> io::Result<PersistedBoard> {
@@ -1142,8 +1264,21 @@ fn read_board_file(path: &Path, expected_id: &str) -> io::Result<PersistedBoard>
         return Err(invalid_data("board file is not a regular bounded file"));
     }
     let bytes = fs::read(path)?;
-    let board: PersistedBoard =
-        serde_json::from_slice(&bytes).map_err(|e| invalid_data(format!("corrupt board: {e}")))?;
+    let board: PersistedBoard = match serde_json::from_slice(&bytes) {
+        Ok(board) => board,
+        Err(e) => {
+            // An older board can lack required fields. Distinguish an
+            // incompatible file from damage without loading legacy content.
+            #[derive(Deserialize)]
+            struct Header {
+                version: u32,
+            }
+            if let Ok(header) = serde_json::from_slice::<Header>(&bytes) {
+                check_board_version(header.version)?;
+            }
+            return Err(invalid_data(format!("corrupt board: {e}")));
+        }
+    };
     board.validate(expected_id)?;
     Ok(board)
 }
@@ -1207,32 +1342,11 @@ fn make_snippet(text: &str, terms: &[String]) -> String {
     out
 }
 
-fn pin_ref_key(msg: &BoardMessage) -> Option<&str> {
-    if msg.kind != MessageKind::System {
-        return None;
+fn message_matches_waiter(msg: &BoardMessage, recipient: Reader<'_>) -> bool {
+    if recipient.name == WILDCARD_RECIPIENT {
+        return !msg.to.is_empty();
     }
-    msg.refs.iter().find_map(|r| r.strip_prefix("pin:"))
-}
-
-fn message_matches_waiter(msg: &BoardMessage, recipient: &str, include_pins: bool) -> bool {
-    if recipient == WILDCARD_RECIPIENT {
-        if msg.kind == MessageKind::System && !include_pins {
-            // Wildcard observer gets all normal messages plus anchor/lifecycle system broadcasts.
-            return !msg.to.is_empty();
-        }
-        return true;
-    }
-    if msg.from.eq_ignore_ascii_case(recipient) {
-        return false;
-    }
-    if msg
-        .to
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case(recipient) || t.eq_ignore_ascii_case(BROADCAST_RECIPIENT))
-    {
-        return true;
-    }
-    include_pins && pin_ref_key(msg).is_some()
+    msg.addressed_as(recipient).is_some()
 }
 
 fn collect_chain_seqs(messages: &[BoardMessage], target: u64) -> io::Result<BTreeSet<u64>> {
@@ -1278,7 +1392,6 @@ impl BoardStore {
         Self {
             root: None,
             boards: Mutex::new(HashMap::new()),
-            handle_overrides: Mutex::new(HashMap::new()),
             waiters: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1287,56 +1400,186 @@ impl BoardStore {
         Self {
             root: Some(socket.with_added_extension("boards")),
             boards: Mutex::new(HashMap::new()),
-            handle_overrides: Mutex::new(HashMap::new()),
             waiters: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub(crate) fn enter_waiter(&self, board_id: &str, recipient: &str) -> WaiterGuard {
+    pub(crate) fn enter_waiter(
+        &self,
+        board_id: &str,
+        recipient: &str,
+        session_id: Option<crate::SessionId>,
+    ) -> WaiterGuard {
+        let name = recipient
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        let reserved = matches!(
+            name.as_str(),
+            WILDCARD_RECIPIENT | "all" | "human" | "system"
+        );
         let key = (
             board_id.to_owned(),
-            recipient
-                .trim()
-                .trim_start_matches('@')
-                .to_ascii_lowercase(),
+            match session_id {
+                Some(id) if !reserved => WaitTarget::Session(id),
+                _ => WaitTarget::Address(name),
+            },
         );
+        let live = if reserved {
+            None
+        } else {
+            self.boards
+                .lock()
+                .unwrap()
+                .get(board_id)
+                .map(|slot| slot.live.clone())
+        };
         {
             let mut map = self.waiters.lock().unwrap();
-            *map.entry(key.clone()).or_insert(0) += 1;
+            let sub = map.entry(key.clone()).or_default();
+            sub.count += 1;
+            if sub.count == 1
+                && let Some(live) = &live
+            {
+                notify_members(live);
+            }
         }
         WaiterGuard {
             waiters: std::sync::Arc::clone(&self.waiters),
             key,
+            live,
         }
     }
 
-    pub(crate) fn set_handle_override(&self, session_id: &str, handle: &str) -> io::Result<String> {
-        let normalized = crate::handles::normalize_handle(handle).map_err(invalid_input)?;
-        let sid = session_id.trim();
-        if sid.is_empty() || sid.len() > 64 {
-            return Err(invalid_input("invalid session_id"));
-        }
-        self.handle_overrides
-            .lock()
-            .unwrap()
-            .insert(sid.to_owned(), normalized.clone());
-        Ok(normalized)
+    pub(crate) fn subscribe_live(
+        &self,
+        board_id: &str,
+    ) -> io::Result<watch::Receiver<(u64, BoardChange)>> {
+        let mut map = self.boards.lock().unwrap();
+        let slot = self.ensure_loaded(&mut map, board_id, false)?;
+        Self::reject_if_corrupt(board_id, slot)?;
+        Ok(slot.live.subscribe())
     }
 
-    pub(crate) fn has_handle_overrides(&self) -> bool {
-        !self.handle_overrides.lock().unwrap().is_empty()
+    /// The holder owns the membership list. Only look up a closing PTY's
+    /// workspace when a board has been opened on this core.
+    pub(crate) fn has_open_boards(&self) -> bool {
+        !self.boards.try_lock().is_ok_and(|boards| boards.is_empty())
     }
 
-    pub(crate) fn apply_handle_overrides(&self, sessions: &mut [crate::protocol::SessionInfo]) {
-        let overrides = self.handle_overrides.lock().unwrap();
-        if overrides.is_empty() {
-            return;
-        }
-        for info in sessions {
-            if let Some(handle) = overrides.get(&info.id.to_string()) {
-                info.handle = Some(handle.clone());
+    pub(crate) fn terminal_changed(
+        &self,
+        workspace: Option<&str>,
+        closed: Option<crate::SessionId>,
+    ) {
+        let mut boards = self.boards.lock().unwrap();
+        for (board, slot) in boards.iter_mut() {
+            let had_report = closed.is_some_and(|id| slot.reports.remove(&id).is_some());
+            if had_report || workspace == Some(board.as_str()) {
+                notify_members(&slot.live);
             }
         }
+    }
+
+    /// Validate without publishing any changes. The caller serializes this
+    /// choice with PTY creation and release of the same workspace address.
+    pub(crate) fn status_handle(
+        &self,
+        board_id: &str,
+        session_id: crate::SessionId,
+        status: Option<&BoardMemberStatus>,
+        sessions: &[crate::SessionInfo],
+    ) -> io::Result<String> {
+        check_board_id(board_id)?;
+        if let Some(status) = status {
+            status.validate()?;
+        }
+        let session = sessions
+            .iter()
+            .find(|s| s.id == session_id && live_member_of(s, board_id))
+            .ok_or_else(|| invalid_input("status requires a running terminal in this workspace"))?;
+        let handle = session
+            .handle
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| invalid_input("status requires a terminal handle"))?;
+        {
+            let mut map = self.boards.lock().unwrap();
+            let slot = self.ensure_loaded(&mut map, board_id, false)?;
+            Self::reject_if_corrupt(board_id, slot)?;
+        }
+        // Preserve an existing number even if a lower slot has been released.
+        if let Some(report) = status
+            && !session.handle_manual
+            && !crate::handles::handle_matches_preferred(handle, &report.agent)
+        {
+            let used = sessions
+                .iter()
+                .filter(|s| s.id != session_id && live_member_of(s, board_id))
+                .filter_map(|s| s.handle.as_deref());
+            return Ok(crate::handles::allocate_handle(Some(&report.agent), used));
+        }
+        Ok(handle.to_owned())
+    }
+
+    fn redirect_waiters(&self, board_id: &str, id: crate::SessionId, name: &str) {
+        if let Some(sub) = self
+            .waiters
+            .lock()
+            .unwrap()
+            .get_mut(&(board_id.to_owned(), WaitTarget::Session(id)))
+        {
+            sub.redirected = Some(name.to_owned());
+        }
+    }
+
+    /// Only the holder owns the active name. Publish member updates after
+    /// its acknowledgement, never mirror an unconfirmed name in the core.
+    pub(crate) fn handle_changed(&self, board_id: &str, id: crate::SessionId, name: &str) {
+        let boards = self.boards.lock().unwrap();
+        self.redirect_waiters(board_id, id, name);
+        if let Some(slot) = boards.get(board_id) {
+            notify_members(&slot.live);
+        }
+    }
+
+    pub(crate) fn report_status(
+        &self,
+        board_id: &str,
+        session_id: crate::SessionId,
+        handle: String,
+        renamed: bool,
+        status: Option<BoardMemberStatus>,
+    ) -> io::Result<BoardMember> {
+        let mut map = self.boards.lock().unwrap();
+        let slot = self.ensure_loaded(&mut map, board_id, false)?;
+        Self::reject_if_corrupt(board_id, slot)?;
+        if renamed {
+            self.redirect_waiters(board_id, session_id, &handle);
+        }
+        if renamed || slot.reports.get(&session_id) != status.as_ref() {
+            match &status {
+                Some(report) => {
+                    slot.reports.insert(session_id, report.clone());
+                }
+                None => {
+                    slot.reports.remove(&session_id);
+                }
+            }
+            notify_members(&slot.live);
+        }
+        let waiting = {
+            let waiters = self.waiters.lock().unwrap();
+            waiters.contains_key(&(board_id.to_owned(), WaitTarget::Session(session_id)))
+                || waiters.contains_key(&(board_id.to_owned(), WaitTarget::Address(handle.clone())))
+        };
+        Ok(BoardMember {
+            handle,
+            session_id: Some(session_id.to_string()),
+            online: true,
+            waiting,
+            status,
+        })
     }
 
     pub(crate) fn collect_members(
@@ -1344,23 +1587,18 @@ impl BoardStore {
         board_id: &str,
         sessions: &[crate::protocol::SessionInfo],
     ) -> Vec<BoardMember> {
-        let waiting_set: HashSet<String> = {
+        let waiting_set: HashSet<WaitTarget> = {
             let map = self.waiters.lock().unwrap();
             map.iter()
-                .filter(|((b, _), count)| b == board_id && **count > 0)
+                .filter(|((b, _), sub)| b == board_id && sub.count > 0)
                 .map(|((_, h), _)| h.clone())
                 .collect()
         };
+        let mut map = self.boards.lock().unwrap();
+        let reports = map.get_mut(board_id).map(|slot| &mut slot.reports);
         let mut by_handle: BTreeMap<String, BoardMember> = BTreeMap::new();
         for info in sessions {
-            if info.status != crate::protocol::Status::Running {
-                continue;
-            }
-            let belongs = match info.workspace_id.as_deref() {
-                Some(ws) => ws == board_id,
-                None => board_id == "default",
-            };
-            if !belongs {
+            if !live_member_of(info, board_id) {
                 continue;
             }
             let Some(handle) = info
@@ -1372,7 +1610,8 @@ impl BoardStore {
                 continue;
             };
             let key = handle.to_ascii_lowercase();
-            let waiting = waiting_set.contains(&key);
+            let waiting = waiting_set.contains(&WaitTarget::Session(info.id))
+                || waiting_set.contains(&WaitTarget::Address(key.clone()));
             by_handle.insert(
                 key,
                 BoardMember {
@@ -1380,16 +1619,37 @@ impl BoardStore {
                     session_id: Some(info.id.to_string()),
                     waiting,
                     online: true,
+                    status: reports.as_ref().and_then(|r| r.get(&info.id)).cloned(),
                 },
             );
         }
-        for waiter in waiting_set {
-            if !waiter.is_empty() && !matches!(waiter.as_str(), "all" | "human" | "system") {
+        if let Some(reports) = reports {
+            // A holder can be temporarily unreachable. Only discard reported
+            // sessions known to have exited, never infer exit from a partial list.
+            for info in sessions
+                .iter()
+                .filter(|s| s.status != crate::Status::Running)
+            {
+                reports.remove(&info.id);
+            }
+        }
+        drop(map);
+        for target in waiting_set {
+            let WaitTarget::Address(waiter) = target else {
+                continue;
+            };
+            if !waiter.is_empty()
+                && !matches!(
+                    waiter.as_str(),
+                    WILDCARD_RECIPIENT | "all" | "human" | "system"
+                )
+            {
                 by_handle.entry(waiter.clone()).or_insert(BoardMember {
                     handle: waiter,
                     session_id: None,
                     waiting: true,
                     online: false,
+                    status: None,
                 });
             }
         }
@@ -1409,29 +1669,32 @@ impl BoardStore {
         result: &mut BoardPostedResult,
         sessions: &[crate::protocol::SessionInfo],
     ) {
-        let members = self.collect_members(board_id, sessions);
-        if members.is_empty() {
-            return;
-        }
-        let known: HashSet<String> = members
-            .iter()
-            .map(|m| m.handle.to_ascii_lowercase())
+        (result.unknown_recipients, result.active_members) =
+            self.delivery_roster(board_id, &result.message, sessions);
+    }
+
+    fn delivery_roster(
+        &self,
+        board_id: &str,
+        message: &BoardMessage,
+        sessions: &[crate::SessionInfo],
+    ) -> (Vec<String>, Vec<String>) {
+        let active: Vec<_> = self
+            .collect_members(board_id, sessions)
+            .into_iter()
+            .map(|m| m.handle)
             .collect();
-        let mut unknown = Vec::new();
-        for target in &result.message.to {
-            let lower = target.to_ascii_lowercase();
-            if lower == BROADCAST_RECIPIENT
-                || lower == "human"
-                || lower == result.message.from.to_ascii_lowercase()
-            {
-                continue;
-            }
-            if !known.contains(&lower) {
-                unknown.push(target.clone());
-            }
-        }
-        result.active_members = members.into_iter().map(|m| m.handle).collect();
-        result.unknown_recipients = unknown;
+        let unknown = message
+            .to
+            .iter()
+            .filter(|target| {
+                !matches!(target.as_str(), BROADCAST_RECIPIENT | "human")
+                    && !target.eq_ignore_ascii_case(&message.from)
+                    && !active.iter().any(|name| name.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+            .collect();
+        (unknown, active)
     }
 
     fn require_root(&self) -> io::Result<&Path> {
@@ -1515,13 +1778,15 @@ impl BoardStore {
             if existing.corrupt_blocked {
                 let file = self.board_file(board_id)?;
                 match fs::symlink_metadata(&file) {
-                    Ok(_) => {
-                        if let Ok(board) = read_board_file(&file, board_id) {
+                    Ok(_) => match read_board_file(&file, board_id) {
+                        Ok(board) => {
                             existing.data = board;
                             existing.corrupt_blocked = false;
                             existing.persisted_on_disk = true;
                         }
-                    }
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(e),
+                        Err(_) => {}
+                    },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         existing.data = PersistedBoard::empty(board_id, now_ms());
                         existing.corrupt_blocked = false;
@@ -1534,12 +1799,17 @@ impl BoardStore {
         }
 
         if map.len() >= MAX_BOARDS {
-            map.retain(|_, slot| slot.changed.receiver_count() > 0);
+            map.retain(|_, slot| {
+                !slot.reports.is_empty()
+                    || slot.changed.receiver_count() > 0
+                    || slot.live.receiver_count() > 0
+            });
         }
         let file = self.board_file(board_id)?;
         let (data, corrupt_blocked, persisted_on_disk) = match fs::symlink_metadata(&file) {
             Ok(_) => match read_board_file(&file, board_id) {
                 Ok(board) => (board, false, true),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(e),
                 Err(_) => (PersistedBoard::empty(board_id, now_ms()), true, true),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1561,6 +1831,8 @@ impl BoardStore {
                 corrupt_blocked,
                 persisted_on_disk,
                 changed: watch::channel(initial_rev).0,
+                live: watch::channel((initial_rev, BoardChange::Refresh)).0,
+                reports: HashMap::new(),
             },
         );
         Ok(map.get_mut(board_id).unwrap())
@@ -1572,12 +1844,31 @@ impl BoardStore {
         slot: &mut BoardSlot,
         next: PersistedBoard,
     ) -> io::Result<()> {
+        self.commit_change(board_id, slot, next, BoardChange::Refresh)
+    }
+
+    fn commit_change(
+        &self,
+        board_id: &str,
+        slot: &mut BoardSlot,
+        next: PersistedBoard,
+        change: BoardChange,
+    ) -> io::Result<()> {
         let bytes = serialize_bounded_board(&next)?;
         let file = self.board_file(board_id)?;
         write_atomic_bytes(&file, &bytes)?;
+        let wake_waiters = next.next_seq != slot.data.next_seq
+            || next.lifecycle != slot.data.lifecycle
+            || next.epoch != slot.data.epoch;
+        if slot.data.epoch != next.epoch {
+            slot.reports.clear();
+        }
         slot.data = next;
         slot.persisted_on_disk = true;
-        let _ = slot.changed.send(slot.data.board_rev);
+        if wake_waiters {
+            let _ = slot.changed.send(slot.data.board_rev);
+        }
+        notify_live(&slot.live, change);
         Ok(())
     }
 
@@ -1594,48 +1885,30 @@ impl BoardStore {
         &self,
         board_id: &str,
         tail: Option<usize>,
-        pin_key: Option<&str>,
+        task_only: bool,
         full: bool,
         archive: Option<&str>,
     ) -> io::Result<BoardSnapshot> {
         let archived_board;
         let board: &PersistedBoard;
+        let live_revision;
         let mut map = self.boards.lock().unwrap();
         if let Some(archive_id) = archive {
             archived_board = self.load_archive(board_id, archive_id)?;
             board = &archived_board;
+            live_revision = 0;
         } else {
             let slot = self.ensure_loaded(&mut map, board_id, false)?;
             Self::reject_if_corrupt(board_id, slot)?;
             board = &slot.data;
+            live_revision = slot.live.borrow().0;
         }
         let archive_owned = archive.map(str::to_owned);
-        if let Some(key) = pin_key {
-            check_pin_key(key)?;
-            let found = board.get_pin(key).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("pin '{key}' not found"))
-            })?;
-            return Ok(BoardSnapshot {
-                board_id: board.id.clone(),
-                archive: archive_owned,
-                lifecycle: board.lifecycle,
-                latest_seq: board.latest_seq(),
-                total_messages: board.messages.len(),
-                handoff_rounds: board.handoff_rounds(),
-                max_rounds: board.max_rounds,
-                round_warning: board.round_warning(),
-                goal: (key == ANCHOR_GOAL).then(|| found.clone()),
-                rules: (key == ANCHOR_RULES).then(|| found.clone()),
-                pins: (!is_reserved_anchor(key))
-                    .then_some(found)
-                    .into_iter()
-                    .collect(),
-                messages: Vec::new(),
-                archives: self.list_archives(board_id),
-                members: Vec::new(),
-            });
-        }
-        let tail = tail.unwrap_or(DEFAULT_SHOW_TAIL).min(MAX_QUERY_LIMIT);
+        let tail = if task_only {
+            0
+        } else {
+            tail.unwrap_or(DEFAULT_SHOW_TAIL).min(MAX_QUERY_LIMIT)
+        };
         let start = board.messages.len().saturating_sub(tail);
         let messages = board.messages[start..]
             .iter()
@@ -1643,36 +1916,52 @@ impl BoardStore {
             .collect();
         Ok(BoardSnapshot {
             board_id: board.id.clone(),
+            epoch: board.epoch,
+            live_revision,
+            human_unread: (archive.is_none() && !task_only).then(|| {
+                board
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.in_inbox("human")
+                            && !m.read_by.iter().any(|r| r.eq_ignore_ascii_case("human"))
+                    })
+                    .count()
+            }),
             archive: archive_owned,
             lifecycle: board.lifecycle,
             latest_seq: board.latest_seq(),
             total_messages: board.messages.len(),
-            handoff_rounds: board.handoff_rounds(),
+            agent_rounds: board.agent_rounds(),
             max_rounds: board.max_rounds,
             round_warning: board.round_warning(),
-            goal: board.goal.clone(),
-            rules: board.rules.clone(),
-            pins: board.pins.values().cloned().collect(),
+            task: board.task.clone(),
             messages,
             archives: self.list_archives(board_id),
             members: Vec::new(),
         })
     }
 
-    pub(crate) fn read(
+    #[cfg(test)]
+    fn read(&self, board_id: &str, query: &BoardReadQuery) -> io::Result<BoardReadResult> {
+        self.read_for(board_id, query, None)
+    }
+
+    pub(crate) fn read_for(
         &self,
         board_id: &str,
         query: &BoardReadQuery,
+        session: Option<crate::SessionId>,
     ) -> io::Result<BoardReadResult> {
         let selectors = usize::from(query.seq.is_some())
             + usize::from(query.range.is_some())
             + usize::from(query.before.is_some())
             + usize::from(query.after.is_some())
             + usize::from(query.chain.is_some())
-            + usize::from(query.pin.is_some());
+            + usize::from(query.task);
         if selectors > 1 {
             return Err(invalid_input(
-                "specify at most one selector among seq, range, --before, --after, --chain, or --pin",
+                "specify at most one selector among seq, range, --before, --after, --chain, or --task",
             ));
         }
 
@@ -1694,22 +1983,72 @@ impl BoardStore {
             .clamp(1, MAX_QUERY_LIMIT);
         let include_body = !query.index_only;
 
-        if let Some(pin_key) = query.pin.as_deref() {
-            check_pin_key(pin_key)?;
-            let pin = board.get_pin(pin_key).cloned().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("pin '{pin_key}' not found"),
-                )
-            })?;
+        if query.unread_only && query.inbox_for.is_none() {
+            return Err(invalid_input("--unread requires an inbox"));
+        }
+        if let Some(reader) = &query.inbox_for {
+            check_reader(reader)?;
+            if query.seq.is_some() || query.range.is_some() || query.chain.is_some() || query.task {
+                return Err(invalid_input(
+                    "inbox supports --before or --after pagination only",
+                ));
+            }
+            let identity = Reader {
+                name: reader,
+                session,
+            };
+            let matches: Vec<_> = board
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.addressed_as(identity).is_some()
+                        && (!query.unread_only || !m.read_by_member(identity))
+                })
+                .collect();
+            let total_messages = matches.len();
+            let window: Vec<_> = matches
+                .into_iter()
+                .filter(|m| {
+                    query.before.is_none_or(|n| m.seq < n) && query.after.is_none_or(|n| m.seq > n)
+                })
+                .collect();
+            let skip = if query.after.is_some() {
+                0
+            } else {
+                window.len().saturating_sub(limit)
+            };
             return Ok(BoardReadResult {
                 board_id: board.id.clone(),
+                epoch: board.epoch,
+                archive: query.archive.clone(),
+                lifecycle: board.lifecycle,
+                latest_seq: board.latest_seq(),
+                total_messages,
+                has_more: window.len() > limit,
+                task: None,
+                messages: window
+                    .into_iter()
+                    .skip(skip)
+                    .take(limit)
+                    .map(|m| BoardMessageView::from_message(m, include_body))
+                    .collect(),
+            });
+        }
+
+        if query.task {
+            let task = board
+                .task
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no task set"))?;
+            return Ok(BoardReadResult {
+                board_id: board.id.clone(),
+                epoch: board.epoch,
                 archive: query.archive.clone(),
                 lifecycle: board.lifecycle,
                 latest_seq: board.latest_seq(),
                 total_messages: board.messages.len(),
                 has_more: false,
-                pin: Some(pin),
+                task: Some(task),
                 messages: Vec::new(),
             });
         }
@@ -1764,12 +2103,13 @@ impl BoardStore {
 
         Ok(BoardReadResult {
             board_id: board.id.clone(),
+            epoch: board.epoch,
             archive: query.archive.clone(),
             lifecycle: board.lifecycle,
             latest_seq: board.latest_seq(),
             total_messages: board.messages.len(),
             has_more,
-            pin: None,
+            task: None,
             messages: selected
                 .into_iter()
                 .map(|m| BoardMessageView::from_message(m, include_body))
@@ -1810,37 +2150,29 @@ impl BoardStore {
             .unwrap_or(DEFAULT_READ_LIMIT)
             .clamp(1, MAX_QUERY_LIMIT);
 
-        let mut pin_hits = Vec::new();
+        let task_hit = board
+            .task
+            .as_ref()
+            .filter(|_| {
+                query.scope != BoardSearchScope::Messages
+                    && query.to.is_none()
+                    && ref_needle.is_none()
+            })
+            .filter(|task| {
+                query
+                    .from
+                    .as_deref()
+                    .is_none_or(|from| task.updated_by.eq_ignore_ascii_case(from))
+                    && contains_all_terms(&task.body, &terms)
+            })
+            .map(|task| BoardTaskHit {
+                rev: task.rev,
+                updated_by: task.updated_by.clone(),
+                locked: task.locked,
+                snippet: make_snippet(&task.body, &terms),
+            });
         let mut message_hits = Vec::new();
-        let mut total_hits = 0usize;
-
-        let search_pins = matches!(query.scope, BoardSearchScope::All | BoardSearchScope::Pins)
-            && query.to.is_none()
-            && query.kind.is_none()
-            && ref_needle.is_none();
-        if search_pins {
-            for pin in board.all_pins() {
-                if let Some(from) = query.from.as_deref()
-                    && !pin.updated_by.eq_ignore_ascii_case(from)
-                {
-                    continue;
-                }
-                let combined = format!("{}\n{}", pin.key, pin.body);
-                if !contains_all_terms(&combined, &terms) {
-                    continue;
-                }
-                total_hits += 1;
-                if pin_hits.len() < limit {
-                    pin_hits.push(BoardPinHit {
-                        key: pin.key.clone(),
-                        rev: pin.rev,
-                        updated_by: pin.updated_by.clone(),
-                        locked: pin.locked,
-                        snippet: make_snippet(&pin.body, &terms),
-                    });
-                }
-            }
-        }
+        let mut total_hits = usize::from(task_hit.is_some());
 
         let search_messages = matches!(
             query.scope,
@@ -1860,16 +2192,14 @@ impl BoardStore {
                 {
                     continue;
                 }
-                if let Some(kind) = query.kind
-                    && msg.kind != kind
-                {
-                    continue;
-                }
                 if let Some(ref_sub) = ref_needle.as_deref()
-                    && !msg
-                        .refs
-                        .iter()
-                        .any(|r| r.to_ascii_lowercase().contains(ref_sub))
+                    && !msg.refs.iter().any(|r| {
+                        if ref_sub.starts_with('#') {
+                            r == ref_sub
+                        } else {
+                            r.to_ascii_lowercase().contains(ref_sub)
+                        }
+                    })
                 {
                     continue;
                 }
@@ -1891,7 +2221,6 @@ impl BoardStore {
                         ts: msg.ts,
                         from: msg.from.clone(),
                         to: msg.to.clone(),
-                        kind: msg.kind,
                         reply_to: msg.reply_to,
                         refs: msg.refs.clone(),
                         summary: msg.summary.clone(),
@@ -1908,187 +2237,167 @@ impl BoardStore {
             archive: query.archive.clone(),
             latest_seq: board.latest_seq(),
             total_hits,
-            pin_hits,
+            task_hit,
             message_hits,
         })
     }
 
-    pub(crate) fn pin(&self, board_id: &str, op: BoardPinOp) -> io::Result<BoardPinResult> {
-        check_pin_key(&op.key)?;
-        check_actor(&op.actor)?;
+    #[cfg(test)]
+    fn task(&self, board_id: &str, op: BoardTaskOp) -> io::Result<BoardTaskResult> {
+        self.task_at(board_id, None, op, &[])
+    }
+
+    /// Task edits and an optional addressed post share a single commit. Rejecting
+    /// a stale draft, invalid recipient or full board cannot partly dispatch it.
+    pub(crate) fn task_at(
+        &self,
+        board_id: &str,
+        expect_epoch: Option<u64>,
+        mut op: BoardTaskOp,
+        sessions: &[crate::SessionInfo],
+    ) -> io::Result<BoardTaskResult> {
+        op.actor = crate::handles::normalize_handle_token(&op.actor).map_err(invalid_input)?;
+        check_reader(&op.actor)?;
         check_session_id(&op.session_id)?;
         if let Some(body) = &op.body {
             check_body(body)?;
+            if body.trim().is_empty() {
+                return Err(invalid_input("empty task; use --rm to remove it"));
+            }
         }
-        let is_anchor = is_reserved_anchor(&op.key);
-        if op.remove && is_anchor {
-            return Err(invalid_input(format!(
-                "reserved anchor '{}' cannot be removed; write an empty body to clear it",
-                op.key
-            )));
-        }
-        if !op.remove && op.body.is_none() && op.lock.is_none() {
+        if op.remove && (op.body.is_some() || !op.to.is_empty() || op.lock.is_some()) {
             return Err(invalid_input(
-                "pin update requires a body, --lock/--unlock, or --rm",
+                "cannot combine --rm with content, --to, or a lock change",
             ));
         }
-
+        if !op.remove && op.body.is_none() && op.lock.is_none() && op.to.is_empty() {
+            return Err(invalid_input(
+                "provide a task, recipients, a lock change, or --rm",
+            ));
+        }
         let mut map = self.boards.lock().unwrap();
         let slot = self.ensure_loaded(&mut map, board_id, true)?;
         Self::reject_if_corrupt(board_id, slot)?;
-
-        let existing = slot.data.get_pin(&op.key).cloned();
-        if let Some(cur) = &existing {
-            if cur.locked && !op.force && op.lock != Some(false) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "pin '{}' is locked (rev {}); pass --unlock or --force to modify",
-                        op.key, cur.rev
-                    ),
-                ));
-            }
-            if let Some(expected) = op.expect_rev
-                && cur.rev != expected
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!(
-                        "pin '{}' revision conflict: expected rev {}, current rev {}",
-                        op.key, expected, cur.rev
-                    ),
-                ));
-            }
-        } else {
-            if let Some(expected) = op.expect_rev
-                && expected != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!(
-                        "pin '{}' revision conflict: expected rev {}, pin does not exist (rev 0)",
-                        op.key, expected
-                    ),
-                ));
-            }
-            if op.remove {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("pin '{}' not found", op.key),
-                ));
-            }
-            if op.body.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("pin '{}' does not exist; supply body to create it", op.key),
-                ));
-            }
-            if !is_anchor && slot.data.pins.len() >= MAX_EXTRA_PINS {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!(
-                        "pin limit reached ({MAX_EXTRA_PINS} custom pins); update or --rm an existing pin first"
-                    ),
-                ));
-            }
-        }
-
-        let now = now_ms();
-        // Early no-op when body and lock state are identical (avoids spurious rev bumps and audit spam).
-        if !op.remove
-            && let Some(cur) = &existing
+        slot.check_epoch(expect_epoch)?;
+        let current = slot.data.task.as_ref();
+        let revision = current.map_or(0, |task| task.rev);
+        if let Some(expected) = op.expect_rev
+            && expected != revision
         {
-            let target_body = op.body.as_deref().unwrap_or(&cur.body);
-            let target_locked = op.lock.unwrap_or(cur.locked);
-            if target_body == cur.body && target_locked == cur.locked {
-                return Ok(BoardPinResult {
-                    board_id: slot.data.id.clone(),
-                    key: op.key,
-                    removed: false,
-                    pin: Some(cur.clone()),
-                    audit_seq: slot.data.latest_seq(),
-                    board_rev: slot.data.board_rev,
-                });
-            }
-        }
-
-        let mut next = slot.data.clone();
-        let (removed, new_pin, summary) = if op.remove {
-            next.pins.remove(&op.key);
-            (true, None, format!("unpinned {}", op.key))
-        } else {
-            let prev_rev = existing.as_ref().map_or(0, |p| p.rev);
-            let next_rev = prev_rev + 1;
-            let body = op.body.unwrap_or_else(|| {
-                existing
-                    .as_ref()
-                    .map_or_else(String::new, |p| p.body.clone())
-            });
-            let locked = op
-                .lock
-                .unwrap_or_else(|| existing.as_ref().is_some_and(|p| p.locked));
-            let pin = BoardPin {
-                key: op.key.clone(),
-                body,
-                rev: next_rev,
-                updated_at: now,
-                updated_by: op.actor.clone(),
-                session_id: op.session_id.clone(),
-                locked,
-            };
-            let lock_note = match op.lock {
-                Some(true) => " [locked]",
-                Some(false) => " [unlocked]",
-                None => "",
-            };
-            let summary = format!("updated pin:{} (rev {next_rev}){lock_note}", op.key);
-            if op.key == ANCHOR_GOAL {
-                next.goal = Some(pin.clone());
-            } else if op.key == ANCHOR_RULES {
-                next.rules = Some(pin.clone());
-            } else {
-                next.pins.insert(op.key.clone(), pin.clone());
-            }
-            (false, Some(pin), summary)
-        };
-
-        let to = if is_anchor {
-            vec![BROADCAST_RECIPIENT.to_owned()]
-        } else {
-            Vec::new()
-        };
-        let audit_seq = next.append_system(SystemEvent {
-            now,
-            actor: &op.actor,
-            session_id: op.session_id,
-            to,
-            refs: vec![format!("pin:{}", op.key)],
-            summary,
-            bypass_cap: false,
-        })?;
-        self.commit_board(board_id, slot, next)?;
-        Ok(BoardPinResult {
-            board_id: slot.data.id.clone(),
-            key: op.key,
-            removed,
-            pin: new_pin,
-            audit_seq,
-            board_rev: slot.data.board_rev,
-        })
-    }
-
-    pub(crate) fn post(
-        &self,
-        board_id: &str,
-        post: BoardPostRequest,
-    ) -> io::Result<BoardPostedResult> {
-        check_actor(&post.from)?;
-        check_session_id(&post.session_id)?;
-        if post.kind == MessageKind::System {
-            return Err(invalid_input(
-                "external callers cannot post system messages",
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("task revision conflict: expected rev {expected}, current rev {revision}"),
             ));
         }
+        if current.is_none() && op.body.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no task set"));
+        }
+        let changed = current.is_none_or(|task| {
+            op.remove
+                || op.body.as_ref().is_some_and(|body| body != &task.body)
+                || op.lock.is_some_and(|locked| locked != task.locked)
+        });
+        if changed && current.is_some_and(|task| task.locked) && !op.force && op.lock != Some(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("task is locked (rev {revision}); pass --unlock or --force to modify"),
+            ));
+        }
+        let mut dispatch = None;
+        if changed || !op.to.is_empty() {
+            let now = now_ms();
+            let mut next = slot.data.clone();
+            if op.remove {
+                next.task = None;
+            } else if changed {
+                // Board revisions survive remove/recreate and avoid accepting a
+                // stale draft for a different task with the same display text.
+                next.task = Some(BoardTask {
+                    body: op
+                        .body
+                        .or_else(|| current.map(|task| task.body.clone()))
+                        .ok_or_else(|| invalid_input("missing task"))?,
+                    rev: next.board_rev + 1,
+                    updated_by: op.actor.clone(),
+                    session_id: op.session_id.clone(),
+                    updated_at: now,
+                    locked: op
+                        .lock
+                        .unwrap_or_else(|| current.is_some_and(|task| task.locked)),
+                });
+            }
+            if changed {
+                next.task_seq = next.next_seq;
+            }
+            if op.to.is_empty() {
+                next.next_seq += 1;
+                next.board_rev += 1;
+                next.updated_at = now;
+            } else {
+                let task = next
+                    .task
+                    .as_ref()
+                    .ok_or_else(|| invalid_input("no task to dispatch"))?;
+                let title = task
+                    .body
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches('#')
+                    .trim();
+                let mut summary = String::from("Task");
+                if !title.is_empty() {
+                    summary.push_str(" · ");
+                    for ch in title.chars().filter(|c| !c.is_control()) {
+                        if summary.len() + ch.len_utf8() > MAX_SUMMARY_BYTES {
+                            break;
+                        }
+                        summary.push(ch);
+                    }
+                }
+                let post = BoardPostRequest {
+                    from: op.actor,
+                    session_id: op.session_id,
+                    to: op.to,
+                    reply_to: None,
+                    refs: vec![format!("task:r{}", task.rev)],
+                    summary,
+                    // A subsequent edit may replace the task before the recipient wakes.
+                    body: task.body.clone(),
+                };
+                dispatch = Some(Self::append_post(&mut next, post, sessions, now)?);
+            }
+            self.commit_board(board_id, slot, next)?;
+        }
+        let mut result = BoardTaskResult {
+            board_id: slot.data.id.clone(),
+            removed: op.remove,
+            task: slot.data.task.clone(),
+            posted_seq: dispatch.as_ref().map(|post| post.seq),
+            board_rev: slot.data.board_rev,
+            unknown_recipients: Vec::new(),
+            active_members: Vec::new(),
+        };
+        drop(map);
+        if let Some(post) = dispatch {
+            (result.unknown_recipients, result.active_members) =
+                self.delivery_roster(board_id, &post, sessions);
+        }
+        Ok(result)
+    }
+
+    fn append_post(
+        next: &mut PersistedBoard,
+        mut post: BoardPostRequest,
+        sessions: &[crate::SessionInfo],
+        now: u64,
+    ) -> io::Result<BoardMessage> {
+        let board_id = next.id.as_str();
+        post.from = crate::handles::normalize_handle_token(&post.from).map_err(invalid_input)?;
+        check_reader(&post.from)?;
+        check_session_id(&post.session_id)?;
         if post.to.is_empty() || post.to.len() > MAX_TO_RECIPIENTS {
             return Err(invalid_input(format!(
                 "expected 1..={MAX_TO_RECIPIENTS} --to recipients"
@@ -2097,28 +2406,23 @@ impl BoardStore {
         let mut recipients = Vec::with_capacity(post.to.len());
         let mut seen = HashSet::new();
         for raw in post.to {
-            let trimmed = raw.trim();
-            check_actor(trimmed)?;
-            let lower = trimmed.to_ascii_lowercase();
-            if seen.insert(lower) {
-                recipients.push(trimmed.to_owned());
+            let name = crate::handles::normalize_handle_token(&raw).map_err(invalid_input)?;
+            check_actor(&name)?;
+            if seen.insert(name.clone()) {
+                recipients.push(name);
             }
         }
         check_refs(&post.refs)?;
         check_summary(&post.summary)?;
         check_body(&post.body)?;
 
-        let mut map = self.boards.lock().unwrap();
-        let slot = self.ensure_loaded(&mut map, board_id, true)?;
-        Self::reject_if_corrupt(board_id, slot)?;
-
-        if slot.data.lifecycle == BoardLifecycle::Done {
+        if next.lifecycle == BoardLifecycle::Done {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "board is marked done; run 'retty board resume' or 'retty board archive' first",
             ));
         }
-        if slot.data.messages.len() >= MAX_MESSAGES_PER_BOARD {
+        if next.messages.len() >= MAX_MESSAGES_PER_BOARD {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 format!(
@@ -2126,17 +2430,34 @@ impl BoardStore {
                 ),
             ));
         }
-        if let Some(reply) = post.reply_to
-            && !slot.data.messages.iter().any(|m| m.seq == reply)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("reply target #{reply} not found"),
-            ));
+        for reference in post.refs.iter().filter_map(|r| r.strip_prefix('#')) {
+            let seq = reference
+                .parse::<u64>()
+                .map_err(|_| invalid_input("post references use #SEQ"))?;
+            if !next.messages.iter().any(|m| m.seq == seq) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("referenced message #{seq} not found"),
+                ));
+            }
         }
 
-        let now = now_ms();
-        let mut next = slot.data.clone();
+        if let Some(reply) = post.reply_to {
+            let target = next
+                .messages
+                .iter_mut()
+                .find(|m| m.seq == reply)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("reply target #{reply} not found"),
+                    )
+                })?;
+            target.record_read(Reader {
+                name: &post.from,
+                session: member_session(sessions, board_id, &post.from),
+            })?;
+        }
         let seq = next.next_seq;
         next.next_seq += 1;
         next.board_rev += 1;
@@ -2146,30 +2467,120 @@ impl BoardStore {
             ts: now,
             from: post.from,
             session_id: post.session_id,
+            recipient_sessions: recipients
+                .iter()
+                .filter_map(|name| {
+                    member_session(sessions, board_id, name).map(|id| (name.clone(), id))
+                })
+                .collect(),
             to: recipients,
-            kind: post.kind,
             reply_to: post.reply_to,
             refs: post.refs,
             summary: post.summary.trim().to_owned(),
             body: post.body,
+            read_by: Vec::new(),
+            read_sessions: BTreeMap::new(),
         };
         next.messages.push(msg.clone());
+        Ok(msg)
+    }
+
+    #[cfg(test)]
+    fn post(&self, board_id: &str, post: BoardPostRequest) -> io::Result<BoardPostedResult> {
+        self.post_at(board_id, None, post, &[])
+    }
+
+    pub(crate) fn post_at(
+        &self,
+        board_id: &str,
+        expect_epoch: Option<u64>,
+        post: BoardPostRequest,
+        sessions: &[crate::SessionInfo],
+    ) -> io::Result<BoardPostedResult> {
+        let mut map = self.boards.lock().unwrap();
+        let slot = self.ensure_loaded(&mut map, board_id, true)?;
+        Self::reject_if_corrupt(board_id, slot)?;
+        slot.check_epoch(expect_epoch)?;
+        let mut next = slot.data.clone();
+        let msg = Self::append_post(&mut next, post, sessions, now_ms())?;
         self.commit_board(board_id, slot, next)?;
 
         Ok(BoardPostedResult {
             board_id: slot.data.id.clone(),
             message: msg,
             lifecycle: slot.data.lifecycle,
-            handoff_rounds: slot.data.handoff_rounds(),
+            agent_rounds: slot.data.agent_rounds(),
             round_warning: slot.data.round_warning(),
             unknown_recipients: Vec::new(),
             active_members: Vec::new(),
         })
     }
 
-    pub(crate) fn control(
+    /// A receipt updates only the addressed posts, never the wait cursor or handoff count.
+    #[cfg(test)]
+    fn acknowledge(
         &self,
         board_id: &str,
+        reader: &str,
+        epoch: u64,
+        seqs: &[u64],
+    ) -> io::Result<Vec<u64>> {
+        self.acknowledge_for(board_id, reader, None, epoch, seqs)
+    }
+
+    pub(crate) fn acknowledge_for(
+        &self,
+        board_id: &str,
+        reader: &str,
+        session: Option<crate::SessionId>,
+        epoch: u64,
+        seqs: &[u64],
+    ) -> io::Result<Vec<u64>> {
+        check_reader(reader)?;
+        if seqs.is_empty() || seqs.len() > MAX_QUERY_LIMIT {
+            return Err(invalid_input(format!(
+                "expected 1..={MAX_QUERY_LIMIT} message numbers"
+            )));
+        }
+        let mut map = self.boards.lock().unwrap();
+        let slot = self.ensure_loaded(&mut map, board_id, true)?;
+        Self::reject_if_corrupt(board_id, slot)?;
+        slot.check_epoch(Some(epoch))?;
+        let mut wanted: HashSet<_> = seqs.iter().copied().collect();
+        let identity = Reader {
+            name: reader,
+            session,
+        };
+        let mut receipts = Vec::new();
+        let mut next = slot.data.clone();
+        let mut updated = Vec::new();
+        for msg in &mut next.messages {
+            if wanted.remove(&msg.seq)
+                && let Some(address) = msg.record_read(identity)?
+            {
+                receipts.push((msg.seq, address, msg.read_by.len()));
+                updated.push(msg.seq);
+            }
+        }
+        if !wanted.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "message not found"));
+        }
+        if !updated.is_empty() {
+            next.board_rev = next.board_rev.saturating_add(1);
+            self.commit_change(board_id, slot, next, BoardChange::Receipts(receipts))?;
+        }
+        Ok(updated)
+    }
+
+    #[cfg(test)]
+    fn control(&self, board_id: &str, op: BoardControlOp) -> io::Result<BoardControlResult> {
+        self.control_at(board_id, None, op)
+    }
+
+    pub(crate) fn control_at(
+        &self,
+        board_id: &str,
+        expect_epoch: Option<u64>,
         op: BoardControlOp,
     ) -> io::Result<BoardControlResult> {
         check_actor(&op.actor)?;
@@ -2181,6 +2592,7 @@ impl BoardStore {
         let mut map = self.boards.lock().unwrap();
         let slot = self.ensure_loaded(&mut map, board_id, true)?;
         Self::reject_if_corrupt(board_id, slot)?;
+        slot.check_epoch(expect_epoch)?;
 
         let now = now_ms();
         let mut archived_id = None;
@@ -2201,7 +2613,6 @@ impl BoardStore {
                     now,
                     actor: &op.actor,
                     session_id: op.session_id,
-                    to: vec![BROADCAST_RECIPIENT.to_owned()],
                     refs: vec!["lifecycle:paused".to_owned()],
                     summary: format!("board paused{reason_suffix}"),
                     bypass_cap: true,
@@ -2224,7 +2635,6 @@ impl BoardStore {
                     now,
                     actor: &op.actor,
                     session_id: op.session_id,
-                    to: vec![BROADCAST_RECIPIENT.to_owned()],
                     refs: vec!["lifecycle:resumed".to_owned()],
                     summary: format!("board resumed{reason_suffix}"),
                     bypass_cap: true,
@@ -2247,7 +2657,6 @@ impl BoardStore {
                     now,
                     actor: &op.actor,
                     session_id: op.session_id,
-                    to: vec![BROADCAST_RECIPIENT.to_owned()],
                     refs: vec!["lifecycle:done".to_owned()],
                     summary: format!("board marked done{reason_suffix}"),
                     bypass_cap: true,
@@ -2260,7 +2669,7 @@ impl BoardStore {
                 fresh.board_rev = slot.data.board_rev.saturating_add(1);
                 fresh.max_rounds = slot.data.max_rounds;
                 if keep_locked {
-                    copy_locked_pins(&slot.data, &mut fresh);
+                    copy_locked_task(&slot.data, &mut fresh);
                 }
                 self.commit_board(board_id, slot, fresh)?;
             }
@@ -2289,7 +2698,6 @@ impl BoardStore {
                     now,
                     actor: &op.actor,
                     session_id: op.session_id,
-                    to: Vec::new(),
                     refs: vec!["config:max_rounds".to_owned()],
                     summary: desc,
                     bypass_cap: false,
@@ -2326,7 +2734,7 @@ impl BoardStore {
                 fresh.board_rev = slot.data.board_rev.saturating_add(1);
                 fresh.max_rounds = slot.data.max_rounds;
                 if keep_locked {
-                    copy_locked_pins(&slot.data, &mut fresh);
+                    copy_locked_task(&slot.data, &mut fresh);
                 }
                 self.commit_board(board_id, slot, fresh)?;
                 archived_id = Some(archive_name);
@@ -2355,12 +2763,18 @@ impl BoardStore {
                     let _ = d.sync_all();
                 }
                 archived_id = Some(archive);
+                notify_live(&slot.live, BoardChange::Refresh);
             }
             BoardControlAction::SetHandle {
                 target_session_id,
                 handle,
             } => {
-                self.set_handle_override(&target_session_id, &handle)?;
+                // This operation validates the epoch before the holder changes
+                // the PTY. A failed holder request must never change the roster.
+                target_session_id
+                    .parse::<crate::SessionId>()
+                    .map_err(|_| invalid_input("invalid session_id"))?;
+                crate::handles::normalize_handle(&handle).map_err(invalid_input)?;
             }
         }
 
@@ -2384,7 +2798,11 @@ impl BoardStore {
         let slot = self.ensure_loaded(&mut map, board_id, false)?;
         Self::reject_if_corrupt(board_id, slot)?;
         let baseline = req.after.unwrap_or_else(|| slot.data.latest_seq());
-        Ok((baseline, slot.data.epoch, slot.changed.subscribe()))
+        Ok((
+            baseline,
+            req.epoch.unwrap_or(slot.data.epoch),
+            slot.changed.subscribe(),
+        ))
     }
 
     /// Evaluates whether a blocked waiter can return immediately (bounded to avoid RESPONSE_LIMIT overflow).
@@ -2392,6 +2810,7 @@ impl BoardStore {
         &self,
         board_id: &str,
         req: &BoardWaitRequest,
+        session_id: Option<crate::SessionId>,
         baseline: u64,
         baseline_epoch: u64,
     ) -> io::Result<Option<BoardWaitResult>> {
@@ -2401,33 +2820,27 @@ impl BoardStore {
         let board = &slot.data;
 
         let latest_seq = board.latest_seq();
-        // If the board was archived/reset while waiting (even when baseline == 0), wake immediately.
-        if board.epoch != baseline_epoch || latest_seq < baseline {
-            return Ok(Some(BoardWaitResult {
-                board_id: board.id.clone(),
-                reason: BoardWaitReason::LifecycleChanged,
-                lifecycle: board.lifecycle,
-                latest_seq,
-                has_more: false,
-                messages: Vec::new(),
-                pins_changed: Vec::new(),
-                round_warning: board.round_warning(),
-            }));
+        if let Some(reset) = board.reset_for_wait(baseline, baseline_epoch) {
+            return Ok(Some(reset));
         }
 
         let mut messages: Vec<BoardMessage> = Vec::new();
         let mut batch_bytes = 0usize;
         let mut has_more = false;
         let mut delivered_latest_seq = latest_seq;
-        let mut pins_changed = Vec::new();
-        let mut seen_pins = HashSet::new();
+        let live_name = session_id.and_then(|id| {
+            self.waiters
+                .lock()
+                .unwrap()
+                .get(&(board_id.to_owned(), WaitTarget::Session(id)))
+                .and_then(|sub| sub.redirected.clone())
+        });
+        let identity = Reader {
+            name: live_name.as_deref().unwrap_or(&req.recipient),
+            session: session_id,
+        };
         for msg in board.messages.iter().filter(|m| m.seq > baseline) {
-            if let Some(pin_key) = pin_ref_key(msg)
-                && seen_pins.insert(pin_key.to_owned())
-            {
-                pins_changed.push(pin_key.to_owned());
-            }
-            if message_matches_waiter(msg, &req.recipient, req.include_pins) {
+            if message_matches_waiter(msg, identity) {
                 let msg_bytes = msg.body.len().saturating_add(msg.summary.len());
                 if !messages.is_empty()
                     && (messages.len() >= MAX_WAIT_BATCH_MESSAGES
@@ -2442,28 +2855,31 @@ impl BoardStore {
             }
         }
 
+        let task_changed = board.task_seq > baseline && board.task_seq <= delivered_latest_seq;
         if board.lifecycle != BoardLifecycle::Active {
             return Ok(Some(BoardWaitResult {
                 board_id: board.id.clone(),
+                epoch: board.epoch,
                 reason: BoardWaitReason::LifecycleChanged,
                 lifecycle: board.lifecycle,
                 latest_seq: delivered_latest_seq,
                 has_more,
                 messages,
-                pins_changed,
+                task_changed,
                 round_warning: board.round_warning(),
             }));
         }
 
-        if !messages.is_empty() {
+        if !messages.is_empty() || (req.include_task && task_changed) {
             return Ok(Some(BoardWaitResult {
                 board_id: board.id.clone(),
+                epoch: board.epoch,
                 reason: BoardWaitReason::Messages,
                 lifecycle: board.lifecycle,
                 latest_seq: delivered_latest_seq,
                 has_more,
                 messages,
-                pins_changed,
+                task_changed,
                 round_warning: board.round_warning(),
             }));
         }
@@ -2475,29 +2891,29 @@ impl BoardStore {
         &self,
         board_id: &str,
         baseline: u64,
+        baseline_epoch: u64,
     ) -> io::Result<BoardWaitResult> {
         let mut map = self.boards.lock().unwrap();
         let slot = self.ensure_loaded(&mut map, board_id, false)?;
         Self::reject_if_corrupt(board_id, slot)?;
         let board = &slot.data;
-        let mut pins_changed = Vec::new();
-        let mut seen = HashSet::new();
-        for msg in board.messages.iter().filter(|m| m.seq > baseline) {
-            if let Some(pin_key) = pin_ref_key(msg)
-                && seen.insert(pin_key.to_owned())
-            {
-                pins_changed.push(pin_key.to_owned());
-            }
+        if let Some(reset) = board.reset_for_wait(baseline, baseline_epoch) {
+            return Ok(reset);
         }
         Ok(BoardWaitResult {
             board_id: board.id.clone(),
-            reason: BoardWaitReason::Timeout,
+            epoch: board.epoch,
+            reason: if board.lifecycle == BoardLifecycle::Active {
+                BoardWaitReason::Timeout
+            } else {
+                BoardWaitReason::LifecycleChanged
+            },
             lifecycle: board.lifecycle,
             // Never advance the caller's cursor past undelivered messages on timeout.
             latest_seq: baseline,
             has_more: false,
             messages: Vec::new(),
-            pins_changed,
+            task_changed: false,
             round_warning: board.round_warning(),
         })
     }
@@ -2515,141 +2931,470 @@ mod tests {
     }
 
     #[test]
-    fn anchors_custom_pins_cas_locks_and_limits() {
-        let (_dir, store) = temp_store();
-
-        // Set goal and rules anchors.
-        let g = store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "goal".into(),
-                    remove: false,
-                    body: Some("Ship zero-copy parser".into()),
-                    actor: "human".into(),
+    fn receipts_are_targeted_idempotent_and_silent_across_rounds() {
+        let (dir, store) = temp_store();
+        let board = "ws-notes";
+        let post = |from: &str, to: &str, reply_to: Option<u64>, refs: Vec<String>| {
+            store.post(
+                board,
+                BoardPostRequest {
+                    from: from.into(),
                     session_id: None,
-                    expect_rev: Some(0),
-                    lock: Some(true),
-                    force: false,
+                    to: vec![to.into()],
+                    reply_to,
+                    refs,
+                    summary: "Direction".into(),
+                    body: "Review these changes".into(),
                 },
             )
-            .unwrap();
-        assert_eq!(g.pin.as_ref().unwrap().rev, 1);
-        assert!(g.pin.as_ref().unwrap().locked);
-
-        // Locked anchor rejects non-force updates.
-        let locked_err = store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "goal".into(),
-                    remove: false,
-                    body: Some("hijack".into()),
-                    actor: "codex".into(),
-                    session_id: None,
-                    expect_rev: Some(1),
-                    lock: None,
-                    force: false,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(locked_err.kind(), io::ErrorKind::PermissionDenied);
-
-        // Reserved anchor cannot be removed.
-        let rm_err = store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "goal".into(),
-                    remove: true,
-                    body: None,
-                    actor: "human".into(),
-                    session_id: None,
-                    expect_rev: None,
-                    lock: None,
-                    force: true,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(rm_err.kind(), io::ErrorKind::InvalidInput);
-
-        // Custom pin CAS works and rejects stale revisions.
-        store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "tasks".into(),
-                    remove: false,
-                    body: Some("- [ ] T1".into()),
-                    actor: "codex".into(),
-                    session_id: Some("sess-1".into()),
-                    expect_rev: Some(0),
-                    lock: None,
-                    force: false,
-                },
-            )
-            .unwrap();
-        let conflict = store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "tasks".into(),
-                    remove: false,
-                    body: Some("- [x] T1".into()),
-                    actor: "claude".into(),
-                    session_id: None,
-                    expect_rev: Some(0),
-                    lock: None,
-                    force: false,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(conflict.kind(), io::ErrorKind::ResourceBusy);
-
-        // Enforce MAX_EXTRA_PINS cap.
-        for i in 1..MAX_EXTRA_PINS {
+        };
+        let inbox = |name: &str, unread_only: bool, before: Option<u64>| {
             store
-                .pin(
-                    "ws-1",
-                    BoardPinOp {
-                        key: format!("pin-{i}"),
-                        remove: false,
-                        body: Some("ok".into()),
-                        actor: "codex".into(),
+                .read(
+                    board,
+                    &BoardReadQuery {
+                        inbox_for: Some(name.into()),
+                        unread_only,
+                        before,
+                        limit: Some(2),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        post("otter", "jade", None, vec![]).unwrap();
+        post("otter", "all", None, vec!["src/ui/board.rs:42".into()]).unwrap();
+        post("otter", "fern", None, vec!["#2".into()]).unwrap();
+        post("jade", "all", None, vec![]).unwrap();
+        assert!(post("jade", "all", None, vec!["#42".into()]).is_err());
+        post("otter", "JADE", None, vec![]).unwrap();
+        let view = inbox("jade", false, None);
+        assert!(view.has_more);
+        assert_eq!(view.total_messages, 3);
+        assert_eq!(
+            view.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        assert_eq!(inbox("jade", false, Some(2)).messages[0].seq, 1);
+        let req = BoardWaitRequest {
+            recipient: "jade".into(),
+            epoch: None,
+            after: Some(view.latest_seq),
+            timeout_secs: 1,
+            include_task: true,
+        };
+        let (base, epoch, waiter) = store.subscribe_wait(board, &req).unwrap();
+        let mut live = store.subscribe_live(board).unwrap();
+        let other = store.subscribe_live("other").unwrap();
+        let file = store.board_file(board).unwrap();
+        let original = fs::read(&file).unwrap();
+        for reserved in ["all", "System", "ALL", "*"] {
+            assert!(store.acknowledge(board, reserved, epoch, &[2]).is_err());
+            assert!(post(reserved, "otter", Some(2), vec![]).is_err());
+        }
+        assert!(store.acknowledge(board, "jade", epoch, &[1, 999]).is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(
+            store
+                .acknowledge(board, "jade", epoch, &[2, 2, 3, 4, 5])
+                .unwrap(),
+            [2, 5]
+        );
+        assert!(
+            !waiter.has_changed().unwrap(),
+            "receipts cannot even wake the underlying waiter"
+        );
+        assert!(!other.has_changed().unwrap());
+        assert!(live.has_changed().unwrap());
+        live.borrow_and_update();
+        assert!(
+            store
+                .poll_wait(board, &req, None, base, epoch)
+                .unwrap()
+                .is_none()
+        );
+        let bytes = fs::read(&file).unwrap();
+        assert_ne!(bytes, original);
+        assert!(
+            store
+                .acknowledge(board, "JADE", epoch, &[5, 2])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!live.has_changed().unwrap());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        let only = inbox("jade", true, None);
+        assert_eq!(only.messages.len(), 1);
+        assert_eq!(
+            only.messages[0].seq, 1,
+            "out-of-order reads must not discard older messages"
+        );
+        assert_eq!(only.latest_seq, view.latest_seq);
+        let reloaded = BoardStore::open(&dir.path().join("daemon.sock"));
+        let snap = reloaded.show(board, None, false, false, None).unwrap();
+        assert_eq!(snap.messages[1].read_by, ["jade"]);
+        assert!(snap.messages[2].read_by.is_empty() && snap.messages[3].read_by.is_empty());
+        assert_eq!(snap.agent_rounds, 5);
+        assert_eq!(snap.human_unread, Some(2));
+        assert_eq!(store.acknowledge(board, "human", epoch, &[2]).unwrap(), [2]);
+        assert_eq!(
+            store
+                .show(board, None, false, false, None)
+                .unwrap()
+                .human_unread,
+            Some(1)
+        );
+        assert!(!waiter.has_changed().unwrap());
+
+        post("jade", "otter", Some(1), vec![]).unwrap();
+        assert!(inbox("jade", true, None).messages.is_empty());
+        let snap = store.show(board, None, false, false, None).unwrap();
+        assert_eq!(snap.latest_seq, view.latest_seq + 1);
+        assert_eq!(snap.messages[0].read_by, ["jade"]);
+        assert!(!snap.messages[0].unread_for("jade"));
+        assert!(snap.messages[1].unread_for("fern"));
+        assert!(waiter.has_changed().unwrap());
+        store
+            .control(
+                board,
+                BoardControlOp {
+                    action: BoardControlAction::Clear { keep_locked: false },
+                    actor: "human".into(),
+                    session_id: None,
+                    reason: None,
+                },
+            )
+            .unwrap();
+        post("otter", "jade", None, vec![]).unwrap();
+        assert!(store.acknowledge(board, "jade", epoch, &[1]).is_err());
+        assert_eq!(inbox("jade", true, None).messages.len(), 1);
+    }
+
+    #[test]
+    fn post_refs_match_whole_numbers_while_file_refs_allow_substrings() {
+        let (_dir, store) = temp_store();
+        for seq in 1..=22 {
+            let refs = match seq {
+                21 => vec!["#2".into(), "src/ui/board.rs:34".into()],
+                22 => vec!["#20".into()],
+                _ => Vec::new(),
+            };
+            store
+                .post(
+                    "refs",
+                    BoardPostRequest {
+                        from: "otter".into(),
                         session_id: None,
-                        expect_rev: None,
-                        lock: None,
-                        force: false,
+                        to: vec!["all".into()],
+                        reply_to: None,
+                        refs,
+                        summary: format!("note {seq}"),
+                        body: String::new(),
                     },
                 )
                 .unwrap();
         }
-        let overflow = store
-            .pin(
-                "ws-1",
-                BoardPinOp {
-                    key: "pin-overflow".into(),
-                    remove: false,
-                    body: Some("nope".into()),
-                    actor: "codex".into(),
-                    session_id: None,
-                    expect_rev: None,
-                    lock: None,
-                    force: false,
+        for needle in ["#2", "ui/BOARD.rs"] {
+            let hits = store
+                .search(
+                    "refs",
+                    &BoardSearchQuery {
+                        ref_filter: Some(needle.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(hits.total_hits, 1);
+            assert_eq!(hits.message_hits[0].seq, 21);
+        }
+    }
+
+    fn task_edit(body: &str) -> BoardTaskOp {
+        BoardTaskOp {
+            to: Vec::new(),
+            remove: false,
+            body: Some(body.to_owned()),
+            actor: "human".into(),
+            session_id: None,
+            expect_rev: None,
+            lock: None,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn task_cas_locks_limits_and_dispatch_are_atomic() {
+        let (_dir, store) = temp_store();
+        let board = "assign";
+        let first = store
+            .task(
+                board,
+                BoardTaskOp {
+                    expect_rev: Some(0),
+                    lock: Some(true),
+                    ..task_edit("Ship parser")
                 },
             )
-            .unwrap_err();
-        assert_eq!(overflow.kind(), io::ErrorKind::ResourceBusy);
+            .unwrap();
+        let task = first.task.unwrap();
+        assert_eq!(task.rev, 1);
+        assert!(task.locked);
+        assert!(first.posted_seq.is_none());
+        let file = store.board_file(board).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let edit = BoardTaskOp {
+            actor: "worker01".into(),
+            expect_rev: Some(1),
+            to: vec!["worker02".into()],
+            ..task_edit("Amend parser")
+        };
+        assert_eq!(
+            store.task(board, edit.clone()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let unlocked = BoardTaskOp {
+            lock: Some(false),
+            ..edit
+        };
+        for denied in [
+            BoardTaskOp {
+                expect_rev: Some(0),
+                ..unlocked.clone()
+            },
+            BoardTaskOp {
+                to: vec!["valid".into(), "../invalid".into()],
+                ..unlocked.clone()
+            },
+            BoardTaskOp {
+                to: vec!["valid".into(); MAX_TO_RECIPIENTS + 1],
+                ..unlocked.clone()
+            },
+            BoardTaskOp {
+                body: Some("x".repeat(MAX_BODY_BYTES + 1)),
+                ..unlocked.clone()
+            },
+            BoardTaskOp {
+                body: Some(" \n".into()),
+                ..unlocked.clone()
+            },
+            BoardTaskOp {
+                remove: true,
+                body: None,
+                lock: None,
+                ..unlocked.clone()
+            },
+        ] {
+            assert!(store.task(board, denied).is_err());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        assert!(
+            store
+                .task_at(board, Some(1), unlocked.clone(), &[])
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        let dispatch = store.task(board, unlocked.clone()).unwrap();
+        let edited = dispatch.task.unwrap();
+        assert!(!edited.locked);
+        assert_eq!(edited.rev, 2);
+        assert_eq!(dispatch.board_rev, 2);
+        assert_eq!(dispatch.posted_seq, Some(2));
+        let sent = store
+            .task(
+                board,
+                BoardTaskOp {
+                    expect_rev: Some(edited.rev),
+                    ..unlocked
+                },
+            )
+            .unwrap();
+        assert_eq!(sent.task.as_ref(), Some(&edited));
+        assert_eq!(sent.posted_seq, Some(3));
+        let snap = read_board_file(&file, board).unwrap();
+        assert_eq!(snap.messages.len(), 2);
+        for post in &snap.messages {
+            assert_eq!(post.from, "worker01");
+            assert_eq!(post.to, ["worker02"]);
+            assert_eq!(post.refs, ["task:r2"]);
+        }
+        let remove = BoardTaskOp {
+            body: None,
+            remove: true,
+            expect_rev: Some(edited.rev),
+            ..task_edit("")
+        };
+        assert!(store.task(board, remove.clone()).unwrap().removed);
+        let recreated = store
+            .task(board, task_edit("Ship parser"))
+            .unwrap()
+            .task
+            .unwrap();
+        assert!(recreated.rev > edited.rev);
+        assert!(
+            store.task(board, remove).is_err(),
+            "stale remove must not delete a new task"
+        );
+    }
+
+    #[test]
+    fn dispatch_keeps_the_assigned_text_while_current_task_changes() {
+        let (_dir, store) = temp_store();
+        let body = format!("# {}\n\nCheck the first workspace only.", "核实".repeat(64));
+        let first = store
+            .task(
+                "work",
+                BoardTaskOp {
+                    to: vec!["agent01".into()],
+                    ..task_edit(&body)
+                },
+            )
+            .unwrap();
+        assert_eq!(first.unknown_recipients, ["agent01"]);
+        store
+            .task(
+                "work",
+                BoardTaskOp {
+                    to: vec!["agent02".into()],
+                    ..task_edit("Check the second workspace")
+                },
+            )
+            .unwrap();
+        let wait = BoardWaitRequest {
+            recipient: "agent01".into(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let event = store.poll_wait("work", &wait, None, 0, 0).unwrap().unwrap();
+        assert_eq!(event.messages.len(), 1);
+        assert_eq!(event.messages[0].body, body);
+        assert!(event.messages[0].summary.len() <= MAX_SUMMARY_BYTES);
+        assert_eq!(event.messages[0].refs, ["task:r1"]);
+        let current = store
+            .read(
+                "work",
+                &BoardReadQuery {
+                    task: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(current.body, "Check the second workspace");
+        assert!(current.rev > first.task.unwrap().rev);
+    }
+
+    #[test]
+    fn task_wait_advances_once_across_silent_edits_dispatch_and_removal() {
+        let (dir, store) = temp_store();
+        let board = "standby";
+        let req = BoardWaitRequest {
+            recipient: "worker01".into(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: true,
+        };
+        let (base, epoch, watcher) = store.subscribe_wait(board, &req).unwrap();
+        let direct = BoardWaitRequest {
+            include_task: false,
+            ..req.clone()
+        };
+        store.task(board, task_edit("Check files")).unwrap();
+        assert!(watcher.has_changed().unwrap());
+        assert!(
+            store
+                .poll_wait(board, &direct, None, base, epoch)
+                .unwrap()
+                .is_none()
+        );
+        let event = store
+            .poll_wait(board, &req, None, base, epoch)
+            .unwrap()
+            .unwrap();
+        assert!(event.task_changed && event.messages.is_empty());
+        assert!(event.latest_seq > base);
+        assert!(
+            store
+                .poll_wait(board, &req, None, event.latest_seq, epoch)
+                .unwrap()
+                .is_none()
+        );
+        drop(store);
+        let store = BoardStore::open(&dir.path().join("daemon.sock"));
+        let edit = BoardTaskOp {
+            to: vec!["worker01".into()],
+            ..task_edit("Check more files")
+        };
+        let dispatched = store.task(board, edit).unwrap();
+        let targeted = store
+            .poll_wait(board, &direct, None, event.latest_seq, epoch)
+            .unwrap()
+            .unwrap();
+        assert!(targeted.task_changed);
+        assert_eq!(targeted.messages.len(), 1);
+        assert_eq!(dispatched.posted_seq, Some(targeted.messages[0].seq));
+        let peer = BoardWaitRequest {
+            recipient: "worker02".into(),
+            ..direct
+        };
+        assert!(
+            store
+                .poll_wait(board, &peer, None, event.latest_seq, epoch)
+                .unwrap()
+                .is_none()
+        );
+        let changed = BoardWaitRequest {
+            include_task: true,
+            ..peer
+        };
+        let peer_event = store
+            .poll_wait(board, &changed, None, event.latest_seq, epoch)
+            .unwrap()
+            .unwrap();
+        assert!(peer_event.messages.is_empty() && peer_event.task_changed);
+        assert_eq!(targeted.latest_seq, peer_event.latest_seq);
+        store
+            .task(
+                board,
+                BoardTaskOp {
+                    body: None,
+                    remove: true,
+                    ..task_edit("")
+                },
+            )
+            .unwrap();
+        let removed = store
+            .poll_wait(board, &req, None, targeted.latest_seq, epoch)
+            .unwrap()
+            .unwrap();
+        assert!(removed.messages.is_empty() && removed.task_changed);
+        assert!(removed.latest_seq > targeted.latest_seq);
+        assert!(
+            store
+                .poll_wait(board, &req, None, removed.latest_seq, epoch)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .show(board, None, true, false, None)
+                .unwrap()
+                .task
+                .is_none()
+        );
     }
 
     #[test]
     fn post_crawl_chain_search_and_archive() {
         let (_dir, store) = temp_store();
         store
-            .pin(
+            .task(
                 "ws-1",
-                BoardPinOp {
-                    key: "rules".into(),
+                BoardTaskOp {
+                    to: Vec::new(),
                     remove: false,
                     body: Some("Run cargo test before handoff".into()),
                     actor: "human".into(),
@@ -2668,7 +3413,6 @@ mod tests {
                     from: "codex".into(),
                     session_id: Some("s1".into()),
                     to: vec!["claude".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: None,
                     refs: vec!["src/auth.rs:42-88".into()],
                     summary: "Implemented token refresh".into(),
@@ -2683,7 +3427,6 @@ mod tests {
                     from: "claude".into(),
                     session_id: Some("s2".into()),
                     to: vec!["codex".into()],
-                    kind: MessageKind::Review,
                     reply_to: Some(p1.message.seq),
                     refs: vec!["src/auth.rs:70".into()],
                     summary: "Found lock race".into(),
@@ -2698,7 +3441,6 @@ mod tests {
                     from: "kimi".into(),
                     session_id: None,
                     to: vec!["all".into()],
-                    kind: MessageKind::Note,
                     reply_to: None,
                     refs: vec!["README.md".into()],
                     summary: "Docs typo".into(),
@@ -2713,7 +3455,6 @@ mod tests {
                     from: "codex".into(),
                     session_id: Some("s1".into()),
                     to: vec!["claude".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: Some(p2.message.seq),
                     refs: vec!["src/auth.rs:70".into()],
                     summary: "Fixed lock race".into(),
@@ -2735,20 +3476,34 @@ mod tests {
         let seqs: Vec<u64> = chain.messages.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, vec![p1.message.seq, p2.message.seq, p3.message.seq]);
 
-        // Search filters by text + ref + kind cleanly.
+        // Search filters by text + ref + author cleanly.
         let hits = store
             .search(
                 "ws-1",
                 &BoardSearchQuery {
                     text: Some("lock".into()),
                     ref_filter: Some("src/auth.rs".into()),
-                    kind: Some(MessageKind::Review),
+                    from: Some("claude".into()),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(hits.total_hits, 1);
         assert_eq!(hits.message_hits[0].seq, p2.message.seq);
+
+        let task_hits = store
+            .search(
+                "ws-1",
+                &BoardSearchQuery {
+                    text: Some("cargo test".into()),
+                    scope: BoardSearchScope::Task,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(task_hits.total_hits, 1);
+        assert_eq!(task_hits.task_hit.unwrap().updated_by, "human");
+        assert!(task_hits.message_hits.is_empty());
 
         // Pagination (--before / --after / --index) omits bodies when index_only.
         let page = store
@@ -2797,6 +3552,113 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_session_bindings_block_reads_and_writes_without_repair() {
+        let (dir, store) = temp_store();
+        let board = "bound";
+        let socket = dir.path().join("daemon.sock");
+        let path = store.board_file(board).unwrap();
+        store
+            .post(
+                board,
+                BoardPostRequest {
+                    from: "human".into(),
+                    session_id: None,
+                    to: vec!["agent01".into(), "agent02".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Assignment".into(),
+                    body: String::new(),
+                },
+            )
+            .unwrap();
+        let first = crate::SessionId::from_u128(1);
+        let second = crate::SessionId::from_u128(2);
+        store
+            .acknowledge_for(board, "agent01", Some(first), 0, &[1])
+            .unwrap();
+        drop(store);
+
+        let mut valid = read_board_file(&path, board).unwrap();
+        let message = &mut valid.messages[0];
+        message.recipient_sessions =
+            BTreeMap::from([("agent01".into(), first), ("agent02".into(), second)]);
+        valid.validate(board).unwrap();
+
+        // Each variant is valid JSON with valid UUIDs but an inconsistent
+        // association. A restart must not turn it into a fresh writable board.
+        use serde_json::json;
+        for (key, value) in [
+            ("recipient_sessions", json!({"other": first})),
+            (
+                "recipient_sessions",
+                json!({"agent01": first, "agent02": first}),
+            ),
+            ("read_sessions", json!({"0": second})),
+            ("read_sessions", json!({"1": second})),
+        ] {
+            let mut damaged = json!(valid);
+            damaged["messages"][0][key] = value;
+            let bytes = serde_json::to_vec(&damaged).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let reopened = BoardStore::open(&socket);
+            assert_eq!(
+                reopened
+                    .show(board, None, false, false, None)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(
+                reopened
+                    .acknowledge_for(board, "agent02", Some(second), 0, &[1])
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+            assert_eq!(
+                reopened
+                    .show(board, None, false, false, None)
+                    .unwrap()
+                    .messages[0]
+                    .read_by,
+                ["agent01"]
+            );
+        }
+    }
+
+    #[test]
+    fn incompatible_schema_reports_export_path_and_preserves_the_original() {
+        let (_dir, store) = temp_store();
+        let board = "ws-old";
+        let path = store.board_file(board).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = br#"{"version":1,"id":"ws-old","created_at":0,"updated_at":0,
+            "next_seq":1,"board_rev":1,"pins":{},"messages":[],
+            "goal":{"key":"goal","body":"keep this","rev":1,"updated_by":"human","updated_at":0}}"#;
+        fs::write(&path, legacy).unwrap();
+        let err = store.show(board, None, false, false, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("schema 1"));
+        assert!(err.to_string().contains("Export"));
+        assert!(store.task(board, task_edit("do not replace")).is_err());
+        assert!(
+            store
+                .control(
+                    board,
+                    BoardControlOp {
+                        actor: "human".into(),
+                        session_id: None,
+                        reason: None,
+                        action: BoardControlAction::Clear { keep_locked: false }
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        assert!(store.task("ws-new", task_edit("independent")).is_ok());
+    }
+
+    #[test]
     fn corrupt_board_json_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("daemon.sock");
@@ -2807,7 +3669,8 @@ mod tests {
         fs::write(&path, corrupt_bytes).unwrap();
 
         let store = BoardStore::open(&sock);
-        assert!(store.show("ws-corrupt", None, None, false, None).is_err());
+        assert!(store.show("ws-corrupt", None, false, false, None).is_err());
+        assert!(store.acknowledge("ws-corrupt", "otter", 0, &[1]).is_err());
         assert!(
             store
                 .post(
@@ -2816,7 +3679,6 @@ mod tests {
                         from: "codex".into(),
                         session_id: None,
                         to: vec!["claude".into()],
-                        kind: MessageKind::Note,
                         reply_to: None,
                         refs: Vec::new(),
                         summary: "should fail".into(),
@@ -2829,7 +3691,7 @@ mod tests {
     }
 
     #[test]
-    fn round_guardrail_warns_and_resets_on_human_or_decision() {
+    fn round_guardrail_warns_and_resets_on_human_input() {
         let (_dir, store) = temp_store();
         store
             .control(
@@ -2851,7 +3713,6 @@ mod tests {
                     from: "codex".into(),
                     session_id: None,
                     to: vec!["claude".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "round 1".into(),
@@ -2867,7 +3728,6 @@ mod tests {
                     from: "claude".into(),
                     session_id: None,
                     to: vec!["codex".into()],
-                    kind: MessageKind::Review,
                     reply_to: Some(r1.message.seq),
                     refs: Vec::new(),
                     summary: "round 2".into(),
@@ -2875,15 +3735,15 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(r2.agent_rounds, 2);
         assert!(r2.round_warning.is_some());
-        let dec = store
+        let reset = store
             .post(
                 "ws-loop",
                 BoardPostRequest {
-                    from: "claude".into(),
+                    from: "human".into(),
                     session_id: None,
                     to: vec!["all".into()],
-                    kind: MessageKind::Decision,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "settled".into(),
@@ -2891,8 +3751,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(dec.handoff_rounds, 0);
-        assert!(dec.round_warning.is_none());
+        assert_eq!(reset.agent_rounds, 0);
+        assert!(reset.round_warning.is_none());
     }
 
     #[test]
@@ -2981,9 +3841,10 @@ mod tests {
                 "ws-sec",
                 &BoardWaitRequest {
                     recipient: "claude".into(),
+                    epoch: None,
                     after: Some(0),
                     timeout_secs: 5,
-                    include_pins: false,
+                    include_task: false,
                 },
             )
             .unwrap();
@@ -3007,10 +3868,12 @@ mod tests {
                 "ws-sec",
                 &BoardWaitRequest {
                     recipient: "claude".into(),
+                    epoch: None,
                     after: Some(0),
                     timeout_secs: 5,
-                    include_pins: false,
+                    include_task: false,
                 },
+                None,
                 baseline,
                 epoch,
             )
@@ -3030,7 +3893,6 @@ mod tests {
                         from: "codex".into(),
                         session_id: None,
                         to: vec!["claude".into()],
-                        kind: MessageKind::Note,
                         reply_to: None,
                         refs: Vec::new(),
                         summary: format!("msg {i}"),
@@ -3041,16 +3903,20 @@ mod tests {
         }
         let req = BoardWaitRequest {
             recipient: "claude".into(),
+            epoch: None,
             after: Some(0),
             timeout_secs: 5,
-            include_pins: false,
+            include_task: false,
         };
         let (b, e, _rx) = store.subscribe_wait("ws-batch", &req).unwrap();
-        let page1 = store.poll_wait("ws-batch", &req, b, e).unwrap().unwrap();
+        let page1 = store
+            .poll_wait("ws-batch", &req, None, b, e)
+            .unwrap()
+            .unwrap();
         assert_eq!(page1.messages.len(), MAX_WAIT_BATCH_MESSAGES);
         assert!(page1.has_more);
         let page2 = store
-            .poll_wait("ws-batch", &req, page1.latest_seq, e)
+            .poll_wait("ws-batch", &req, None, page1.latest_seq, e)
             .unwrap()
             .unwrap();
         assert_eq!(page2.messages.len(), 5);
@@ -3058,7 +3924,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_cursor_stays_at_baseline_system_pin_preserves_rounds_and_clear_delete_work() {
+    fn timeout_keeps_baseline_silent_task_preserves_rounds_and_clear_delete_work() {
         let (_dir, store) = temp_store();
         let m1 = store
             .post(
@@ -3067,7 +3933,6 @@ mod tests {
                     from: "codex".into(),
                     session_id: None,
                     to: vec!["claude".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "round 1".into(),
@@ -3077,49 +3942,16 @@ mod tests {
             .unwrap();
 
         // Timeout for an unrelated agent MUST keep latest_seq at baseline (0), never skipping ahead.
-        let timed = store.timeout_wait("ws-p1", 0).unwrap();
+        let timed = store.timeout_wait("ws-p1", 0, 0).unwrap();
         assert_eq!(timed.reason, BoardWaitReason::Timeout);
         assert_eq!(timed.latest_seq, 0);
 
-        // Pin authored by "human" (System row) must NOT reset consecutive handoff_rounds.
-        let p1 = store
-            .pin(
-                "ws-p1",
-                BoardPinOp {
-                    key: "tasks".into(),
-                    remove: false,
-                    body: Some("T1".into()),
-                    actor: "human".into(),
-                    session_id: None,
-                    expect_rev: None,
-                    lock: None,
-                    force: false,
-                },
-            )
-            .unwrap();
-        // Repeating the identical pin is a no-op (no rev bump).
-        let p1_dup = store
-            .pin(
-                "ws-p1",
-                BoardPinOp {
-                    key: "tasks".into(),
-                    remove: false,
-                    body: Some("T1".into()),
-                    actor: "human".into(),
-                    session_id: None,
-                    expect_rev: None,
-                    lock: None,
-                    force: false,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            p1_dup.pin.as_ref().unwrap().rev,
-            p1.pin.as_ref().unwrap().rev
-        );
-
-        let snap = store.show("ws-p1", None, None, false, None).unwrap();
-        assert_eq!(snap.handoff_rounds, 1);
+        // Silent task edits never count as posts or reset the agent round guard.
+        let p1 = store.task("ws-p1", task_edit("T1")).unwrap();
+        let duplicate = store.task("ws-p1", task_edit("T1")).unwrap();
+        assert_eq!(p1, duplicate);
+        let snap = store.show("ws-p1", None, false, false, None).unwrap();
+        assert_eq!(snap.agent_rounds, 1);
 
         // DeleteMessage removes only the targeted message without shifting other seqs.
         store
@@ -3147,19 +3979,12 @@ mod tests {
                 .is_err()
         );
 
-        // Lock one custom pin and leave another unlocked; Clear { keep_locked: true } keeps only the locked one.
         store
-            .pin(
+            .task(
                 "ws-p1",
-                BoardPinOp {
-                    key: "spec".into(),
-                    remove: false,
-                    body: Some("locked spec".into()),
-                    actor: "human".into(),
-                    session_id: None,
-                    expect_rev: None,
+                BoardTaskOp {
                     lock: Some(true),
-                    force: false,
+                    ..task_edit("locked spec")
                 },
             )
             .unwrap();
@@ -3175,11 +4000,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept.latest_seq, 0);
-        let after_keep = store.show("ws-p1", None, None, false, None).unwrap();
+        let after_keep = store.show("ws-p1", None, false, false, None).unwrap();
         assert_eq!(after_keep.total_messages, 0);
-        assert_eq!(after_keep.pins.len(), 1);
-        assert_eq!(after_keep.pins[0].key, "spec");
-        assert!(after_keep.pins[0].locked);
+        let kept_task = after_keep.task.unwrap();
+        assert_eq!(kept_task.body, "locked spec");
+        assert!(kept_task.locked);
 
         // Clear { keep_locked: false } resets everything cleanly and bumps epoch.
         let cleared = store
@@ -3194,52 +4019,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cleared.latest_seq, 0);
-        let empty = store.show("ws-p1", None, None, false, None).unwrap();
+        let empty = store.show("ws-p1", None, false, false, None).unwrap();
         assert_eq!(empty.total_messages, 0);
-        assert!(empty.pins.is_empty());
+        assert!(empty.task.is_none());
     }
 
     #[test]
     fn archive_keep_locked_show_delete_and_markdown_export() {
         let (_dir, store) = temp_store();
         store
-            .pin(
+            .task(
                 "ws-exp",
-                BoardPinOp {
-                    key: "rules".into(),
-                    remove: false,
-                    body: Some("Always run ./scripts/check.sh".into()),
-                    actor: "human".into(),
-                    session_id: None,
-                    expect_rev: None,
+                BoardTaskOp {
                     lock: Some(true),
-                    force: false,
+                    ..task_edit("Always run ./scripts/check.sh\n- [x] Archive\n- [x] Export")
                 },
             )
             .unwrap();
-        store
-            .pin(
-                "ws-exp",
-                BoardPinOp {
-                    key: "tasks".into(),
-                    remove: false,
-                    body: Some("- [x] Archive\n- [x] Export".into()),
-                    actor: "codex".into(),
-                    session_id: None,
-                    expect_rev: None,
-                    lock: Some(false),
-                    force: false,
-                },
-            )
-            .unwrap();
-        store
+        let first = store
             .post(
                 "ws-exp",
                 BoardPostRequest {
                     from: "codex".into(),
                     session_id: None,
                     to: vec!["claude".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: None,
                     refs: vec!["daemon/src/board.rs:1".into()],
                     summary: "Implemented export".into(),
@@ -3254,8 +4057,7 @@ mod tests {
                     from: "claude".into(),
                     session_id: None,
                     to: vec!["all".into()],
-                    kind: MessageKind::Decision,
-                    reply_to: Some(3),
+                    reply_to: Some(first.message.seq),
                     refs: vec!["daemon/src/board.rs:200".into()],
                     summary: "Ship archive + Markdown export".into(),
                     body: "Approved after verifying atomic writes.".into(),
@@ -3280,35 +4082,32 @@ mod tests {
         let arch_id = archived.archived_id.unwrap();
         assert!(arch_id.contains("release-v1"));
 
-        // Active board reset, but locked `rules` survived while unlocked `tasks` cleared.
-        let live = store.show("ws-exp", None, None, true, None).unwrap();
+        // A locked task can carry into the next round.
+        let live = store.show("ws-exp", None, false, true, None).unwrap();
         assert_eq!(live.total_messages, 0);
-        assert!(live.rules.as_ref().is_some_and(|p| p.locked));
-        assert!(live.pins.is_empty());
+        assert!(live.task.as_ref().is_some_and(|task| task.locked));
         assert_eq!(live.archives, vec![arch_id.clone()]);
 
-        // Archived snapshot retains full anchors, pins, and messages.
+        // Archived snapshot retains the task and posts.
         let snap = store
-            .show("ws-exp", Some(50), None, true, Some(&arch_id))
+            .show("ws-exp", Some(50), false, true, Some(&arch_id))
             .unwrap();
         assert_eq!(snap.archive.as_deref(), Some(arch_id.as_str()));
-        assert_eq!(snap.pins.len(), 1);
-        assert_eq!(snap.pins[0].key, "tasks");
-
-        let full_md = render_board_markdown(&snap, BoardExportMode::Full);
+        assert_eq!(snap.task, live.task);
+        assert_eq!(snap.messages.len(), 2);
+        let full_md = render_board_markdown(&snap);
         assert!(full_md.contains("# Blackboard Archive: ws-exp"));
-        assert!(full_md.contains("## rules"));
-        assert!(full_md.contains("### tasks"));
-        assert!(full_md.contains("## Decisions"));
-        assert!(full_md.contains("Ship archive + Markdown export"));
+        assert!(full_md.contains("## Task"));
+        assert!(full_md.contains("Always run ./scripts/check.sh"));
+        assert!(full_md.contains("- [x] Archive"));
+        assert!(!full_md.contains("## Decisions"));
+        assert_eq!(full_md.matches("Ship archive + Markdown export").count(), 1);
         assert!(full_md.contains("## Timeline"));
         assert!(full_md.contains("Please verify edge cases."));
-
-        let dec_md = render_board_markdown(&snap, BoardExportMode::DecisionsOnly);
-        assert!(dec_md.contains("## Decisions"));
-        assert!(dec_md.contains("Ship archive + Markdown export"));
-        assert!(!dec_md.contains("## Timeline"));
-        assert!(!dec_md.contains("Please verify edge cases."));
+        assert!(
+            full_md.find("Please verify edge cases.")
+                < full_md.find("Ship archive + Markdown export")
+        );
 
         // DeleteArchive removes the snapshot cleanly and rejects path traversal.
         assert!(
@@ -3339,17 +4138,17 @@ mod tests {
                 },
             )
             .unwrap();
-        let live_after = store.show("ws-exp", None, None, false, None).unwrap();
+        let live_after = store.show("ws-exp", None, false, false, None).unwrap();
         assert!(live_after.archives.is_empty());
         assert!(
             store
-                .show("ws-exp", None, None, false, Some(&arch_id))
+                .show("ws-exp", None, false, false, Some(&arch_id))
                 .is_err()
         );
     }
 
     #[test]
-    fn roster_waiters_live_handle_overrides_and_unknown_recipient_warnings() {
+    fn roster_waiters_confirmed_renames_and_unknown_recipient_warnings() {
         use crate::protocol::{SessionCapabilities, SessionInfo, Size, Status};
 
         let dir = tempfile::tempdir().unwrap();
@@ -3371,6 +4170,8 @@ mod tests {
             capabilities: SessionCapabilities::CURRENT,
             network: None,
             handle: Some(handle.into()),
+            handle_manual: false,
+            agent_active: false,
             workspace_id: Some(ws.into()),
         };
 
@@ -3382,7 +4183,7 @@ mod tests {
 
         // Live waiter guard marks @mochi as waiting while held, then clears on drop.
         {
-            let _guard = store.enter_waiter("ws-team", "@Mochi");
+            let _guard = store.enter_waiter("ws-team", "@Mochi", None);
             let members = store.collect_members("ws-team", &sessions);
             assert_eq!(members.len(), 2);
             assert!(
@@ -3400,14 +4201,21 @@ mod tests {
         let members_after = store.collect_members("ws-team", &sessions);
         assert!(members_after.iter().all(|m| !m.waiting));
 
-        // Live handle override updates session info and workspace roster without restarting PTY.
-        let renamed = store
-            .set_handle_override(&s1.to_string(), " @Nebula ")
-            .unwrap();
+        // A proposed rename is not visible until the holder confirms it.
+        let _watch = store.subscribe_live("ws-team").unwrap();
+        let parked = store.enter_waiter("ws-team", "otter", Some(s1));
+        let renamed = crate::handles::normalize_handle(" @Nebula ").unwrap();
         assert_eq!(renamed, "nebula");
-        assert!(store.has_handle_overrides());
-        store.apply_handle_overrides(&mut sessions);
+        let before = store.collect_members("ws-team", &sessions);
+        assert!(before.iter().any(|m| m.handle == "otter" && m.waiting));
+        sessions[0].handle = Some(renamed.clone());
+        store.handle_changed("ws-team", s1, &renamed);
         assert_eq!(sessions[0].handle.as_deref(), Some("nebula"));
+        let after = store.collect_members("ws-team", &sessions);
+        assert!(after.iter().any(|m| m.handle == "nebula" && m.waiting));
+        assert!(!after.iter().any(|m| m.handle == "otter"));
+        drop(parked);
+        assert!(store.waiters.lock().unwrap().is_empty());
 
         // Posting to a valid handle produces no warnings; unknown recipients are flagged.
         let mut posted_ok = store
@@ -3417,7 +4225,6 @@ mod tests {
                     from: "nebula".into(),
                     session_id: Some(s1.to_string()),
                     to: vec!["MOCHI".into(), "all".into()],
-                    kind: MessageKind::Handoff,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "Ready for review".into(),
@@ -3437,7 +4244,6 @@ mod tests {
                     from: "nebula".into(),
                     session_id: Some(s1.to_string()),
                     to: vec!["ghost".into(), "human".into()],
-                    kind: MessageKind::Question,
                     reply_to: None,
                     refs: Vec::new(),
                     summary: "Anyone there?".into(),
@@ -3447,5 +4253,18 @@ mod tests {
             .unwrap();
         store.annotate_post_roster("ws-team", &mut posted_typo, &sessions);
         assert_eq!(posted_typo.unknown_recipients, vec!["ghost".to_owned()]);
+        let dispatched = store
+            .task_at(
+                "ws-team",
+                None,
+                BoardTaskOp {
+                    to: vec!["mochi".into(), "ghost".into(), "human".into()],
+                    ..task_edit("Check the roster")
+                },
+                &sessions,
+            )
+            .unwrap();
+        assert_eq!(dispatched.unknown_recipients, ["ghost"]);
+        assert_eq!(dispatched.active_members, posted_ok.active_members);
     }
 }

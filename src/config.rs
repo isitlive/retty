@@ -1055,6 +1055,45 @@ impl AppConfig {
         true
     }
 
+    /// Moves a machine up (negative) or down among the visible machines (`visible_set`) currently
+    /// shown on the Overview graph, reading live order from `self.machines` so consecutive swaps
+    /// in a single drag gesture never read stale indices.
+    pub fn move_machine_among(
+        &mut self,
+        id: &str,
+        visible_set: &std::collections::HashSet<String>,
+        delta: isize,
+    ) -> bool {
+        if delta == 0 || !visible_set.contains(id) {
+            return false;
+        }
+        let visible_indices: Vec<usize> = self
+            .machines
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| visible_set.contains(&m.id))
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = visible_indices
+            .iter()
+            .position(|&i| self.machines[i].id == id)
+        else {
+            return false;
+        };
+        let Some(target_pos) = pos.checked_add_signed(delta) else {
+            return false;
+        };
+        let Some(&idx_b) = visible_indices.get(target_pos) else {
+            return false;
+        };
+        let idx_a = visible_indices[pos];
+        if idx_a == idx_b {
+            return false;
+        }
+        self.machines.swap(idx_a, idx_b);
+        true
+    }
+
     /// Adds or replaces a machine (matched by id).
     pub fn upsert_machine(&mut self, machine: Machine) {
         match self.machines.iter_mut().find(|m| m.id == machine.id) {
@@ -1141,9 +1180,12 @@ pub struct SessionResume {
 pub struct TabMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Short ASCII terminal signature handle (e.g. `otter`, `mochi`) used as Blackboard identity.
+    /// Lowercase terminal handle (e.g. `term01`, `claudecode01`) used as Blackboard identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// True when the user explicitly renamed this terminal's handle.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handle_manual: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     /// Optional explicit single-line shell command to resume this tab after a reboot.
@@ -1446,7 +1488,8 @@ mod tests {
                     "a".into(),
                     TabMetadata {
                         title: Some("发布 🚀".into()),
-                        handle: Some("mochi".into()),
+                        handle: Some("claude01".into()),
+                        handle_manual: true,
                         pinned: true,
                         restart_cmd: None,
                     },
@@ -1658,7 +1701,8 @@ mod tests {
             "remote:abc".into(),
             TabMetadata {
                 title: Some("API".into()),
-                handle: Some("otter".into()),
+                handle: Some("term01".into()),
+                handle_manual: false,
                 pinned: true,
                 restart_cmd: Some("tmux attach -t api".into()),
             },

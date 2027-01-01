@@ -62,15 +62,6 @@ if test "${RETTY_TEST_COMPRESSION:-0}" = 1; then
     python3 -u scripts/test-ssh-compression.py
     exit
 fi
-if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
-    # A production desktop infers the install path from the SSH account's
-    # home. Verify the test-only value first, before launching the client.
-    if test "$(ssh -F "$tmp/client" -o BatchMode=yes retty-test 'printf "%s" "$HOME"')" != "$tmp/home"; then
-        echo "sshd did not apply the temporary HOME" >&2
-        exit 1
-    fi
-    RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
-fi
 profile=debug
 set --
 if test "${RETTY_PERF_MODE:-}" = ssh; then
@@ -81,7 +72,8 @@ if test "${RETTY_PERF_MODE:-}" = ssh; then
     fi
 fi
 cargo build -p retty-daemon --locked "$@"
-export RETTY_TEST_RELAY_BIN="$(pwd)/${CARGO_TARGET_DIR:-target}/$profile/retty-daemon"
+build_dir=$(cd "${CARGO_TARGET_DIR:-target}/$profile" && pwd)
+export RETTY_TEST_RELAY_BIN="$build_dir/retty-daemon"
 # A release from an older checkout can be present in target/release. Default
 # the isolated fixture to the just-built native server unless testing a package.
 if test -z "${RETTY_DAEMON_DIR:-}"; then
@@ -95,6 +87,29 @@ if test -z "${RETTY_DAEMON_DIR:-}"; then
         test "$("$payload" --version)" = "$("$RETTY_TEST_RELAY_BIN" --version)"
     fi
     export RETTY_DAEMON_DIR="$tmp/current"
+fi
+if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
+    # A production desktop infers the install path from the SSH account's
+    # home. Verify the test-only value first, before launching the client.
+    if test "$(ssh -F "$tmp/client" -o BatchMode=yes retty-test 'printf "%s" "$HOME"')" != "$tmp/home"; then
+        echo "sshd did not apply the temporary HOME" >&2
+        exit 1
+    fi
+    # Build after the native daemon, including its exact deployment payload.
+    # Explicit test packages retain their own bundled server.
+    if test -z "${RETTY_TEST_BUILD_DIR:-}"; then
+        RETTY_DAEMON_PAYLOAD_DIR="$RETTY_DAEMON_DIR" cargo build --locked -p retty --bin retty "$@"
+        # Run the standalone package. A sibling retty-daemon in target/debug
+        # would outrank the embedded payload and may be relinked during the test.
+        mkdir "$tmp/desktop"
+        cp "$build_dir/retty" "$tmp/desktop/retty"
+        export RETTY_TEST_BUILD_DIR="$tmp/desktop"
+        native="$RETTY_DAEMON_DIR/retty-daemon-linux-$(uname -m)"
+        export RETTY_TEST_LOCAL_DAEMON="${RETTY_TEST_LOCAL_DAEMON:-$native}"
+        RETTY_TEST_EXPECT_DAEMON=$("$native" --version)
+        export RETTY_TEST_EXPECT_DAEMON
+    fi
+    RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
 fi
 # Simulate a previous build without maintaining a second source tree. Only the
 # embedded, fixed-length build fingerprint changes; the daemon stays compatible.

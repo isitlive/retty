@@ -311,6 +311,7 @@ fn non_fatal_share_failure_on_ready_preserves_session_and_records_error() {
             event: Event::Ready(Opened {
                 session: Some(Box::new(session)),
                 daemon_handle: None,
+                daemon_handle_manual: false,
                 created: true,
                 run_init: false,
                 share_error: Some((requested, share_err.into())),

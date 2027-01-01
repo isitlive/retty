@@ -289,8 +289,8 @@ pub struct AppState {
     pub(crate) vertical_tab_drag: Option<(f32, f32)>,
     /// True while the vertical tab rail divider is actively dragged past its hard stop limit.
     pub(crate) vertical_tab_at_limit: bool,
-    /// Active drag state when reordering workspace cards directly in Overview Graph.
-    pub(crate) overview_page_drag: Option<OverviewPageDrag>,
+    /// Active drag state when reordering machines, workspaces, or terminals in Overview Graph.
+    pub(crate) overview_drag: Option<OverviewDrag>,
     /// On-demand Workspace Blackboard inspector state (never polled in the background).
     pub(crate) board_ui: crate::board::BoardPanelState,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
@@ -477,11 +477,30 @@ pub enum OverviewTab {
     Inbox,
 }
 
-/// Active drag state for reordering sibling workspaces on the left Overview Graph.
+/// Semantic node being reordered by direct pointer drag on the Overview Graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OverviewDragItem {
+    Machine(String),
+    Page { machine_id: String, page_id: String },
+    Terminal { page_id: String, session_id: usize },
+}
+
+/// Active direct-manipulation drag state for Overview Graph cards.
 #[derive(Clone, Debug)]
-pub(crate) struct OverviewPageDrag {
-    pub page_id: String,
+pub(crate) struct OverviewDrag {
+    pub item: OverviewDragItem,
+    pub start_window_y: f32,
+    pub current_window_y: f32,
+    pub start_card_y: f32,
+    pub card_h: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+    /// Snapshot of sibling card vertical centers (top-to-bottom) captured at `Phase::Down`.
+    pub slot_centers: Vec<f32>,
+    /// Current logical slot index of the dragged item within `slot_centers`.
+    pub current_slot: usize,
     pub anchor_y: f32,
+    pub active: bool,
     pub reordered: bool,
 }
 
@@ -800,7 +819,7 @@ impl AppState {
             overview_split_width: 0.0,
             vertical_tab_drag: None,
             vertical_tab_at_limit: false,
-            overview_page_drag: None,
+            overview_drag: None,
             board_ui: crate::board::BoardPanelState::default(),
             control_tab_dir: 0,
             overview_select_hint: None,
@@ -1444,12 +1463,6 @@ impl AppState {
             self.network_changed();
             #[cfg(any(target_os = "macos", test))]
             self.permissions_window_focused();
-            if self.pane_unobscured()
-                && self.machine_home.is_none()
-                && let Some(id) = self.focused_id()
-            {
-                self.trigger_switch_flash(id);
-            }
         }
     }
 
@@ -1895,7 +1908,7 @@ impl AppState {
         {
             changed |= self.poll_permissions();
         }
-        changed |= self.poll_board(tx);
+        changed |= self.poll_board(clock, tx);
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
             changed = true;
@@ -1961,6 +1974,7 @@ impl AppState {
                 self.last_exit_check = clock;
             }
             let drain_deadline = std::time::Instant::now() + Duration::from_millis(4);
+            let mut handle_syncs: Vec<(usize, String, String, bool)> = Vec::new();
             for round in 0..64 {
                 let mut drain_budget = DrainBudget::default();
                 let mut round_more = false;
@@ -1981,6 +1995,27 @@ impl AppState {
                         && session.tab_title_revision() != before
                     {
                         active_tab_titles_changed = true;
+                    }
+                    if let Some(handle) = session.daemon_handle() {
+                        let manual = session.daemon_handle_manual();
+                        let needs_sync = self.pages.get(&session.page_id).is_some_and(|view| {
+                            match view.tab_meta.get(&session.id) {
+                                None => true,
+                                Some(meta) if meta.handle.is_none() || !meta.handle_manual => {
+                                    meta.handle.as_deref() != Some(handle)
+                                        || (manual && !meta.handle_manual)
+                                }
+                                Some(_) => false,
+                            }
+                        });
+                        if needs_sync {
+                            handle_syncs.push((
+                                session.id,
+                                session.page_id.clone(),
+                                handle.to_owned(),
+                                manual,
+                            ));
+                        }
                     }
                     session.report_focus(terminal_active && Some(session.id) == focused);
                     if let Some(delay) = session.sync_delay() {
@@ -2022,6 +2057,33 @@ impl AppState {
                 if !round_more || std::time::Instant::now() >= drain_deadline {
                     break;
                 }
+            }
+            let mut handles_saved = false;
+            for (sid, page_id, handle, manual) in handle_syncs {
+                if let Some(view) = self.pages.get_mut(&page_id) {
+                    let meta = view.tab_meta.entry(sid).or_default();
+                    if meta.handle.is_none() || !meta.handle_manual {
+                        let mut meta_changed = false;
+                        if meta.handle.as_deref() != Some(handle.as_str()) {
+                            meta.handle = Some(handle);
+                            meta_changed = true;
+                        }
+                        if manual && !meta.handle_manual {
+                            meta.handle_manual = true;
+                            meta_changed = true;
+                        }
+                        if meta_changed {
+                            if page_id == self.config.active_page_id {
+                                active_tab_titles_changed = true;
+                            }
+                            changed = true;
+                            handles_saved = true;
+                        }
+                    }
+                }
+            }
+            if handles_saved {
+                self.save();
             }
             if self.grid_caches.borrow().len() > session_count {
                 let ids: HashSet<usize> = self.sessions.iter().map(|s| s.id).collect();
@@ -2174,9 +2236,9 @@ impl AppState {
         let mut switch_wake = None;
         if let Some((id, seq, deadline)) = self.switch_flash {
             let duration = if self.reduce_motion() || self.system_reduced_motion.get() {
-                0.28
+                0.20
             } else {
-                0.52
+                0.30
             };
             let until = deadline.unwrap_or(clock + duration);
             if clock >= until

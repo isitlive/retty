@@ -24,13 +24,13 @@ impl AppState {
         self.spawn_terminal_with_options(page_id, size, directory, false, None)
     }
 
-    fn spawn_terminal_with_options(
+    pub(super) fn spawn_terminal_with_options(
         &mut self,
         page_id: &str,
         size: (u16, u16),
         directory: StartDirectory,
         initialize: bool,
-        preserved_handle: Option<String>,
+        preserved_handle: Option<(String, bool)>,
     ) -> Result<usize, String> {
         let page = self
             .config
@@ -75,13 +75,22 @@ impl AppState {
         let inherit = parent
             .filter(|s| s.hosted_remote)
             .and_then(TerminalSession::daemon_id);
-        let handle = preserved_handle
-            .and_then(|h| crate::handles::normalize_handle(&h).ok())
-            .unwrap_or_else(|| self.allocate_page_handle(&page.id));
-        let mut env: Vec<(String, String)> = Vec::with_capacity(page.env.len() + 4);
+        let (handle, handle_manual) = match preserved_handle.and_then(|(h, manual)| {
+            crate::handles::normalize_handle(&h)
+                .ok()
+                .map(|n| (n, manual))
+        }) {
+            Some(pair) => pair,
+            None => (self.allocate_page_handle(&page.id), false),
+        };
+        let mut env: Vec<(String, String)> = Vec::with_capacity(page.env.len() + 5);
         env.push(("RETTY_WORKSPACE_ID".into(), page.id.clone()));
         env.push(("RETTY_WORKSPACE_NAME".into(), page.name.clone()));
         env.push(("RETTY_HANDLE".into(), handle.clone()));
+        env.push((
+            "RETTY_HANDLE_MANUAL".into(),
+            if handle_manual { "1" } else { "0" }.into(),
+        ));
         if !page.env.contains_key("RETTY_AGENT_NAME") {
             env.push(("RETTY_AGENT_NAME".into(), handle.clone()));
         }
@@ -98,13 +107,15 @@ impl AppState {
             let mut session =
                 TerminalSession::pending(id, page.id.clone(), cwd, target.display_name(), None);
             session.resize(size.0, size.1);
-            self.pages
+            let meta = self
+                .pages
                 .entry(page.id)
                 .or_default()
                 .tab_meta
                 .entry(id)
-                .or_default()
-                .handle = Some(handle);
+                .or_default();
+            meta.handle = Some(handle);
+            meta.handle_manual = handle_manual;
             self.sessions.push(session);
             self.connect_remote_from(id, inherit, initialize);
             return Ok(id);
@@ -123,7 +134,7 @@ impl AppState {
                     self.terminal_colors(),
                     (scrollback != crate::config::DEFAULT_SCROLLBACK_LINES).then_some(scrollback),
                 )?;
-                break 'spawned TerminalSession::from_daemon(
+                let mut session = TerminalSession::from_daemon(
                     id,
                     page.id.clone(),
                     cwd.clone(),
@@ -134,6 +145,12 @@ impl AppState {
                     |waker| link.open(&info, waker),
                     Arc::clone(&self.wake),
                 )?;
+                session.seed_daemon_identity(
+                    info.handle.clone(),
+                    info.handle_manual,
+                    info.agent_active,
+                );
+                break 'spawned session;
             }
             TerminalSession::spawn_with_scrollback(
                 id,
@@ -155,13 +172,15 @@ impl AppState {
             session.send(format!("{}\r", command.trim_end()));
         }
         self.sessions.push(session);
-        self.pages
+        let meta = self
+            .pages
             .entry(page.id)
             .or_default()
             .tab_meta
             .entry(id)
-            .or_default()
-            .handle = Some(handle);
+            .or_default();
+        meta.handle = Some(handle);
+        meta.handle_manual = handle_manual;
         self.record_plain_ssh_terminal_network(id, &machine);
         Ok(id)
     }
@@ -363,6 +382,16 @@ impl AppState {
             .as_deref()
     }
 
+    pub fn terminal_handle_manual(&self, id: usize) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        self.pages
+            .get(&session.page_id)
+            .and_then(|v| v.tab_meta.get(&id))
+            .is_some_and(|m| m.handle_manual)
+    }
+
     pub(crate) fn allocate_page_handle(&self, page_id: &str) -> String {
         let used: Vec<&str> = self
             .pages
@@ -374,7 +403,7 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        crate::handles::pick_unique_handle(used, crate::handles::random_seed())
+        crate::handles::allocate_handle(None, used)
     }
 
     #[cfg(all(test, unix))]
@@ -401,7 +430,9 @@ impl AppState {
         let page_id = old.page_id.clone();
         let cwd = old.current_cwd().unwrap_or_else(|| old.cwd.clone());
         let size = old.size();
-        let preserved_handle = self.terminal_handle(id).map(str::to_owned);
+        let preserved_handle = self
+            .terminal_handle(id)
+            .map(|h| (h.to_owned(), self.terminal_handle_manual(id)));
         let new_id = match self.spawn_terminal_with_options(
             &page_id,
             size,
@@ -602,6 +633,20 @@ impl AppState {
         }
     }
 
+    /// Applies a confirmed manual terminal handle edit locally, persists it, and notifies the user.
+    pub(crate) fn apply_terminal_handle_edit(&mut self, id: usize, normalized: String) {
+        let Some(page_id) = self.session(id).map(|s| s.page_id.clone()) else {
+            return;
+        };
+        if let Some(view) = self.pages.get_mut(&page_id) {
+            let meta = view.tab_meta.entry(id).or_default();
+            meta.handle = Some(normalized.clone());
+            meta.handle_manual = true;
+        }
+        self.acknowledge(tr!("terminal.handleUpdated", handle = normalized));
+        self.save();
+    }
+
     pub fn commit_tab_rename(&mut self) -> bool {
         let editing_handle = std::mem::take(&mut self.tab_renaming_handle);
         let Some((id, field)) = self.tab_renaming.take() else {
@@ -640,18 +685,15 @@ impl AppState {
                 }
                 return false;
             }
-            if let Some(view) = self.pages.get_mut(&page_id) {
-                view.tab_meta.entry(id).or_default().handle = Some(normalized.clone());
+            if !self.sync_terminal_handle_to_daemon(id, &normalized) {
+                self.apply_terminal_handle_edit(id, normalized);
             }
-            self.sync_terminal_handle_to_daemon(id, &normalized);
-            self.acknowledge(tr!("terminal.handleUpdated", handle = normalized));
             if in_overview {
                 self.set_overview_focus_hint(crate::app::OverviewFocusHint::Session(id));
                 self.refocus_overview_graph();
             } else {
                 self.focus_requested = true;
             }
-            self.save();
             return true;
         }
         let name = field.text.trim().to_owned();

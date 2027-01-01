@@ -427,19 +427,26 @@ impl Session {
             .find(|(k, _)| k == "RETTY_WORKSPACE_ID")
             .map(|(_, v)| v.trim().to_owned())
             .filter(|v| !v.is_empty());
-        let handle = spec
+        let explicit_manual = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "RETTY_HANDLE_MANUAL")
+            .is_some_and(|(_, v)| v.trim() == "1");
+        let explicit_handle = spec
             .env
             .iter()
             .rev()
             .find(|(k, _)| k == "RETTY_HANDLE")
             .or_else(|| spec.env.iter().rev().find(|(k, _)| k == "RETTY_AGENT_NAME"))
-            .and_then(|(_, v)| crate::handles::normalize_handle(v).ok())
-            .unwrap_or_else(|| {
-                crate::handles::pick_unique_handle(
-                    std::iter::empty(),
-                    crate::handles::random_seed(),
-                )
-            });
+            .and_then(|(_, v)| crate::handles::normalize_handle(v).ok());
+        let (handle, handle_manual) = match explicit_handle {
+            Some(h) => (h, explicit_manual),
+            None => (
+                crate::handles::allocate_handle(None, std::iter::empty()),
+                false,
+            ),
+        };
         let has_agent_name = spec
             .env
             .iter()
@@ -454,7 +461,9 @@ impl Session {
         command.env("RETTY_CAPABILITIES", crate::skill::CAPABILITIES);
         crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
-            command.env(key, value);
+            if key != "RETTY_HANDLE_MANUAL" {
+                command.env(key, value);
+            }
         }
         if network_info.actual_driver == crate::protocol::ActualNetDriver::Env {
             command.env("RETTY_NET_DRIVER", "env");
@@ -490,6 +499,8 @@ impl Session {
             capabilities: crate::protocol::SessionCapabilities::CURRENT,
             network: Some(network_info),
             handle: Some(handle),
+            handle_manual,
+            agent_active: false,
             workspace_id,
         };
         let scrollback = spec
@@ -565,11 +576,7 @@ impl Session {
                 let mut bytes = Vec::new();
                 self.update_quiet(|term| {
                     crate::queries::Replies::process(&mut term.parser, chunk, |e| &mut e.replies);
-                    let events = term.parser.callbacks_mut();
-                    if events.program.take_query() {
-                        events.replies.status(crate::program::REPLY);
-                    }
-                    bytes = events.replies.take();
+                    bytes = term.parser.callbacks_mut().replies.take();
                 });
                 self.queue_replies(bytes);
             }
@@ -636,9 +643,31 @@ impl Session {
         self.term().info()
     }
 
-    /// Updates this live session's terminal signature handle without restarting the PTY.
-    pub(crate) fn set_handle(&self, handle: String) {
-        self.term().info.handle = Some(handle);
+    /// Updates this live session's handle and agent flags without restarting the PTY.
+    /// `handle_manual` is monotonic (`|= manual`) within a session's lifetime; bumps revision
+    /// and notifies subscribers only when at least one field actually changed.
+    pub(crate) fn set_handle(&self, handle: String, manual: bool, agent_active: bool) {
+        let mut changed = false;
+        let mut term = lock(&self.term);
+        if term.info.handle.as_deref() != Some(handle.as_str()) {
+            term.info.handle = Some(handle);
+            changed = true;
+        }
+        let next_manual = term.info.handle_manual || manual;
+        if term.info.handle_manual != next_manual {
+            term.info.handle_manual = next_manual;
+            changed = true;
+        }
+        if term.info.agent_active != agent_active {
+            term.info.agent_active = agent_active;
+            changed = true;
+        }
+        if changed {
+            term.info.revision += 1;
+            drop(term);
+            self.last_read_bytes.store(0, Ordering::Release);
+            self.changed.send_replace(());
+        }
     }
 
     /// Re-reads the shell's working directory unless OSC 7 already reported one or the shell
@@ -1206,6 +1235,109 @@ sleep 30"#,
         assert_eq!(done.bell, 0);
         assert_eq!(session.frame(0).program, done.program);
         session.close();
+    }
+
+    #[test]
+    fn status_capability_reply_precedes_da1_sentinel_in_single_burst() {
+        use crate::program::State;
+        // Mirror modern TUIs (such as Claude Code) that send XTVERSION + CSI ? u +
+        // OSC 7501;? + DA1 in one coalesced burst and stop reading at the DA1 reply.
+        let script = r#"stty raw -echo
+printf '\033[>0q\033[?u\033]7501;?\007\033[c'
+buf=""
+while ch=$(dd bs=1 count=1 2>/dev/null); do
+  buf="${buf}${ch}"
+  case "$buf" in
+    *'1;0c') break;;
+  esac
+done
+case "$buf" in
+  *'7501;?:states=idle,working,done,blocked,error'*) printf '\033]7501;state=working:app=test\007';;
+esac
+sleep 30"#;
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let frame = wait(&session, "working after DA1-fenced probe", |f| {
+            f.program == Some((1, State::Working))
+        });
+        assert!(!frame.vt.contains("7501"));
+        session.close();
+    }
+
+    #[test]
+    fn handle_manual_flag_and_set_handle_revision_bumping() {
+        let auto = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            env: vec![
+                ("RETTY_HANDLE".into(), "term01".into()),
+                ("RETTY_HANDLE_MANUAL".into(), "0".into()),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let info = auto.info();
+        assert_eq!(info.handle.as_deref(), Some("term01"));
+        assert!(!info.handle_manual);
+        assert!(!info.agent_active);
+
+        let rev0 = auto.info().revision;
+        // Identical no-op must not bump revision.
+        auto.set_handle("term01".into(), false, false);
+        assert_eq!(auto.info().revision, rev0);
+
+        // Agent promotion bumps revision and publishes agent_active.
+        auto.set_handle("claudecode01".into(), false, true);
+        let after_agent = auto.info();
+        assert_eq!(after_agent.handle.as_deref(), Some("claudecode01"));
+        assert!(!after_agent.handle_manual);
+        assert!(after_agent.agent_active);
+        assert!(after_agent.revision > rev0);
+
+        // Explicit RETTY_HANDLE without RETTY_HANDLE_MANUAL defaults to auto (manual=false).
+        let default_auto = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            env: vec![("RETTY_HANDLE".into(), "Claude 01".into())],
+            ..Default::default()
+        })
+        .unwrap();
+        let d_info = default_auto.info();
+        assert_eq!(d_info.handle.as_deref(), Some("claude01"));
+        assert!(!d_info.handle_manual);
+        assert!(!d_info.agent_active);
+
+        // Only RETTY_HANDLE_MANUAL=1 locks a handle as manual, and set_handle keeps manual monotonic.
+        let manual = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            env: vec![
+                ("RETTY_HANDLE".into(), "Lead 01".into()),
+                ("RETTY_HANDLE_MANUAL".into(), "1".into()),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let m_info = manual.info();
+        assert_eq!(m_info.handle.as_deref(), Some("lead01"));
+        assert!(m_info.handle_manual);
+        assert!(!m_info.agent_active);
+
+        // Passing manual=false later must never clear handle_manual, while agent_active can toggle.
+        manual.set_handle("lead01".into(), false, true);
+        assert!(manual.info().handle_manual);
+        assert!(manual.info().agent_active);
+        manual.set_handle("lead01".into(), false, false);
+        assert!(manual.info().handle_manual);
+        assert!(!manual.info().agent_active);
+
+        auto.close();
+        default_auto.close();
+        manual.close();
     }
 
     #[test]

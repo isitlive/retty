@@ -78,6 +78,9 @@ impl AppState {
             }
         }
         self.opened_machines.remove(host);
+        if self.machine_home.as_deref() == Some(host) {
+            self.machine_home = None;
+        }
         if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
             && matches!(
                 inspector,
@@ -182,6 +185,9 @@ impl AppState {
 
     fn close_machine_inspector(&mut self, host: &str) {
         self.opened_machines.remove(host);
+        if self.machine_home.as_deref() == Some(host) {
+            self.machine_home = None;
+        }
         if let crate::app::Panel::Overview { inspector, .. } = &mut self.panel
             && matches!(
                 inspector,

@@ -1053,3 +1053,44 @@ fn remote_browser_preserves_cross_directory_selection_on_same_host_and_clears_on
     inbox.begin_browse("lager", PathBuf::from("/home/hw"));
     assert!(inbox.browser.as_ref().unwrap().selected.is_empty());
 }
+
+#[test]
+fn failed_dispatch_alert_is_per_attempt_and_only_successes_survive_reload() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    let failed = TransferId::new_v4();
+    let success = TransferId::new_v4();
+    for id in [failed, success] {
+        inbox.sent.push(Dispatch {
+            id,
+            name: "report.pdf".into(),
+            machine: "srv".into(),
+            status: Delivery::Sending { sent: 0, total: 1 },
+            time: 42,
+            host: "srv".into(),
+            bytes: 1,
+            source: Some(f.temp.path().join("local.pdf")),
+            cancel: None,
+            speed: None,
+        });
+    }
+    inbox.complete_dispatch(success, Ok("/remote/report.pdf".into()));
+    inbox.select(Filter::Sent);
+    for reason in ["offline", "retry failed"] {
+        inbox.complete_dispatch(failed, Err(reason.into()));
+        assert_eq!(inbox.notification_summary().failed_uploads, 1);
+        inbox.note_viewed(FileNotice::UploadFailed(failed));
+        inbox.finish_history_visit();
+        assert_eq!(inbox.notification_summary().failed_uploads, 0);
+        assert!(inbox.sent[0].source.is_some());
+        assert!(matches!(&inbox.sent[0].status, Delivery::Failed(e) if e == reason));
+    }
+    inbox.save_dispatches();
+    drop(inbox);
+    assert!(!f.root.join(failed.to_string()).exists());
+    let reloaded = f.loaded();
+    assert!(!reloaded.sent_blocked);
+    assert_eq!(reloaded.sent.len(), 1);
+    assert_eq!(reloaded.sent[0].id, success);
+    assert_eq!(reloaded.notification_summary().failed_uploads, 0);
+}

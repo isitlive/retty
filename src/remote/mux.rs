@@ -636,6 +636,8 @@ mod tests {
             capabilities: retty_daemon::SessionCapabilities::default(),
             network: None,
             handle: None,
+            handle_manual: false,
+            agent_active: false,
             workspace_id: None,
         };
         let waker: SharedWaker = Arc::new(Mutex::new(None));

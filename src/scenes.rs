@@ -61,8 +61,67 @@ pub(super) const SCENES: &[Scene] = &[
     #[cfg(all(unix, any(test, feature = "tooling")))]
     ("files", workspace::files),
     #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("board-zh", workspace::board),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("board-en", |s| {
+        workspace::board(s);
+        s.config.appearance.language = i18n::Language::English;
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("task-zh", |s| {
+        workspace::board(s);
+        s.board_ui.section = crate::board::BoardSection::Task;
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("assign-zh", |s| {
+        workspace::board(s);
+        s.board_edit_task();
+        s.board_choose_assignee("review01");
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("setup-zh", |s| {
+        workspace::board(s);
+        s.board_ui.section = crate::board::BoardSection::Setup;
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("members-zh", |s| {
+        workspace::board(s);
+        s.board_ui.section = crate::board::BoardSection::Members;
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("reply-zh", |s| {
+        workspace::board(s);
+        s.board_ui.expanded_messages.insert(6);
+        s.board_reply_to(6, "review01");
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
     ("desktop-zh", |s| {
         workspace::desktop(s, i18n::Language::Chinese)
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("vertical-zh", |s| {
+        workspace::desktop(s, i18n::Language::Chinese);
+        s.config.tab_bar_layout = config::TabBarLayout::Vertical;
+        let page = s.pages.get_mut(&s.config.active_page_id).unwrap();
+        page.groups.clear();
+        for (&id, (handle, agent_active)) in page.tabs.iter().zip([
+            ("claudecode01", true),
+            ("antigravity01", true),
+            ("codex01", true),
+            ("term01", false),
+            ("term02", false),
+            ("term03", false),
+        ]) {
+            page.tab_meta.entry(id).or_default().handle = Some(handle.into());
+            if let Some(session) = s.sessions.iter_mut().find(|sess| sess.id == id) {
+                session.seed_daemon_identity(Some(handle.into()), false, agent_active);
+            }
+        }
+    }),
+    #[cfg(all(unix, any(test, feature = "tooling")))]
+    ("history-zh", |s| {
+        workspace::desktop(s, i18n::Language::Chinese);
+        s.open_inbox();
     }),
     #[cfg(all(unix, any(test, feature = "tooling")))]
     ("notice-zh", |s| {
@@ -925,6 +984,59 @@ mod workspace {
             );
         }
         s.notify_center.mark_read(1);
+    }
+
+    pub(super) fn board(s: &mut AppState) {
+        use serde_json::json;
+        desktop(s, i18n::Language::Chinese);
+        let id = s.active_page_id();
+        s.inspect_page_in_overview(&id);
+        s.board_ui.tab = crate::board::WorkspaceInspectorTab::Blackboard;
+        // A sample has no attached daemon. Do not start a live subscription.
+        s.board_ui.page_id.clear();
+        let messages: Vec<_> = [
+            ("human", "all", "请分工检查本次发布的文件传输体验。"),
+            (
+                "build01",
+                "review01",
+                "已修复切页时未读提示丢失的问题，请复核。",
+            ),
+            (
+                "review01",
+                "build01",
+                "还需要覆盖搜索、离线和重试三条路径。",
+            ),
+            ("build01", "all", "已补齐三个场景，工作区回归测试通过。"),
+            ("qa01", "review01", "窄窗口中的收件人列表需要折叠吗？"),
+            (
+                "review01",
+                "all",
+                "默认展示最新讨论，可从成员列表点名协作。",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (from, to, summary))| {
+            let body = format!("## 进展\n{summary}\n\n- [x] 桌面版\n- [ ] 窄窗验证");
+            json!({"seq":i+1,"ts":1798773000000u64+i as u64*75000,"from":from,"session_id":from,
+                "to":[to],"summary":summary,"body":body,"body_bytes":body.len(),
+                "refs":if i>2 {vec!["#3","src/ui/board.rs:120"]} else {vec![]},
+                "read_by":if i==0 {vec!["build01","review01"]} else {vec![]}})
+        })
+        .collect();
+        s.board_ui.snapshot = Some(serde_json::from_value(json!({
+            "board_id":id,"epoch":0,"live_revision":1,"lifecycle":"active","latest_seq":messages.len(),"total_messages":messages.len(),
+            "agent_rounds":5,"max_rounds":10,"human_unread":2,
+            "task":{"body":"# 发布前体验验收\n\n- [x] @build01 文件收发与重试\n- [ ] @review01 窄窗布局与键盘焦点\n- [ ] @qa01 汇总验证结果并回复\n\n**验收要求**\n\n注明验证范围并保留失败重试。","rev":2,"updated_at":1,"updated_by":"human","locked":false},
+            "members":[
+                {"handle":"build01","session_id":"build01","online":true,"waiting":true,
+                "status":{"agent":"Build Agent","task":"复核文件收发、断线重试及托盘跳转。","state":"working"}},
+                {"handle":"review01","session_id":"review01","online":true,
+                "status":{"agent":"Review Agent","task":"检查窄窗布局和键盘焦点顺序。","state":"review"}},
+                {"handle":"qa01","session_id":"qa01","online":true,"waiting":true}
+            ],
+            "messages":messages
+        })).expect("valid workspace board preview"));
     }
 
     pub(super) fn files(s: &mut AppState) {

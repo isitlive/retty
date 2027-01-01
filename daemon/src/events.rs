@@ -83,6 +83,9 @@ impl retty_vt::Callbacks for Events {
         self.links.osc(screen, params);
         self.replies.osc(params);
         self.program.osc(params);
+        if self.program.take_query() {
+            self.replies.status(crate::program::REPLY);
+        }
         self.shell.osc(screen, params);
         if retty_vt::is_osc_notification(params) {
             self.bell += 1;
@@ -204,5 +207,71 @@ mod tests {
             Some(crate::shell::Position { line: 2, column: 0 })
         );
         assert!(!serde_json::to_string(&state).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn osc_7501_query_replies_in_fifo_order_before_da1_and_rate_limits() {
+        let mut p = Parser::new_with_callbacks(
+            5.try_into().unwrap(),
+            20.try_into().unwrap(),
+            0,
+            Events::default(),
+        );
+        // Single-chunk DA1-fenced probe (BEL terminator): OSC 7501 reply must precede DA1.
+        crate::queries::Replies::process(&mut p, b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c", |e| {
+            &mut e.replies
+        });
+        let mut expected =
+            format!("\x1bP>|retty {}\x1b\\\x1b[?0u", env!("CARGO_PKG_VERSION")).into_bytes();
+        expected.extend_from_slice(crate::program::REPLY);
+        expected.extend_from_slice(b"\x1b[?1;0c");
+        assert_eq!(p.callbacks_mut().replies.take(), expected);
+
+        // Duplicate queries in the same chunk obey the 250ms rate limit and still precede DA1.
+        let mut dup = Parser::new_with_callbacks(
+            5.try_into().unwrap(),
+            20.try_into().unwrap(),
+            0,
+            Events::default(),
+        );
+        crate::queries::Replies::process(
+            &mut dup,
+            b"\x1b]7501;?\x07\x1b]7501;?\x1b\\\x1b[c",
+            |e| &mut e.replies,
+        );
+        let mut once = crate::program::REPLY.to_vec();
+        once.extend_from_slice(b"\x1b[?1;0c");
+        assert_eq!(dup.callbacks_mut().replies.take(), once);
+
+        // Split-chunk BEL and ST probes preserve FIFO order across chunk boundaries.
+        for (first, second) in [
+            (&b"\x1b[>0q\x1b[?u\x1b]7501;"[..], &b"?\x07\x1b[c"[..]),
+            (&b"\x1b[>0q\x1b[?u\x1b]7501;?\x1b"[..], &b"\\\x1b[c"[..]),
+        ] {
+            let mut split = Parser::new_with_callbacks(
+                5.try_into().unwrap(),
+                20.try_into().unwrap(),
+                0,
+                Events::default(),
+            );
+            crate::queries::Replies::process(&mut split, first, |e| &mut e.replies);
+            let mut combined = split.callbacks_mut().replies.take();
+            crate::queries::Replies::process(&mut split, second, |e| &mut e.replies);
+            combined.extend_from_slice(&split.callbacks_mut().replies.take());
+            assert_eq!(combined, expected);
+        }
+
+        // 8192-byte reply buffer cap is respected even when an inline 7501 query fires.
+        let mut capped = Parser::new_with_callbacks(
+            5.try_into().unwrap(),
+            20.try_into().unwrap(),
+            0,
+            Events::default(),
+        );
+        let pad = vec![b'x'; 8180];
+        capped.callbacks_mut().replies.status(&pad);
+        crate::queries::Replies::process(&mut capped, b"\x1b]7501;?\x07", |e| &mut e.replies);
+        let out = capped.callbacks_mut().replies.take();
+        assert_eq!(out.len(), 8180);
     }
 }

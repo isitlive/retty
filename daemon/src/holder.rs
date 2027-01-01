@@ -340,7 +340,7 @@ fn start(socket: &Path, slot: usize) -> io::Result<Holder> {
 pub(crate) fn terminal(request: &Request) -> bool {
     matches!(
         request,
-        Request::List
+        Request::List { .. }
             | Request::Create { .. }
             | Request::Palette { .. }
             | Request::Input { .. }

@@ -8,7 +8,7 @@ Retty has one clear focus: **a native, cross-machine, persistent terminal worksp
 
 ### 1. Persistent cross-machine sessions with zero remote setup
 
-The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune) for native GPU rendering—no Electron and no WebView. When connecting to a Linux host over SSH, Retty reuses your system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` / `aarch64`, Protocol `22`):
+The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune) for native GPU rendering—no Electron and no WebView. When connecting to a Linux host over SSH, Retty reuses your system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` / `aarch64`, Protocol `23`):
 
 - **Zero remote prerequisites**: no Rust toolchain, no `root`, no `systemd` service, and no edits to `.bashrc` or `.zshrc`;
 - Listens only on a private Unix socket under `~/.retty/remote/` with no public TCP ports;

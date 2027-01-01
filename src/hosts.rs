@@ -215,6 +215,7 @@ impl Host {
 struct Opened {
     session: Option<Box<TerminalSession>>,
     daemon_handle: Option<String>,
+    daemon_handle_manual: bool,
     created: bool,
     run_init: bool,
     share_error: Option<(ShareRequest, String)>,
@@ -232,7 +233,7 @@ impl Drop for Opened {
 
 struct Discovered {
     socket: PathBuf,
-    sessions: Vec<(SessionId, Option<String>, Box<TerminalSession>)>,
+    sessions: Vec<(SessionId, Option<String>, bool, Box<TerminalSession>)>,
 }
 
 struct RouteSwitched {
@@ -569,6 +570,7 @@ struct Request {
     page: WorkPage,
     machine: Machine,
     handle: Option<String>,
+    handle_manual: bool,
     size: (u16, u16),
     cwd: PathBuf,
     previous: Option<SessionId>,
@@ -643,6 +645,10 @@ impl Request {
             env.push(("RETTY_WORKSPACE_NAME".into(), self.page.name.clone()));
             if let Some(handle) = self.handle.as_deref() {
                 env.push(("RETTY_HANDLE".into(), handle.to_owned()));
+                env.push((
+                    "RETTY_HANDLE_MANUAL".into(),
+                    if self.handle_manual { "1" } else { "0" }.into(),
+                ));
                 if !self.page.env.contains_key("RETTY_AGENT_NAME") {
                     env.push(("RETTY_AGENT_NAME".into(), handle.to_owned()));
                 }
@@ -688,9 +694,11 @@ impl Request {
             }
         };
         session.hosted_remote = true;
+        session.seed_daemon_identity(info.handle.clone(), info.handle_manual, info.agent_active);
         Ok(Some(Opened {
             session: Some(Box::new(session)),
             daemon_handle: info.handle.clone(),
+            daemon_handle_manual: info.handle_manual,
             created,
             run_init: created && self.initialize,
             share_error,
@@ -745,6 +753,7 @@ impl AppState {
         };
         let host = machine.id.clone();
         let handle = self.terminal_handle(id).map(str::to_owned);
+        let handle_manual = self.terminal_handle_manual(id);
         let pending = Arc::new(());
         let request = Request {
             colors: self.terminal_colors(),
@@ -754,6 +763,7 @@ impl AppState {
             page,
             machine,
             handle,
+            handle_manual,
             size,
             cwd,
             previous,
@@ -1508,7 +1518,7 @@ impl AppState {
             .filter_map(TerminalSession::daemon_id)
             .collect();
         let mut modified = false;
-        for (daemon_id, daemon_handle, mut fresh) in discovered.sessions {
+        for (daemon_id, daemon_handle, daemon_handle_manual, mut fresh) in discovered.sessions {
             if !attached.insert(daemon_id) {
                 continue;
             }
@@ -1536,8 +1546,11 @@ impl AppState {
                     && let Some(view) = self.pages.get_mut(&page_id)
                 {
                     let meta = view.tab_meta.entry(existing_id).or_default();
-                    if meta.handle.is_none() {
+                    if meta.handle.is_none() || !meta.handle_manual {
                         meta.handle = Some(handle);
+                    }
+                    if daemon_handle_manual {
+                        meta.handle_manual = true;
                     }
                 }
                 self.notify_session_removed(existing_id);
@@ -1563,7 +1576,7 @@ impl AppState {
                     id
                 }
             };
-            let assigned_handle = daemon_handle
+            let assigned_from_daemon = daemon_handle
                 .as_deref()
                 .and_then(|h| crate::handles::normalize_handle(h).ok())
                 .filter(|candidate| {
@@ -1574,15 +1587,20 @@ impl AppState {
                                 .is_some_and(|h| h.eq_ignore_ascii_case(candidate))
                         })
                     })
-                })
-                .unwrap_or_else(|| self.allocate_page_handle(&root_id));
+                });
+            let (assigned_handle, assigned_manual) = match assigned_from_daemon {
+                Some(handle) => (handle, daemon_handle_manual),
+                None => (self.allocate_page_handle(&root_id), false),
+            };
             let new_id = self.next_id;
             self.next_id += 1;
             fresh.id = new_id;
             fresh.page_id = root_id.clone();
             self.sessions.push(*fresh);
             let view = self.pages.entry(root_id).or_default();
-            view.tab_meta.entry(new_id).or_default().handle = Some(assigned_handle);
+            let meta = view.tab_meta.entry(new_id).or_default();
+            meta.handle = Some(assigned_handle);
+            meta.handle_manual = assigned_manual;
             view.tabs.push(new_id);
             view.active.get_or_insert(new_id);
             modified = true;
@@ -1938,8 +1956,11 @@ impl AppState {
                                 && let Some(view) = self.pages.get_mut(&page_id)
                             {
                                 let meta = view.tab_meta.entry(id).or_default();
-                                if meta.handle.is_none() {
+                                if meta.handle.is_none() || !meta.handle_manual {
                                     meta.handle = Some(handle);
+                                }
+                                if opened.daemon_handle_manual {
+                                    meta.handle_manual = true;
                                 }
                             }
                             self.hosts.last_host_errors.remove(&host);
@@ -2057,7 +2078,17 @@ fn discover_from_link(
             waker.clone(),
         ) {
             session.hosted_remote = true;
-            sessions.push((info.id, info.handle.clone(), Box::new(session)));
+            session.seed_daemon_identity(
+                info.handle.clone(),
+                info.handle_manual,
+                info.agent_active,
+            );
+            sessions.push((
+                info.id,
+                info.handle.clone(),
+                info.handle_manual,
+                Box::new(session),
+            ));
         }
     }
     if sessions.is_empty() && !has_outbox {

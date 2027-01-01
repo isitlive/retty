@@ -1,6 +1,8 @@
 //! Window integration tests and their shared headless Rune harness.
 
 mod appearance;
+#[cfg(unix)]
+mod board;
 mod chrome;
 mod continuity;
 mod contracts;
