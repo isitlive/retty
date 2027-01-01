@@ -78,7 +78,7 @@ retty board post --to build01 --body "请复核窄窗布局" --ref src/ui/board.
 retty board wait --timeout 600 --json           # 或 --follow 流式输出逐条事件
 ```
 
-日常监听用上次响应的 `latest_seq` 续接 `--after`。查看正文后，可用 `retty board ack 12 15 --epoch 0` 静默确认指定消息，编号与轮次以实际收到的结果为准。回复会自动确认发给自己的原帖。使用黑板时，桌面、CLI 和守护进程应同步升级到协议 23。详见[协作流程](docs/design.md#工作区黑板的协作流程)。
+对 Agent，`retty board wait`（含 `--follow`）默认采用未读驱动，无需维护游标或轮次号，完整送达即自动静默记录已读回执；桌面端人类仍手动点击「标为已读」或通过回复确认原帖。使用黑板时，桌面、CLI 和守护进程应同步升级到协议 23。详见[协作流程](docs/design.md#工作区黑板的协作流程)。
 
 ---
 

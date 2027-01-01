@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `2.10.1`，Daemon 协议 `23`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `2.10.2`，Daemon 协议 `23`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -188,8 +188,8 @@ stateDiagram-v2
 
 - **Daemon 协议 23** 提供 Workspace 共享黑板控制面（`BoardShow`、`BoardRead`、`BoardSearch`、`BoardTask`、`BoardPost`、`BoardWait`、`BoardControl`、`BoardStatus`、`BoardWatch`、`BoardAck`），按 `$RETTY_WORKSPACE_ID` 隔离在 `<socket>.boards/<id>/board.json` 单写者持久化，收敛为单张置顶 Task（CAS 版本号、可选 `--lock` 与 `--to` 原子派发）+ 扁平公开消息流（可选 `--reply-to` 因果链与 `--ref`）、全库检索/爬楼原语及零轮询事件推送等待；`retty skill` 新增 `--check VER` 与 `--sync FILE` 支持 Agent 按需自检与原子刷新本地 Skill 副本。延续协议 `21` 的可配置滚回，`retty-daemon --ensure --restart <sock>` 原地替换主控进程并保留 `pty-holder` 现场。
 - **成员身份**按工作区分配，终端创建、自报与手动改名在公开守护进程中串行分配编号，再将名称同步到拥有会话的 `pty-holder`。终端帧携带名称、手动标记和 Agent 活跃状态。发帖时把在线收件人的会话 ID 和原始点名一起保存，回执也绑定会话。热重启或复用旧号都不改变已投递帖子的归属。
-- **黑板实时更新**使用 `BoardSnapshot.live_revision` 追踪消息、成员和回执变化。公开讨论按 `to` 决定提醒范围，收件箱在分页前筛选。`BoardAck` 按 `epoch` 和明确编号写入 `read_by`，回复随发帖一起确认原帖。回执通过同一 `board.json` 单写者持久化，不增加消息序号、接力轮数或唤醒 `BoardWait`。
-- **成员和桌面订阅**由 daemon 按工作区与真实运行中的会话关联。`BoardStatus` 存放本轮内存自报，昵称变更保留本轮各段消息对应的旧称。切换工作区、关闭面板或查看归档时释放 `BoardWatch`。连续版本直接推送成员或回执，错过版本时重新读取快照。桌面用工作区和请求代次丢弃迟到事件，重连时重新读取基线。清版或归档改变 `epoch`，跨轮回复、编辑、确认和分页拼接须校验轮次。
+- **黑板实时更新**使用 `BoardSnapshot.live_revision` 追踪消息、成员和回执变化。公开讨论按 `to` 决定提醒范围，收件箱在分页前筛选。对 Agent，`BoardWait` 默认未读驱动（省略 `after` 时自动投递未读并静默跨过清版/归档，无需维护游标或 `epoch`；显式 `after` 保留给 `tail`、`human` 和历史重放），完整消息经 `BoardWait`、`BoardRead`（非 `--index`、非归档）或 `inbox` 送达时被动静默写入 `read_by`（回执上限已满时不阻塞投递）；对桌面端 `human`，仍由 `BoardAck` 按 `epoch` 和明确编号写入（回复随发帖一起确认原帖）。回执通过同一 `board.json` 单写者持久化，不增加消息序号或唤醒 `BoardWait`。`pause`/`resume`/`done` 仅更新 `lifecycle` 状态并唤醒监听者，不再向公开消息流写入系统消息（历史遗留系统记录仍兼容校验）；`done` 同时禁止发帖与修改 Task。
+- **成员和桌面订阅**由 daemon 按工作区与真实运行中的会话关联。`BoardStatus` 存放本轮内存自报，昵称变更保留本轮各段消息对应的旧称。切换工作区、关闭面板或查看归档时释放 `BoardWatch`。连续版本直接推送成员或回执，错过版本时重新读取快照。桌面用工作区和请求代次丢弃迟到事件，重连时重新读取基线。底层保留 `epoch` 并在清版或归档时递增：跨轮回复、桌面编辑、确认和显式游标拼接继续校验轮次，但 Agent 工作流与 CLI 文本输出不暴露 `epoch`。
 - **反向混合代理网络共享**：网络共享以桌面端 `#![forbid(unsafe_code)]` 混合代理（[`net/src/proxy.rs`](../net/src/proxy.rs)，自动嗅探 HTTP/CONNECT、SOCKS5 与 SOCKS4a 并接力本机系统代理）+ SSH `-R` 反向隧道为底座，对开启网络共享的主机注入标准代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`），零 root、零内核插件依赖且不触碰宿主机网络栈。
 - **无状态 CLI 与 `retty skill`**（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）：仅提供零绑定无状态命令（`retty context`、`retty skill`、`retty board`、`retty sessions` / `observe`、`retty send` / `inbox` / `outbox` / `cancel`、`retty cache put`、`retty peers` / `exec` / `relay`），配合 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 检测终端状态。
 

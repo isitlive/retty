@@ -105,8 +105,16 @@ fn screen(state: &AppState) -> String {
 }
 
 /// The output line is computed by the shell, so the echoed command can't satisfy it.
+/// On a freshly spawned `/bin/sh`, the initial `$ ` prompt can arrive after input was
+/// already echoed and sit immediately before the command's output (`$ EXPECTED`).
 fn has_result_line(screen: &str, expected: &str) -> bool {
-    screen.lines().any(|line| line.trim() == expected)
+    screen.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == expected
+            || trimmed
+                .strip_prefix("$ ")
+                .is_some_and(|rest| rest.trim() == expected)
+    })
 }
 
 /// Window point at the centre of a cell of the primary pane.

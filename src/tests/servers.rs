@@ -261,6 +261,7 @@ fn unsaved_server_drafts_survive_tabs_and_require_explicit_discard() {
     rt.frame(0.2);
     press_button(&mut rt, "about-tab");
     rt.frame(0.3);
+    assert!(rt.find("about-repository").is_some());
     press_button(&mut rt, "close-panel");
     rt.frame(0.3);
     assert!(rt.find("remove-prompt").is_some());

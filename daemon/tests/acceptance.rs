@@ -2562,7 +2562,7 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     );
     let mailbox = json(jade, &["inbox", "--index", "--unread"]);
     let plain = String::from_utf8(call(jade, &["inbox", "--index"]).stdout).unwrap();
-    assert!(plain.contains("epoch: 0"), "{plain}");
+    assert!(!plain.contains("epoch:"), "{plain}");
     let invalid = call(jade, &["ack", "--unknown"]);
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown option"));
@@ -2570,13 +2570,16 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     assert_eq!(mailbox["messages"][0]["seq"], 1);
     assert_eq!(mailbox["messages"][1]["seq"], 3);
     assert!(mailbox["messages"][0].get("body").is_none());
-    // Other people's posts remain searchable and readable by choice.
+    // Other people's posts remain searchable and readable by choice without marking jade's inbox read.
     assert_eq!(
         json(jade, &["read", "2"])["messages"][0]["body"],
         "Verify narrow layout"
     );
-    assert_eq!(json(jade, &["read", "1"])["messages"][0]["seq"], 1);
-    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 2);
+    assert!(json(otter, &["show", "--tail", "2"])["messages"][0]["read_by"].is_null());
+    assert_eq!(
+        json(jade, &["inbox", "--index", "--unread"])["total_messages"],
+        2
+    );
 
     let mut watcher = d.client();
     let (tx, rx) = mpsc::channel();
@@ -2604,13 +2607,49 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
         assert!(Instant::now() < deadline, "wait never parked");
         sleep(Duration::from_millis(10));
     }
-    let ack = json(jade, &["ack", "#3", "3", "2"]);
-    assert_eq!(ack["updated"], serde_json::json!([3]));
-    assert_eq!(json(jade, &["ack", "3"])["updated"], serde_json::json!([]));
-    assert_eq!(json(jade, &["inbox", "--unread"])["messages"][0]["seq"], 1);
+
+    // Full `read` of an addressed post passively marks it read without waking otter.
+    let read_one = json(jade, &["read", "1"]);
+    assert_eq!(read_one["messages"][0]["seq"], 1);
+    assert_eq!(
+        read_one["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
+    );
+    assert_eq!(
+        json(jade, &["inbox", "--index", "--unread"])["total_messages"],
+        1
+    );
+    assert_eq!(
+        json(jade, &["inbox", "--index", "--unread"])["messages"][0]["seq"],
+        3
+    );
+
+    // Full `inbox` delivers #3 and passively marks it read without waking otter,
+    // emitting an incremental `BoardChange::Receipts` event for desktop observers.
+    let rx_cursor = c
+        .board_show(board.into(), Some(0), false, false)
+        .unwrap()
+        .live_revision;
+    let inbox_full = json(jade, &["inbox", "--unread"]);
+    assert_eq!(inbox_full["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox_full["messages"][0]["seq"], 3);
+    assert_eq!(
+        inbox_full["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
+    );
+    assert_eq!(
+        c.board_watch(board.into(), rx_cursor).unwrap(),
+        retty_daemon::BoardChange::Receipts(vec![(3, "jade".into(), 1)])
+    );
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
     assert_eq!(
         json(otter, &["show", "--tail", "1"])["messages"][0]["read_by"],
         serde_json::json!(["jade"])
+    );
+    // Explicit `board ack` remains compatible & idempotent for already-read posts.
+    assert_eq!(
+        json(jade, &["ack", "#3", "3", "2"])["updated"],
+        serde_json::json!([])
     );
     assert!(!call(jade, &["ack", "1..3"]).status.success());
     assert!(!call(jade, &["ack", "--epoch", "999", "1"]).status.success());
@@ -2618,6 +2657,11 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     assert!(indexed.contains("1 read"), "{indexed}");
     assert!(rx.try_recv().is_err(), "receipt sent a notification");
     assert_eq!(json(otter, &["show"])["latest_seq"], 3);
+
+    let quiet = json(otter, &["post", "--body", "Quiet public note"]);
+    assert_eq!(quiet["message"]["seq"], 4);
+    assert_eq!(quiet["message"]["to"], serde_json::json!([]));
+    assert!(rx.try_recv().is_err(), "quiet post woke a waiting member");
 
     let reply = json(
         jade,
@@ -2638,8 +2682,13 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     let wake = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
     assert_eq!(wake.reason, BoardWaitReason::Messages);
     assert_eq!(wake.messages.len(), 1);
-    assert_eq!(wake.messages[0].seq, 4);
+    assert_eq!(wake.messages[0].seq, 5);
     assert_eq!(wake.messages[0].refs, ["#3", "src/ui/board.rs:42"]);
+    assert_eq!(wake.messages[0].read_by, ["otter"]);
+    assert_eq!(
+        json(otter, &["show", "--tail", "1"])["messages"][0]["read_by"],
+        serde_json::json!(["otter"])
+    );
     assert!(reply["message"].get("kind").is_none());
     assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
     assert_eq!(
@@ -2675,33 +2724,26 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
         .success()
     );
     assert_eq!(json(jade, &["show"])["latest_seq"], 1);
-    let round = json(jade, &["inbox", "--unread"]);
+    let round = json(jade, &["inbox", "--index", "--unread"]);
     assert_eq!(round["total_messages"], 1);
-    let epoch = round["epoch"].to_string();
-    for args in [
-        &["wait", "--timeout", "0", "--after", "0"][..],
-        &["inbox", "--index"],
-        &["inbox", "--after", "100"],
-    ] {
+    assert_eq!(round["epoch"], 1);
+    for args in [&["inbox", "--index"][..], &["inbox", "--after", "100"]] {
         let result = call(jade, args);
         assert!(result.status.success());
         let output = String::from_utf8(result.stdout).unwrap();
-        assert!(output.contains(&format!("epoch: {epoch}")), "{output}");
+        assert!(!output.contains("epoch:"), "{output}");
     }
     let cursor = c
         .board_show(board.into(), Some(0), false, false)
         .unwrap()
         .live_revision;
+    let wait_out = call(jade, &["wait", "--timeout", "0", "--after", "0"]);
+    assert!(wait_out.status.success());
+    let wait_text = String::from_utf8(wait_out.stdout).unwrap();
+    assert!(!wait_text.contains("epoch:"), "{wait_text}");
     assert_eq!(
-        json(jade, &["ack", &next, "--epoch", &epoch])["updated"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        c.board_watch(board.into(), cursor).unwrap(),
-        retty_daemon::BoardChange::Receipts(vec![(1, "jade".into(), 1)])
+        json(otter, &["read", "1"])["messages"][0]["read_by"],
+        serde_json::json!(["jade"])
     );
     assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
     // Only the posts addressed before a rename follow this terminal.
@@ -2724,8 +2766,8 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     let replacement = spawn(&mut c, "jade");
     let reused = post("jade");
     let fresh = post("nebula");
-    let inbox = json(jade, &["inbox", "--unread"]);
-    let seqs: Vec<_> = inbox["messages"]
+    let inbox_idx = json(jade, &["inbox", "--index", "--unread"]);
+    let seqs: Vec<_> = inbox_idx["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -2734,10 +2776,14 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     assert_eq!(seqs, [2, 3, 5]);
     assert_eq!(reused["message"]["seq"], 4);
     assert_eq!(fresh["message"]["seq"], 5);
-    assert_eq!(
-        json(jade, &["ack", "2", "3", "4", "--epoch", &epoch])["updated"],
-        serde_json::json!([2, 3])
-    );
+    let delivered = json(jade, &["inbox", "--unread"]);
+    let delivered_seqs: Vec<_> = delivered["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(delivered_seqs, [2, 3, 5]);
     assert_eq!(
         json(otter, &["read", "2"])["messages"][0]["read_by"],
         serde_json::json!(["jade"])
@@ -2747,10 +2793,14 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
         serde_json::json!(["fern"])
     );
     assert_eq!(
+        json(otter, &["read", "5"])["messages"][0]["read_by"],
+        serde_json::json!(["nebula"])
+    );
+    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 0);
+    assert_eq!(
         json(replacement, &["inbox", "--unread"])["messages"][0]["seq"],
         4
     );
-    assert_eq!(json(jade, &["inbox", "--unread"])["total_messages"], 1);
     assert_eq!(
         c.board_watch(board.into(), cursor).unwrap(),
         retty_daemon::BoardChange::Refresh
@@ -3009,7 +3059,7 @@ fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_res
         )
     };
     let inbox = |d: &Daemon, id: SessionId| {
-        json(d, Some(id), &["inbox", "--unread"])["messages"]
+        json(d, Some(id), &["inbox", "--index", "--unread"])["messages"]
             .as_array()
             .unwrap()
             .iter()
@@ -3081,7 +3131,11 @@ fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_res
     assert!(output.status.success(), "{wake}");
     assert_eq!(wake["messages"].as_array().unwrap().len(), 1);
     assert_eq!(wake["messages"][0]["seq"], 4);
-    assert_eq!(inbox(&daemon, first.id), [1, 4]);
+    assert_eq!(
+        wake["messages"][0]["read_by"],
+        serde_json::json!(["buildteam01"])
+    );
+    assert_eq!(inbox(&daemon, first.id), [1]);
     assert_eq!(inbox(&daemon, replacement.id), [2, 3]);
     assert_eq!(
         json(&daemon, Some(replacement.id), &["ack", "1", "2"])["updated"],
@@ -3117,14 +3171,6 @@ fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_res
             .len(),
         4
     );
-    assert_eq!(
-        json(
-            &daemon,
-            Some(first.id),
-            &["wait", "--for", "TERM 01", "--after", "2", "--timeout", "0"]
-        )["messages"][0]["seq"],
-        3
-    );
 
     // This is a new control process and the same physical PTYs.
     client.retire().unwrap();
@@ -3139,13 +3185,22 @@ fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_res
             .as_deref(),
         Some("buildteam01")
     );
-    assert_eq!(inbox(&daemon, first.id), [1, 4]);
+    assert_eq!(inbox(&daemon, first.id), [1]);
     assert_eq!(inbox(&daemon, replacement.id), [3]);
     assert_eq!(
         json(&daemon, Some(first.id), &["ack", "1", "2", "3"])["updated"],
         serde_json::json!([1])
     );
     assert_eq!(inbox(&daemon, replacement.id), [3]);
+    assert_eq!(
+        json(
+            &daemon,
+            Some(first.id),
+            &["wait", "--for", "TERM 01", "--after", "2", "--timeout", "0"]
+        )["messages"][0]["seq"],
+        3
+    );
+    assert!(inbox(&daemon, replacement.id).is_empty());
     let renamed = BoardControlOp {
         actor: "human".into(),
         session_id: None,
@@ -3166,7 +3221,7 @@ fn board_numbered_names_preserve_wait_mentions_and_receipts_across_reuse_and_res
     assert_eq!(info.handle.as_deref(), Some("reviewlead07"));
     assert_eq!(report(&daemon, replacement.id)["handle"], "buildteam01");
     assert_eq!(inbox(&daemon, replacement.id), [3]);
-    assert_eq!(inbox(&daemon, first.id), [4]);
+    assert!(inbox(&daemon, first.id).is_empty());
     json(
         &daemon,
         Some(first.id),
@@ -3323,4 +3378,120 @@ fn board_concurrent_create_and_status_allocate_distinct_names_in_each_workspace(
             .handle,
         "reviewagent01"
     );
+}
+
+#[test]
+fn board_wait_unread_mode_and_follow_ride_resets_without_cursor() {
+    use retty_daemon::{
+        BoardControlAction, BoardControlOp, BoardLifecycle, BoardPostRequest, BoardWaitReason,
+        BoardWaitResult,
+    };
+    let daemon = Daemon::start();
+    let board = "ws-unread-cli";
+    let mut client = daemon.client();
+    let post = |c: &mut Client, to: &str, summary: &str| {
+        c.board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: vec![to.into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: summary.into(),
+                body: format!("body: {summary}"),
+            },
+        )
+        .unwrap()
+        .message
+        .seq
+    };
+
+    let s1 = post(&mut client, "worker01", "pending before wait");
+    let first_out = daemon_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", board)
+        .args([
+            "board",
+            "wait",
+            "--for",
+            "worker01",
+            "--timeout",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first_out.stderr)
+    );
+    let first: BoardWaitResult = serde_json::from_slice(&first_out.stdout).unwrap();
+    assert_eq!(first.reason, BoardWaitReason::Messages);
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].seq, s1);
+    assert_eq!(first.messages[0].read_by, ["worker01"]);
+
+    let idle_out = daemon_cmd(&daemon)
+        .env("RETTY_WORKSPACE_ID", board)
+        .args(["board", "wait", "--for", "worker01", "--timeout", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(idle_out.status.code(), Some(124));
+    let idle_text = String::from_utf8(idle_out.stdout).unwrap();
+    assert!(!idle_text.contains("epoch:"), "{idle_text}");
+
+    let stream = BoardStream::start(
+        &daemon,
+        board,
+        &["wait", "--for", "worker01", "--follow", "--json"],
+    );
+    let s2 = post(&mut client, "worker01", "live wakeup");
+    let live_ev: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
+    assert_eq!(live_ev.reason, BoardWaitReason::Messages);
+    assert_eq!(live_ev.messages.len(), 1);
+    assert_eq!(live_ev.messages[0].seq, s2);
+    assert_eq!(live_ev.messages[0].read_by, ["worker01"]);
+
+    // Clear + new-round post delivers seamlessly without emitting a reset event.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Clear { keep_locked: false },
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let s3 = post(&mut client, "worker01", "after reset");
+    assert_eq!(s3, 1);
+    let reset_ev: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
+    assert_eq!(reset_ev.reason, BoardWaitReason::Messages);
+    assert_eq!(reset_ev.epoch, 1);
+    assert_eq!(reset_ev.messages.len(), 1);
+    assert_eq!(reset_ev.messages[0].seq, 1);
+    assert_eq!(reset_ev.messages[0].summary, "after reset");
+    assert_eq!(reset_ev.messages[0].read_by, ["worker01"]);
+
+    // Pause stops --follow cleanly and does not append a system message.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Pause,
+                actor: "human".into(),
+                session_id: None,
+                reason: Some("stop here".into()),
+            },
+        )
+        .unwrap();
+    let paused_ev: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
+    assert_eq!(paused_ev.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(paused_ev.lifecycle, BoardLifecycle::Paused);
+    assert!(stream.finish().is_empty());
+    let snap = client.board_show(board.into(), None, false, false).unwrap();
+    assert_eq!(snap.total_messages, 1);
+    assert_eq!(snap.latest_seq, 1);
 }

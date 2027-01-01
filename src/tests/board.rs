@@ -388,6 +388,10 @@ fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
     assert!(rt.find("board-msg-card-3").is_none());
     press_button(&mut rt, "board-section-inbox");
     rt.frame(0.3);
+    assert!(rt.find("board-empty-messages").is_some());
+    assert!(rt.find("board-msg-card-1").is_none());
+    press_button(&mut rt, "board-inbox-filter-all");
+    rt.frame(0.3);
     assert!(rt.find("board-msg-card-1").is_some());
     assert!(rt.find("board-msg-card-102").is_some());
     assert!(rt.find("board-msg-card-101").is_none());
@@ -805,28 +809,38 @@ fn live_identity_updates_preserve_targeted_drafts_and_bind_replies_to_the_author
         s.board_composer_to_field().text.clear();
         s.board_post_message();
     });
-    assert!(rt.state.board_ui.error.is_some());
-    assert_eq!(
-        c.board_show(board.page.clone(), Some(0), false, false)
-            .unwrap()
-            .latest_seq,
-        1
-    );
-    rt.update(|s, _| {
-        s.board_composer_to_field().text = " @Review Agent 01 ".into();
-        s.board_post_message();
-    });
-    assert!(wait(&mut rt, |s| !s.board_ui.busy));
-    let snap = c
+    assert!(rt.state.board_ui.error.is_none());
+    assert!(wait(&mut rt, |s| !s.board_ui.busy
+        && s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.latest_seq == 2)));
+    let quiet = c
         .board_show(board.page.clone(), Some(2), false, true)
         .unwrap();
-    assert_eq!(snap.messages[1].to, ["reviewagent01"]);
+    assert!(quiet.messages[1].to.is_empty());
+    assert_eq!(quiet.messages[1].reply_to, Some(1));
+    rt.update(|s, _| {
+        s.board_reply_to(1, &initial);
+        s.board_composer_to_field().text = " @Review Agent 01 ".into();
+        s.board_composer_body_field().text = "Targeted follow-up".into();
+        s.board_post_message();
+    });
+    assert!(wait(&mut rt, |s| !s.board_ui.busy
+        && s.board_ui
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.latest_seq == 3)));
+    let snap = c
+        .board_show(board.page.clone(), Some(3), false, true)
+        .unwrap();
+    assert_eq!(snap.messages[2].to, ["reviewagent01"]);
     assert_eq!(
-        snap.messages[1].recipient_sessions["reviewagent01"],
+        snap.messages[2].recipient_sessions["reviewagent01"],
         session_id
     );
-    assert_eq!(snap.messages[1].reply_to, Some(1));
-    rt.update(|s, _| s.board_reply_to(2, "human"));
+    assert_eq!(snap.messages[2].reply_to, Some(1));
+    rt.update(|s, _| s.board_reply_to(3, "human"));
     assert_eq!(rt.state.board_ui.composer_to.text, "reviewagent01");
 }
 
@@ -878,4 +892,199 @@ fn hosted_handle_rename_does_not_commit_on_rejection_or_require_an_open_inspecto
     assert!(wait(&mut rt, |s| s.terminal_handle(id) == Some("other01")
         && s.terminal_handle_manual(id)));
     assert!(c.snapshot(session, 0).unwrap().session.handle_manual);
+}
+
+#[test]
+fn inbox_defaults_to_pending_unread_supports_mark_all_read_and_reconciles_stale_counts() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    let read_seq = board.post(&mut c, "human", &[]);
+    let unread_a = board.post(&mut c, "human", &[]);
+    let unread_b = board.post_to(&mut c, &["all", "human"], &[]);
+    let _agents_only = board.post(&mut c, "all", &[]);
+    let snap0 = c
+        .board_show(board.page.clone(), Some(10), false, true)
+        .unwrap();
+    c.board_ack(
+        board.page.clone(),
+        "human".into(),
+        snap0.epoch,
+        vec![read_seq],
+    )
+    .unwrap();
+
+    let mut rt = board.open();
+    // Entering "For me" defaults to Pending unread only (old already-read #1 is hidden).
+    press_button(&mut rt, "board-section-inbox");
+    rt.frame(0.3);
+    assert!(
+        rt.find(&format!("board-msg-card-{read_seq}")).is_none(),
+        "section={:?} show_all={} acked={:?} snap={:?}",
+        rt.state.board_ui.section,
+        rt.state.board_ui.inbox_show_all,
+        rt.state.board_ui.inbox_session_acked,
+        rt.state.board_ui.snapshot.as_ref().map(|s| (
+            &s.human_unread,
+            s.messages
+                .iter()
+                .map(|m| (m.seq, &m.read_by))
+                .collect::<Vec<_>>()
+        ))
+    );
+    assert!(rt.find(&format!("board-msg-card-{unread_a}")).is_some());
+    assert!(rt.find(&format!("board-msg-card-{unread_b}")).is_some());
+    assert!(rt.find("board-inbox-ack-all").is_some());
+
+    // Switching to "All @me" reveals historical read posts too.
+    press_button(&mut rt, "board-inbox-filter-all");
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-msg-card-{read_seq}")).is_some());
+    press_button(&mut rt, "board-inbox-filter-unread");
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-msg-card-{read_seq}")).is_none());
+
+    // One-click "Mark all read" clears all unread @human posts at once and keeps them visible
+    // during this visit without layout jumps; re-entering shows the Inbox Zero card.
+    press_button(&mut rt, "board-inbox-ack-all");
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.human_unread == Some(0))));
+    rt.frame(0.2);
+    assert!(rt.find("board-inbox-ack-all").is_none());
+    assert!(rt.find(&format!("board-msg-card-{unread_a}")).is_some());
+    assert!(rt.find(&format!("board-read-{unread_a}")).is_some());
+    assert!(rt.find(&format!("board-read-{unread_b}")).is_some());
+
+    press_button(&mut rt, "board-section-discussion");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-section-inbox");
+    rt.frame(0.3);
+    assert!(rt.find("board-empty-messages").is_some());
+    assert!(rt.find("board-inbox-view-all").is_some());
+    assert!(rt.find(&format!("board-msg-card-{unread_a}")).is_none());
+
+    // Reconciling a full snapshot with a stale inflated daemon unread count (e.g. old remote daemon
+    // counting `@all`) immediately corrects `human_unread` to the authoritative explicit count (0).
+    let mut inflated = c.board_export_snapshot(board.page.clone(), None).unwrap();
+    inflated.human_unread = Some(3);
+    rt.update(|s, _| {
+        s.board_ui.install_snapshot_for_test(inflated);
+    });
+    assert_eq!(
+        rt.state.board_ui.snapshot.as_ref().unwrap().human_unread,
+        Some(0)
+    );
+}
+
+#[test]
+fn recipient_chip_toggles_preserve_reply_link_and_allow_clearing_to_silence() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    let target = board.post(&mut c, "human", &[]);
+    let mut rt = board.open();
+    rt.update(|s, _| s.board_reply_to(target, "otter"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.board_ui.reply_to, Some(target));
+    assert_eq!(rt.state.board_ui.composer_to.text, "otter");
+
+    // Adding and removing a recipient preserves reply_to and never widens empty to "all".
+    press_button(&mut rt, "board-to-chip-all");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.reply_to, Some(target));
+    assert_eq!(rt.state.board_ui.composer_to.text, "all");
+    press_button(&mut rt, "board-to-chip-all");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.reply_to, Some(target));
+    assert!(rt.state.board_ui.composer_to.text.is_empty());
+
+    // Clicking a specific chip then clearing via "No notifications" preserves reply_to too.
+    rt.update(|s, _| s.board_toggle_recipient("otter"));
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "otter");
+    assert_eq!(rt.state.board_ui.reply_to, Some(target));
+    press_button(&mut rt, "board-notify-nobody");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.reply_to, Some(target));
+    assert!(rt.state.board_ui.composer_to.text.is_empty());
+}
+
+#[test]
+fn agent_wait_delivery_updates_desktop_read_receipt_without_explicit_ack() {
+    let board = Workspace::new();
+    let mut c = board.client();
+    let seq = c
+        .board_post(
+            board.page.clone(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: vec!["otter".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Check this diff".into(),
+                body: "Please verify the build.".into(),
+            },
+        )
+        .unwrap()
+        .message
+        .seq;
+
+    let mut rt = board.open();
+    assert!(rt.find(&format!("board-sent-{seq}")).is_some());
+    assert!(rt.find(&format!("board-read-{seq}")).is_none());
+
+    // Receiving the message via unread-mode `board_wait` (after: None) marks it read passively with zero `board_ack` call.
+    let wait_res = c
+        .board_wait(
+            board.page.clone(),
+            retty_daemon::BoardWaitRequest {
+                recipient: "otter".into(),
+                epoch: None,
+                after: None,
+                timeout_secs: 1,
+                include_task: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(wait_res.messages.len(), 1);
+    assert_eq!(wait_res.messages[0].seq, seq);
+    assert_eq!(wait_res.messages[0].read_by, ["otter"]);
+
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.as_ref().is_some_and(
+        |snap| snap
+            .messages
+            .iter()
+            .any(|m| m.seq == seq && m.read_by == ["otter"])
+    )));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-read-{seq}")).is_some());
+    assert!(rt.find(&format!("board-sent-{seq}")).is_none());
+
+    // Quiet human posts (empty `to`) show neither header nor footer single checkmark.
+    let quiet_seq = c
+        .board_post(
+            board.page.clone(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: Vec::new(),
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Private log note".into(),
+                body: "No one should be pinged.".into(),
+            },
+        )
+        .unwrap()
+        .message
+        .seq;
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.as_ref().is_some_and(
+        |snap| snap.messages.iter().any(|m| m.seq == quiet_seq)
+    )));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-sent-{quiet_seq}")).is_none());
+    press_button(&mut rt, &format!("board-msg-toggle-{quiet_seq}"));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("board-sent-status-{quiet_seq}")).is_none());
 }

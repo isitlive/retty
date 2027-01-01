@@ -1040,7 +1040,7 @@ mod workspace {
         .collect();
         s.board_ui.snapshot = Some(serde_json::from_value(json!({
             "board_id":id,"epoch":0,"live_revision":1,"lifecycle":"active","latest_seq":messages.len(),"total_messages":messages.len(),
-            "agent_rounds":5,"max_rounds":10,"human_unread":1,
+            "human_unread":1,
             "task":{"body":"# 发布前体验验收\n\n- [x] @build01 文件收发与重试\n- [ ] @review01 窄窗布局与键盘焦点\n- [ ] @qa01 汇总验证结果并回复\n\n**验收要求**\n\n注明验证范围并保留失败重试。","rev":2,"updated_at":1,"updated_by":"human","locked":false},
             "members":[
                 {"handle":"build01","session_id":"build01","online":true,"waiting":true,

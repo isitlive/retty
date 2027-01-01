@@ -27,7 +27,6 @@ pub const MAX_TO_RECIPIENTS: usize = 16;
 const MAX_READERS_PER_MESSAGE: usize = 128;
 pub const MAX_MESSAGES_PER_BOARD: usize = 2_000;
 pub const MAX_BOARDS: usize = 128;
-pub const DEFAULT_MAX_ROUNDS: u32 = 10;
 pub const DEFAULT_SHOW_TAIL: usize = 10;
 pub const DEFAULT_READ_LIMIT: usize = 20;
 pub const MAX_QUERY_LIMIT: usize = 100;
@@ -37,6 +36,7 @@ pub const MAX_WAIT_TIMEOUT_SECS: u64 = 600;
 const BOARD_SCHEMA_VERSION: u32 = 2;
 const MAX_BOARD_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BOARD_SERIALIZED_BYTES: usize = 12 * 1024 * 1024;
+/// Preserved for validating legacy/archived boards that recorded lifecycle/config audit events.
 const MAX_SYSTEM_AUDIT_HEADROOM: usize = 128;
 const MAX_REASON_BYTES: usize = 160;
 const MAX_SEARCH_TEXT_BYTES: usize = 512;
@@ -186,6 +186,20 @@ impl BoardMessage {
         self.read_by.push(address.clone());
         Ok(Some(address))
     }
+
+    /// Passively record an agent read receipt on delivery without ever failing
+    /// delivery when the receipt list is already at capacity.
+    fn record_read_passive(&mut self, reader: Reader<'_>) -> Option<String> {
+        if self.read_by_member(reader) || self.read_by.len() >= MAX_READERS_PER_MESSAGE {
+            return None;
+        }
+        let address = self.addressed_as(reader)?.to_owned();
+        if let Some(id) = reader.session {
+            self.read_sessions.insert(self.read_by.len(), id);
+        }
+        self.read_by.push(address.clone());
+        Some(address)
+    }
 }
 
 /// Compact or full message projection returned by `show` and `read`.
@@ -214,6 +228,20 @@ pub struct BoardMessageView {
 }
 
 impl BoardMessageView {
+    pub fn is_system_event(&self) -> bool {
+        self.to.is_empty()
+            && self.body_bytes == 0
+            && self.refs.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "lifecycle:paused"
+                        | "lifecycle:resumed"
+                        | "lifecycle:done"
+                        | "config:max_rounds"
+                )
+            })
+    }
+
     pub fn in_inbox(&self, recipient: &str) -> bool {
         addressed_to(&self.from, &self.to, recipient)
     }
@@ -320,11 +348,6 @@ pub struct BoardSnapshot {
     pub lifecycle: BoardLifecycle,
     pub latest_seq: u64,
     pub total_messages: usize,
-    pub agent_rounds: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<BoardTask>,
     #[serde(default)]
@@ -585,9 +608,6 @@ pub struct BoardPostedResult {
     pub board_id: String,
     pub message: BoardMessage,
     pub lifecycle: BoardLifecycle,
-    pub agent_rounds: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -634,8 +654,6 @@ pub struct BoardWaitResult {
     #[serde(default)]
     pub messages: Vec<BoardMessage>,
     pub task_changed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,10 +677,6 @@ pub enum BoardControlAction {
     },
     DeleteArchive {
         archive: String,
-    },
-    SetMaxRounds {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_rounds: Option<u32>,
     },
     /// Updates a live terminal session's handle without restarting its shell.
     SetHandle {
@@ -688,8 +702,6 @@ pub struct BoardControlResult {
     pub lifecycle: BoardLifecycle,
     pub latest_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_id: Option<String>,
 }
 
@@ -705,8 +717,6 @@ struct PersistedBoard {
     updated_at: u64,
     next_seq: u64,
     board_rev: u64,
-    #[serde(default = "default_max_rounds")]
-    max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<BoardTask>,
     /// Last task update in the same cursor space as posts. Silent edits use
@@ -714,10 +724,6 @@ struct PersistedBoard {
     task_seq: u64,
     #[serde(default)]
     messages: Vec<BoardMessage>,
-}
-
-fn default_max_rounds() -> Option<u32> {
-    Some(DEFAULT_MAX_ROUNDS)
 }
 
 impl PersistedBoard {
@@ -731,7 +737,6 @@ impl PersistedBoard {
             updated_at: now,
             next_seq: 1,
             board_rev: 0,
-            max_rounds: Some(DEFAULT_MAX_ROUNDS),
             task: None,
             task_seq: 0,
             messages: Vec::new(),
@@ -824,88 +829,8 @@ impl PersistedBoard {
             has_more: self.latest_seq() > 0,
             messages: Vec::new(),
             task_changed: false,
-            round_warning: self.round_warning(),
         })
     }
-
-    fn agent_rounds(&self) -> u32 {
-        let mut rounds = 0;
-        for post in self.messages.iter().rev() {
-            if post.to.is_empty() {
-                if post
-                    .refs
-                    .iter()
-                    .any(|r| matches!(r.as_str(), "lifecycle:resumed" | "lifecycle:done"))
-                {
-                    break;
-                }
-                continue;
-            }
-            if post.from.eq_ignore_ascii_case("human") {
-                break;
-            }
-            rounds += 1;
-        }
-        rounds
-    }
-
-    fn round_warning(&self) -> Option<String> {
-        let limit = self.max_rounds?;
-        if limit == 0 {
-            return None;
-        }
-        let rounds = self.agent_rounds();
-        if rounds >= limit {
-            Some(format!(
-                "round guardrail reached ({rounds}/{limit} consecutive posts without human input); consider posting --to human for a check-in"
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn append_system(&mut self, ev: SystemEvent<'_>) -> io::Result<u64> {
-        check_summary(&ev.summary)?;
-        let cap = if ev.bypass_cap {
-            MAX_MESSAGES_PER_BOARD + MAX_SYSTEM_AUDIT_HEADROOM + 128
-        } else {
-            MAX_MESSAGES_PER_BOARD + MAX_SYSTEM_AUDIT_HEADROOM
-        };
-        if self.messages.len() >= cap {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "board reached maximum audit capacity; run 'retty board clear' or 'retty board archive' to start fresh",
-            ));
-        }
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.board_rev += 1;
-        self.updated_at = ev.now;
-        self.messages.push(BoardMessage {
-            seq,
-            ts: ev.now,
-            from: ev.actor.to_owned(),
-            session_id: ev.session_id,
-            to: Vec::new(),
-            recipient_sessions: BTreeMap::new(),
-            reply_to: None,
-            refs: ev.refs,
-            summary: ev.summary,
-            body: String::new(),
-            read_by: Vec::new(),
-            read_sessions: BTreeMap::new(),
-        });
-        Ok(seq)
-    }
-}
-
-struct SystemEvent<'a> {
-    now: u64,
-    actor: &'a str,
-    session_id: Option<String>,
-    refs: Vec<String>,
-    summary: String,
-    bypass_cap: bool,
 }
 
 /// Only an immediately consecutive live event can be applied incrementally.
@@ -1076,6 +1001,14 @@ pub fn check_wait_recipient(name: &str) -> io::Result<()> {
         return Ok(());
     }
     check_actor(name)
+}
+
+pub(crate) fn is_agent_reader(name: &str) -> bool {
+    name != WILDCARD_RECIPIENT && !is_human(name) && check_reader(name).is_ok()
+}
+
+fn wait_uses_unread_mode(req: &BoardWaitRequest) -> bool {
+    req.after.is_none() && is_agent_reader(&req.recipient)
 }
 
 fn check_reader(name: &str) -> io::Result<()> {
@@ -1878,7 +1811,13 @@ impl BoardStore {
         let bytes = serialize_bounded_board(&next)?;
         let file = self.board_file(board_id)?;
         write_atomic_bytes(&file, &bytes)?;
-        let wake_waiters = next.next_seq != slot.data.next_seq
+        let posted_message_notifies = next.next_seq != slot.data.next_seq
+            && next
+                .messages
+                .iter()
+                .any(|message| message.seq >= slot.data.next_seq && !message.to.is_empty());
+        let wake_waiters = posted_message_notifies
+            || next.task_seq != slot.data.task_seq
             || next.lifecycle != slot.data.lifecycle
             || next.epoch != slot.data.epoch;
         if slot.data.epoch != next.epoch {
@@ -1953,9 +1892,6 @@ impl BoardStore {
             lifecycle: board.lifecycle,
             latest_seq: board.latest_seq(),
             total_messages: board.messages.len(),
-            agent_rounds: board.agent_rounds(),
-            max_rounds: board.max_rounds,
-            round_warning: board.round_warning(),
             task: board.task.clone(),
             messages,
             archives: self.list_archives(board_id),
@@ -1963,16 +1899,51 @@ impl BoardStore {
         })
     }
 
+    fn record_passive_receipts(
+        &self,
+        board_id: &str,
+        slot: &mut BoardSlot,
+        indices: &[usize],
+        reader: Reader<'_>,
+    ) -> io::Result<()> {
+        if indices.is_empty() || !is_agent_reader(reader.name) {
+            return Ok(());
+        }
+        let needs_receipt = indices.iter().any(|&idx| {
+            let msg = &slot.data.messages[idx];
+            !msg.read_by_member(reader)
+                && msg.read_by.len() < MAX_READERS_PER_MESSAGE
+                && msg.addressed_as(reader).is_some()
+        });
+        if !needs_receipt {
+            return Ok(());
+        }
+        let mut next = slot.data.clone();
+        let mut receipts = Vec::new();
+        for &idx in indices {
+            let msg = &mut next.messages[idx];
+            if let Some(address) = msg.record_read_passive(reader) {
+                receipts.push((msg.seq, address, msg.read_by.len()));
+            }
+        }
+        if !receipts.is_empty() {
+            next.board_rev = next.board_rev.saturating_add(1);
+            self.commit_change(board_id, slot, next, BoardChange::Receipts(receipts))?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn read(&self, board_id: &str, query: &BoardReadQuery) -> io::Result<BoardReadResult> {
-        self.read_for(board_id, query, None)
+        let reader = query.inbox_for.as_deref().map(|n| (n, None));
+        self.read_for(board_id, query, reader)
     }
 
     pub(crate) fn read_for(
         &self,
         board_id: &str,
         query: &BoardReadQuery,
-        session: Option<crate::SessionId>,
+        reader: Option<(&str, Option<crate::SessionId>)>,
     ) -> io::Result<BoardReadResult> {
         let selectors = usize::from(query.seq.is_some())
             + usize::from(query.range.is_some())
@@ -1986,17 +1957,14 @@ impl BoardStore {
             ));
         }
 
-        let archived_board;
-        let board: &PersistedBoard;
         let mut map = self.boards.lock().unwrap();
-        if let Some(archive_id) = query.archive.as_deref() {
-            archived_board = self.load_archive(board_id, archive_id)?;
-            board = &archived_board;
+        let (archived_board, mut live_slot) = if let Some(archive_id) = query.archive.as_deref() {
+            (Some(self.load_archive(board_id, archive_id)?), None)
         } else {
             let slot = self.ensure_loaded(&mut map, board_id, false)?;
             Self::reject_if_corrupt(board_id, slot)?;
-            board = &slot.data;
-        }
+            (None, Some(slot))
+        };
 
         let limit = query
             .limit
@@ -2007,36 +1975,56 @@ impl BoardStore {
         if query.unread_only && query.inbox_for.is_none() {
             return Err(invalid_input("--unread requires an inbox"));
         }
-        if let Some(reader) = &query.inbox_for {
-            check_reader(reader)?;
+        if let Some(inbox_name) = &query.inbox_for {
+            check_reader(inbox_name)?;
             if query.seq.is_some() || query.range.is_some() || query.chain.is_some() || query.task {
                 return Err(invalid_input(
                     "inbox supports --before or --after pagination only",
                 ));
             }
+            let session = reader.and_then(|(_, sid)| sid);
             let identity = Reader {
-                name: reader,
+                name: inbox_name,
                 session,
             };
-            let matches: Vec<_> = board
-                .messages
-                .iter()
-                .filter(|m| {
-                    m.addressed_as(identity).is_some()
-                        && (!query.unread_only || !m.read_by_member(identity))
-                })
-                .collect();
-            let total_messages = matches.len();
-            let window: Vec<_> = matches
-                .into_iter()
-                .filter(|m| {
-                    query.before.is_none_or(|n| m.seq < n) && query.after.is_none_or(|n| m.seq > n)
-                })
-                .collect();
-            let skip = if query.after.is_some() {
-                0
-            } else {
-                window.len().saturating_sub(limit)
+            let (total_messages, has_more, delivered_indices) = {
+                let board = match live_slot.as_deref() {
+                    Some(slot) => &slot.data,
+                    None => archived_board.as_ref().unwrap(),
+                };
+                let matches: Vec<usize> = board
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        m.addressed_as(identity).is_some()
+                            && (!query.unread_only || !m.read_by_member(identity))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let total_messages = matches.len();
+                let window: Vec<usize> = matches
+                    .into_iter()
+                    .filter(|&idx| {
+                        let seq = board.messages[idx].seq;
+                        query.before.is_none_or(|n| seq < n) && query.after.is_none_or(|n| seq > n)
+                    })
+                    .collect();
+                let skip = if query.after.is_some() {
+                    0
+                } else {
+                    window.len().saturating_sub(limit)
+                };
+                let has_more = window.len() > limit;
+                let delivered: Vec<usize> = window.into_iter().skip(skip).take(limit).collect();
+                (total_messages, has_more, delivered)
+            };
+            if include_body && let Some(slot) = live_slot.as_deref_mut() {
+                self.record_passive_receipts(board_id, slot, &delivered_indices, identity)?;
+            }
+            let board = match live_slot.as_deref() {
+                Some(slot) => &slot.data,
+                None => archived_board.as_ref().unwrap(),
             };
             return Ok(BoardReadResult {
                 board_id: board.id.clone(),
@@ -2045,18 +2033,20 @@ impl BoardStore {
                 lifecycle: board.lifecycle,
                 latest_seq: board.latest_seq(),
                 total_messages,
-                has_more: window.len() > limit,
+                has_more,
                 task: None,
-                messages: window
+                messages: delivered_indices
                     .into_iter()
-                    .skip(skip)
-                    .take(limit)
-                    .map(|m| BoardMessageView::from_message(m, include_body))
+                    .map(|idx| BoardMessageView::from_message(&board.messages[idx], include_body))
                     .collect(),
             });
         }
 
         if query.task {
+            let board = match live_slot.as_deref() {
+                Some(slot) => &slot.data,
+                None => archived_board.as_ref().unwrap(),
+            };
             let task = board
                 .task
                 .clone()
@@ -2074,54 +2064,91 @@ impl BoardStore {
             });
         }
 
-        let (selected, has_more): (Vec<&BoardMessage>, bool) = if let Some(seq) = query.seq {
-            let msg = board
-                .messages
-                .iter()
-                .find(|m| m.seq == seq)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("message #{seq} not found"))
-                })?;
-            (vec![msg], false)
-        } else if let Some((start, end)) = query.range {
-            if start == 0 || end < start {
-                return Err(invalid_input(
-                    "invalid range: expected START..END with 1 <= START <= END",
-                ));
+        let (selected_indices, has_more): (Vec<usize>, bool) = {
+            let board = match live_slot.as_deref() {
+                Some(slot) => &slot.data,
+                None => archived_board.as_ref().unwrap(),
+            };
+            if let Some(seq) = query.seq {
+                let idx = board
+                    .messages
+                    .iter()
+                    .position(|m| m.seq == seq)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("message #{seq} not found"))
+                    })?;
+                (vec![idx], false)
+            } else if let Some((start, end)) = query.range {
+                if start == 0 || end < start {
+                    return Err(invalid_input(
+                        "invalid range: expected START..END with 1 <= START <= END",
+                    ));
+                }
+                let matching: Vec<usize> = board
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.seq >= start && m.seq <= end)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let more = matching.len() > limit;
+                (matching.into_iter().take(limit).collect(), more)
+            } else if let Some(before) = query.before {
+                let matching: Vec<usize> = board
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.seq < before)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let more = matching.len() > limit;
+                let skip = matching.len().saturating_sub(limit);
+                (matching.into_iter().skip(skip).collect(), more)
+            } else if let Some(after) = query.after {
+                let matching: Vec<usize> = board
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.seq > after)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let more = matching.len() > limit;
+                (matching.into_iter().take(limit).collect(), more)
+            } else if let Some(target) = query.chain {
+                let seqs = collect_chain_seqs(&board.messages, target)?;
+                let matching: Vec<usize> = board
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| seqs.contains(&m.seq))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let more = matching.len() > limit;
+                (matching.into_iter().take(limit).collect(), more)
+            } else {
+                let len = board.messages.len();
+                let more = len > limit;
+                let skip = len.saturating_sub(limit);
+                ((skip..len).collect(), more)
             }
-            let matching: Vec<&BoardMessage> = board
-                .messages
-                .iter()
-                .filter(|m| m.seq >= start && m.seq <= end)
-                .collect();
-            let more = matching.len() > limit;
-            (matching.into_iter().take(limit).collect(), more)
-        } else if let Some(before) = query.before {
-            let matching: Vec<&BoardMessage> =
-                board.messages.iter().filter(|m| m.seq < before).collect();
-            let more = matching.len() > limit;
-            let skip = matching.len().saturating_sub(limit);
-            (matching.into_iter().skip(skip).collect(), more)
-        } else if let Some(after) = query.after {
-            let matching: Vec<&BoardMessage> =
-                board.messages.iter().filter(|m| m.seq > after).collect();
-            let more = matching.len() > limit;
-            (matching.into_iter().take(limit).collect(), more)
-        } else if let Some(target) = query.chain {
-            let seqs = collect_chain_seqs(&board.messages, target)?;
-            let matching: Vec<&BoardMessage> = board
-                .messages
-                .iter()
-                .filter(|m| seqs.contains(&m.seq))
-                .collect();
-            let more = matching.len() > limit;
-            (matching.into_iter().take(limit).collect(), more)
-        } else {
-            let more = board.messages.len() > limit;
-            let skip = board.messages.len().saturating_sub(limit);
-            (board.messages.iter().skip(skip).collect(), more)
         };
 
+        if include_body
+            && let Some(slot) = live_slot.as_deref_mut()
+            && let Some((name, session)) = reader
+        {
+            self.record_passive_receipts(
+                board_id,
+                slot,
+                &selected_indices,
+                Reader { name, session },
+            )?;
+        }
+
+        let board = match live_slot.as_deref() {
+            Some(slot) => &slot.data,
+            None => archived_board.as_ref().unwrap(),
+        };
         Ok(BoardReadResult {
             board_id: board.id.clone(),
             epoch: board.epoch,
@@ -2131,9 +2158,9 @@ impl BoardStore {
             total_messages: board.messages.len(),
             has_more,
             task: None,
-            messages: selected
+            messages: selected_indices
                 .into_iter()
-                .map(|m| BoardMessageView::from_message(m, include_body))
+                .map(|idx| BoardMessageView::from_message(&board.messages[idx], include_body))
                 .collect(),
         })
     }
@@ -2298,6 +2325,12 @@ impl BoardStore {
         let slot = self.ensure_loaded(&mut map, board_id, true)?;
         Self::reject_if_corrupt(board_id, slot)?;
         slot.check_epoch(expect_epoch)?;
+        if slot.data.lifecycle == BoardLifecycle::Done {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "board is marked done; run 'retty board resume' or 'retty board archive' first",
+            ));
+        }
         let current = slot.data.task.as_ref();
         let revision = current.map_or(0, |task| task.rev);
         if let Some(expected) = op.expect_rev
@@ -2417,9 +2450,9 @@ impl BoardStore {
         post.from = crate::handles::normalize_handle_token(&post.from).map_err(invalid_input)?;
         check_reader(&post.from)?;
         check_session_id(&post.session_id)?;
-        if post.to.is_empty() || post.to.len() > MAX_TO_RECIPIENTS {
+        if post.to.len() > MAX_TO_RECIPIENTS {
             return Err(invalid_input(format!(
-                "expected 1..={MAX_TO_RECIPIENTS} --to recipients"
+                "expected at most {MAX_TO_RECIPIENTS} --to recipients"
             )));
         }
         let mut recipients = Vec::with_capacity(post.to.len());
@@ -2528,8 +2561,6 @@ impl BoardStore {
             board_id: slot.data.id.clone(),
             message: msg,
             lifecycle: slot.data.lifecycle,
-            agent_rounds: slot.data.agent_rounds(),
-            round_warning: slot.data.round_warning(),
             unknown_recipients: Vec::new(),
             active_members: Vec::new(),
         })
@@ -2604,9 +2635,7 @@ impl BoardStore {
     ) -> io::Result<BoardControlResult> {
         check_actor(&op.actor)?;
         check_session_id(&op.session_id)?;
-        let reason_suffix = check_reason(&op.reason)?
-            .map(|s| format!(": {s}"))
-            .unwrap_or_default();
+        check_reason(&op.reason)?;
 
         let mut map = self.boards.lock().unwrap();
         let slot = self.ensure_loaded(&mut map, board_id, true)?;
@@ -2616,77 +2645,31 @@ impl BoardStore {
         let now = now_ms();
         let mut archived_id = None;
         match op.action {
-            BoardControlAction::Pause => {
-                if slot.data.lifecycle == BoardLifecycle::Paused && reason_suffix.is_empty() {
+            BoardControlAction::Pause | BoardControlAction::Resume | BoardControlAction::Done => {
+                let target = match op.action {
+                    BoardControlAction::Pause => BoardLifecycle::Paused,
+                    BoardControlAction::Resume => BoardLifecycle::Active,
+                    BoardControlAction::Done => BoardLifecycle::Done,
+                    _ => unreachable!(),
+                };
+                if slot.data.lifecycle == target {
                     return Ok(BoardControlResult {
                         board_id: slot.data.id.clone(),
                         lifecycle: slot.data.lifecycle,
                         latest_seq: slot.data.latest_seq(),
-                        max_rounds: slot.data.max_rounds,
                         archived_id: None,
                     });
                 }
                 let mut next = slot.data.clone();
-                next.lifecycle = BoardLifecycle::Paused;
-                next.append_system(SystemEvent {
-                    now,
-                    actor: &op.actor,
-                    session_id: op.session_id,
-                    refs: vec!["lifecycle:paused".to_owned()],
-                    summary: format!("board paused{reason_suffix}"),
-                    bypass_cap: true,
-                })?;
-                self.commit_board(board_id, slot, next)?;
-            }
-            BoardControlAction::Resume => {
-                if slot.data.lifecycle == BoardLifecycle::Active && reason_suffix.is_empty() {
-                    return Ok(BoardControlResult {
-                        board_id: slot.data.id.clone(),
-                        lifecycle: slot.data.lifecycle,
-                        latest_seq: slot.data.latest_seq(),
-                        max_rounds: slot.data.max_rounds,
-                        archived_id: None,
-                    });
-                }
-                let mut next = slot.data.clone();
-                next.lifecycle = BoardLifecycle::Active;
-                next.append_system(SystemEvent {
-                    now,
-                    actor: &op.actor,
-                    session_id: op.session_id,
-                    refs: vec!["lifecycle:resumed".to_owned()],
-                    summary: format!("board resumed{reason_suffix}"),
-                    bypass_cap: true,
-                })?;
-                self.commit_board(board_id, slot, next)?;
-            }
-            BoardControlAction::Done => {
-                if slot.data.lifecycle == BoardLifecycle::Done && reason_suffix.is_empty() {
-                    return Ok(BoardControlResult {
-                        board_id: slot.data.id.clone(),
-                        lifecycle: slot.data.lifecycle,
-                        latest_seq: slot.data.latest_seq(),
-                        max_rounds: slot.data.max_rounds,
-                        archived_id: None,
-                    });
-                }
-                let mut next = slot.data.clone();
-                next.lifecycle = BoardLifecycle::Done;
-                next.append_system(SystemEvent {
-                    now,
-                    actor: &op.actor,
-                    session_id: op.session_id,
-                    refs: vec!["lifecycle:done".to_owned()],
-                    summary: format!("board marked done{reason_suffix}"),
-                    bypass_cap: true,
-                })?;
+                next.lifecycle = target;
+                next.board_rev = next.board_rev.saturating_add(1);
+                next.updated_at = now;
                 self.commit_board(board_id, slot, next)?;
             }
             BoardControlAction::Clear { keep_locked } => {
                 let mut fresh = PersistedBoard::empty(board_id, now);
                 fresh.epoch = slot.data.epoch.saturating_add(1);
                 fresh.board_rev = slot.data.board_rev.saturating_add(1);
-                fresh.max_rounds = slot.data.max_rounds;
                 if keep_locked {
                     copy_locked_task(&slot.data, &mut fresh);
                 }
@@ -2703,24 +2686,6 @@ impl BoardStore {
                 next.messages.remove(pos);
                 next.board_rev = next.board_rev.saturating_add(1);
                 next.updated_at = now;
-                self.commit_board(board_id, slot, next)?;
-            }
-            BoardControlAction::SetMaxRounds { max_rounds } => {
-                let mut next = slot.data.clone();
-                let normalized = max_rounds.filter(|&n| n > 0);
-                next.max_rounds = normalized;
-                let desc = match normalized {
-                    Some(n) => format!("round guardrail set to {n}"),
-                    None => "round guardrail disabled".to_owned(),
-                };
-                next.append_system(SystemEvent {
-                    now,
-                    actor: &op.actor,
-                    session_id: op.session_id,
-                    refs: vec!["config:max_rounds".to_owned()],
-                    summary: desc,
-                    bypass_cap: false,
-                })?;
                 self.commit_board(board_id, slot, next)?;
             }
             BoardControlAction::Archive { label, keep_locked } => {
@@ -2751,7 +2716,6 @@ impl BoardStore {
                 let mut fresh = PersistedBoard::empty(board_id, now);
                 fresh.epoch = slot.data.epoch.saturating_add(1);
                 fresh.board_rev = slot.data.board_rev.saturating_add(1);
-                fresh.max_rounds = slot.data.max_rounds;
                 if keep_locked {
                     copy_locked_task(&slot.data, &mut fresh);
                 }
@@ -2801,7 +2765,6 @@ impl BoardStore {
             board_id: slot.data.id.clone(),
             lifecycle: slot.data.lifecycle,
             latest_seq: slot.data.latest_seq(),
-            max_rounds: slot.data.max_rounds,
             archived_id,
         })
     }
@@ -2836,14 +2799,19 @@ impl BoardStore {
         let mut map = self.boards.lock().unwrap();
         let slot = self.ensure_loaded(&mut map, board_id, false)?;
         Self::reject_if_corrupt(board_id, slot)?;
-        let board = &slot.data;
-
-        let latest_seq = board.latest_seq();
-        if let Some(reset) = board.reset_for_wait(baseline, baseline_epoch) {
+        let latest_seq = slot.data.latest_seq();
+        let unread_mode = wait_uses_unread_mode(req);
+        let bypass_reset = unread_mode && req.epoch.is_none();
+        if !bypass_reset && let Some(reset) = slot.data.reset_for_wait(baseline, baseline_epoch) {
             return Ok(Some(reset));
         }
+        let effective_baseline = if bypass_reset && slot.data.epoch != baseline_epoch {
+            0
+        } else {
+            baseline
+        };
 
-        let mut messages: Vec<BoardMessage> = Vec::new();
+        let mut matched_indices: Vec<usize> = Vec::new();
         let mut batch_bytes = 0usize;
         let mut has_more = false;
         let mut delivered_latest_seq = latest_seq;
@@ -2858,57 +2826,67 @@ impl BoardStore {
             name: live_name.as_deref().unwrap_or(&req.recipient),
             session: session_id,
         };
-        for msg in board.messages.iter().filter(|m| m.seq > baseline) {
-            if message_matches_waiter(msg, identity) {
-                let msg_bytes = msg.body.len().saturating_add(msg.summary.len());
-                if !messages.is_empty()
-                    && (messages.len() >= MAX_WAIT_BATCH_MESSAGES
-                        || batch_bytes.saturating_add(msg_bytes) > MAX_WAIT_BATCH_BYTES)
+        for (idx, msg) in slot.data.messages.iter().enumerate() {
+            if unread_mode {
+                if !message_matches_waiter(msg, identity)
+                    || msg.read_by_member(identity)
+                    || (msg.read_by.len() >= MAX_READERS_PER_MESSAGE
+                        && msg.seq <= effective_baseline)
                 {
-                    has_more = true;
-                    delivered_latest_seq = messages.last().map_or(baseline, |m| m.seq);
-                    break;
+                    continue;
                 }
-                batch_bytes = batch_bytes.saturating_add(msg_bytes);
-                messages.push(msg.clone());
+            } else if msg.seq <= baseline || !message_matches_waiter(msg, identity) {
+                continue;
             }
+            let msg_bytes = msg.body.len().saturating_add(msg.summary.len());
+            if let Some(&last_idx) = matched_indices.last()
+                && (matched_indices.len() >= MAX_WAIT_BATCH_MESSAGES
+                    || batch_bytes.saturating_add(msg_bytes) > MAX_WAIT_BATCH_BYTES)
+            {
+                has_more = true;
+                delivered_latest_seq = slot.data.messages[last_idx].seq;
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(msg_bytes);
+            matched_indices.push(idx);
         }
 
-        let task_changed = board.task_seq > baseline && board.task_seq <= delivered_latest_seq;
-        if board.lifecycle != BoardLifecycle::Active {
-            return Ok(Some(BoardWaitResult {
-                board_id: board.id.clone(),
-                epoch: board.epoch,
-                reason: BoardWaitReason::LifecycleChanged,
-                lifecycle: board.lifecycle,
-                latest_seq: delivered_latest_seq,
-                has_more,
-                messages,
-                task_changed,
-                round_warning: board.round_warning(),
-            }));
+        let task_changed =
+            slot.data.task_seq > effective_baseline && slot.data.task_seq <= delivered_latest_seq;
+        let reason = if slot.data.lifecycle != BoardLifecycle::Active {
+            Some(BoardWaitReason::LifecycleChanged)
+        } else if !matched_indices.is_empty() || (req.include_task && task_changed) {
+            Some(BoardWaitReason::Messages)
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            return Ok(None);
+        };
+        if !matched_indices.is_empty() {
+            self.record_passive_receipts(board_id, slot, &matched_indices, identity)?;
         }
-
-        if !messages.is_empty() || (req.include_task && task_changed) {
-            return Ok(Some(BoardWaitResult {
-                board_id: board.id.clone(),
-                epoch: board.epoch,
-                reason: BoardWaitReason::Messages,
-                lifecycle: board.lifecycle,
-                latest_seq: delivered_latest_seq,
-                has_more,
-                messages,
-                task_changed,
-                round_warning: board.round_warning(),
-            }));
-        }
-
-        Ok(None)
+        let board = &slot.data;
+        let messages = matched_indices
+            .into_iter()
+            .map(|idx| board.messages[idx].clone())
+            .collect();
+        Ok(Some(BoardWaitResult {
+            board_id: board.id.clone(),
+            epoch: board.epoch,
+            reason,
+            lifecycle: board.lifecycle,
+            latest_seq: delivered_latest_seq,
+            has_more,
+            messages,
+            task_changed,
+        }))
     }
 
     pub(crate) fn timeout_wait(
         &self,
         board_id: &str,
+        req: &BoardWaitRequest,
         baseline: u64,
         baseline_epoch: u64,
     ) -> io::Result<BoardWaitResult> {
@@ -2916,9 +2894,16 @@ impl BoardStore {
         let slot = self.ensure_loaded(&mut map, board_id, false)?;
         Self::reject_if_corrupt(board_id, slot)?;
         let board = &slot.data;
-        if let Some(reset) = board.reset_for_wait(baseline, baseline_epoch) {
+        let unread_mode = wait_uses_unread_mode(req);
+        let bypass_reset = unread_mode && req.epoch.is_none();
+        if !bypass_reset && let Some(reset) = board.reset_for_wait(baseline, baseline_epoch) {
             return Ok(reset);
         }
+        let latest_seq = if bypass_reset && board.epoch != baseline_epoch {
+            board.latest_seq()
+        } else {
+            baseline
+        };
         Ok(BoardWaitResult {
             board_id: board.id.clone(),
             epoch: board.epoch,
@@ -2929,11 +2914,10 @@ impl BoardStore {
             },
             lifecycle: board.lifecycle,
             // Never advance the caller's cursor past undelivered messages on timeout.
-            latest_seq: baseline,
+            latest_seq,
             has_more: false,
             messages: Vec::new(),
             task_changed: false,
-            round_warning: board.round_warning(),
         })
     }
 }
@@ -2976,6 +2960,7 @@ mod tests {
                         unread_only,
                         before,
                         limit: Some(2),
+                        index_only: true,
                         ..Default::default()
                     },
                 )
@@ -3050,10 +3035,17 @@ mod tests {
         );
         assert_eq!(only.latest_seq, view.latest_seq);
         let reloaded = BoardStore::open(&dir.path().join("daemon.sock"));
-        let snap = reloaded.show(board, None, false, false, None).unwrap();
+        let snap = reloaded
+            .show(
+                board,
+                Some(MAX_WAIT_BATCH_MESSAGES + 10),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
         assert_eq!(snap.messages[1].read_by, ["jade"]);
         assert!(snap.messages[2].read_by.is_empty() && snap.messages[3].read_by.is_empty());
-        assert_eq!(snap.agent_rounds, 5);
         assert_eq!(snap.human_unread, Some(0));
         assert!(inbox("human", false, None).messages.is_empty());
         assert!(
@@ -3086,6 +3078,442 @@ mod tests {
         post("otter", "jade", None, vec![]).unwrap();
         assert!(store.acknowledge(board, "jade", epoch, &[1]).is_err());
         assert_eq!(inbox("jade", true, None).messages.len(), 1);
+    }
+
+    #[test]
+    fn agent_delivery_passively_records_read_receipts_while_index_and_human_stay_unread() {
+        let (dir, store) = temp_store();
+        let board = "ws-passive";
+        let post = |from: &str, to: &[&str]| {
+            store
+                .post(
+                    board,
+                    BoardPostRequest {
+                        from: from.into(),
+                        session_id: None,
+                        to: to.iter().map(|s| (*s).to_owned()).collect(),
+                        reply_to: None,
+                        refs: Vec::new(),
+                        summary: format!("{from} -> {}", to.join(",")),
+                        body: "payload".into(),
+                    },
+                )
+                .unwrap()
+                .message
+                .seq
+        };
+
+        // 1. poll_wait marks ONLY the delivered batch read (never subsequent paginated batches),
+        //    emits BoardChange::Receipts on live, never wakes slot.changed, and persists on disk.
+        for _ in 0..(MAX_WAIT_BATCH_MESSAGES + 2) {
+            post("otter", &["jade"]);
+        }
+        let mut live = store.subscribe_live(board).unwrap();
+        let req_jade = BoardWaitRequest {
+            recipient: "jade".into(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let (base, epoch, waiter) = store.subscribe_wait(board, &req_jade).unwrap();
+        let wildcard = BoardWaitRequest {
+            recipient: WILDCARD_RECIPIENT.into(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: false,
+        };
+        // Wildcard observer never records read receipts.
+        let wc_res = store
+            .poll_wait(board, &wildcard, None, 0, epoch)
+            .unwrap()
+            .unwrap();
+        assert!(wc_res.messages.iter().all(|m| m.read_by.is_empty()));
+        assert!(!live.has_changed().unwrap());
+
+        let page1 = store
+            .poll_wait(board, &req_jade, None, base, epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page1.messages.len(), MAX_WAIT_BATCH_MESSAGES);
+        assert!(page1.has_more);
+        assert!(page1.messages.iter().all(|m| m.read_by == ["jade"]));
+        assert!(!waiter.has_changed().unwrap());
+        assert!(live.has_changed().unwrap());
+        assert!(matches!(
+            live.borrow_and_update().1,
+            BoardChange::Receipts(ref items) if items.len() == MAX_WAIT_BATCH_MESSAGES
+        ));
+
+        let reloaded = BoardStore::open(&dir.path().join("daemon.sock"));
+        let snap = reloaded
+            .show(
+                board,
+                Some(MAX_WAIT_BATCH_MESSAGES + 10),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            snap.messages[..MAX_WAIT_BATCH_MESSAGES]
+                .iter()
+                .all(|m| m.read_by == ["jade"])
+        );
+        assert!(
+            snap.messages[MAX_WAIT_BATCH_MESSAGES..]
+                .iter()
+                .all(|m| m.read_by.is_empty())
+        );
+
+        // Fetching the remaining batch marks those remaining posts read.
+        let page2 = reloaded
+            .poll_wait(board, &req_jade, None, page1.latest_seq, epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page2.messages.len(), 2);
+        assert!(!page2.has_more);
+        assert!(page2.messages.iter().all(|m| m.read_by == ["jade"]));
+
+        // 2. inbox_for: --index stays unread; full inbox marks only returned page read for agent
+        //    and leaves human unread.
+        let board2 = "ws-passive-inbox";
+        let post2 = |from: &str, to: &[&str]| {
+            reloaded
+                .post(
+                    board2,
+                    BoardPostRequest {
+                        from: from.into(),
+                        session_id: None,
+                        to: to.iter().map(|s| (*s).to_owned()).collect(),
+                        reply_to: None,
+                        refs: Vec::new(),
+                        summary: "note".into(),
+                        body: "details".into(),
+                    },
+                )
+                .unwrap()
+                .message
+                .seq
+        };
+        let a = post2("otter", &["jade"]);
+        let b = post2("otter", &["jade"]);
+        let h = post2("otter", &["human"]);
+        assert_eq!(
+            reloaded
+                .read(
+                    board2,
+                    &BoardReadQuery {
+                        inbox_for: Some("jade".into()),
+                        unread_only: true,
+                        index_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .total_messages,
+            2
+        );
+        assert!(
+            reloaded
+                .show(board2, None, false, false, None)
+                .unwrap()
+                .messages[0]
+                .read_by
+                .is_empty()
+        );
+        let page = reloaded
+            .read(
+                board2,
+                &BoardReadQuery {
+                    inbox_for: Some("jade".into()),
+                    unread_only: true,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [b]);
+        assert_eq!(page.messages[0].read_by, ["jade"]);
+        // Unreturned older page `a` stays unread.
+        let rem = reloaded
+            .read(
+                board2,
+                &BoardReadQuery {
+                    inbox_for: Some("jade".into()),
+                    unread_only: true,
+                    index_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rem.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [a]);
+        // Human full inbox read stays unread.
+        let human_inbox = reloaded
+            .read(
+                board2,
+                &BoardReadQuery {
+                    inbox_for: Some("human".into()),
+                    unread_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            human_inbox
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            [h]
+        );
+        assert!(human_inbox.messages[0].read_by.is_empty());
+        assert_eq!(
+            reloaded
+                .show(board2, None, false, false, None)
+                .unwrap()
+                .human_unread,
+            Some(1)
+        );
+        // Full read of `a` clears jade's inbox completely.
+        let page_a = reloaded
+            .read(
+                board2,
+                &BoardReadQuery {
+                    inbox_for: Some("jade".into()),
+                    unread_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            page_a.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [a]
+        );
+        assert_eq!(page_a.messages[0].read_by, ["jade"]);
+        assert!(
+            reloaded
+                .read(
+                    board2,
+                    &BoardReadQuery {
+                        inbox_for: Some("jade".into()),
+                        unread_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+
+        // 3. General read_for marks addressed posts read, ignores bystander posts, --index, and --archive.
+        let board3 = "ws-passive-read";
+        let other_seq = reloaded
+            .post(
+                board3,
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: None,
+                    to: vec!["fern".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "for fern".into(),
+                    body: "hello fern".into(),
+                },
+            )
+            .unwrap()
+            .message
+            .seq;
+        let mine_seq = reloaded
+            .post(
+                board3,
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: None,
+                    to: vec!["jade".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "for jade".into(),
+                    body: "hello jade".into(),
+                },
+            )
+            .unwrap()
+            .message
+            .seq;
+        let _ = reloaded
+            .read_for(
+                board3,
+                &BoardReadQuery {
+                    seq: Some(other_seq),
+                    ..Default::default()
+                },
+                Some(("jade", None)),
+            )
+            .unwrap();
+        let _ = reloaded
+            .read_for(
+                board3,
+                &BoardReadQuery {
+                    seq: Some(mine_seq),
+                    index_only: true,
+                    ..Default::default()
+                },
+                Some(("jade", None)),
+            )
+            .unwrap();
+        let snap3 = reloaded.show(board3, None, false, false, None).unwrap();
+        assert!(snap3.messages[0].read_by.is_empty());
+        assert!(snap3.messages[1].read_by.is_empty());
+        let read_mine = reloaded
+            .read_for(
+                board3,
+                &BoardReadQuery {
+                    seq: Some(mine_seq),
+                    ..Default::default()
+                },
+                Some(("jade", None)),
+            )
+            .unwrap();
+        assert_eq!(read_mine.messages[0].read_by, ["jade"]);
+        assert!(
+            reloaded
+                .show(board3, None, false, false, None)
+                .unwrap()
+                .messages[0]
+                .read_by
+                .is_empty()
+        );
+
+        // Archive read does not mutate or record receipts.
+        let arch_seq = reloaded
+            .post(
+                board3,
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: None,
+                    to: vec!["jade".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "archived".into(),
+                    body: "body".into(),
+                },
+            )
+            .unwrap()
+            .message
+            .seq;
+        let arch_id = reloaded
+            .control(
+                board3,
+                BoardControlOp {
+                    action: BoardControlAction::Archive {
+                        label: Some("r1".into()),
+                        keep_locked: false,
+                    },
+                    actor: "human".into(),
+                    session_id: None,
+                    reason: None,
+                },
+            )
+            .unwrap()
+            .archived_id
+            .unwrap();
+        let arch_read = reloaded
+            .read_for(
+                board3,
+                &BoardReadQuery {
+                    seq: Some(arch_seq),
+                    archive: Some(arch_id),
+                    ..Default::default()
+                },
+                Some(("jade", None)),
+            )
+            .unwrap();
+        assert!(arch_read.messages[0].read_by.is_empty());
+
+        // 4. Renamed session-bound agent records receipt under original addressed handle,
+        //    and hitting MAX_READERS_PER_MESSAGE does not fail passive delivery.
+        let sid = crate::SessionId::new_v4();
+        let sessions = [crate::SessionInfo {
+            id: sid,
+            pid: 1000,
+            shell: std::path::PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+            initial_cwd: std::path::PathBuf::from("/tmp"),
+            size: crate::Size { rows: 24, cols: 80 },
+            status: crate::Status::Running,
+            revision: 1,
+            cwd: None,
+            capabilities: crate::SessionCapabilities::CURRENT,
+            network: None,
+            handle: Some("jade".into()),
+            handle_manual: false,
+            agent_active: true,
+            workspace_id: Some("ws-passive-rename".into()),
+        }];
+        let renamed_seq = reloaded
+            .post_at(
+                "ws-passive-rename",
+                None,
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: None,
+                    to: vec!["jade".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "bound".into(),
+                    body: "for original handle".into(),
+                },
+                &sessions,
+            )
+            .unwrap()
+            .message
+            .seq;
+        let got_renamed = reloaded
+            .read_for(
+                "ws-passive-rename",
+                &BoardReadQuery {
+                    seq: Some(renamed_seq),
+                    ..Default::default()
+                },
+                Some(("nebula", Some(sid))),
+            )
+            .unwrap();
+        assert_eq!(got_renamed.messages[0].read_by, ["jade"]);
+
+        let full_seq = reloaded
+            .post(
+                "ws-passive-cap",
+                BoardPostRequest {
+                    from: "otter".into(),
+                    session_id: None,
+                    to: vec!["all".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "cap".into(),
+                    body: "full receipt list".into(),
+                },
+            )
+            .unwrap()
+            .message
+            .seq;
+        for i in 0..MAX_READERS_PER_MESSAGE {
+            reloaded
+                .acknowledge("ws-passive-cap", &format!("reader-{i}"), 0, &[full_seq])
+                .unwrap();
+        }
+        let delivered = reloaded
+            .read_for(
+                "ws-passive-cap",
+                &BoardReadQuery {
+                    seq: Some(full_seq),
+                    ..Default::default()
+                },
+                Some(("late-agent", None)),
+            )
+            .unwrap();
+        assert_eq!(delivered.messages.len(), 1);
+        assert_eq!(delivered.messages[0].read_by.len(), MAX_READERS_PER_MESSAGE);
     }
 
     #[test]
@@ -3267,6 +3695,72 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn quiet_public_posts_are_persisted_without_notifying_or_waking_members() {
+        let (dir, store) = temp_store();
+        let board = "ws-quiet-post";
+        let req = BoardWaitRequest {
+            recipient: WILDCARD_RECIPIENT.to_owned(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let (baseline, epoch, waiter) = store.subscribe_wait(board, &req).unwrap();
+        let posted = store
+            .post(
+                board,
+                BoardPostRequest {
+                    from: "human".into(),
+                    session_id: None,
+                    to: Vec::new(),
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Public note".into(),
+                    body: "This remains visible without a mention.".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(posted.message.seq, 1);
+        assert!(posted.message.to.is_empty());
+        assert!(!waiter.has_changed().unwrap());
+        assert!(
+            store
+                .poll_wait(board, &req, None, baseline, epoch)
+                .unwrap()
+                .is_none()
+        );
+        for recipient in ["human", "jade"] {
+            let inbox = store
+                .read(
+                    board,
+                    &BoardReadQuery {
+                        inbox_for: Some(recipient.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                inbox.messages.is_empty(),
+                "unexpected notification for {recipient}"
+            );
+        }
+        assert!(
+            store
+                .acknowledge(board, "jade", epoch, &[posted.message.seq])
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+        let store = BoardStore::open(&dir.path().join("daemon.sock"));
+        let snapshot = store.show(board, None, false, true, None).unwrap();
+        assert_eq!(
+            snapshot.messages[0].body.as_deref(),
+            Some("This remains visible without a mention.")
+        );
+        assert_eq!(snapshot.human_unread, Some(0));
     }
 
     #[test]
@@ -3890,68 +4384,47 @@ mod tests {
     }
 
     #[test]
-    fn round_guardrail_warns_and_resets_on_human_input() {
-        let (_dir, store) = temp_store();
-        store
-            .control(
-                "ws-loop",
-                BoardControlOp {
-                    action: BoardControlAction::SetMaxRounds {
-                        max_rounds: Some(2),
+    fn legacy_max_rounds_on_disk_is_ignored_and_long_agent_threads_stay_unrestricted() {
+        let (dir, store) = temp_store();
+        let board = "ws-legacy-rounds";
+        let file = store.board_file(board).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "version": BOARD_SCHEMA_VERSION,
+            "id": board,
+            "epoch": 0,
+            "lifecycle": "active",
+            "created_at": 1,
+            "updated_at": 1,
+            "next_seq": 1,
+            "board_rev": 0,
+            "max_rounds": 10,
+            "task_seq": 0,
+            "messages": []
+        });
+        fs::write(&file, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        drop(store);
+
+        let store = BoardStore::open(&dir.path().join("daemon.sock"));
+        for i in 1..=15 {
+            let posted = store
+                .post(
+                    board,
+                    BoardPostRequest {
+                        from: if i % 2 == 0 { "claude" } else { "codex" }.into(),
+                        session_id: None,
+                        to: vec![if i % 2 == 0 { "codex" } else { "claude" }.into()],
+                        reply_to: None,
+                        refs: Vec::new(),
+                        summary: format!("post {i}"),
+                        body: String::new(),
                     },
-                    actor: "human".into(),
-                    session_id: None,
-                    reason: None,
-                },
-            )
-            .unwrap();
-        let r1 = store
-            .post(
-                "ws-loop",
-                BoardPostRequest {
-                    from: "codex".into(),
-                    session_id: None,
-                    to: vec!["claude".into()],
-                    reply_to: None,
-                    refs: Vec::new(),
-                    summary: "round 1".into(),
-                    body: String::new(),
-                },
-            )
-            .unwrap();
-        assert!(r1.round_warning.is_none());
-        let r2 = store
-            .post(
-                "ws-loop",
-                BoardPostRequest {
-                    from: "claude".into(),
-                    session_id: None,
-                    to: vec!["codex".into()],
-                    reply_to: Some(r1.message.seq),
-                    refs: Vec::new(),
-                    summary: "round 2".into(),
-                    body: String::new(),
-                },
-            )
-            .unwrap();
-        assert_eq!(r2.agent_rounds, 2);
-        assert!(r2.round_warning.is_some());
-        let reset = store
-            .post(
-                "ws-loop",
-                BoardPostRequest {
-                    from: "human".into(),
-                    session_id: None,
-                    to: vec!["all".into()],
-                    reply_to: None,
-                    refs: Vec::new(),
-                    summary: "settled".into(),
-                    body: String::new(),
-                },
-            )
-            .unwrap();
-        assert_eq!(reset.agent_rounds, 0);
-        assert!(reset.round_warning.is_none());
+                )
+                .unwrap();
+            assert_eq!(posted.message.seq, i);
+        }
+        let persisted = fs::read_to_string(&file).unwrap();
+        assert!(!persisted.contains("max_rounds"), "{persisted}");
     }
 
     #[test]
@@ -4141,16 +4614,23 @@ mod tests {
             .unwrap();
 
         // Timeout for an unrelated agent MUST keep latest_seq at baseline (0), never skipping ahead.
-        let timed = store.timeout_wait("ws-p1", 0, 0).unwrap();
+        let req = BoardWaitRequest {
+            recipient: "kimi".into(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 0,
+            include_task: false,
+        };
+        let timed = store.timeout_wait("ws-p1", &req, 0, 0).unwrap();
         assert_eq!(timed.reason, BoardWaitReason::Timeout);
         assert_eq!(timed.latest_seq, 0);
 
-        // Silent task edits never count as posts or reset the agent round guard.
+        // Silent task edits never count as posts.
         let p1 = store.task("ws-p1", task_edit("T1")).unwrap();
         let duplicate = store.task("ws-p1", task_edit("T1")).unwrap();
         assert_eq!(p1, duplicate);
         let snap = store.show("ws-p1", None, false, false, None).unwrap();
-        assert_eq!(snap.agent_rounds, 1);
+        assert_eq!(snap.total_messages, 1);
 
         // DeleteMessage removes only the targeted message without shifting other seqs.
         store
@@ -4465,5 +4945,259 @@ mod tests {
             .unwrap();
         assert_eq!(dispatched.unknown_recipients, ["ghost"]);
         assert_eq!(dispatched.active_members, posted_ok.active_members);
+    }
+
+    #[test]
+    fn unread_wait_delivers_pending_drains_batches_and_rides_resets_without_cursor() {
+        let (_dir, store) = temp_store();
+        let board = "ws-unread-wait";
+        let post = |from: &str, to: &[&str]| {
+            store
+                .post(
+                    board,
+                    BoardPostRequest {
+                        from: from.into(),
+                        session_id: None,
+                        to: to.iter().map(|s| (*s).to_owned()).collect(),
+                        reply_to: None,
+                        refs: Vec::new(),
+                        summary: format!("{from} -> {}", to.join(",")),
+                        body: "payload".into(),
+                    },
+                )
+                .unwrap()
+                .message
+                .seq
+        };
+
+        // Pending unread post created before wait is delivered immediately and marked read.
+        let s1 = post("otter", &["jade"]);
+        let s2 = post("otter", &["jade"]);
+        // Already read via full read_for must NOT be redelivered by unread wait.
+        store
+            .read_for(
+                board,
+                &BoardReadQuery {
+                    seq: Some(s1),
+                    ..Default::default()
+                },
+                Some(("jade", None)),
+            )
+            .unwrap();
+        let req_unread = BoardWaitRequest {
+            recipient: "jade".into(),
+            epoch: None,
+            after: None,
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let (base, epoch, _rx) = store.subscribe_wait(board, &req_unread).unwrap();
+        let first = store
+            .poll_wait(board, &req_unread, None, base, epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].seq, s2);
+        assert_eq!(first.messages[0].read_by, ["jade"]);
+        assert!(!first.has_more);
+        assert!(
+            store
+                .poll_wait(board, &req_unread, None, base, epoch)
+                .unwrap()
+                .is_none()
+        );
+
+        // Human and wildcard remain cursor-based when after is omitted.
+        post("otter", &["human"]);
+        let req_human = BoardWaitRequest {
+            recipient: "human".into(),
+            ..req_unread.clone()
+        };
+        let (h_base, h_epoch, _) = store.subscribe_wait(board, &req_human).unwrap();
+        assert!(
+            store
+                .poll_wait(board, &req_human, None, h_base, h_epoch)
+                .unwrap()
+                .is_none()
+        );
+        let req_wild = BoardWaitRequest {
+            recipient: WILDCARD_RECIPIENT.into(),
+            ..req_unread.clone()
+        };
+        let (w_base, w_epoch, _) = store.subscribe_wait(board, &req_wild).unwrap();
+        assert!(
+            store
+                .poll_wait(board, &req_wild, None, w_base, w_epoch)
+                .unwrap()
+                .is_none()
+        );
+
+        // Oversized unread queue drains cleanly across repeated cursorless wait calls.
+        for _ in 0..(MAX_WAIT_BATCH_MESSAGES + 2) {
+            post("otter", &["jade"]);
+        }
+        let (b2, e2, _) = store.subscribe_wait(board, &req_unread).unwrap();
+        let batch1 = store
+            .poll_wait(board, &req_unread, None, b2, e2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch1.messages.len(), MAX_WAIT_BATCH_MESSAGES);
+        assert!(batch1.has_more);
+        assert!(batch1.messages.iter().all(|m| m.read_by == ["jade"]));
+
+        let (b3, e3, _) = store.subscribe_wait(board, &req_unread).unwrap();
+        let batch2 = store
+            .poll_wait(board, &req_unread, None, b3, e3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch2.messages.len(), 2);
+        assert!(!batch2.has_more);
+        assert!(batch2.messages.iter().all(|m| m.read_by == ["jade"]));
+        let (b4, e4, _) = store.subscribe_wait(board, &req_unread).unwrap();
+        assert!(
+            store
+                .poll_wait(board, &req_unread, None, b4, e4)
+                .unwrap()
+                .is_none()
+        );
+        let idle = store.timeout_wait(board, &req_unread, b4, e4).unwrap();
+        assert_eq!(idle.reason, BoardWaitReason::Timeout);
+
+        // Clear/Archive while parked does NOT emit a spurious reset in unread mode;
+        // new-round posts wake normally and timeout reports the new epoch & latest_seq.
+        let (parked_base, parked_epoch, _parked_rx) =
+            store.subscribe_wait(board, &req_unread).unwrap();
+        store
+            .control(
+                board,
+                BoardControlOp {
+                    action: BoardControlAction::Clear { keep_locked: false },
+                    actor: "human".into(),
+                    session_id: None,
+                    reason: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .poll_wait(board, &req_unread, None, parked_base, parked_epoch)
+                .unwrap()
+                .is_none()
+        );
+        let after_clear_timeout = store
+            .timeout_wait(board, &req_unread, parked_base, parked_epoch)
+            .unwrap();
+        assert_eq!(after_clear_timeout.reason, BoardWaitReason::Timeout);
+        assert_eq!(after_clear_timeout.epoch, parked_epoch + 1);
+        assert_eq!(after_clear_timeout.latest_seq, 0);
+
+        let new_seq = post("otter", &["jade"]);
+        let woken = store
+            .poll_wait(board, &req_unread, None, parked_base, parked_epoch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(woken.reason, BoardWaitReason::Messages);
+        assert_eq!(woken.epoch, parked_epoch + 1);
+        assert_eq!(woken.messages.len(), 1);
+        assert_eq!(woken.messages[0].seq, new_seq);
+        assert_eq!(woken.messages[0].read_by, ["jade"]);
+
+        // A post already at MAX_READERS_PER_MESSAGE before subscribe_wait must not loop forever.
+        let capped_seq = post("otter", &["all"]);
+        {
+            let mut map = store.boards.lock().unwrap();
+            let slot = map.get_mut(board).unwrap();
+            let msg = slot
+                .data
+                .messages
+                .iter_mut()
+                .find(|m| m.seq == capped_seq)
+                .unwrap();
+            for i in 0..MAX_READERS_PER_MESSAGE {
+                msg.read_by.push(format!("reader{i}"));
+            }
+        }
+        let (cb, ce, _) = store.subscribe_wait(board, &req_unread).unwrap();
+        assert!(
+            store
+                .poll_wait(board, &req_unread, None, cb, ce)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn lifecycle_transitions_do_not_append_messages_and_done_blocks_task_edits() {
+        let (_dir, store) = temp_store();
+        let board = "ws-lifecycle-clean";
+        store.task(board, task_edit("Initial task")).unwrap();
+        store
+            .post(
+                board,
+                BoardPostRequest {
+                    from: "human".into(),
+                    session_id: None,
+                    to: vec!["otter".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Kickoff".into(),
+                    body: "Start work".into(),
+                },
+            )
+            .unwrap();
+        let before = store.show(board, None, false, false, None).unwrap();
+        let req = BoardWaitRequest {
+            recipient: "otter".into(),
+            epoch: None,
+            after: None,
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let (_, _, rx) = store.subscribe_wait(board, &req).unwrap();
+
+        let ctrl = |action| BoardControlOp {
+            action,
+            actor: "human".into(),
+            session_id: None,
+            reason: Some("note".into()),
+        };
+        for (action, expected) in [
+            (BoardControlAction::Pause, BoardLifecycle::Paused),
+            (BoardControlAction::Pause, BoardLifecycle::Paused),
+            (BoardControlAction::Resume, BoardLifecycle::Active),
+            (BoardControlAction::Done, BoardLifecycle::Done),
+            (BoardControlAction::Done, BoardLifecycle::Done),
+        ] {
+            let res = store.control(board, ctrl(action)).unwrap();
+            assert_eq!(res.lifecycle, expected);
+            assert_eq!(res.latest_seq, before.latest_seq);
+        }
+        assert!(rx.has_changed().unwrap());
+        let after = store.show(board, None, false, false, None).unwrap();
+        assert_eq!(after.total_messages, before.total_messages);
+        assert_eq!(after.latest_seq, before.latest_seq);
+        assert_eq!(after.lifecycle, BoardLifecycle::Done);
+
+        // Done blocks both silent task edits and task removal.
+        let edit_err = store.task(board, task_edit("Changed")).unwrap_err();
+        assert_eq!(edit_err.kind(), io::ErrorKind::ResourceBusy);
+        let rm_err = store
+            .task(
+                board,
+                BoardTaskOp {
+                    body: None,
+                    remove: true,
+                    ..task_edit("")
+                },
+            )
+            .unwrap_err();
+        assert_eq!(rm_err.kind(), io::ErrorKind::ResourceBusy);
+
+        // Resume restores task editing.
+        store
+            .control(board, ctrl(BoardControlAction::Resume))
+            .unwrap();
+        let updated = store.task(board, task_edit("Changed")).unwrap();
+        assert_eq!(updated.task.unwrap().body, "Changed");
     }
 }

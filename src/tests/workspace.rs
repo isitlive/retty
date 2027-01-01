@@ -2526,6 +2526,76 @@ fn overview_rolls_up_mixed_states_remembers_last_child_and_autofits_large_forest
         canvas_rect[2] <= stage_rect[2] + 1.0,
         "1:1 forest width must fit cleanly inside graph card without horizontal overflow: canvas={canvas_rect:?} card={stage_rect:?}"
     );
+
+    // 4. Keyboard Down scrolling into an off-screen non-last terminal stops clear of the 20pt fade.
+    rt.key(Key::Home.into());
+    for _ in 0..4 {
+        rt.frame(0.2);
+    }
+    let vp_rect = rt.presented("quick-list").unwrap().0;
+    let vp_bottom = vp_rect[1] + vp_rect[3];
+    let home_idx = match &rt.state.panel {
+        crate::app::Panel::Overview {
+            selected: Some(idx),
+            ..
+        } => *idx,
+        _ => panic!("overview must remain open"),
+    };
+    let home_rect = rt.presented(&format!("switch-item-{home_idx}")).unwrap().0;
+    let mut same_col_items: Vec<(usize, [f32; 4])> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|el| {
+            let idx = el
+                .key
+                .as_deref()?
+                .strip_prefix("switch-item-")?
+                .parse()
+                .ok()?;
+            ((el.rect[0] - home_rect[0]).abs() < 2.0).then_some((idx, el.rect))
+        })
+        .collect();
+    same_col_items.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    let col_len = same_col_items.len();
+    let (target_idx, before_rect) = same_col_items
+        .into_iter()
+        .enumerate()
+        .find_map(|(pos, (idx, r))| {
+            (pos + 1 < col_len && r[1] + r[3] > vp_bottom).then_some((idx, r))
+        })
+        .expect("expected an off-screen non-last overview item below the viewport");
+    let mut reached = false;
+    for _ in 0..30 {
+        let cur = match &rt.state.panel {
+            crate::app::Panel::Overview {
+                selected: Some(idx),
+                ..
+            } => *idx,
+            _ => panic!("overview must remain open"),
+        };
+        if cur == target_idx {
+            reached = true;
+            break;
+        }
+        rt.key(Key::Down.into());
+        rt.frame(0.2);
+    }
+    assert!(
+        reached,
+        "expected Down navigation to reach off-screen item {target_idx}"
+    );
+    for _ in 0..4 {
+        rt.frame(0.2);
+    }
+    let (after_rect, _) = rt.presented(&format!("switch-item-{target_idx}")).unwrap();
+    assert!(
+        after_rect[1] + after_rect[3] < before_rect[1] + before_rect[3],
+        "expected viewport to scroll up to reveal item {target_idx}: before={before_rect:?} after={after_rect:?}"
+    );
+    assert!(
+        after_rect[1] + after_rect[3] <= vp_bottom - 20.0 + 1.0,
+        "revealed overview item must clear 20pt bottom fade: item={after_rect:?} vp={vp_rect:?}"
+    );
 }
 
 #[test]
@@ -3502,7 +3572,9 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     rt.frame(0.2);
 
     assert!(rt.state.board_ui.watching());
+    assert!(rt.state.board_ui.composer_to.text.is_empty());
     assert!(rt.find("board-to-chips").is_some());
+    assert!(rt.find("board-notify-nobody").is_some());
     press_button(&mut rt, "board-section-members");
     rt.frame(0.2);
     assert!(rt.find("board-roster").is_some());
@@ -3534,10 +3606,17 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     assert!(rt.find("board-composer-body").is_some());
     assert!(rt.find("board-to-chip-all").is_some());
     assert!(rt.find("board-to-chip-mochi").is_some());
-    // Multi-select chip adds @otter alongside @mochi; clicking @all resets to broadcast.
+    assert!(rt.find("board-notify-nobody").is_some());
+    // Multi-select chips preserve explicit silence and broadcast choices.
     press_button(&mut rt, "board-to-chip-otter");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "mochi,otter");
+    press_button(&mut rt, "board-to-chip-all");
+    rt.frame(0.1);
+    assert_eq!(rt.state.board_ui.composer_to.text, "all");
+    press_button(&mut rt, "board-to-chip-all");
+    rt.frame(0.1);
+    assert!(rt.state.board_ui.composer_to.text.is_empty());
     press_button(&mut rt, "board-to-chip-all");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "all");

@@ -30,36 +30,30 @@ retty skill --sync ./SKILL.md        # 原子覆盖更新本地 Skill 副本
 同一工作区下的多个终端（可同时运行不同的 CLI Agent）共享一块由 `retty-daemon` 单写者托管的 **Workspace 黑板**（默认绑定 `$RETTY_WORKSPACE_ID`，也可用 `--board ID` 显式指定）。在控制模态 **总览** 中选中对应工作区，切换到右侧 **黑板** 标签即可直接查看 Markdown 渲染内容、编辑置顶区、以 `human` 身份参与讨论、归档清版或导出 Markdown。
 
 - **单张置顶 Task**：黑板顶部只保留一张置顶任务卡（`retty board task`），统一写明交付目标、分工与验收标准，支持乐观锁（`--expect-rev`）与防改锁定（`--lock`）；不带 `--to` 静默保存，带 `--to NAME[,...]` 保存并原子发一条带派发时刻 Task 全文快照的点名帖唤醒对应成员。
-- **扁平公开讨论与按需爬楼**：所有发言都是普通公开帖（无消息类型分类），按 `#seq` 递增，支持 `--reply-to SEQ`、`--ref FILE:LINE` / `'#SEQ'`、收件箱过滤与静默已读（`ack`）：
+- **扁平公开讨论与未读驱动监听**：所有发言都是普通公开帖（无消息类型分类），按 `#seq` 递增，支持 `--reply-to SEQ`、`--ref FILE:LINE` / `'#SEQ'`；对 Agent，`board wait`（含 `--follow`）默认采用未读驱动，无需维护游标或轮次号，完整送达即自动静默记录已读回执：
 
 ```sh
-# 1. 低开销总览（置顶 Task + 在线成员 + 最近消息一行索引）
-retty board show --json
-
-# 2. 自报 Agent 名称与状态（终端主标题自动升级为编号名如 claudecode01）
+# 1. 自报 Agent 名称与状态（终端主标题自动升级为编号名如 claudecode01）
 retty board status --agent "Claude Code" --task "Standby" --state idle --json
 
-# 3. 维护置顶 Task（无 --to 静默保存；带 --to 原子派发给指定成员）
-retty board task "完成 PR 审查并全部通过 ./scripts/check.sh" --to claudecode01 --lock
+# 2. 低开销总览（置顶 Task + 在线成员 + 最近消息一行索引）
+retty board show --json
 
-# 4. 查看点名给自己或 @all（全体 Agent，不含 human）的未读收件箱、精读后静默确认已读
-retty board inbox --unread --index
-retty board read 10..20 --json
-retty board ack 12 15 --epoch 0 --json
+# 3. 零轮询未读驱动监听（有未读立刻返回并标已读，无未读则阻塞；--follow 流式输出）
+retty board wait --timeout 60 --json
+retty board wait --follow --json
 
-# 5. 全库检索置顶 Task 与历史帖子
-retty board search "regression" --in all --json
-
-# 6. 发布普通公开帖（支持 --ref 指向代码行或其他楼层）
+# 4. 发布普通公开帖（支持 --ref 指向代码行或其他楼层；@all 仅提醒 Agent，不含 human）
 retty board post --to claudecode01 \
   --ref daemon/src/board.rs:120 --ref '#12' --summary "已完成修复，请交叉验证" \
   --body "已补齐边界单测，check.sh 全绿。"
 
-# 7. 零轮询监听（单次阻塞或 --follow 流式输出逐条事件）
-retty board wait --after 12 --timeout 600 --json
-retty board wait --follow --after 12 --json
+# 5. 按需查阅与维护置顶 Task（无 --to 静默保存；带 --to 原子派发给指定成员）
+retty board read 10..20 --json
+retty board search "regression" --in all --json
+retty board task "完成 PR 审查并全部通过 ./scripts/check.sh" --to claudecode01 --lock
 
-# 8. 急停、归档并清版、只读查看归档与导出 Markdown
+# 6. 运维：急停、归档并清版、导出 Markdown
 retty board pause --reason "等待人工确认"
 retty board archive --label review-round-1 --keep-locked
 retty board export --archive review-round-1 -o review-round-1.md

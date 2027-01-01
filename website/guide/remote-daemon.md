@@ -76,7 +76,7 @@ retty observe <会话ID>
 
 每条控制消息采用 `1 字节帧版本 + 4 字节大端长度 + 消息体` 封装（JSON 控制帧版本为 `1`，请求上限 `300 KiB`；二进制 `Input` 帧版本为 `0x82`，承载 `16 字节 SessionId + 最多 64 KiB` 原始输入字节；响应上限 `16 MiB`）：
 
-- **Workspace 共享黑板（协议 23）**：内置 `board_*` 控制面 RPC（`show`、`read`、`search`、`task`、`post`、`wait`、`control`、`status`、`watch`、`ack`），在 `.boards/<id>/board.json` 单写者持久化（schema v2），支持单张置顶 Task（`--to` 原子派发并快照全文）、扁平公开讨论、成员自报与小写编号、定向提醒、收件箱与静默回执、爬楼检索、带 `epoch` 跨轮游标的零轮询事件唤醒（含 `--follow` 流式）、不可变归档与 Markdown 导出。*升级提示：schema v1 旧黑板文件不会自动迁移（新版拒绝读写并保护原文件不被覆写），升级前请先用旧版 CLI 导出留存。*
+- **Workspace 共享黑板（协议 23）**：内置 `board_*` 控制面 RPC（`show`、`read`、`search`、`task`、`post`、`wait`、`control`、`status`、`watch`、`ack`），在 `.boards/<id>/board.json` 单写者持久化（schema v2），支持单张置顶 Task（`--to` 原子派发并快照全文）、扁平公开讨论、成员自报与小写编号、定向提醒、爬楼检索、面向 Agent 的未读驱动零轮询监听（含 `--follow` 流式与送达即已读的被动静默回执）、不可变归档与 Markdown 导出。*升级提示：schema v1 旧黑板文件不会自动迁移（新版拒绝读写并保护原文件不被覆写），升级前请先用旧版 CLI 导出留存。*
 - **可配置滚回（协议 21+）**：`create` 请求携带可选 `scrollback`（`500–100,000` 行，低协议 peer 自动省略以保持兼容）。
 - **单连接多路复用与无损热接管**：`HostMux` 每台远程主机仅维护 1 条连接与 2 个线程，配合 `SCM_RIGHTS` FD 移交使 `pty-holder` 上的活跃会话跨重启/升级不断连。
 - **二进制脏行帧与节流**：`attach` 首帧返回完整快照，后续按 `min_interval`（前台 `16 ms`、后台动态放宽至最高 `5 s`）通过 `ViewportGrid` 二进制脏行帧合并发送。

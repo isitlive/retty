@@ -114,8 +114,8 @@ impl UiTheme {
             border: c(0x323746),
             hairline: c(0x272b36),
             foreground: c(terminal.foreground),
-            muted: c(0x8d95ab),
-            faint: c(0x70788e),
+            muted: c(0x98a0b6),
+            faint: c(0x8991a5),
             accent: c(accent),
             online: c(0x5cb88a),
             danger: c(0xe8777e),
@@ -145,6 +145,12 @@ mod tests {
             state.config.appearance.accent = accent;
             let ui = Ui::new(&state, true, panel);
             let kit = crate::ui::ui_kit(&ui);
+            assert!(
+                ui.foreground.luminance() > ui.body.luminance()
+                    && ui.body.luminance() > ui.muted.luminance()
+                    && ui.muted.luminance() > ui.faint.luminance(),
+                "{accent:?} text hierarchy inverted"
+            );
             for (ink, bg) in [
                 (ui.muted, ui.field_bg),
                 (kit.field_placeholder_color(), ui.field_bg),
@@ -157,6 +163,9 @@ mod tests {
                 (ui.danger, ui.raised),
                 (ui.muted, ui.panel_bg),
                 (ui.muted, ui.raised),
+                (ui.faint, ui.field_bg),
+                (ui.faint, ui.panel_bg),
+                (ui.faint, ui.raised),
             ] {
                 let a = ink.luminance();
                 let b = bg.luminance();
@@ -166,6 +175,16 @@ mod tests {
                     "{accent:?} {} / {} {ratio}",
                     ink.hex(),
                     bg.hex()
+                );
+            }
+            #[cfg(unix)]
+            {
+                let a = ui.muted.luminance();
+                let b = ui.selected_bg.luminance();
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "{accent:?} muted selected contrast is {ratio}"
                 );
             }
         }

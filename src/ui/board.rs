@@ -54,7 +54,7 @@ fn collect_board_roster(state: &AppState, snap: &BoardSnapshot) -> Vec<RosterEnt
             snap.messages
                 .iter()
                 .rev()
-                .find(|m| !m.to.is_empty() && m.session_id.as_deref() == Some(id))
+                .find(|m| !m.is_system_event() && m.session_id.as_deref() == Some(id))
                 .map(|m| format!("#{} {}", m.seq, m.summary))
         });
         out.push(RosterEntry {
@@ -247,12 +247,12 @@ fn markdown_mode_switch(
             )
     };
     row()
-        .h(28.)
+        .h(26.)
         .px(2.)
         .gap(2.)
         .center_y()
         .radius(7.)
-        .fill(ui.field_bg)
+        .fill(ui.panel_bg)
         .border(1., ui.hairline)
         .shrink_by(0.)
         .child(tab(edit_key, tr!(ui, "board.editorEdit"), false))
@@ -559,18 +559,52 @@ fn board_text_area(ui: &Ui, key: &'static str, height: f32, dragging: bool, fiel
         .h(height)
         .min_w(0.)
         .shrink_by(0.)
+        .radius(10.)
+        .clip_rounded(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
         .hover_border(ui.faint)
-        .clip_rounded(8.)
         .scroll(rune::ScrollSpec::default())
         .child(
             field
                 .w_full()
                 .min_h((height - 2.).max(24.))
                 .shrink_by(0.)
-                .px(12.)
-                .py(9.)
+                .px(13.)
+                .py(10.)
+                .color(ui.foreground)
+                .wrap_anywhere()
+                .reveal_caret_on_focus(true)
+                .return_inserts_newline(true),
+        );
+    if dragging {
+        area = area.motion(Spring::NONE);
+    }
+    area
+}
+
+#[cfg(unix)]
+fn board_inline_text_area(
+    ui: &Ui,
+    key: &'static str,
+    height: f32,
+    dragging: bool,
+    field: El,
+) -> El {
+    let mut area = col()
+        .key(key)
+        .h(height)
+        .w_full()
+        .min_w(0.)
+        .shrink_by(0.)
+        .scroll(rune::ScrollSpec::default())
+        .child(
+            field
+                .w_full()
+                .min_h((height - 2.).max(24.))
+                .shrink_by(0.)
+                .px(14.)
+                .py(6.)
                 .color(ui.foreground)
                 .wrap_anywhere()
                 .reveal_caret_on_focus(true)
@@ -596,11 +630,32 @@ fn markdown_preview_box(ui: &Ui, key: &'static str, height: f32, source: &str) -
         .w_full()
         .min_w(0.)
         .shrink_by(0.)
-        .px(12.)
+        .px(13.)
         .py(10.)
+        .radius(10.)
+        .clip_rounded(10.)
         .fill(ui.field_bg)
         .border(1., ui.border)
-        .clip_rounded(8.)
+        .scroll(rune::ScrollSpec::default())
+        .child(content)
+}
+
+#[cfg(unix)]
+fn board_inline_preview_box(ui: &Ui, key: &'static str, height: f32, source: &str) -> El {
+    let trimmed = source.trim();
+    let content = if trimmed.is_empty() {
+        hint(ui, tr!(ui, "board.editorPreviewEmpty"))
+    } else {
+        super::markdown::render_markdown(ui, key, trimmed)
+    };
+    col()
+        .key(key)
+        .h(height)
+        .w_full()
+        .min_w(0.)
+        .shrink_by(0.)
+        .px(14.)
+        .py(6.)
         .scroll(rune::ScrollSpec::default())
         .child(content)
 }
@@ -826,7 +881,7 @@ fn task_editor(
                         || locked_edit
                         || draft.body.text.trim().is_empty()
                         || state.board_ui.busy
-                        || (dispatch && snap.lifecycle == BoardLifecycle::Done),
+                        || snap.lifecycle == BoardLifecycle::Done,
                 ),
             ),
     )
@@ -879,15 +934,70 @@ fn setup(ui: &Ui) -> El {
 }
 
 #[cfg(unix)]
-fn body_starts_with_summary(body: &str, summary: &str) -> bool {
-    let Some(first) = body.lines().map(str::trim).find(|l| !l.is_empty()) else {
+fn normalize_summary_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !matches!(ch, '*' | '_' | '`') {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// True when `summary` is an auto-derived preview (exact or truncated with `...`/`…`,
+/// or a `Task · ...` dispatch prefix) of `body` rather than an independent summary line.
+#[cfg(unix)]
+fn summary_redundant_with_body(body: &str, summary: &str) -> bool {
+    let raw_summary = summary.trim();
+    if raw_summary.is_empty() {
+        return true;
+    }
+    let Some(first_line) = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.trim_start_matches(['#', '-', '*', '>', ' ']).trim())
+    else {
         return false;
     };
-    let clean = first
-        .trim_start_matches(['#', '-', '*', '>', ' '])
-        .trim()
-        .trim_matches('*');
-    clean == summary.trim()
+    let clean_first = normalize_summary_match(first_line);
+    if clean_first.is_empty() {
+        return false;
+    }
+
+    let candidate = raw_summary
+        .strip_prefix("Task · ")
+        .or_else(|| raw_summary.strip_prefix("Task ·"))
+        .unwrap_or(raw_summary)
+        .trim();
+    let (core, truncated) = if let Some(s) = candidate.strip_suffix("...") {
+        (s.trim_end(), true)
+    } else if let Some(s) = candidate.strip_suffix('…') {
+        (s.trim_end(), true)
+    } else {
+        (candidate, false)
+    };
+    let clean_core = normalize_summary_match(core);
+    if clean_core.is_empty() {
+        return true;
+    }
+    if clean_first == clean_core || clean_first.starts_with(&clean_core) {
+        return true;
+    }
+    if truncated {
+        let clean_body = normalize_summary_match(body);
+        if clean_body.starts_with(&clean_core) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -989,7 +1099,7 @@ fn message_row(
     meta = meta.child(el().grow(1.));
 
     // Strictly ONLY explicit @human messages show human unread / ✓✓ read state;
-    // human-authored posts show ✓ (sent) or ✓✓ (read by recipient).
+    // human-authored posts with explicit recipients show ✓ (sent) or ✓✓ (read by recipient).
     if unread {
         meta = meta.child(
             row()
@@ -1027,7 +1137,7 @@ fn message_row(
                 .help(read_tip)
                 .child(symbol(&CHECK_CHECK, 14.5, ui.online.alpha(0.85)).shrink_by(0.)),
         );
-    } else if !read_only && is_human_author {
+    } else if !read_only && is_human_author && !msg.to.is_empty() && !msg.is_system_event() {
         meta = meta.child(
             row()
                 .key(format!("board-sent-{seq}"))
@@ -1051,8 +1161,8 @@ fn message_row(
     }
 
     let body_trimmed = msg.body.as_deref().map(str::trim).filter(|b| !b.is_empty());
-    let show_summary_in_header =
-        !expanded || body_trimmed.is_none_or(|b| !body_starts_with_summary(b, &msg.summary));
+    let summary_is_distinct =
+        body_trimmed.is_none_or(|b| !summary_redundant_with_body(b, &msg.summary));
 
     let mut header = button(ui, col())
         .key(format!("board-msg-toggle-{seq}"))
@@ -1069,7 +1179,7 @@ fn message_row(
             tx.scroll_into_view(format!("board-msg-toggle-{seq}"));
         })
         .child(meta);
-    if show_summary_in_header && !expanded {
+    if !expanded {
         let mut summary_row = row().w_full().center_y().gap(8.).child(
             text(msg.summary.clone())
                 .font(label_font(13.5, 470.))
@@ -1183,16 +1293,31 @@ fn message_row(
         content = content.child(quotes);
     }
 
+    if !expanded && !read_only && unread {
+        let pending = state.board_ui.pending_acks.contains(&seq);
+        content = content.child(
+            row().w_full().center_y().gap(6.).child(
+                primary_ack_button(
+                    ui,
+                    format!("board-msg-ack-{seq}"),
+                    tr!(ui, "board.markRead"),
+                    move |s, _| s.board_ack_message(seq),
+                )
+                .disabled(pending),
+            ),
+        );
+    }
+
     if expanded {
         let mut detail = col()
             .key(format!("board-msg-detail-{seq}"))
             .w_full()
             .gap(8.);
 
-        if show_summary_in_header {
+        if summary_is_distinct {
             detail = detail.child(
                 text(msg.summary.clone())
-                    .font(label_font(13.8, 560.))
+                    .font(label_font(13.8, 480.))
                     .color(ui.foreground)
                     .w_full()
                     .wrap_anywhere(),
@@ -1244,10 +1369,11 @@ fn message_row(
 
         let from_reply = msg.from.clone();
         let copy_payload = match body_trimmed {
-            Some(body) if body != msg.summary => {
+            Some(body) if summary_is_distinct => {
                 format!("#{seq} [{byline}] {}\n\n{body}", msg.summary)
             }
-            _ => format!("#{seq} [{byline}] {}", msg.summary),
+            Some(body) => format!("#{seq} [{byline}]\n\n{body}"),
+            None => format!("#{seq} [{byline}] {}", msg.summary),
         };
 
         // Fixed-height single-line action & receipt bar. Keep stable actions (`Reply`, `Copy`)
@@ -1330,7 +1456,7 @@ fn message_row(
                             .truncate_fade(),
                     ),
             );
-        } else if is_human_author {
+        } else if is_human_author && !msg.to.is_empty() && !msg.is_system_event() {
             actions = actions.child(
                 row()
                     .key(format!("board-sent-status-{seq}"))
@@ -1544,7 +1670,7 @@ fn recipient_label(ui: &Ui, value: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
     if handles.is_empty() {
-        tr!(ui, "board.chooseRecipient").to_owned()
+        tr!(ui, "board.notifyNobody").to_owned()
     } else if handles.iter().any(|h| h.eq_ignore_ascii_case("all")) {
         if handles.iter().any(|h| h.eq_ignore_ascii_case("human")) {
             format!("{}, @human", tr!(ui, "board.everyone"))
@@ -1567,14 +1693,25 @@ fn recipient_chips(ui: &Ui, selected: &str, roster: &[RosterEntry], assigning: b
         .min_w(0.)
         .flex_wrap()
         .gap(5.);
-    for handle in std::iter::once("all").chain(roster.iter().map(|m| m.handle.as_str())) {
-        let active = composer_targets_handle(selected, handle);
+    let choices = (!assigning)
+        .then_some("")
+        .into_iter()
+        .chain(std::iter::once("all"))
+        .chain(roster.iter().map(|m| m.handle.as_str()));
+    for handle in choices {
+        let active = if handle.is_empty() {
+            selected.trim().is_empty()
+        } else {
+            composer_targets_handle(selected, handle)
+        };
         let label = recipient_label(ui, handle);
         let target = handle.to_owned();
         chips = chips.child(
             button(ui, row())
                 .key(if assigning {
                     format!("board-assignee-{handle}")
+                } else if handle.is_empty() {
+                    "board-notify-nobody".to_owned()
                 } else {
                     format!("board-to-chip-{handle}")
                 })
@@ -1582,9 +1719,9 @@ fn recipient_chips(ui: &Ui, selected: &str, roster: &[RosterEntry], assigning: b
                 .label(label.clone())
                 .checked(active)
                 .h(25.)
-                .px(8.)
+                .px(9.)
                 .center()
-                .radius(6.)
+                .radius(7.)
                 .shrink_by(0.)
                 .fill(if active {
                     ui.raised
@@ -1624,20 +1761,20 @@ fn composer_resize_handle(ui: &Ui, state: &AppState, compact: bool) -> El {
     let at_limit = dragging && state.board_ui.composer_at_limit;
     let grip = if at_limit {
         el().key("board-composer-resize-grip")
-            .w(56.)
+            .w(52.)
             .h(3.5)
             .radius(2.)
             .fill(ui.danger)
     } else if dragging {
         el().key("board-composer-resize-grip")
-            .w(60.)
+            .w(56.)
             .h(3.5)
             .radius(2.)
             .fill(ui.foreground.alpha(0.48))
     } else {
         el().key("board-composer-resize-grip")
-            .w(44.)
-            .h(3.5)
+            .w(38.)
+            .h(3.)
             .radius(2.)
             .fill(ui.foreground.alpha(0.18))
     };
@@ -1646,13 +1783,13 @@ fn composer_resize_handle(ui: &Ui, state: &AppState, compact: bool) -> El {
         .key("board-composer-resize")
         .motion(Spring::NONE)
         .w_full()
-        .h(if compact { 10. } else { 14. })
+        .h(if compact { 10. } else { 12. })
         .shrink_by(0.)
         .center()
+        .radius(6.)
         .cursor(rune::Cursor::ResizeRow)
         .preserve_focus_on_press(true)
         .help(tr!(ui, "board.composerResize"))
-        .border_sides([1., 0., 0., 0.], ui.hairline)
         .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
             let [_, wy] = drag.window_point();
             let container_h = s.board_ui.board_panel_height.max(240.0);
@@ -1685,7 +1822,7 @@ fn composer_resize_handle(ui: &Ui, state: &AppState, compact: bool) -> El {
     } else if dragging {
         track = track.fill(ui.foreground.alpha(0.04));
     } else {
-        track = track.hover(ui.foreground.alpha(0.04));
+        track = track.hover(ui.foreground.alpha(0.035));
     }
     track.child(grip)
 }
@@ -1714,7 +1851,14 @@ fn composer_footer(
         .filter(|s| !s.trim().is_empty())
         .count();
 
-    let mut top = row().w_full().center_y().flex_wrap().gap(6.);
+    let mut top = row()
+        .w_full()
+        .px(if compact { 10. } else { 13. })
+        .pt(if compact { 5. } else { 9. })
+        .pb(if compact { 2. } else { 4. })
+        .center_y()
+        .flex_wrap()
+        .gap(6.);
     if compact {
         top = top.child(
             button(ui, row())
@@ -1727,8 +1871,8 @@ fn composer_footer(
                 .h(24.)
                 .center_y()
                 .gap(4.)
-                .px(6.)
-                .radius(6.)
+                .px(7.)
+                .radius(7.)
                 .fill(ui.raised)
                 .hover(ui.foreground.alpha(0.10))
                 .on_press(|s: &mut AppState| s.board_toggle_compose_extras())
@@ -1756,10 +1900,10 @@ fn composer_footer(
             row()
                 .key("board-reply-banner")
                 .h(25.)
-                .px(7.)
+                .px(8.)
                 .center_y()
                 .gap(3.)
-                .radius(6.)
+                .radius(7.)
                 .fill(ui.raised)
                 .border(1., ui.hairline)
                 .child(
@@ -1786,37 +1930,26 @@ fn composer_footer(
             "board-composer-mode-preview",
             AppState::board_toggle_composer_preview,
         ));
+    } else {
+        if ref_count > 0 {
+            top = top.child(
+                text(ref_count.to_string())
+                    .font(label_font(12., 620.).mono())
+                    .color(ui.foreground)
+                    .nowrap(),
+            );
+        }
+        top = top.child(glyph_button(
+            ui,
+            "board-add-ref",
+            tr!(ui, "board.refsLabel"),
+            &DOCUMENT,
+            |s, tx| {
+                s.board_ui.compose_extras_open = true;
+                tx.focus("board-composer-refs", false);
+            },
+        ));
     }
-    if ref_count > 0 {
-        top = top.child(
-            text(ref_count.to_string())
-                .font(label_font(12., 620.).mono())
-                .color(ui.foreground)
-                .nowrap(),
-        );
-    }
-    if !compact {
-        top = top.child(
-            glyph_button(
-                ui,
-                "board-compose-options",
-                tr!(ui, "board.composeOptions"),
-                &SLIDERS,
-                |s, _| s.board_toggle_compose_extras(),
-            )
-            .checked(extras_open),
-        );
-    }
-    top = top.child(glyph_button(
-        ui,
-        "board-add-ref",
-        tr!(ui, "board.refsLabel"),
-        &DOCUMENT,
-        |s, tx| {
-            s.board_ui.compose_extras_open = true;
-            tx.focus("board-composer-refs", false);
-        },
-    ));
 
     let extras = extras_open.then(|| {
         let mut box_el = col()
@@ -1825,8 +1958,8 @@ fn composer_footer(
             .gap(6.)
             .px(10.)
             .py(8.)
-            .radius(8.)
-            .fill(ui.field_bg)
+            .radius(9.)
+            .fill(ui.panel_bg)
             .border(1., ui.hairline);
         if compact {
             box_el = box_el.child(recipient_chips(ui, &board.composer_to.text, roster, false));
@@ -1852,10 +1985,10 @@ fn composer_footer(
                             .min_w(0.)
                             .grow(1.)
                             .h(28.)
-                            .px(8.)
+                            .px(9.)
                             .py(3.)
-                            .radius(6.)
-                            .fill(ui.panel_bg)
+                            .radius(7.)
+                            .fill(ui.field_bg)
                             .border(1., ui.border)
                             .color(ui.foreground)
                             .on_edit(|s: &mut AppState| s.board_composer_to_field()),
@@ -1878,14 +2011,14 @@ fn composer_footer(
     });
 
     let input = if preview && !compact {
-        markdown_preview_box(
+        board_inline_preview_box(
             ui,
             "board-composer-preview",
             input_h,
             &board.composer_body.text,
         )
     } else {
-        board_text_area(
+        board_inline_text_area(
             ui,
             "board-body-scroll",
             input_h,
@@ -1908,31 +2041,86 @@ fn composer_footer(
         true,
         |s, _| s.board_post_message(),
     )
-    .h(if compact { 32. } else { 31. })
-    .px(if compact { 11. } else { 16. })
+    .h(30.)
+    .px(if compact { 12. } else { 16. })
+    .radius(8.)
     .disabled(board.busy || board.loading || board.composer_body.text.trim().is_empty());
 
-    let mut body = col()
+    let card_radius = if compact { 10. } else { 14. };
+    let mut card = col()
+        .key("board-composer-card")
         .w_full()
-        .px(pad_x)
-        .pt(2.)
-        .pb(if compact { 6. } else { 12. })
-        .gap(if compact { 4. } else { 7. })
+        .radius(card_radius)
+        .clip_rounded(card_radius)
+        .fill(ui.field_bg)
+        .border(1., if dragging { ui.faint } else { ui.border })
+        .hover_border(ui.faint)
         .child(top);
     if let Some(panel) = extras {
-        body = body.child(panel);
+        card = card.child(
+            col()
+                .w_full()
+                .px(if compact { 8. } else { 11. })
+                .pb(4.)
+                .child(panel),
+        );
     }
     if compact {
-        body = body.child(
+        card = card.child(
             row()
                 .w_full()
-                .gap(7.)
+                .pr(8.)
+                .pb(6.)
+                .gap(6.)
                 .child(input.grow(1.).shrink_by(1.))
                 .child(col().shrink_by(0.).justify_end().child(send)),
         );
     } else {
-        let mut actions = row().w_full().center_y().gap(8.);
-        if column_width >= 380. {
+        let mut actions = row()
+            .w_full()
+            .px(11.)
+            .pt(5.)
+            .pb(9.)
+            .center_y()
+            .gap(6.)
+            .border_sides([1., 0., 0., 0.], ui.hairline.alpha(0.65))
+            .child(
+                glyph_button(
+                    ui,
+                    "board-compose-options",
+                    tr!(ui, "board.composeOptions"),
+                    &SLIDERS,
+                    |s, _| s.board_toggle_compose_extras(),
+                )
+                .checked(extras_open),
+            )
+            .child(glyph_button(
+                ui,
+                "board-add-ref",
+                tr!(ui, "board.refsLabel"),
+                &DOCUMENT,
+                |s, tx| {
+                    s.board_ui.compose_extras_open = true;
+                    tx.focus("board-composer-refs", false);
+                },
+            ));
+        if ref_count > 0 {
+            actions = actions.child(
+                row()
+                    .h(20.)
+                    .px(6.)
+                    .center()
+                    .radius(6.)
+                    .fill(ui.raised)
+                    .child(
+                        text(ref_count.to_string())
+                            .font(label_font(11.5, 620.).mono())
+                            .color(ui.foreground)
+                            .nowrap(),
+                    ),
+            );
+        }
+        if column_width >= 400. {
             let shortcut_hint = if cfg!(target_os = "macos") {
                 tr!(ui, "board.composerHintMac")
             } else {
@@ -1940,8 +2128,9 @@ fn composer_footer(
             };
             actions = actions.child(
                 text(shortcut_hint)
-                    .font(label_font(12., 460.))
-                    .color(ui.muted)
+                    .font(label_font(11.8, 450.))
+                    .color(ui.faint)
+                    .pl(4.)
                     .min_w(0.)
                     .grow(1.)
                     .truncate_fade(),
@@ -1950,15 +2139,19 @@ fn composer_footer(
             actions = actions.child(el().grow(1.));
         }
         actions = actions.child(send);
-        body = body.child(input.w_full()).child(actions);
+        card = card.child(input).child(actions);
     }
 
     let mut composer = col()
         .key("board-composer")
         .w_full()
+        .px(pad_x)
+        .pt(2.)
+        .pb(if compact { 6. } else { 14. })
+        .gap(2.)
         .shrink_by(0.)
         .child(composer_resize_handle(ui, state, compact))
-        .child(body);
+        .child(card);
     if dragging {
         composer = composer.motion(Spring::NONE);
     }
@@ -2453,34 +2646,130 @@ fn management(ui: &Ui, state: &AppState, snap: &BoardSnapshot) -> El {
     group
 }
 
+/// Sticky non-scrolling bar pinned above the message feed for `For me` (`Pending | All @me`
+/// + one-click `Mark all read`) and member-filtered discussions.
+#[cfg(unix)]
+fn feed_header(ui: &Ui, state: &AppState, snap: &BoardSnapshot, pad_x: f32) -> Option<El> {
+    let board = &state.board_ui;
+    let inbox = board.section == BoardSection::Inbox;
+    let filtered_member = board.section == BoardSection::Discussion && board.participant.is_some();
+    if !inbox && !filtered_member {
+        return None;
+    }
+    let read_only = snap.lifecycle == BoardLifecycle::Done;
+    let unread_loaded = snap
+        .messages
+        .iter()
+        .filter(|m| m.unread_for("human"))
+        .count();
+    let total_mentions = snap.messages.iter().filter(|m| m.in_inbox("human")).count();
+
+    let mut intro = row()
+        .key("board-messages-header")
+        .w_full()
+        .px(pad_x)
+        .pt(10.)
+        .pb(8.)
+        .center_y()
+        .gap(8.)
+        .shrink_by(0.)
+        .border_sides([0., 0., 1., 0.], ui.hairline.alpha(0.6));
+    if let Some(name) = &board.participant {
+        intro = intro
+            .child(small_action_button(
+                ui,
+                "board-member-clear",
+                &tr!(ui, "board.byMember", name = name),
+                &CLOSE,
+                false,
+                |s, _| s.board_select_section(BoardSection::Discussion),
+            ))
+            .child(el().grow(1.));
+    } else {
+        let filter_tab = |key: &'static str, label: String, show_all: bool| {
+            let active = board.inbox_show_all == show_all;
+            button(ui, row())
+                .key(key)
+                .role("tab")
+                .checked(active)
+                .label(label.clone())
+                .h(26.)
+                .px(10.)
+                .center()
+                .radius(6.)
+                .shrink_by(0.)
+                .fill(if active {
+                    ui.raised
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(ui.foreground.alpha(0.06))
+                .on_press(move |s: &mut AppState| s.board_set_inbox_show_all(show_all))
+                .child(
+                    text(label)
+                        .font(label_font(12., if active { 620. } else { 500. }))
+                        .color(if active { ui.foreground } else { ui.muted })
+                        .nowrap(),
+                )
+        };
+        let pending_count = snap.human_unread.unwrap_or(unread_loaded);
+        let pending_label = if pending_count > 0 {
+            format!("{} {pending_count}", tr!(ui, "board.inboxPending"))
+        } else {
+            tr!(ui, "board.inboxPending").to_owned()
+        };
+        let all_label = if total_mentions > 0 {
+            format!("{} {total_mentions}", tr!(ui, "board.inboxAllMentions"))
+        } else {
+            tr!(ui, "board.inboxAllMentions").to_owned()
+        };
+        intro = intro
+            .child(
+                row()
+                    .key("board-inbox-filter")
+                    .h(30.)
+                    .px(2.)
+                    .gap(2.)
+                    .center_y()
+                    .radius(8.)
+                    .fill(ui.field_bg)
+                    .border(1., ui.hairline)
+                    .shrink_by(0.)
+                    .child(filter_tab(
+                        "board-inbox-filter-unread",
+                        pending_label,
+                        false,
+                    ))
+                    .child(filter_tab("board-inbox-filter-all", all_label, true)),
+            )
+            .child(el().grow(1.));
+        if !read_only && unread_loaded > 0 {
+            let any_pending = snap
+                .messages
+                .iter()
+                .any(|m| m.unread_for("human") && board.pending_acks.contains(&m.seq));
+            intro = intro.child(
+                small_action_button(
+                    ui,
+                    "board-inbox-ack-all",
+                    tr!(ui, "board.markAllRead"),
+                    &CHECK_CHECK,
+                    false,
+                    |s, _| s.board_ack_all_inbox(),
+                )
+                .disabled(any_pending),
+            );
+        }
+    }
+    Some(intro)
+}
+
 #[cfg(unix)]
 fn feed(ui: &Ui, state: &AppState, snap: &BoardSnapshot, archived: bool) -> El {
     let board = &state.board_ui;
     let inbox = board.section == BoardSection::Inbox;
+    let total_mentions = snap.messages.iter().filter(|m| m.in_inbox("human")).count();
     let mut list = col().key("board-messages-section").w_full().gap(2.);
-    if !archived && (inbox || board.participant.is_some()) {
-        let mut intro = row()
-            .key("board-messages-header")
-            .w_full()
-            .pb(6.)
-            .center_y()
-            .gap(8.);
-        if let Some(name) = &board.participant {
-            intro = intro
-                .child(small_action_button(
-                    ui,
-                    "board-member-clear",
-                    &tr!(ui, "board.byMember", name = name),
-                    &CLOSE,
-                    false,
-                    |s, _| s.board_select_section(BoardSection::Discussion),
-                ))
-                .child(el().grow(1.));
-        } else {
-            intro = intro.child(hint(ui, tr!(ui, "board.inboxHint")).min_w(0.).grow(1.));
-        }
-        list = list.child(intro);
-    }
 
     // Lookup map for direct `#seq` reference quote previews and reverse backlinks.
     let by_seq: HashMap<u64, &BoardMessageView> =
@@ -2514,7 +2803,15 @@ fn feed(ui: &Ui, state: &AppState, snap: &BoardSnapshot, archived: bool) -> El {
         snap.messages
             .iter()
             .filter(|m| {
-                (!inbox || m.in_inbox("human"))
+                let matches_inbox = if !inbox {
+                    true
+                } else if board.inbox_show_all {
+                    m.in_inbox("human")
+                } else {
+                    m.in_inbox("human")
+                        && (m.unread_for("human") || board.inbox_session_acked.contains(&m.seq))
+                };
+                matches_inbox
                     && board.participant.as_ref().is_none_or(|name| {
                         let from = match (participant, m.session_id.as_deref()) {
                             (Some(id), Some(author)) => id == author,
@@ -2602,14 +2899,53 @@ fn feed(ui: &Ui, state: &AppState, snap: &BoardSnapshot, archived: bool) -> El {
             },
         ));
     } else if messages.is_empty() {
-        let empty = if inbox {
-            tr!(ui, "board.emptyInbox")
-        } else if board.participant.is_some() || archived {
-            tr!(ui, "board.emptyFilter")
+        if inbox && !board.inbox_show_all {
+            let mut empty_card = col()
+                .key("board-empty-messages")
+                .w_full()
+                .px(16.)
+                .py(22.)
+                .gap(8.)
+                .radius(10.)
+                .fill(ui.field_bg)
+                .border(1., ui.hairline)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(7.)
+                        .child(symbol(&CHECK_CHECK, 15., ui.online.alpha(0.85)).shrink_by(0.))
+                        .child(
+                            text(tr!(ui, "board.inboxCaughtUp"))
+                                .font(label_font(13.5, 620.))
+                                .color(ui.foreground)
+                                .nowrap(),
+                        ),
+                )
+                .child(hint(ui, tr!(ui, "board.inboxCaughtUpHint")));
+            if total_mentions > 0 {
+                empty_card = empty_card.child(row().pt(2.).child(small_action_button(
+                    ui,
+                    "board-inbox-view-all",
+                    &format!(
+                        "{} ({total_mentions})",
+                        tr!(ui, "board.inboxViewAllMentions")
+                    ),
+                    &MESSAGE_SQUARE,
+                    false,
+                    |s, _| s.board_set_inbox_show_all(true),
+                )));
+            }
+            list = list.child(empty_card);
         } else {
-            tr!(ui, "board.emptyMessages")
-        };
-        list = list.child(hint(ui, empty).key("board-empty-messages").py(18.));
+            let empty = if inbox {
+                tr!(ui, "board.emptyInbox")
+            } else if board.participant.is_some() || archived {
+                tr!(ui, "board.emptyFilter")
+            } else {
+                tr!(ui, "board.emptyMessages")
+            };
+            list = list.child(hint(ui, empty).key("board-empty-messages").py(18.));
+        }
     }
     list
 }
@@ -2921,6 +3257,9 @@ pub(super) fn workspace_board_view(ui: &Ui, state: &AppState, panel_width: f32) 
         };
 
         let mut main_col = col().key("board-main-column").min_w(0.).min_h(0.).grow(1.);
+        if !read_only && let Some(header) = feed_header(ui, state, snap, pad_x) {
+            main_col = main_col.child(header);
+        }
         let mut scroll = col()
             .key(format!(
                 "workspace-board-scroll-{:?}-{}",
@@ -2945,25 +3284,6 @@ pub(super) fn workspace_board_view(ui: &Ui, state: &AppState, panel_width: f32) 
                 err,
                 Some("board-error-copy".into()),
             ));
-        }
-        if let Some(warn) = &snap.round_warning {
-            scroll = scroll.child(
-                row()
-                    .key("board-round-warning")
-                    .w_full()
-                    .gap(6.)
-                    .center_y()
-                    .child(symbol(&ALERT, 14., ui.warning).shrink_by(0.))
-                    .child(
-                        text(warn.clone())
-                            .font(label_font(12.5, 500.))
-                            .color(ui.warning)
-                            .grow(1.)
-                            .min_w(0.)
-                            .truncate_fade()
-                            .help(warn.clone()),
-                    ),
-            );
         }
 
         let mut task_footer = None;
@@ -3024,5 +3344,29 @@ pub(super) fn workspace_board_view(ui: &Ui, state: &AppState, panel_width: f32) 
             root.child(board_compact_toolbar(ui, state, snap, roster.len(), pad_x))
                 .child(main_col)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::summary_redundant_with_body;
+
+    #[test]
+    fn truncated_and_derived_summaries_do_not_duplicate_body() {
+        let long_zh = "我现在的问题是：你们现在的主线设计是什么样的？也就是说，你们的科学问题是什么？具体的实验方法又是什么？";
+        let truncated_zh = "我现在的问题是：你们现在的主线设计是什么样的？也就是说，你们的科学问题是什么？具体的实验方...";
+        assert!(summary_redundant_with_body(long_zh, truncated_zh));
+        assert!(summary_redundant_with_body(
+            "**结论**：已完成重构，详情如下\n- 项 1",
+            "**结论**：已完成..."
+        ));
+        assert!(summary_redundant_with_body(
+            "# 发布前体验验收\n- [x] 文件收发",
+            "Task · 发布前体验验收"
+        ));
+        assert!(!summary_redundant_with_body(
+            "### 核查结论\n- [x] 全部通过",
+            "已完成窄窗布局核查，请确认是否按当前方案发布。"
+        ));
     }
 }

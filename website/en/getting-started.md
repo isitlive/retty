@@ -46,7 +46,7 @@ After verification, the script installs `Retty.app` in `/Applications`, clears t
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # Pin a specific stable tag
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.10.1
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.10.2
 
 # Remove Retty.app and CLI symlink (never touches settings or running daemons)
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -58,8 +58,8 @@ Download the matching `.dmg` and `.dmg.sha256` files from [GitHub Releases](http
 
 | Mac | Verification command |
 | --- | --- |
-| Apple silicon | `shasum -a 256 -c Retty-2.10.1-arm64.dmg.sha256` |
-| Intel | `shasum -a 256 -c Retty-2.10.1-x86_64.dmg.sha256` |
+| Apple silicon | `shasum -a 256 -c Retty-2.10.2-arm64.dmg.sha256` |
+| Intel | `shasum -a 256 -c Retty-2.10.2-x86_64.dmg.sha256` |
 
 Once the check prints `OK`, open the disk image and drag `Retty.app` into Applications. This build uses an ad hoc signature and has not been notarized by Apple. If macOS prompts you about an unidentified developer, confirm the source and checksum before running the following command.
 
@@ -77,8 +77,8 @@ The commands below are for x86-64. If `uname -m` prints `aarch64`, replace `amd6
 
 ```bash
 # Debian / Ubuntu
-sha256sum -c retty_2.10.1_amd64.deb.sha256
-sudo apt install ./retty_2.10.1_amd64.deb
+sha256sum -c retty_2.10.2_amd64.deb.sha256
+sudo apt install ./retty_2.10.2_amd64.deb
 
 # Generic Linux tarball
 sha256sum -c retty-linux-x86_64.tar.gz.sha256
@@ -92,7 +92,7 @@ tar -xzf retty-linux-x86_64.tar.gz
 Download `Retty-<version>-windows-x86_64.msi` (per-user installer) or `Retty-<version>-windows-x86_64.zip` (portable) from [GitHub Releases](https://github.com/isitlive/retty/releases/latest). Before installing, compare the SHA-256 hash from PowerShell with the value in the matching `.sha256` file.
 
 ```powershell
-Get-FileHash .\Retty-2.10.1-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-2.10.2-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info Built-in updater & debug launch

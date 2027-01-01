@@ -114,6 +114,7 @@ impl SubmittedDraft {
                 && *reply_to == board.reply_to =>
             {
                 board.composer_body = edit("");
+                board.composer_to = edit("");
                 board.composer_refs = edit("");
                 board.reply_to = None;
                 board.compose_extras_open = false;
@@ -168,7 +169,7 @@ enum BoardUpdateKind {
         change: BoardChange,
     },
     Acked {
-        seq: u64,
+        seqs: Vec<u64>,
         result: Result<(), String>,
     },
     ExportFile {
@@ -209,6 +210,12 @@ pub(crate) struct BoardPanelState {
     retry_count: u8,
     #[cfg(unix)]
     pub section: BoardSection,
+    #[cfg(unix)]
+    pub inbox_show_all: bool,
+    /// Posts marked read during the current `For me` visit stay calmly visible in place
+    /// until the user leaves or switches filters so buttons/refs never jump out from under them.
+    #[cfg(unix)]
+    pub inbox_session_acked: HashSet<u64>,
     #[cfg(unix)]
     pub participant: Option<String>,
     #[cfg(unix)]
@@ -296,6 +303,10 @@ impl Default for BoardPanelState {
             #[cfg(unix)]
             section: BoardSection::Discussion,
             #[cfg(unix)]
+            inbox_show_all: false,
+            #[cfg(unix)]
+            inbox_session_acked: HashSet::new(),
+            #[cfg(unix)]
             participant: None,
             #[cfg(unix)]
             full_history: false,
@@ -325,7 +336,7 @@ impl Default for BoardPanelState {
             #[cfg(unix)]
             task_draft: None,
             remove_task_rev: None,
-            composer_to: edit("all"),
+            composer_to: edit(""),
             composer_body: edit(""),
             composer_refs: edit(""),
             reply_to: None,
@@ -367,7 +378,26 @@ impl BoardPanelState {
     }
 
     #[cfg(unix)]
-    fn install_snapshot(&mut self, snapshot: BoardSnapshot, archive: Option<String>) {
+    fn reconcile_human_unread(snapshot: &mut BoardSnapshot) {
+        if snapshot.archive.is_some() || snapshot.human_unread.is_none() {
+            return;
+        }
+        let loaded_unread = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.unread_for("human"))
+            .count();
+        if snapshot.messages.len() >= snapshot.total_messages {
+            // Authoritative client-side count over the full round: also prevents stale
+            // remote daemons that still counted `@all` from showing un-clearable badges.
+            snapshot.human_unread = Some(loaded_unread);
+        } else if let Some(count) = snapshot.human_unread.as_mut() {
+            *count = (*count).max(loaded_unread);
+        }
+    }
+
+    #[cfg(unix)]
+    fn install_snapshot(&mut self, mut snapshot: BoardSnapshot, archive: Option<String>) {
         let previous_epoch = self.snapshot.as_ref().map(|snap| snap.epoch);
         if self.viewing_archive != archive {
             self.through = None;
@@ -376,6 +406,8 @@ impl BoardPanelState {
             } else {
                 BoardSection::Manage
             };
+            self.inbox_show_all = false;
+            self.inbox_session_acked.clear();
             self.participant = None;
             if self.viewing_archive.is_none() {
                 self.archive_origin = self.snapshot.take().map(|live| (live.epoch, live.members));
@@ -392,6 +424,7 @@ impl BoardPanelState {
                 // a reused post number. Task drafts carry their own epoch fence.
                 self.toggled_messages.clear();
                 self.pending_acks.clear();
+                self.inbox_session_acked.clear();
                 self.full_history = false;
                 self.through = None;
                 self.pending_jump = None;
@@ -410,9 +443,12 @@ impl BoardPanelState {
             }
             self.follow_renames(&snapshot.members);
             self.archive_origin = None;
+            Self::reconcile_human_unread(&mut snapshot);
         }
         let valid_seqs: HashSet<u64> = snapshot.messages.iter().map(|m| m.seq).collect();
         self.toggled_messages.retain(|seq| valid_seqs.contains(seq));
+        self.inbox_session_acked
+            .retain(|seq| valid_seqs.contains(seq));
         if archive.is_none() && self.reply_to.is_some_and(|r| !valid_seqs.contains(&r)) {
             self.reply_to = None;
         }
@@ -486,18 +522,24 @@ impl BoardPanelState {
             BoardChange::Members(members) => snapshot.members = members,
             BoardChange::Receipts(receipts) => {
                 for (seq, reader, count) in receipts {
-                    if reader.eq_ignore_ascii_case("human")
-                        && let Some(unread) = &mut snapshot.human_unread
-                    {
-                        *unread = unread.saturating_sub(1);
-                    }
+                    let is_human = reader.eq_ignore_ascii_case("human");
+                    let mut newly_read_for_human = is_human;
                     if let Ok(index) = snapshot.messages.binary_search_by_key(&seq, |m| m.seq) {
-                        let readers = &mut snapshot.messages[index].read_by;
-                        if readers.len() < count {
-                            readers.push(reader);
+                        let msg = &mut snapshot.messages[index];
+                        let already_read =
+                            msg.read_by.iter().any(|r| r.eq_ignore_ascii_case(&reader));
+                        if is_human {
+                            newly_read_for_human = !already_read && msg.in_inbox("human");
+                        }
+                        if !already_read && msg.read_by.len() < count {
+                            msg.read_by.push(reader);
                         }
                     }
+                    if newly_read_for_human && let Some(unread) = &mut snapshot.human_unread {
+                        *unread = unread.saturating_sub(1);
+                    }
                 }
+                Self::reconcile_human_unread(snapshot);
             }
             BoardChange::Refresh => return,
         }
@@ -507,6 +549,11 @@ impl BoardPanelState {
     #[cfg(all(test, unix))]
     pub(crate) fn watching(&self) -> bool {
         self.watch.is_some()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn install_snapshot_for_test(&mut self, snapshot: BoardSnapshot) {
+        self.install_snapshot(snapshot, None);
     }
 }
 
@@ -638,6 +685,8 @@ impl AppState {
                 self.board_ui.pending_jump = None;
                 self.board_ui.pending_acks.clear();
                 self.board_ui.section = BoardSection::Discussion;
+                self.board_ui.inbox_show_all = false;
+                self.board_ui.inbox_session_acked.clear();
                 self.board_ui.participant = None;
                 self.board_ui.composer_preview = false;
                 self.board_ui.task_preview = false;
@@ -649,7 +698,7 @@ impl AppState {
             self.board_ui.expanded_panel = false;
             self.board_ui.compose_extras_open = false;
             self.board_ui.reply_to = None;
-            self.board_ui.composer_to = edit("all");
+            self.board_ui.composer_to = edit("");
             self.board_ui.composer_body = edit("");
             self.board_ui.composer_refs = edit("");
             self.board_ui.archive_label = edit("");
@@ -1027,22 +1076,42 @@ impl AppState {
                             changed = true;
                         }
                     }
-                    BoardUpdateKind::Acked { seq, result } => {
+                    BoardUpdateKind::Acked { seqs, result } => {
                         if update.page_id != self.board_ui.page_id {
                             continue;
                         }
-                        self.board_ui.pending_acks.remove(&seq);
+                        for &seq in &seqs {
+                            self.board_ui.pending_acks.remove(&seq);
+                        }
                         changed = true;
-                        if let Err(err) = result {
-                            self.warn(err);
-                        } else if self.board_ui.watch.is_none()
-                            && self.board_ui.snapshot.as_ref().is_some_and(|snap| {
-                                snap.messages
-                                    .iter()
-                                    .any(|m| m.seq == seq && m.unread_for("human"))
-                            })
-                        {
-                            self.refresh_workspace_board();
+                        match result {
+                            Err(err) => {
+                                for &seq in &seqs {
+                                    self.board_ui.inbox_session_acked.remove(&seq);
+                                }
+                                self.warn(err);
+                            }
+                            Ok(()) => {
+                                if let Some(snap) = self.board_ui.snapshot.as_mut() {
+                                    for &seq in &seqs {
+                                        if let Ok(index) =
+                                            snap.messages.binary_search_by_key(&seq, |m| m.seq)
+                                        {
+                                            let msg = &mut snap.messages[index];
+                                            if msg.unread_for("human") {
+                                                msg.read_by.push("human".into());
+                                                if let Some(unread) = &mut snap.human_unread {
+                                                    *unread = unread.saturating_sub(1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    BoardPanelState::reconcile_human_unread(snap);
+                                }
+                                if self.board_ui.watch.is_none() {
+                                    self.refresh_workspace_board();
+                                }
+                            }
                         }
                     }
                     BoardUpdateKind::ExportFile { result } => {
@@ -1159,25 +1228,67 @@ impl AppState {
     }
 
     // Human read receipts are explicit: expanding a post only reveals its body,
-    // and only clicking "Mark read" tells agents the human has finished reading.
+    // and only clicking "Mark read" / "Mark all read" tells agents the human has finished reading.
     #[cfg(unix)]
     pub(crate) fn board_ack_message(&mut self, seq: u64) {
+        self.board_ack_messages(vec![seq]);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_ack_all_inbox(&mut self) {
         let Some(snap) = &self.board_ui.snapshot else {
             return;
         };
-        if snap.archive.is_some()
-            || !snap
+        if snap.archive.is_some() {
+            return;
+        }
+        let seqs: Vec<u64> = snap
+            .messages
+            .iter()
+            .filter(|m| m.unread_for("human"))
+            .map(|m| m.seq)
+            .collect();
+        if seqs.is_empty() {
+            if snap.total_messages > snap.messages.len() {
+                self.board_load_history();
+            }
+            return;
+        }
+        self.board_ack_messages(seqs);
+    }
+
+    #[cfg(unix)]
+    fn board_ack_messages(&mut self, requested: Vec<u64>) {
+        let Some(snap) = &self.board_ui.snapshot else {
+            return;
+        };
+        if snap.archive.is_some() {
+            return;
+        }
+        let mut seqs = Vec::new();
+        for seq in requested {
+            if snap
                 .messages
                 .iter()
                 .any(|m| m.seq == seq && m.unread_for("human"))
-        {
+                && self.board_ui.pending_acks.insert(seq)
+            {
+                seqs.push(seq);
+            }
+        }
+        if seqs.is_empty() {
             return;
         }
-        if !self.board_ui.pending_acks.insert(seq) {
-            return;
+        if self.board_ui.section == BoardSection::Inbox {
+            for &seq in &seqs {
+                self.board_ui.inbox_session_acked.insert(seq);
+            }
         }
         let Ok(socket) = self.resolve_board_socket(&self.board_ui.machine_id) else {
-            self.board_ui.pending_acks.remove(&seq);
+            for &seq in &seqs {
+                self.board_ui.pending_acks.remove(&seq);
+                self.board_ui.inbox_session_acked.remove(&seq);
+            }
             return;
         };
         let epoch = snap.epoch;
@@ -1188,17 +1299,24 @@ impl AppState {
         std::thread::spawn(move || {
             let result = connect_board_client(&socket).and_then(|mut client| {
                 client
-                    .board_ack(page_id.clone(), "human".into(), epoch, vec![seq])
+                    .board_ack(page_id.clone(), "human".into(), epoch, seqs.clone())
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             });
             let _ = tx.send(BoardUpdate {
                 generation,
                 page_id,
-                kind: BoardUpdateKind::Acked { seq, result },
+                kind: BoardUpdateKind::Acked { seqs, result },
             });
             crate::terminal::wake(&wake);
         });
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_set_inbox_show_all(&mut self, show_all: bool) {
+        self.board_ui.inbox_show_all = show_all;
+        self.board_ui.inbox_session_acked.clear();
+        self.board_ui.through = None;
     }
 
     #[cfg(unix)]
@@ -1221,9 +1339,11 @@ impl AppState {
     pub(crate) fn board_select_section(&mut self, section: BoardSection) {
         self.board_ui.remove_task_rev = None;
         self.board_ui.section = section;
+        self.board_ui.inbox_session_acked.clear();
         self.board_ui.through = None;
         self.board_ui.pending_jump = None;
         if section == BoardSection::Inbox {
+            self.board_ui.inbox_show_all = false;
             self.board_load_history();
         }
         self.board_ui.participant = None;
@@ -1324,23 +1444,16 @@ impl AppState {
     #[cfg(unix)]
     pub(crate) fn board_set_recipient(&mut self, target: &str) {
         self.board_ui.reply_to = None;
-        let clean = target.trim().trim_start_matches('@');
-        if clean.is_empty() {
-            self.board_ui.composer_to = edit("all");
-        } else {
-            self.board_ui.composer_to = edit(clean);
-        }
+        self.board_ui.composer_to = edit(target.trim().trim_start_matches('@'));
     }
 
-    /// Multi-select chip toggle for the inline composer recipient bar:
-    /// `@all` resets to broadcasting to all agents; clicking an agent chip
-    /// adds or removes that handle without leaving the discussion.
+    /// Notification choices are independent of the reply link. Removing
+    /// the last mention must never widen the audience to all agents.
     #[cfg(unix)]
     pub(crate) fn board_toggle_recipient(&mut self, target: &str) {
-        self.board_ui.reply_to = None;
         let clean = target.trim().trim_start_matches('@');
-        if clean.is_empty() || clean.eq_ignore_ascii_case("all") {
-            self.board_ui.composer_to = edit("all");
+        if clean.is_empty() {
+            self.board_ui.composer_to = edit("");
             return;
         }
         let mut selected: Vec<String> = self
@@ -1349,21 +1462,16 @@ impl AppState {
             .text
             .split(',')
             .filter_map(|raw| retty_daemon::normalize_handle_token(raw).ok())
-            .filter(|name| !name.eq_ignore_ascii_case("all"))
             .collect();
-        if let Some(pos) = selected
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(clean))
-        {
-            selected.remove(pos);
+        if selected.iter().any(|name| name.eq_ignore_ascii_case(clean)) {
+            selected.retain(|name| !name.eq_ignore_ascii_case(clean));
+        } else if clean.eq_ignore_ascii_case("all") {
+            selected = vec!["all".to_owned()];
         } else {
+            selected.retain(|name| name != "all");
             selected.push(clean.to_owned());
         }
-        if selected.is_empty() {
-            self.board_ui.composer_to = edit("all");
-        } else {
-            self.board_ui.composer_to = edit(selected.join(","));
-        }
+        self.board_ui.composer_to = edit(selected.join(","));
     }
 
     #[cfg(unix)]
@@ -1659,8 +1767,8 @@ impl AppState {
             self.board_ui.error = Some(tr!("board.invalidRecipient").to_owned());
             return;
         };
-        if to.is_empty() {
-            self.board_ui.error = Some(tr!("board.chooseRecipient").to_owned());
+        if to.is_empty() && !self.board_ui.composer_to.text.trim().is_empty() {
+            self.board_ui.error = Some(tr!("board.invalidRecipient").to_owned());
             return;
         }
         let reply_to = self.board_ui.reply_to;

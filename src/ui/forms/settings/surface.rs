@@ -2,6 +2,7 @@ use super::*;
 
 fn about(ui: &Ui) -> El {
     let version = env!("CARGO_PKG_VERSION");
+    let repository = env!("CARGO_PKG_REPOSITORY");
     let foreground = ui.foreground;
     let cursor = c(if ui.dark { 0xac9fff } else { 0x6855c5 });
     let mark = el()
@@ -63,6 +64,29 @@ fn about(ui: &Ui) -> El {
                         .color(ui.muted),
                 )
                 .child(symbol(&COPY, 13., ui.muted)),
+        )
+        .child(
+            button(ui, row())
+                .key("about-repository")
+                .label(tr!(ui, "settings.openRepository"))
+                .help(repository)
+                .role("link")
+                .gap(7.)
+                .center_y()
+                .radius(7.)
+                .px(10.)
+                .h(30.)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Err(error) = tx.open_url(repository) {
+                        s.warn(tr!("links.open", error = error));
+                    }
+                })
+                .child(
+                    text(tr!(ui, "settings.openRepository"))
+                        .font(label_font(12., 500.))
+                        .color(ui.muted),
+                )
+                .child(symbol(&OPEN, 13., ui.muted)),
         )
 }
 
@@ -323,6 +347,8 @@ pub(in crate::ui::forms) fn surface(
             col()
                 .key(format!("settings-scroll-{:?}", form.tab))
                 .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(18.)
+                .scroll_margin(22.)
                 .grow(1.)
                 .min_h(0.)
                 .w_full()

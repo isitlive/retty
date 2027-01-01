@@ -979,6 +979,8 @@ fn overview_view(
                 .min_h(0.)
                 .grow(1.)
                 .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(20.)
+                .scroll_margin(24.)
                 .child(list_stage)
         } else {
             let built = tree::canvas(ui, state, &model, &offline, active, graph_w, split_h);
@@ -1011,6 +1013,8 @@ fn overview_view(
                 .min_h(0.)
                 .grow(1.)
                 .scroll(rune::ScrollSpec::default())
+                .scroll_edge_fade(20.)
+                .scroll_margin(24.)
                 .child(stage)
         };
         let mut card = control_primary_card(

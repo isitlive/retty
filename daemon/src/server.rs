@@ -811,13 +811,24 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             mut query,
             session_id,
         } => {
-            let session = if let Some(name) = &mut query.inbox_for {
-                resolve_member(state, &board, name, session_id).await?
+            let reader = if let Some(name) = &mut query.inbox_for {
+                let sid = resolve_member(state, &board, name, session_id).await?;
+                Some((name.clone(), sid))
+            } else if query.archive.is_none()
+                && !query.task
+                && !query.index_only
+                && let Some(id) = session_id
+            {
+                resolve_session_reader(state, &board, id).await?
             } else {
                 None
             };
             let state = state.clone();
-            let result = blocking(move || state.boards.read_for(&board, &query, session)).await?;
+            let result = blocking(move || {
+                let borrowed = reader.as_ref().map(|(name, sid)| (name.as_str(), *sid));
+                state.boards.read_for(&board, &query, borrowed)
+            })
+            .await?;
             Response::BoardRead(result)
         }
         Request::BoardSearch { board, mut query } => {
@@ -1255,6 +1266,23 @@ async fn identity_sessions(state: &State) -> io::Result<Vec<crate::SessionInfo>>
     sessions_from_holders(state, true).await
 }
 
+async fn resolve_session_reader(
+    state: &State,
+    board: &str,
+    id: SessionId,
+) -> io::Result<Option<(String, Option<SessionId>)>> {
+    let sessions = identity_sessions(state).await?;
+    Ok(sessions
+        .iter()
+        .find(|s| {
+            s.id == id
+                && s.status == Status::Running
+                && s.workspace_id.as_deref().unwrap_or("default") == board
+        })
+        .and_then(|s| s.handle.clone())
+        .map(|name| (name, Some(id))))
+}
+
 async fn resolve_member(
     state: &State,
     board: &str,
@@ -1424,8 +1452,9 @@ async fn wait_for_board(
         if wait.timeout_secs == 0 {
             let st = Arc::clone(state);
             let b = board_owned.clone();
+            let w = wait.clone();
             let res =
-                blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
+                blocking(move || st.boards.timeout_wait(&b, &w, baseline, baseline_epoch)).await?;
             return Ok(Some(Response::BoardWait(res)));
         }
         tokio::select! {
@@ -1435,7 +1464,8 @@ async fn wait_for_board(
                 if changed.is_err() {
                     let st = Arc::clone(state);
                     let b = board_owned.clone();
-                    let res = blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
+                    let w = wait.clone();
+                    let res = blocking(move || st.boards.timeout_wait(&b, &w, baseline, baseline_epoch)).await?;
                     return Ok(Some(Response::BoardWait(res)));
                 }
             }
@@ -1452,7 +1482,8 @@ async fn wait_for_board(
                 }
                 let st = Arc::clone(state);
                 let b = board_owned.clone();
-                let res = blocking(move || st.boards.timeout_wait(&b, baseline, baseline_epoch)).await?;
+                let w = wait.clone();
+                let res = blocking(move || st.boards.timeout_wait(&b, &w, baseline, baseline_epoch)).await?;
                 return Ok(Some(Response::BoardWait(res)));
             }
         }

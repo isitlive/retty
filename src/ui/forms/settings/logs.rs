@@ -134,7 +134,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 )
                 .child(
                     text(path_display)
-                        .font(label_font(11.5, 450.).mono())
+                        .font(label_font(12., 450.).mono())
                         .color(ui.faint)
                         .min_w(0.)
                         .grow(1.)
@@ -277,6 +277,8 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             .max_h(if ui.panel.short { 180. } else { 360. })
             .min_h(0.)
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(14.)
+            .scroll_margin(16.)
             .px(14.)
             .py(6.);
         for (idx, entry) in filtered.into_iter().enumerate() {
@@ -305,20 +307,20 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                         .flex_wrap()
                         .child(
                             text(entry.level.as_str())
-                                .font(label_font(10.5, 650.).mono())
+                                .font(label_font(12., 650.).mono())
                                 .color(level_color)
                                 .nowrap(),
                         )
                         .child(
                             text(entry.component)
-                                .font(label_font(11., 540.).mono())
+                                .font(label_font(12., 540.).mono())
                                 .color(ui.muted)
                                 .nowrap(),
                         )
                         .child(el().grow(1.).min_w(0.))
                         .child(
                             text(short_time.to_owned())
-                                .font(label_font(10.5, 450.).mono())
+                                .font(label_font(12., 450.).mono())
                                 .color(ui.faint)
                                 .nowrap(),
                         ),

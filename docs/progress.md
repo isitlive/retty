@@ -1,6 +1,6 @@
 # Retty 实现与验证
 
-当前实现（`v2.10.1`，Daemon 协议 `23`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
+当前实现（`v2.10.2`，Daemon 协议 `23`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
 
 ---
 
@@ -26,7 +26,7 @@
 ## 2. 自动化验证矩阵
 
 ### 日常与 CI 统一入口（`./scripts/check.sh`）
-单条命令串联以下全部门禁（`v2.10.1` 全绿）：
+单条命令串联以下全部门禁（`v2.10.2` 全绿）：
 1. `cargo fmt --all -- --check`
 2. `python3 -I -m unittest discover -s scripts -p 'test_*.py' -v`（12 项脚本单测：版本门禁、Homebrew Cask 渲染、Rune 上游同步与二分）
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`

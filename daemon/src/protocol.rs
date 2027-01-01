@@ -583,7 +583,7 @@ pub(crate) enum Request {
         epoch: u64,
         seqs: Vec<u64>,
     },
-    /// Protocol 22: pauses, resumes, marks done, configures round limit, or archives a blackboard.
+    /// Protocol 22: pauses, resumes, marks done, deletes, updates handles, or archives a blackboard.
     BoardControl {
         board: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -88,9 +88,9 @@ def run(tmp):
         ui.click(85, 190)  # For me (explicit @human mentions only)
         assert snapshot()["human_unread"] == 2
         ui.capture("board-inbox")
-        ui.click(584, 396)  # Mark #5 read manually
+        ui.click(584, 418)  # Mark #5 read manually
         wait_for(lambda: snapshot()["human_unread"] == 1, "mark #5 read")
-        ui.click(480, 335)  # Jump from #5 ref to #3 (must NOT auto-ack #3)
+        ui.click(480, 358)  # Jump from #5 ref to #3 (must NOT auto-ack #3)
         ui.capture("board-jump")
         assert snapshot()["human_unread"] == 1
         ui.click(584, 228)  # Mark #3 read manually
@@ -100,7 +100,7 @@ def run(tmp):
         ui.type_text("review ready")
         board("post", "--to", "human", "--body", "A new post during editing")
         ui.capture("board-drafting")
-        ui.click(1090, 762)  # Send
+        ui.click(1080, 753)  # Send
         wait_for(lambda: snapshot()["latest_seq"] == 7, "post a reply")
         sent = snapshot()["messages"][-1]
         assert sent["from"] == "human" and sent["to"] == [member["handle"]], sent
@@ -144,6 +144,12 @@ def run(tmp):
         assert post["to"] == [member["handle"]] and post["body"] == "check the files", post
         assert post["refs"] == [f'task:r{assigned["task"]["rev"]}']
         assert post["recipient_sessions"][member["handle"]] == first["id"]
+        unread_before_quiet_post = assigned["human_unread"]
+        board("post", "--body", "A quiet public discussion note")
+        wait_for(lambda: snapshot()["latest_seq"] == 10, "quiet public post")
+        quiet_post = snapshot()["messages"][-1]
+        assert quiet_post["to"] == [] and quiet_post["body"] == "A quiet public discussion note", quiet_post
+        assert snapshot()["human_unread"] == unread_before_quiet_post
         ui.capture("board-dispatched")
         ui.click(30, 22)
         print("PASS  standby clipboard, silent task edit and addressed assignment")
