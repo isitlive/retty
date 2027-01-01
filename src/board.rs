@@ -21,6 +21,7 @@ use crate::app::AppState;
 #[cfg(unix)]
 pub(crate) const BOARD_PAGE_SIZE: usize = 100;
 pub(crate) const DEFAULT_BOARD_PANEL_RATIO: f32 = 0.58;
+#[cfg(unix)]
 pub(crate) const DEFAULT_COMPOSER_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,14 +228,20 @@ pub(crate) struct BoardPanelState {
     pub toggled_messages: HashSet<u64>,
     pub expanded_panel: bool,
     pub panel_ratio: f32,
+    #[cfg(unix)]
     pub composer_height: f32,
+    #[cfg(unix)]
     pub composer_drag: Option<(f32, f32)>,
+    #[cfg(unix)]
     pub composer_at_limit: bool,
+    #[cfg(unix)]
     pub board_panel_height: f32,
     pub compose_extras_open: bool,
     /// Two-mode Markdown editor state (`false` = raw Markdown edit, `true` = rendered preview).
+    #[cfg(unix)]
     pub composer_preview: bool,
     /// Two-mode Markdown editor state for the Pinned Task editor (`false` = edit, `true` = preview).
+    #[cfg(unix)]
     pub task_preview: bool,
     #[cfg(unix)]
     pub task_draft: Option<BoardTaskDraft>,
@@ -302,12 +309,18 @@ impl Default for BoardPanelState {
             toggled_messages: HashSet::new(),
             expanded_panel: false,
             panel_ratio: DEFAULT_BOARD_PANEL_RATIO,
+            #[cfg(unix)]
             composer_height: DEFAULT_COMPOSER_HEIGHT,
+            #[cfg(unix)]
             composer_drag: None,
+            #[cfg(unix)]
             composer_at_limit: false,
+            #[cfg(unix)]
             board_panel_height: 0.0,
             compose_extras_open: false,
+            #[cfg(unix)]
             composer_preview: false,
+            #[cfg(unix)]
             task_preview: false,
             #[cfg(unix)]
             task_draft: None,
@@ -626,15 +639,15 @@ impl AppState {
                 self.board_ui.pending_acks.clear();
                 self.board_ui.section = BoardSection::Discussion;
                 self.board_ui.participant = None;
+                self.board_ui.composer_preview = false;
+                self.board_ui.task_preview = false;
+                self.board_ui.composer_drag = None;
+                self.board_ui.composer_at_limit = false;
             }
             self.board_ui.viewing_archive = None;
             self.board_ui.toggled_messages.clear();
             self.board_ui.expanded_panel = false;
             self.board_ui.compose_extras_open = false;
-            self.board_ui.composer_preview = false;
-            self.board_ui.task_preview = false;
-            self.board_ui.composer_drag = None;
-            self.board_ui.composer_at_limit = false;
             self.board_ui.reply_to = None;
             self.board_ui.composer_to = edit("all");
             self.board_ui.composer_body = edit("");
@@ -710,10 +723,12 @@ impl AppState {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn board_toggle_composer_preview(&mut self, preview: bool) {
         self.board_ui.composer_preview = preview;
     }
 
+    #[cfg(unix)]
     pub(crate) fn board_toggle_task_preview(&mut self, preview: bool) {
         self.board_ui.task_preview = preview;
     }
@@ -738,10 +753,13 @@ impl AppState {
         } else {
             self.board_ui.expanded_panel = false;
             self.board_ui.compose_extras_open = false;
-            self.board_ui.composer_preview = false;
-            self.board_ui.task_preview = false;
-            self.board_ui.composer_drag = None;
-            self.board_ui.composer_at_limit = false;
+            #[cfg(unix)]
+            {
+                self.board_ui.composer_preview = false;
+                self.board_ui.task_preview = false;
+                self.board_ui.composer_drag = None;
+                self.board_ui.composer_at_limit = false;
+            }
         }
     }
 

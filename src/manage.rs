@@ -815,8 +815,11 @@ impl AppState {
                     if inspector.take().is_some() {
                         self.board_ui.expanded_panel = false;
                         self.board_ui.compose_extras_open = false;
-                        self.board_ui.composer_drag = None;
-                        self.board_ui.composer_at_limit = false;
+                        #[cfg(unix)]
+                        {
+                            self.board_ui.composer_drag = None;
+                            self.board_ui.composer_at_limit = false;
+                        }
                         self.net_ui.close_controls();
                         self.refocus_overview_graph();
                         return;
@@ -1161,8 +1164,11 @@ impl AppState {
         self.overview_drag = None;
         self.board_ui.expanded_panel = false;
         self.board_ui.compose_extras_open = false;
-        self.board_ui.composer_drag = None;
-        self.board_ui.composer_at_limit = false;
+        #[cfg(unix)]
+        {
+            self.board_ui.composer_drag = None;
+            self.board_ui.composer_at_limit = false;
+        }
         self.net_ui.close_controls();
         self.refocus_overview_graph();
     }

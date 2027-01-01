@@ -22,8 +22,12 @@ fn inactive_tab_menu_preserves_input_and_keyboard_uses_the_same_actions() {
     rt.state
         .session(active)
         .unwrap()
-        .send("printf 'MENU_%s\\n' READY\n");
-    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "MENU_READY")));
+        .send("printf '\\nMENU_%s\\n' READY\n");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "MENU_READY")),
+        "shell output before menu:\n{}",
+        screen(&rt.state)
+    );
     type_text(&mut rt, "printf MENU_PENDING");
     rt.ime(rune::Ime::Preedit("编辑".into(), None, Vec::new()));
     rt.frame(0.01);

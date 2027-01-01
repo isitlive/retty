@@ -68,7 +68,6 @@ pub(super) fn file_badge(ui: &Ui) -> Option<(usize, rune::Color)> {
     (total > 0).then(|| (total, file_mark(ui).unwrap_or(ui.accent)))
 }
 
-#[cfg(unix)]
 pub(super) fn badge_count_text(count: usize) -> String {
     if count > 99 {
         "99+".to_owned()
