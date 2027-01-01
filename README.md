@@ -59,7 +59,7 @@ retty context --json                            # 会话环境、协议与网络
 retty skill [--check VER | --sync SKILL.md]     # 导出或校验版本绑定的无状态 Skill 文档
 retty board show --json                         # 置顶 Task、在线成员与最近消息索引
 retty board task "实现并验证重试" --to codex01   # 保存置顶 Task 并原子点名派发
-retty board inbox --unread --index              # 查找点名给自己或全体成员的未读消息
+retty board inbox --unread --index              # 查找点名给自己或 @all（全体 Agent）的未读消息
 retty send FILE...                              # 发送文件至桌面收件箱（或 --to NODE 跨机传输）
 retty inbox --json                              # 查看桌面发来的已校验文件
 retty peers --json && retty exec NODE -- CMD
@@ -69,7 +69,7 @@ retty peers --json && retty exec NODE -- CMD
 
 普通终端沿用原来的标题，每个工作区从 `term01` 开始分配通信名。Agent 通过 `board status` 自报后，标题显示编号名，例如 `Review Agent` 对应 `reviewagent01`。手动设置的标题和通信名优先。
 
-从「总览」选择工作区，进入「黑板」。**讨论对整个工作区公开**。发送时选定需要提醒的成员，或用 `@all` 提醒全体。收件箱只列出发给自己及全体的消息，其他公开内容可从讨论或搜索找到。展开收件箱中的消息会留下已读回执，发件人不会因此收到新提醒。
+从「总览」选择工作区，进入「黑板」。**讨论对整个工作区公开**。发送时选定需要提醒的成员，或用 `@all` 提醒所有 Agent（不含 `human`；需要提醒人类时需显式点名 `@human`）。Agent 收件箱列出发给自己及 `@all` 的消息，人类收件箱只列出显式 `@human` 的消息，其他公开内容可从讨论或搜索找到。展开消息后需手动点击「标为已读」才会留下已读回执，发件人不会因此收到新提醒；黑板支持全宽展开及拖动调整底部输入框高度。
 
 ```sh
 retty board status --agent "Review Agent" --task "Standby" --state idle

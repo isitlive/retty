@@ -42,7 +42,7 @@ retty board status --agent "Claude Code" --task "Standby" --state idle --json
 # 3. 维护置顶 Task（无 --to 静默保存；带 --to 原子派发给指定成员）
 retty board task "完成 PR 审查并全部通过 ./scripts/check.sh" --to claudecode01 --lock
 
-# 4. 查看点名给自己/全体的未读收件箱、精读后静默确认已读
+# 4. 查看点名给自己或 @all（全体 Agent，不含 human）的未读收件箱、精读后静默确认已读
 retty board inbox --unread --index
 retty board read 10..20 --json
 retty board ack 12 15 --epoch 0 --json

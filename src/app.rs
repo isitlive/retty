@@ -293,6 +293,9 @@ pub struct AppState {
     pub(crate) overview_drag: Option<OverviewDrag>,
     /// On-demand Workspace Blackboard inspector state (never polled in the background).
     pub(crate) board_ui: crate::board::BoardPanelState,
+    /// Workspaces where the user explicitly turned off Blackboard in this session, preventing
+    /// live agent activity from auto-re-enabling it until turned back on manually.
+    pub(crate) blackboard_suppressed: HashSet<String>,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
     pub(crate) control_tab_dir: i8,
     /// Optional semantic target to highlight on the next Overview render (e.g. after spawning a node
@@ -495,13 +498,45 @@ pub(crate) struct OverviewDrag {
     pub card_h: f32,
     pub min_y: f32,
     pub max_y: f32,
-    /// Snapshot of sibling card vertical centers (top-to-bottom) captured at `Phase::Down`.
-    pub slot_centers: Vec<f32>,
-    /// Current logical slot index of the dragged item within `slot_centers`.
+    /// Top Y coordinate of the sibling group in canvas coordinates.
+    pub group_top_y: f32,
+    /// Vertical gap between consecutive sibling subtrees (`ROW_GAP` or `TREE_GAP`).
+    pub slot_gap: f32,
+    /// Live vertical subtree spans of each sibling slot (swapped in sync with reorders so
+    /// variable-height workspaces/machines never jitter or ping-pong).
+    pub slot_spans: Vec<f32>,
+    /// Current logical slot index of the dragged item within `slot_spans`.
     pub current_slot: usize,
     pub anchor_y: f32,
     pub active: bool,
     pub reordered: bool,
+}
+
+impl OverviewDrag {
+    /// Exact vertical center of sibling slot `slot` given the current `slot_spans` ordering.
+    pub(crate) fn slot_center(&self, slot: usize) -> f32 {
+        let mut y = self.group_top_y;
+        for (i, &span) in self.slot_spans.iter().enumerate() {
+            if i == slot {
+                return y + span * 0.5;
+            }
+            y += span + self.slot_gap;
+        }
+        y
+    }
+
+    /// Reorders `current_slot` by `delta` (`-1` or `+1`) and swaps its subtree span in sync.
+    pub(crate) fn swap_slot(&mut self, delta: isize) -> bool {
+        let Some(next) = self.current_slot.checked_add_signed(delta) else {
+            return false;
+        };
+        if next >= self.slot_spans.len() {
+            return false;
+        }
+        self.slot_spans.swap(self.current_slot, next);
+        self.current_slot = next;
+        true
+    }
 }
 
 /// Semantic node identity used to synchronize Overview keyboard selection across
@@ -821,6 +856,7 @@ impl AppState {
             vertical_tab_at_limit: false,
             overview_drag: None,
             board_ui: crate::board::BoardPanelState::default(),
+            blackboard_suppressed: HashSet::new(),
             control_tab_dir: 0,
             overview_select_hint: None,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),

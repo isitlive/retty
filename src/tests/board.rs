@@ -51,12 +51,16 @@ impl Workspace {
     }
 
     fn post(&self, c: &mut Client, to: &str, refs: &[&str]) -> u64 {
+        self.post_to(c, &[to], refs)
+    }
+
+    fn post_to(&self, c: &mut Client, to: &[&str], refs: &[&str]) -> u64 {
         c.board_post(
             self.page.clone(),
             BoardPostRequest {
                 from: "otter".into(),
                 session_id: None,
-                to: vec![to.into()],
+                to: to.iter().map(|s| (*s).to_owned()).collect(),
                 reply_to: None,
                 refs: refs.iter().map(|s| s.to_string()).collect(),
                 summary: "Inspect this change".into(),
@@ -75,9 +79,7 @@ impl Workspace {
         });
         let mut rt = runtime(state);
         rt.frame(0.);
-        rt.update(|s, _| s.inspect_page_in_overview(&self.page));
-        rt.frame(0.25);
-        press_button(&mut rt, "workspace-tab-board");
+        rt.update(|s, _| s.open_workspace_blackboard(&self.page));
         assert!(wait(&mut rt, |s| s.board_ui.watching()));
         rt.frame(0.2);
         rt
@@ -106,13 +108,21 @@ fn task_saves_silently_then_assigns_the_same_text_to_the_renamed_pty() {
     press_button(&mut rt, "board-copy-standby");
     rt.frame(0.2);
     assert!(rt.state.board_ui.snapshot.as_ref().unwrap().task.is_none());
-    press_button(&mut rt, "board-section-discussion");
+    press_button(&mut rt, "board-section-task");
     rt.frame(0.2);
-    press_button(&mut rt, "board-task-preview");
+    press_button(&mut rt, "board-new-task");
     rt.frame(0.2);
     assert!(rt.find("board-task-editor").is_some());
     rt.update(|s, _| s.board_task_body_field().text = body.into());
     rt.frame(0.2);
+    // Two-mode Markdown preview in Task editor renders Markdown without WYSIWYG.
+    press_button(&mut rt, "board-task-mode-preview");
+    rt.frame(0.1);
+    assert!(rt.find("board-task-preview-pane").is_some());
+    assert!(rt.find("board-task-body").is_none());
+    press_button(&mut rt, "board-task-mode-edit");
+    rt.frame(0.1);
+    assert!(rt.find("board-task-body").is_some());
     press_button(&mut rt, "board-task-save");
     assert!(wait(&mut rt, |s| s.board_ui.task_draft.is_none()
         && s.board_ui.snapshot.as_ref().is_some_and(|snap| snap
@@ -123,7 +133,7 @@ fn task_saves_silently_then_assigns_the_same_text_to_the_renamed_pty() {
     assert!(saved.messages.is_empty());
     assert_eq!(saved.task.as_ref().unwrap().updated_by, "human");
     rt.frame(0.2);
-    press_button(&mut rt, "board-task-preview");
+    press_button(&mut rt, "board-section-task");
     rt.frame(0.2);
     press_button(&mut rt, "board-task-edit");
     rt.frame(0.2);
@@ -173,7 +183,9 @@ fn stale_task_edits_keep_the_draft_and_cannot_clobber_newer_instructions() {
     let board = Workspace::new();
     let mut c = board.client();
     let mut rt = board.open();
-    press_button(&mut rt, "board-task-preview");
+    press_button(&mut rt, "board-section-task");
+    rt.frame(0.2);
+    press_button(&mut rt, "board-new-task");
     rt.frame(0.2);
     rt.update(|s, _| {
         s.board_task_body_field().text = "local draft".into();
@@ -291,10 +303,12 @@ fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
     let board = Workspace::new();
     let mut c = board.client();
     assert_eq!(board.post(&mut c, "human", &[]), 1);
-    for _ in 0..100 {
+    for _ in 0..99 {
         board.post(&mut c, "jade", &[]);
     }
-    let latest = board.post(&mut c, "all", &["#1", "src/app.rs:22"]);
+    // Agent-only `@all` broadcast must not enter human's inbox or unread count.
+    assert_eq!(board.post(&mut c, "all", &[]), 101);
+    let latest = board.post_to(&mut c, &["all", "human"], &["#1", "src/app.rs:22"]);
     assert_eq!(latest, 102);
     let mut rt = board.open();
     assert_eq!(
@@ -305,8 +319,18 @@ fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
         rt.state.board_ui.snapshot.as_ref().unwrap().human_unread,
         Some(2)
     );
+    assert!(rt.find("board-unread-101").is_none());
+    assert!(rt.find("board-human-read-101").is_none());
+    assert!(rt.find("board-msg-ack-101").is_none());
+    assert!(rt.find("board-readers-101").is_none());
+    // Unread post addressed to human renders its body & explicit "Mark read" button
+    // immediately without auto-acking.
     assert!(rt.find("board-unread-102").is_some());
-    press_button(&mut rt, "board-msg-toggle-102");
+    assert!(rt.find("board-human-read-102").is_none());
+    assert!(rt.find("board-msg-detail-102").is_some());
+    assert!(rt.find("board-msg-ack-102").is_some());
+    assert!(rt.find("board-ref-102-1").is_some());
+    press_button(&mut rt, "board-msg-ack-102");
     assert!(wait(&mut rt, |s| s
         .board_ui
         .snapshot
@@ -315,10 +339,24 @@ fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
         .human_unread
         == Some(1)));
     assert!(rt.find("board-unread-102").is_none());
+    assert!(rt.find("board-read-102").is_some());
+    assert!(rt.find("board-msg-ack-102").is_none());
     assert!(rt.find("board-readers-102").is_some());
-    assert!(rt.find("board-ref-102-1").is_some());
+    // Clicking `#1` jumps to the older page and shows `#1` without auto-acking.
     press_button(&mut rt, "board-ref-102-0");
-    assert!(wait(&mut rt, |s| s.board_ui.expanded_messages.contains(&1)));
+    assert!(wait(&mut rt, |s| s
+        .board_ui
+        .snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.messages.len() == 102)));
+    rt.frame(0.3);
+    assert!(rt.find("board-msg-detail-1").is_some());
+    assert_eq!(
+        rt.state.board_ui.snapshot.as_ref().unwrap().human_unread,
+        Some(1)
+    );
+    assert!(rt.find("board-msg-ack-1").is_some());
+    press_button(&mut rt, "board-msg-ack-1");
     assert!(wait(&mut rt, |s| s
         .board_ui
         .snapshot
@@ -328,6 +366,7 @@ fn inbox_only_acknowledges_opened_posts_and_follows_an_older_ref_in_place() {
         == Some(0)));
     rt.frame(0.4);
     assert!(rt.find("board-msg-detail-1").is_some());
+    assert!(rt.find("board-msg-ack-1").is_none());
     let rect = rt.presented("board-msg-toggle-1").unwrap().0;
     let bottom = rt.presented("board-composer").unwrap().0[1];
     assert!(
@@ -440,8 +479,7 @@ fn live_updates_keep_the_draft_and_reset_reply_identity_on_a_new_round() {
     let mut c = board.client();
     board.post(&mut c, "human", &[]);
     let mut rt = board.open();
-    press_button(&mut rt, "board-msg-toggle-1");
-    rt.frame(0.1);
+    // Direct `@human` posts are expanded by default; Reply is ready immediately.
     press_button(&mut rt, "board-msg-reply-1");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "otter");
@@ -457,9 +495,12 @@ fn live_updates_keep_the_draft_and_reset_reply_identity_on_a_new_round() {
         == 2));
     assert_eq!(rt.state.board_ui.reply_to, Some(1));
     assert_eq!(rt.state.board_ui.composer_body.text, "Review complete");
+    // Adding refs opens inline composer extras without hiding the conversation.
     press_button(&mut rt, "board-add-ref");
     rt.frame(0.2);
-    assert_eq!(rt.state.board_ui.section, BoardSection::Compose);
+    assert_eq!(rt.state.board_ui.section, BoardSection::Discussion);
+    assert!(rt.state.board_ui.compose_extras_open);
+    assert!(rt.find("board-msg-card-1").is_some());
     assert!(rt.find("board-composer-refs").is_some());
     rt.update(|s, _| s.board_composer_refs_field().text = "#2\nsrc/ui/board.rs:42".into());
     rt.frame(0.2);
@@ -515,7 +556,7 @@ fn live_updates_keep_the_draft_and_reset_reply_identity_on_a_new_round() {
         .as_ref()
         .is_some_and(|b| b.epoch != snap.epoch && b.latest_seq == 1)));
     assert!(rt.state.board_ui.reply_to.is_none());
-    assert!(rt.state.board_ui.expanded_messages.is_empty());
+    assert!(rt.state.board_ui.toggled_messages.is_empty());
     assert_eq!(rt.state.board_ui.composer_body.text, "Keep my draft");
     assert_eq!(rt.state.board_ui.composer_refs.text, " src/board.rs:74");
 }
@@ -567,28 +608,39 @@ fn latest_post_and_composer_fit_short_desktop_and_narrow_viewports() {
                 .unwrap_or_else(|| panic!("missing {key} at {width}"))
                 .0
         };
-        let bar = rect("board-status-bar");
         let latest = rect("board-msg-card-6");
         let footer = rect("board-composer");
+        // Chronological order: latest post sits below #5 and right above composer.
         assert!(
-            bar[1] + bar[3] <= latest[1],
-            "bar {bar:?} latest {latest:?}"
+            latest[1] > rect("board-msg-card-5")[1],
+            "latest #6 should appear below #5 in chronological feed"
         );
         assert!(
-            latest[1] + latest[3] <= footer[1],
-            "latest {latest:?} footer {footer:?}"
+            latest[1] + latest[3] <= footer[1] + 1.,
+            "latest {latest:?} footer {footer:?} at {width}x{height}"
         );
-        assert!(rect("board-msg-card-5")[1] > latest[1]);
-        for key in [
+        let mut required = vec![
             "board-section-discussion",
             "board-section-inbox",
+            "board-section-task",
             "board-section-members",
             "board-section-setup",
-            "board-task-preview",
             "board-more",
             "board-composer-body",
             "board-composer-send",
-        ] {
+        ];
+        if width >= 760. {
+            required.push("board-nav-rail");
+        } else {
+            let bar = rect("board-status-bar");
+            if height >= 700. {
+                assert!(
+                    bar[1] + bar[3] <= latest[1],
+                    "bar {bar:?} latest {latest:?} at {width}x{height}"
+                );
+            }
+        }
+        for key in required {
             let r = rect(key);
             assert!(
                 r[0] >= 0.
@@ -599,6 +651,10 @@ fn latest_post_and_composer_fit_short_desktop_and_narrow_viewports() {
                 "{key} {r:?} at {width} x {height}"
             );
         }
+        assert!(rt.find("board-composer-resize").is_some());
+        // Direct `#seq` ref quote on #6 and reverse backlink on #3 are both present.
+        assert!(rt.find("board-ref-6-0").is_some());
+        assert!(rt.find("board-backlink-3-6").is_some());
         press_button(&mut rt, "board-section-members");
         rt.frame(0.25);
         assert!(rt.find("board-task-review01").is_some());
@@ -610,6 +666,88 @@ fn latest_post_and_composer_fit_short_desktop_and_narrow_viewports() {
         assert!(rt.find("board-msg-card-5").is_some());
         assert!(rt.find("board-msg-card-6").is_none());
     }
+}
+
+#[test]
+fn blackboard_opens_full_two_column_toggles_split_and_drags_composer_height() {
+    let mut state = AppState::with_config(local_config());
+    SCENES
+        .iter()
+        .find(|(name, _)| *name == "board-zh")
+        .unwrap()
+        .1(&mut state);
+    let mut rt = runtime(state);
+    rt.set_viewport((1280., 800.), 1.);
+    rt.frame(0.4);
+    rt.frame(0.4);
+
+    // Blackboard opens full-width with Retty's unified left navigation rail + centered timeline.
+    assert!(rt.state.board_ui.expanded_panel);
+    assert!(rt.find("overview-graph-card").is_none());
+    assert!(rt.find("board-nav-rail").is_some());
+    assert!(rt.find("board-to-chips").is_some());
+    // Long agent-to-agent post (#4) folds by default; unread `@human` post (#6) is open by default.
+    assert!(rt.find("board-msg-detail-4").is_none());
+    assert!(rt.find("board-msg-detail-6").is_some());
+    assert!(rt.find("board-msg-ack-6").is_some());
+
+    // Two-mode Markdown composer switches cleanly between raw Edit and rendered Preview.
+    rt.update(|s, _| {
+        s.board_composer_body_field().text = "## Preview check\n![img](a.png)".into();
+    });
+    rt.frame(0.1);
+    press_button(&mut rt, "board-composer-mode-preview");
+    rt.frame(0.1);
+    assert!(rt.find("board-composer-preview").is_some());
+    assert!(rt.find("board-composer-body").is_none());
+    press_button(&mut rt, "board-composer-mode-edit");
+    rt.frame(0.1);
+    assert!(rt.find("board-composer-body").is_some());
+
+    let full_detail = rt.presented("overview-machine-detail").unwrap().0;
+    assert!(
+        full_detail[2] > 1200.,
+        "expected full-width default blackboard, got width {}",
+        full_detail[2]
+    );
+
+    // Clicking toggle restores wide split view beside Overview; clicking again re-expands.
+    press_button(&mut rt, "board-expand-toggle");
+    rt.frame(0.5);
+    rt.frame(0.5);
+    assert!(!rt.state.board_ui.expanded_panel);
+    assert!(rt.find("overview-graph-card").is_some());
+    let split_detail = rt.presented("overview-machine-detail").unwrap().0;
+    assert!(
+        split_detail[2] > 680. && split_detail[2] < 1000.,
+        "expected wide split blackboard panel, got width {}",
+        split_detail[2]
+    );
+    press_button(&mut rt, "board-expand-toggle");
+    rt.frame(0.5);
+    rt.frame(0.5);
+    assert!(rt.state.board_ui.expanded_panel);
+
+    // Dragging the composer resize handle upward expands the input box height live.
+    let before_h = rt.presented("board-body-scroll").unwrap().0[3];
+    let (rx, ry) = rt.find("board-composer-resize").unwrap();
+    rt.pointer_move(rx, ry);
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx, ry - 140.);
+    rt.pointer_up(rx, ry - 140.);
+    rt.frame(0.2);
+    let after_h = rt.presented("board-body-scroll").unwrap().0[3];
+    assert!(
+        after_h > before_h + 120.,
+        "dragging resize handle up should enlarge composer: before={before_h} after={after_h}"
+    );
+
+    // Top-left "Back to Overview" button on the full-window Blackboard card returns to Overview.
+    assert!(rt.find("detail-panel-back").is_some());
+    press_button(&mut rt, "detail-panel-back");
+    rt.frame(0.3);
+    assert!(rt.find("overview-graph-card").is_some());
+    assert!(rt.find("overview-machine-detail").is_none());
 }
 
 #[test]

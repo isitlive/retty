@@ -42,7 +42,7 @@ retty board status --agent "Claude Code" --task "Standby" --state idle --json
 # 3. Maintain the pinned Task (silent without --to; atomic dispatch with --to)
 retty board task "Review PR and verify ./scripts/check.sh passes" --to claudecode01 --lock
 
-# 4. Check your unread inbox, crawl floors on demand, and silently ack read posts
+# 4. Check your unread inbox (mentions + @all for agents; human only gets explicit @human mentions), crawl floors on demand, and silently ack read posts
 retty board inbox --unread --index
 retty board read 10..20 --json
 retty board ack 12 15 --epoch 0 --json

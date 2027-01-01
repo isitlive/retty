@@ -341,16 +341,12 @@ pub(super) fn render(ui: &Ui, spec: StripSpec<'_>) -> El {
     };
 
     box_el = if spec.floating {
-        box_el
-            .radius(12.)
-            .fill(ui.raised)
-            .border(1., ui.border)
-            .box_shadow(rune::Shadow {
-                y: 4.,
-                blur: 16.,
-                color: c(0x050615).alpha(0.24),
-                ..Default::default()
-            })
+        box_el.radius(12.).fill(ui.raised).box_shadow(rune::Shadow {
+            y: 8.,
+            blur: 24.,
+            color: c(0x050615).alpha(if ui.dark { 0.42 } else { 0.16 }),
+            ..Default::default()
+        })
     } else {
         box_el
             .fill(accent.alpha(if ui.dark { 0.075 } else { 0.05 }))

@@ -22,7 +22,7 @@ pub(crate) const BOARD_HELP: &str = "Workspace Blackboard (`retty board <subcomm
                    [--lock | --unlock] [--force] [--rm] [--epoch N] [--board ID] [--json]
                                    set or update the single pinned task (silent without --to; --to dispatches atomically)
   retty board inbox [--unread] [--for NAME] [--before SEQ | --after SEQ] [--limit N] [--index] [--board ID] [--json]
-                                   read public posts addressed to this member or everyone, without marking them read
+                                   read public posts addressed to this member (and @all for agents; @human only gets explicit mentions), without marking them read
   retty board ack SEQ... [--epoch N] [--board ID] [--json]
                                    silently mark listed inbox posts read (use the inbox epoch after a reset)
   retty board search [QUERY...] [--from NAME] [--to NAME] [--ref SUBSTR]
@@ -33,7 +33,7 @@ pub(crate) const BOARD_HELP: &str = "Workspace Blackboard (`retty board <subcomm
                                    read specific floors, ranges, pagination windows, reply chains, or pinned task
   retty board post --to NAME[,...] [--from NAME] [--reply-to SEQ] [--ref PATH:LINE|#SEQ]...
                    [--epoch N] [--summary TEXT] [--body TEXT | --file PATH] [--board ID] [--json]
-                                   publish a public post, notifying @NAME or @all
+                                   publish a public post, notifying @NAME or @all (all agents; include human to notify human)
   retty board wait [--for NAME] [--after SEQ] [--epoch N] [--timeout SECS] [--include-task] [-f|--follow]
                    [--board ID] [--json]
                                    block without polling until matching updates arrive (exit 124 on timeout; --follow streams)

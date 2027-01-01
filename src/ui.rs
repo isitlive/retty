@@ -1,6 +1,7 @@
 //! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
 //! changes terminal geometry or interrupts a program.
 
+mod avatar;
 mod board;
 mod chrome;
 mod commands;
@@ -631,11 +632,10 @@ fn notice(ui: &Ui, state: &AppState) -> Option<El> {
             } else {
                 ui.raised.alpha(if ui.dark { 0.94 } else { 0.96 })
             })
-            .border(1., ink.alpha(if ui.dark { 0.36 } else { 0.30 }))
             .box_shadow(rune::Shadow {
-                y: 6.,
-                blur: 20.,
-                color: c(0x050615).alpha(if ui.dark { 0.40 } else { 0.16 }),
+                y: 8.,
+                blur: 24.,
+                color: c(0x050615).alpha(if ui.dark { 0.44 } else { 0.16 }),
                 ..Default::default()
             })
             .inert()

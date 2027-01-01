@@ -75,68 +75,68 @@ def run(tmp):
         assert updated["agent_active"] and updated["handle"] == member["handle"], updated
         ui.capture("agent-title")
         board("post", "--to", "human", "--body", "Review the test run", "--ref", "src/board.rs:72")
-        board("post", "--to", "fern", "--body", "Check the shared file queue")
-        board("post", "--to", "all", "--body", "All checks ready", "--ref", "#3")
+        board("post", "--to", "all", "--body", "Check the shared file queue")
+        board("post", "--to", "all,human", "--body", "All checks ready", "--ref", "#3")
         assert snapshot()["human_unread"] == 2
 
         # Centers in a 1280 × 800 window with one workspace and one shell.
         ui.click(30, 22)
         ui.capture("board-overview")
         ui.click(545, 403)
-        ui.click(976, 120)
+        ui.click(1008, 120)
         ui.capture("board-posts")
-        ui.click(907, 160)  # Inbox
-        ui.click(969, 249)  # Broadcast
-        wait_for(lambda: snapshot()["human_unread"] == 1, "open addressed post")
+        ui.click(85, 190)  # For me (explicit @human mentions only)
+        assert snapshot()["human_unread"] == 2
         ui.capture("board-inbox")
-        ui.click(865, 295)  # Jump from #5 to #3
-        wait_for(lambda: snapshot()["human_unread"] == 0, "open referenced post")
+        ui.click(584, 396)  # Mark #5 read manually
+        wait_for(lambda: snapshot()["human_unread"] == 1, "mark #5 read")
+        ui.click(480, 335)  # Jump from #5 ref to #3 (must NOT auto-ack #3)
         ui.capture("board-jump")
+        assert snapshot()["human_unread"] == 1
+        ui.click(584, 228)  # Mark #3 read manually
+        wait_for(lambda: snapshot()["human_unread"] == 0, "mark #3 read")
         assert [m["seq"] for m in snapshot()["messages"] if m.get("read_by")] == [3, 5]
-        ui.click(877, 590)
+        ui.click(430, 228)  # Reply to #3
         ui.type_text("review ready")
         board("post", "--to", "human", "--body", "A new post during editing")
         ui.capture("board-drafting")
-        ui.click(1226, 770)
+        ui.click(1090, 762)  # Send
         wait_for(lambda: snapshot()["latest_seq"] == 7, "post a reply")
         sent = snapshot()["messages"][-1]
         assert sent["from"] == "human" and sent["to"] == [member["handle"]], sent
         assert "kind" not in sent and sent["reply_to"] == 3, sent
         assert sent["body"] == "review ready" and snapshot()["human_unread"] == 1
-        ui.click(960, 161)
-        ui.capture("board-members")
-        print("PASS  public inbox, silent receipts, reference and draft during live update")
+        print("PASS  public inbox, manual receipts, reference and draft during live update")
 
         # Copy the shared standby prompt, then paste it into an isolated task to
         # verify its actual clipboard payload without invoking an external agent.
-        ui.click(1030, 161)  # Setup
+        ui.click(85, 342)  # Agent setup
         ui.capture("board-setup")
-        ui.click(1044, 262)
+        ui.click(600, 192)  # Copy standby prompt
         wait_for(ui.clipboard_ready, "standby prompt on clipboard")
-        ui.click(850, 160)  # Posts
-        ui.click(940, 198)  # Pinned Task
+        ui.click(85, 268)  # Task
         ui.capture("board-task")
-        ui.click(1197, 248)  # Edit or assign
+        ui.click(1080, 152)  # Edit or assign
         ui.capture("board-editor")
-        ui.click(974, 253)
+        ui.click(520, 320)
         ui.keys("Control_L", "a")
         ui.keys("Control_L", "v")
         ui.capture("board-prompt-paste")
-        ui.click(1229, 769)  # Save without a recipient
+        ui.click(1080, 762)  # Save without a recipient
         wait_for(lambda: snapshot()["latest_seq"] == 8, "silent task save")
         silent = snapshot()
         prompt = silent["task"]["body"]
         assert "RETTY_CLI" in prompt and "inbox" in prompt and "paused" in prompt, prompt
         assert len(silent["messages"]) == 5
-        ui.click(940, 198)
-        ui.click(1197, 248)
-        ui.click(974, 253)
+        ui.click(85, 268)  # Task
+        ui.click(1080, 152)  # Edit or assign
+        ui.click(520, 320)
         ui.keys("Control_L", "a")
         ui.type_text("check the files")
         ui.capture("board-edit-dispatch")
-        ui.click(967, 593)  # The one live agent
+        ui.click(485, 598)  # The one live agent assignee chip
         ui.capture("board-assignee")
-        ui.click(1207, 769)
+        ui.click(1080, 766)  # Save and assign
         wait_for(lambda: snapshot()["latest_seq"] == 9, "targeted task save")
         assigned = snapshot()
         post = assigned["messages"][-1]

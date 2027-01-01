@@ -105,11 +105,21 @@ pub struct BoardMessage {
     read_sessions: BTreeMap<usize, crate::SessionId>,
 }
 
+fn is_human(name: &str) -> bool {
+    name.eq_ignore_ascii_case("human")
+}
+
+fn target_matches(to: &[String], recipient: &str) -> bool {
+    // `@all` broadcasts to agents only; `human` must be mentioned explicitly.
+    let broadcast_applies = !is_human(recipient);
+    to.iter().any(|t| {
+        t.eq_ignore_ascii_case(recipient)
+            || (broadcast_applies && t.eq_ignore_ascii_case(BROADCAST_RECIPIENT))
+    })
+}
+
 fn addressed_to(from: &str, to: &[String], recipient: &str) -> bool {
-    !from.eq_ignore_ascii_case(recipient)
-        && to.iter().any(|t| {
-            t.eq_ignore_ascii_case(recipient) || t.eq_ignore_ascii_case(BROADCAST_RECIPIENT)
-        })
+    !from.eq_ignore_ascii_case(recipient) && target_matches(to, recipient)
 }
 
 impl BoardMessage {
@@ -137,10 +147,11 @@ impl BoardMessage {
         if let Some((name, _)) = self.recipient_sessions.iter().find(|(_, sid)| **sid == id) {
             return Some(name);
         }
+        let broadcast_applies = !is_human(reader.name);
         self.to
             .iter()
             .any(|name| {
-                name.eq_ignore_ascii_case(BROADCAST_RECIPIENT)
+                (broadcast_applies && name.eq_ignore_ascii_case(BROADCAST_RECIPIENT))
                     || (name.eq_ignore_ascii_case(reader.name)
                         && !self.recipient_sessions.contains_key(name))
             })
@@ -415,7 +426,7 @@ pub struct BoardReadQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub index_only: bool,
-    /// Select direct mentions plus broadcasts before applying pagination.
+    /// Select direct mentions (plus `@all` broadcasts for agents) before applying pagination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_for: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -776,10 +787,20 @@ impl PersistedBoard {
                     .any(|&idx| idx >= msg.read_by.len())
                 || msg.read_by.iter().enumerate().any(|(idx, name)| {
                     let session = msg.read_sessions.get(&idx).copied();
+                    // Boards persisted before `@all` became agent-only may still hold a
+                    // `human` receipt on an older broadcast post. Keep them readable.
+                    let legacy_human_broadcast = session.is_none()
+                        && is_human(name)
+                        && !is_human(&msg.from)
+                        && msg
+                            .to
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(BROADCAST_RECIPIENT));
                     check_reader(name).is_err()
-                        || msg.addressed_as(Reader { name, session }) != Some(name.as_str())
+                        || (!legacy_human_broadcast
+                            && msg.addressed_as(Reader { name, session }) != Some(name.as_str()))
                         || match session {
-                            Some(id) => name.eq_ignore_ascii_case("human") || !sessions.insert(id),
+                            Some(id) => is_human(name) || !sessions.insert(id),
                             None => !readers.insert(name.to_ascii_lowercase()),
                         }
                 })
@@ -2186,9 +2207,7 @@ impl BoardStore {
                     continue;
                 }
                 if let Some(to) = query.to.as_deref()
-                    && !msg.to.iter().any(|r| {
-                        r.eq_ignore_ascii_case(to) || r.eq_ignore_ascii_case(BROADCAST_RECIPIENT)
-                    })
+                    && !target_matches(&msg.to, to)
                 {
                     continue;
                 }
@@ -3035,14 +3054,13 @@ mod tests {
         assert_eq!(snap.messages[1].read_by, ["jade"]);
         assert!(snap.messages[2].read_by.is_empty() && snap.messages[3].read_by.is_empty());
         assert_eq!(snap.agent_rounds, 5);
-        assert_eq!(snap.human_unread, Some(2));
-        assert_eq!(store.acknowledge(board, "human", epoch, &[2]).unwrap(), [2]);
-        assert_eq!(
+        assert_eq!(snap.human_unread, Some(0));
+        assert!(inbox("human", false, None).messages.is_empty());
+        assert!(
             store
-                .show(board, None, false, false, None)
+                .acknowledge(board, "human", epoch, &[2, 4])
                 .unwrap()
-                .human_unread,
-            Some(1)
+                .is_empty()
         );
         assert!(!waiter.has_changed().unwrap());
 
@@ -3068,6 +3086,187 @@ mod tests {
         post("otter", "jade", None, vec![]).unwrap();
         assert!(store.acknowledge(board, "jade", epoch, &[1]).is_err());
         assert_eq!(inbox("jade", true, None).messages.len(), 1);
+    }
+
+    #[test]
+    fn broadcast_all_targets_agents_only_and_requires_explicit_human_mention() {
+        let (dir, store) = temp_store();
+        let board = "ws-human-signal";
+        let post = |from: &str, to: &[&str]| {
+            store
+                .post(
+                    board,
+                    BoardPostRequest {
+                        from: from.into(),
+                        session_id: None,
+                        to: to.iter().map(|s| (*s).to_owned()).collect(),
+                        reply_to: None,
+                        refs: Vec::new(),
+                        summary: format!("{from} -> {}", to.join(",")),
+                        body: "details".into(),
+                    },
+                )
+                .unwrap()
+                .message
+                .seq
+        };
+        let inbox = |name: &str, unread_only: bool| {
+            store
+                .read(
+                    board,
+                    &BoardReadQuery {
+                        inbox_for: Some(name.into()),
+                        unread_only,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let wait_for = |name: &str, after: u64| {
+            store
+                .poll_wait(
+                    board,
+                    &BoardWaitRequest {
+                        recipient: name.into(),
+                        epoch: None,
+                        after: Some(after),
+                        timeout_secs: 1,
+                        include_task: false,
+                    },
+                    None,
+                    after,
+                    0,
+                )
+                .unwrap()
+        };
+        let search_to = |to: &str| {
+            store
+                .search(
+                    board,
+                    &BoardSearchQuery {
+                        to: Some(to.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .message_hits
+                .into_iter()
+                .map(|h| h.seq)
+                .collect::<Vec<_>>()
+        };
+
+        // 1. `@all` wakes agents only and never reaches `human`.
+        let s1 = post("otter", &["all"]);
+        assert_eq!(s1, 1);
+        let snap = store.show(board, None, false, false, None).unwrap();
+        assert_eq!(snap.human_unread, Some(0));
+        assert!(!snap.messages[0].in_inbox("human"));
+        assert!(!snap.messages[0].unread_for("human"));
+        assert!(snap.messages[0].in_inbox("jade"));
+        assert!(snap.messages[0].unread_for("jade"));
+        assert!(inbox("human", false).messages.is_empty());
+        assert_eq!(inbox("jade", true).messages.len(), 1);
+        assert!(wait_for("human", 0).is_none());
+        assert_eq!(wait_for("jade", 0).unwrap().messages[0].seq, 1);
+        assert!(
+            store
+                .acknowledge(board, "human", 0, &[1])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(search_to("human"), Vec::<u64>::new());
+        assert_eq!(search_to("jade"), vec![1]);
+        assert_eq!(search_to("all"), vec![1]);
+
+        // 2. Explicit `@human` reaches `human` only, not unrelated agents.
+        let s2 = post("otter", &["human"]);
+        assert_eq!(s2, 2);
+        assert_eq!(
+            store
+                .show(board, None, false, false, None)
+                .unwrap()
+                .human_unread,
+            Some(1)
+        );
+        assert_eq!(
+            inbox("human", true)
+                .messages
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(wait_for("human", 0).unwrap().messages[0].seq, 2);
+        assert!(wait_for("jade", 1).is_none());
+
+        // 3. `@all,@human` reaches both agents and `human`.
+        let s3 = post("otter", &["all", "human"]);
+        assert_eq!(s3, 3);
+        let snap = store.show(board, None, false, false, None).unwrap();
+        assert_eq!(snap.human_unread, Some(2));
+        assert!(snap.messages[2].in_inbox("human"));
+        assert!(snap.messages[2].in_inbox("jade"));
+        assert_eq!(wait_for("human", 2).unwrap().messages[0].seq, 3);
+        assert_eq!(wait_for("jade", 2).unwrap().messages[0].seq, 3);
+        assert_eq!(search_to("human"), vec![2, 3]);
+        assert_eq!(search_to("jade"), vec![1, 3]);
+
+        // Human ack only records receipts on posts explicitly mentioning `human`.
+        assert_eq!(
+            store.acknowledge(board, "human", 0, &[1, 2, 3]).unwrap(),
+            vec![2, 3]
+        );
+        assert_eq!(
+            store
+                .show(board, None, false, false, None)
+                .unwrap()
+                .human_unread,
+            Some(0)
+        );
+
+        // 4. Human posting `@all` notifies agents and does not notify human.
+        let s4 = post("human", &["all"]);
+        assert_eq!(s4, 4);
+        assert_eq!(
+            store
+                .show(board, None, false, false, None)
+                .unwrap()
+                .human_unread,
+            Some(0)
+        );
+        assert!(wait_for("human", 3).is_none());
+        assert_eq!(wait_for("jade", 3).unwrap().messages[0].seq, 4);
+
+        // 5. Legacy persisted schema-v2 boards with `human` in `read_by` on an `@all` post
+        //    must still load cleanly without entering `corrupt_blocked`.
+        let path = store.board_file(board).unwrap();
+        drop(store);
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        persisted["messages"][0]["read_by"] = serde_json::json!(["human"]);
+        fs::write(&path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+        let reopened = BoardStore::open(&dir.path().join("daemon.sock"));
+        let snap = reopened.show(board, None, false, false, None).unwrap();
+        assert_eq!(snap.human_unread, Some(0));
+        assert_eq!(snap.messages[0].read_by, ["human"]);
+        assert!(
+            reopened
+                .acknowledge(board, "human", 0, &[1])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Self-receipt by human on a human-authored `@all` post remains invalid data.
+        persisted["messages"][3]["read_by"] = serde_json::json!(["human"]);
+        fs::write(&path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+        let damaged = BoardStore::open(&dir.path().join("daemon.sock"));
+        assert_eq!(
+            damaged
+                .show(board, None, false, false, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

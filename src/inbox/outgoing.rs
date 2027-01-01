@@ -512,6 +512,7 @@ impl Inbox {
         let query = self.query.text.trim().to_lowercase();
         self.sent.iter().filter(move |record| {
             (self.filter != Filter::Pending || matches!(record.status, Delivery::Sending { .. }))
+                && self.matches_machine_filter(&record.host, &record.machine)
                 && (query.is_empty()
                     || record.name.to_lowercase().contains(&query)
                     || record.machine.to_lowercase().contains(&query))

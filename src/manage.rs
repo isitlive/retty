@@ -775,6 +775,10 @@ impl AppState {
                         self.inbox.clear_search();
                         return;
                     }
+                    if self.inbox.machine_filter.is_some() {
+                        self.inbox.select_machine_filter(None);
+                        return;
+                    }
                     self.close_panel();
                     return;
                 }
@@ -785,7 +789,34 @@ impl AppState {
                         self.refocus_overview_graph();
                         return;
                     }
+                    if matches!(inspector, Some(OverviewInspector::Page(_)))
+                        && self.board_ui.tab == crate::board::WorkspaceInspectorTab::Blackboard
+                    {
+                        #[cfg(unix)]
+                        if self.board_ui.viewing_archive.is_some() {
+                            self.board_close_archive();
+                            return;
+                        }
+                        #[cfg(unix)]
+                        if matches!(
+                            self.board_ui.section,
+                            crate::board::BoardSection::Setup | crate::board::BoardSection::Manage
+                        ) || (self.board_ui.section == crate::board::BoardSection::Task
+                            && self.board_ui.task_draft.is_none())
+                        {
+                            self.board_select_section(crate::board::BoardSection::Discussion);
+                            return;
+                        }
+                        if self.board_ui.compose_extras_open {
+                            self.board_ui.compose_extras_open = false;
+                            return;
+                        }
+                    }
                     if inspector.take().is_some() {
+                        self.board_ui.expanded_panel = false;
+                        self.board_ui.compose_extras_open = false;
+                        self.board_ui.composer_drag = None;
+                        self.board_ui.composer_at_limit = false;
                         self.net_ui.close_controls();
                         self.refocus_overview_graph();
                         return;
@@ -1128,6 +1159,10 @@ impl AppState {
         self.overview_detail_drag = None;
         self.overview_detail_at_limit = false;
         self.overview_drag = None;
+        self.board_ui.expanded_panel = false;
+        self.board_ui.compose_extras_open = false;
+        self.board_ui.composer_drag = None;
+        self.board_ui.composer_at_limit = false;
         self.net_ui.close_controls();
         self.refocus_overview_graph();
     }
@@ -1196,6 +1231,7 @@ impl AppState {
             self.open_control_tab(OverviewTab::Inbox);
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
+            self.inbox.select_machine_filter(None);
             self.inbox.fetch_open = false;
             self.inbox.path_open = false;
             self.inbox.fetch_error = None;

@@ -327,15 +327,14 @@ fn surface(state: &HudState, label: String) -> El {
         .center_y()
         .cursor(rune::Cursor::Pointer)
         .fill(p.panel_bg)
-        .hover(p.raised)
-        .border(1., p.border);
+        .hover(p.raised);
     if state.solid_stack {
         return card;
     }
     card.radius(12.).box_shadow(Shadow {
-        y: 6.,
-        blur: 18.,
-        color: Color::srgb(0x050615).alpha(if p.dark { 0.34 } else { 0.14 }),
+        y: 8.,
+        blur: 22.,
+        color: Color::srgb(0x050615).alpha(if p.dark { 0.42 } else { 0.16 }),
         ..Default::default()
     })
 }

@@ -1,8 +1,9 @@
 //! Lightweight Rune-native Markdown renderer for the Blackboard task and expanded posts.
 //!
-//! Pure UI projection (zero I/O, zero WebView): renders headings, fenced code blocks,
-//! blockquotes, unordered/ordered lists, task checkboxes, horizontal rules, and clean
-//! wrapped paragraphs with inline code/bold readability.
+//! Strictly single-modality (text + references only, zero WebView, zero image loading or rendering):
+//! renders headings, fenced code blocks, blockquotes, unordered/ordered lists, task checkboxes,
+//! horizontal rules, and clean wrapped paragraphs. Any Markdown image syntax `![alt](target)` is
+//! normalized into an explicit text-only reference label and never rendered as an image.
 
 #[cfg(unix)]
 use super::*;
@@ -27,11 +28,41 @@ pub(super) enum MdBlock {
     Paragraph(String),
 }
 
+/// Single-modality text normalization: strips bold `**...**` markers and converts any
+/// Markdown image syntax `![alt](target)` into a plain text reference (never rendering images).
 fn strip_inline_markers(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        // Strictly single-modality: never embed/render images; surface as a plain text reference.
+        if i + 1 < chars.len()
+            && chars[i] == '!'
+            && chars[i + 1] == '['
+            && let Some(close_bracket) = chars[i + 2..].iter().position(|&c| c == ']')
+        {
+            let after_bracket = i + 2 + close_bracket + 1;
+            if after_bracket < chars.len()
+                && chars[after_bracket] == '('
+                && let Some(close_paren) = chars[after_bracket + 1..].iter().position(|&c| c == ')')
+            {
+                let alt: String = chars[i + 2..i + 2 + close_bracket].iter().collect();
+                let target: String = chars[after_bracket + 1..after_bracket + 1 + close_paren]
+                    .iter()
+                    .collect();
+                let alt = alt.trim();
+                let target = target.trim();
+                if !alt.is_empty() && !target.is_empty() {
+                    out.push_str(&format!("[ref: {alt} ({target})]"));
+                } else if !target.is_empty() {
+                    out.push_str(&format!("[ref: {target}]"));
+                } else if !alt.is_empty() {
+                    out.push_str(&format!("[ref: {alt}]"));
+                }
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
         if i + 1 < chars.len()
             && chars[i] == '*'
             && chars[i + 1] == '*'
@@ -219,7 +250,7 @@ fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
                 .shrink()
                 .child(
                     text(trimmed[1..trimmed.len() - 1].to_owned())
-                        .font(label_font(12., 480.).mono())
+                        .font(label_font(12.5, 480.).mono())
                         .color(ui.foreground)
                         .w_full()
                         .wrap_anywhere(),
@@ -236,24 +267,24 @@ fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
         let tail = strip_inline_markers(&rest[end + 2..]);
         if tail.trim().is_empty() {
             return text(lead.to_owned())
-                .font(label_font(12.5, 650.))
+                .font(label_font(13.5, 650.))
                 .color(ui.foreground)
                 .w_full()
                 .wrap_anywhere();
         }
         return col()
             .w_full()
-            .gap(2.)
+            .gap(3.)
             .child(
                 text(lead.to_owned())
-                    .font(label_font(12.5, 640.))
+                    .font(label_font(13.5, 640.))
                     .color(ui.foreground)
                     .w_full()
                     .wrap_anywhere(),
             )
             .child(
                 text(tail.trim_start_matches([':', '：', ' ']).to_owned())
-                    .font(label_font(12.5, 450.))
+                    .font(label_font(13.5, 450.))
                     .color(base_color)
                     .w_full()
                     .wrap_anywhere(),
@@ -261,7 +292,7 @@ fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
     }
 
     text(strip_inline_markers(trimmed))
-        .font(label_font(12.5, 450.))
+        .font(label_font(13.5, 450.))
         .color(base_color)
         .w_full()
         .wrap_anywhere()
@@ -270,16 +301,16 @@ fn render_inline_text(ui: &Ui, raw: &str, base_color: rune::Color) -> El {
 #[cfg(unix)]
 pub(super) fn render_markdown(ui: &Ui, key_prefix: &str, source: &str) -> El {
     let blocks = parse_markdown(source);
-    let mut root = col().key(format!("{key_prefix}-md")).w_full().gap(6.);
+    let mut root = col().key(format!("{key_prefix}-md")).w_full().gap(8.);
     for (idx, block) in blocks.into_iter().enumerate() {
         let key = format!("{key_prefix}-md-{idx}");
         let el =
             match block {
                 MdBlock::Heading { level, text: title } => {
                     let (size, weight) = match level {
-                        1 => (14.5, 680.),
-                        2 => (13.5, 660.),
-                        _ => (12.8, 640.),
+                        1 => (16., 680.),
+                        2 => (14.5, 660.),
+                        _ => (13.5, 640.),
                     };
                     text(title)
                         .key(key)
@@ -292,22 +323,22 @@ pub(super) fn render_markdown(ui: &Ui, key_prefix: &str, source: &str) -> El {
                     let mut box_el = col()
                         .key(key)
                         .w_full()
-                        .px(10.)
-                        .py(8.)
-                        .gap(4.)
+                        .px(12.)
+                        .py(9.)
+                        .gap(5.)
                         .radius(6.)
                         .fill(ui.field_bg)
                         .border(1., ui.hairline);
                     if !lang.is_empty() {
                         box_el = box_el.child(
                             text(lang)
-                                .font(label_font(10.5, 560.).mono())
+                                .font(label_font(11.5, 560.).mono())
                                 .color(ui.faint),
                         );
                     }
                     box_el.child(
                         text(code)
-                            .font(label_font(11.8, 450.).mono())
+                            .font(label_font(12.5, 450.).mono())
                             .color(ui.foreground)
                             .w_full()
                             .wrap_anywhere(),
@@ -316,17 +347,17 @@ pub(super) fn render_markdown(ui: &Ui, key_prefix: &str, source: &str) -> El {
                 MdBlock::Quote(body) => row()
                     .key(key)
                     .w_full()
-                    .gap(8.)
+                    .gap(9.)
                     .child(
-                        el().w(2.5)
-                            .min_h(16.)
-                            .radius(1.25)
-                            .fill(ui.accent.alpha(0.55))
+                        el().w(2.)
+                            .min_h(18.)
+                            .radius(1.)
+                            .fill(ui.border)
                             .shrink_by(0.),
                     )
                     .child(
                         text(body)
-                            .font(label_font(12.2, 460.))
+                            .font(label_font(13., 460.))
                             .color(ui.muted)
                             .grow(1.)
                             .min_w(0.)
@@ -351,7 +382,7 @@ pub(super) fn render_markdown(ui: &Ui, key_prefix: &str, source: &str) -> El {
                         None => row().min_w(14.).h(18.).center_y().shrink_by(0.).child(
                             text(marker)
                                 .font(label_font(12., 600.).mono())
-                                .color(ui.accent),
+                                .color(ui.muted),
                         ),
                     };
                     row().key(key).w_full().gap(6.).child(lead).child(
@@ -453,6 +484,23 @@ Plain **bold** text";
         assert_eq!(
             strip_inline_markers("Plain **bold** text"),
             "Plain bold text"
+        );
+    }
+
+    #[test]
+    fn images_stay_strictly_text_only_references() {
+        assert_eq!(
+            strip_inline_markers("See ![capture](docs/screen.png) for details"),
+            "See [ref: capture (docs/screen.png)] for details"
+        );
+        assert_eq!(
+            strip_inline_markers("![](file:///tmp/a.png)"),
+            "[ref: file:///tmp/a.png]"
+        );
+        let blocks = parse_markdown("![diagram](arch.svg)");
+        assert_eq!(
+            blocks,
+            vec![MdBlock::Paragraph("![diagram](arch.svg)".into())]
         );
     }
 

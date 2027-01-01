@@ -635,12 +635,24 @@ fn select_overview_node(s: &mut AppState, next: usize, tx: &mut Tx) {
     }
 }
 
+fn is_blackboard_inspector(state: &AppState, inspector: Option<&OverviewInspector>) -> bool {
+    matches!(inspector, Some(OverviewInspector::Page(_)))
+        && state.board_ui.tab == crate::board::WorkspaceInspectorTab::Blackboard
+}
+
 /// Hard width bounds `(min_detail, max_detail)` for the Overview right inspector card.
-/// Reserves enough horizontal budget on the left so all three columns and Bezier curves
-/// stay visible and never clip or collapse into list mode while resizing.
-fn overview_detail_bounds(avail: f32) -> (f32, f32) {
+/// Blackboard gets a much wider reading and writing canvas; machine/settings detail cards
+/// reserve enough horizontal budget on the left for the three-column graph.
+fn overview_detail_bounds(avail: f32, blackboard: bool) -> (f32, f32) {
+    if blackboard {
+        let min_detail = 420.0_f32.min((avail * 0.52).max(1.0));
+        let max_detail = (avail - 240.0)
+            .max(min_detail)
+            .min((avail * 0.80).max(min_detail));
+        return (min_detail, max_detail);
+    }
     const MIN_DETAIL: f32 = 320.0;
-    const MAX_DETAIL: f32 = 560.0;
+    const MAX_DETAIL: f32 = 640.0;
     const MIN_GRAPH_FOR_TREE: f32 = 580.0;
     if avail >= MIN_DETAIL + MIN_GRAPH_FOR_TREE {
         let max_detail = (avail - MIN_GRAPH_FOR_TREE).clamp(MIN_DETAIL, MAX_DETAIL);
@@ -654,7 +666,7 @@ fn overview_detail_bounds(avail: f32) -> (f32, f32) {
     }
 }
 
-fn overview_split_divider(ui: &Ui, state: &AppState) -> El {
+fn overview_split_divider(ui: &Ui, state: &AppState, blackboard: bool) -> El {
     let dragging = state.overview_detail_drag.is_some();
     let at_limit = dragging && state.overview_detail_at_limit;
     let line = if at_limit {
@@ -693,14 +705,18 @@ fn overview_split_divider(ui: &Ui, state: &AppState) -> El {
         .cursor(rune::Cursor::ResizeColumn)
         .preserve_focus_on_press(true)
         .help(tr!(ui, "split.resize"))
-        .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
             let [wx, _] = drag.window_point();
             let avail = (s.overview_split_width - DOCK_GAP).max(1.0);
-            let (min_detail, max_detail) = overview_detail_bounds(avail);
+            let (min_detail, max_detail) = overview_detail_bounds(avail, blackboard);
             match drag.phase {
                 Phase::Down => {
-                    let current_dw =
-                        (avail * s.overview_detail_ratio).clamp(min_detail, max_detail);
+                    let ratio = if blackboard {
+                        s.board_ui.panel_ratio
+                    } else {
+                        s.overview_detail_ratio
+                    };
+                    let current_dw = (avail * ratio).clamp(min_detail, max_detail);
                     s.overview_detail_drag = Some((wx, current_dw / avail));
                     s.overview_detail_at_limit = false;
                 }
@@ -711,10 +727,21 @@ fn overview_split_divider(ui: &Ui, state: &AppState) -> El {
                         let clamped_dw = raw_dw.clamp(min_detail, max_detail);
                         s.overview_detail_at_limit =
                             raw_dw < min_detail - 1.0 || raw_dw > max_detail + 1.0;
-                        s.overview_detail_ratio = (clamped_dw / avail).clamp(0.15, 0.70);
+                        if blackboard {
+                            s.board_ui.panel_ratio = (clamped_dw / avail).clamp(0.30, 0.82);
+                        } else {
+                            s.overview_detail_ratio = (clamped_dw / avail).clamp(0.15, 0.70);
+                        }
                     }
                 }
                 Phase::Up => {
+                    if !drag.cancelled() && drag.clicks >= 2 && drag.dx.abs() < 4.0 {
+                        if blackboard {
+                            s.board_ui.panel_ratio = crate::board::DEFAULT_BOARD_PANEL_RATIO;
+                        } else {
+                            s.overview_detail_ratio = 0.36;
+                        }
+                    }
                     s.overview_detail_drag = None;
                     s.overview_detail_at_limit = false;
                 }
@@ -888,11 +915,19 @@ fn overview_view(
     });
     let split_w = (ui.panel.width - CARD_PAD_X * 2.).max(1.);
     let split_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(1.);
-    let detail_full_width = active_inspector.is_some() && split_w < 740.;
+    let blackboard = is_blackboard_inspector(state, active_inspector);
+    let can_expand = split_w >= 740.;
+    let detail_full_width = active_inspector.is_some()
+        && (!can_expand || (blackboard && state.board_ui.expanded_panel));
     let (graph_w, detail_w) = if active_inspector.is_some() && !detail_full_width {
         let avail = (split_w - DOCK_GAP).max(1.);
-        let (min_detail, max_detail) = overview_detail_bounds(avail);
-        let dw = (avail * state.overview_detail_ratio).clamp(min_detail, max_detail);
+        let ratio = if blackboard {
+            state.board_ui.panel_ratio
+        } else {
+            state.overview_detail_ratio
+        };
+        let (min_detail, max_detail) = overview_detail_bounds(avail, blackboard);
+        let dw = (avail * ratio).clamp(min_detail, max_detail);
         ((avail - dw).max(1.), dw)
     } else {
         (split_w, 0.)
@@ -1016,6 +1051,7 @@ fn overview_view(
                 state,
                 active_inspector.unwrap(),
                 true,
+                can_expand,
                 split_w,
             ))
     } else {
@@ -1030,8 +1066,10 @@ fn overview_view(
             .children(graph_card);
         if let Some(insp) = active_inspector {
             split = split
-                .child(overview_split_divider(ui, state))
-                .child(tools::inspector_panel(ui, state, insp, false, detail_w));
+                .child(overview_split_divider(ui, state, blackboard))
+                .child(tools::inspector_panel(
+                    ui, state, insp, false, can_expand, detail_w,
+                ));
         }
         split
     };

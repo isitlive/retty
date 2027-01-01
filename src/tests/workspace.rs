@@ -3076,11 +3076,25 @@ fn overview_workspace_drag_reorders_without_inspector_arrow_buttons() {
     rt.frame(0.0);
     rt.frame(0.2);
 
-    // Arrow reorder buttons are gone from the Workspace Inspector header; dual tabs are shown.
+    // Arrow reorder buttons are gone; normal workspaces hide Blackboard until opted in via toggle.
     assert!(rt.find("inspector-page-up").is_none());
     assert!(rt.find("inspector-page-down").is_none());
+    assert!(rt.find("workspace-tab-board").is_none());
+    assert!(
+        rt.find(&format!("overview-page-board-{alpha_id}"))
+            .is_none()
+    );
+    assert!(rt.find("workspace-blackboard-toggle").is_some());
+    // Opting in enables the Overview quick-entry pill and the Blackboard inspector tab.
+    press_button(&mut rt, "workspace-blackboard-toggle");
+    rt.frame(0.2);
     assert!(rt.find("workspace-tab-settings").is_some());
     assert!(rt.find("workspace-tab-board").is_some());
+    assert!(
+        rt.find(&format!("overview-page-board-{alpha_id}"))
+            .is_some()
+    );
+    assert!(rt.find(&format!("overview-page-board-{beta_id}")).is_none());
 
     // Drag Alpha downward on the left Overview Graph to swap it below Beta.
     let order = |s: &AppState| -> Vec<String> {
@@ -3165,25 +3179,26 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
     rt.update(|s, _| s.inspect_page_in_overview(&page_id));
     rt.frame(0.2);
 
-    // Defaults to Settings tab with zero unsolicited background board fetch.
+    // Defaults to Settings with Blackboard opted out and zero unsolicited background fetch.
     assert_eq!(
         rt.state.board_ui.tab,
         crate::board::WorkspaceInspectorTab::Settings
     );
     assert!(rt.state.board_ui.snapshot.is_none());
 
-    // Switch to Blackboard tab and wait for async snapshot load.
+    // Enable Blackboard via the opt-in toggle, then switch to Blackboard and wait for snapshot.
+    press_button(&mut rt, "workspace-blackboard-toggle");
+    rt.frame(0.1);
     press_button(&mut rt, "workspace-tab-board");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
     assert!(rt.find("board-lifecycle-badge").is_some());
-    assert!(rt.find("board-task-preview").is_some());
-    assert!(rt.find("board-task-card").is_none());
-    press_button(&mut rt, "board-task-preview");
-    rt.frame(0.2);
+    assert!(rt.find("board-nav-rail").is_some());
+    press_button(&mut rt, "board-section-task");
+    rt.frame(0.15);
     assert!(rt.find("board-task-card").is_some());
     press_button(&mut rt, "board-section-discussion");
-    rt.frame(0.2);
+    rt.frame(0.15);
 
     let msg_seq = rt
         .state
@@ -3196,13 +3211,16 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
         .find(|m| m.from == "codex")
         .unwrap()
         .seq;
+    // Short Markdown posts render directly without requiring an extra click to expand.
+    assert!(rt.find(&format!("board-msg-detail-{msg_seq}")).is_some());
+    assert!(rt.find(&format!("msg-{msg_seq}-md")).is_some());
+    // Clicking the card header toggles collapse and expand cleanly.
+    press_button(&mut rt, &format!("board-msg-toggle-{msg_seq}"));
+    rt.frame(0.2);
     assert!(rt.find(&format!("board-msg-detail-{msg_seq}")).is_none());
-
-    // Expand message card to inspect Markdown blocks and management actions.
     press_button(&mut rt, &format!("board-msg-toggle-{msg_seq}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("board-msg-detail-{msg_seq}")).is_some());
-    assert!(rt.find(&format!("msg-{msg_seq}-md")).is_some());
 
     // Reply as human via composer and verify persistence.
     press_button(&mut rt, &format!("board-msg-reply-{msg_seq}"));
@@ -3322,6 +3340,8 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
     rt.update(|s, _| s.inspect_page_in_overview(&page_id));
     rt.frame(0.2);
 
+    press_button(&mut rt, "workspace-blackboard-toggle");
+    rt.frame(0.1);
     press_button(&mut rt, "workspace-tab-board");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
@@ -3475,15 +3495,16 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     rt.update(|s, _| s.inspect_page_in_overview(&page_id));
     rt.frame(0.2);
 
+    press_button(&mut rt, "workspace-blackboard-toggle");
+    rt.frame(0.1);
     press_button(&mut rt, "workspace-tab-board");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
 
     assert!(rt.state.board_ui.watching());
-    assert!(rt.find("board-roster").is_none());
-    assert!(rt.find("board-to-chips").is_none());
+    assert!(rt.find("board-to-chips").is_some());
     press_button(&mut rt, "board-section-members");
-    rt.frame(0.1);
+    rt.frame(0.2);
     assert!(rt.find("board-roster").is_some());
     assert!(rt.find("board-roster-member-otter").is_some());
     assert!(rt.find("board-roster-member-mochi").is_some());
@@ -3511,14 +3532,12 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "mochi");
     assert!(rt.find("board-composer-body").is_some());
-    press_button(&mut rt, "board-compose-options");
-    rt.frame(0.1);
-    assert!(rt.find("board-to-chips").is_some());
     assert!(rt.find("board-to-chip-all").is_some());
     assert!(rt.find("board-to-chip-mochi").is_some());
+    // Multi-select chip adds @otter alongside @mochi; clicking @all resets to broadcast.
     press_button(&mut rt, "board-to-chip-otter");
     rt.frame(0.1);
-    assert_eq!(rt.state.board_ui.composer_to.text, "otter");
+    assert_eq!(rt.state.board_ui.composer_to.text, "mochi,otter");
     press_button(&mut rt, "board-to-chip-all");
     rt.frame(0.1);
     assert_eq!(rt.state.board_ui.composer_to.text, "all");
@@ -3555,7 +3574,7 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     rt.frame(0.2);
     assert_eq!(rt.state.board_ui.composer_to.text, "all");
     press_button(&mut rt, "board-section-members");
-    rt.frame(0.2);
+    rt.frame(0.15);
     assert!(rt.find("board-roster-member-nebula").is_some());
     press_button(&mut rt, "board-refresh");
     assert!(wait(&mut rt, |s| s.board_ui.watching()));
@@ -3694,7 +3713,35 @@ fn overview_drag_reorders_machines_workspaces_and_terminals_with_live_ghost() {
         vec![t3, t1, t2]
     );
 
-    // 3. Plain click (<4px drag) on a draggable terminal card still opens that terminal cleanly.
+    // 3. Drag variable-height Alpha (3 terminals) downward past single-row Beta without jitter,
+    // then drag Alpha cleanly back above Beta.
+    let ([ax, ay, aw, ah], _) = rt
+        .presented(&format!("overview-page-card-{alpha_id}"))
+        .unwrap();
+    let ([_, by, _, bh], _) = rt
+        .presented(&format!("overview-page-card-{beta_id}"))
+        .unwrap();
+    rt.pointer_move(ax + aw * 0.35, ay + ah * 0.5);
+    rt.pointer_down(ax + aw * 0.35, ay + ah * 0.5);
+    rt.pointer_move(ax + aw * 0.35, by + bh * 0.5 + 16.0);
+    rt.frame(0.05);
+    assert!(rt.find("overview-drag-ghost").is_some());
+    rt.pointer_up(ax + aw * 0.35, by + bh * 0.5 + 16.0);
+    rt.frame(0.25);
+    let page_order = |s: &AppState| -> Vec<String> {
+        s.config
+            .pages
+            .iter()
+            .filter(|p| !p.is_root())
+            .map(|p| p.id.clone())
+            .collect()
+    };
+    assert_eq!(
+        page_order(&rt.state),
+        vec![beta_id.clone(), alpha_id.clone()]
+    );
+
+    // 4. Plain click (<4px drag) on a draggable terminal card still opens that terminal cleanly.
     let ([tx2, ty2, tw2, th2], _) = rt
         .presented(&format!("overview-terminal-card-{t2}"))
         .unwrap();
@@ -3703,7 +3750,6 @@ fn overview_drag_reorders_machines_workspaces_and_terminals_with_live_ghost() {
     rt.frame(0.2);
     assert_eq!(rt.state.focused_id(), Some(t2));
     assert!(!rt.state.in_control_mode());
-    let _ = beta_id;
 }
 
 #[cfg(unix)]

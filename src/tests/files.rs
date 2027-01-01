@@ -1259,3 +1259,133 @@ fn read_all_respects_the_last_rendered_scope_and_excludes_late_receipts() {
     assert!(!state.inbox.entries[0].unread);
     assert!(state.inbox.entries[1].unread);
 }
+
+#[cfg(unix)]
+#[test]
+fn inbox_machine_filter_scopes_both_received_and_sent_transfers() {
+    use crate::inbox::{Delivery, Dispatch, Entry, Filter, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+
+    let rx_alpha = TransferId::new_v4();
+    let rx_beta = TransferId::new_v4();
+    let tx_alpha = TransferId::new_v4();
+    let tx_legacy = TransferId::new_v4();
+
+    let make_rx = |id: TransferId, host: &str, machine: &str, name: &str| Entry {
+        record: Record {
+            file: Transfer {
+                id,
+                name: name.into(),
+                bytes: 512,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            host: host.into(),
+            machine: machine.into(),
+            received_at: Some(1),
+        },
+        phase: Phase::Received,
+        unread: true,
+    };
+    state.inbox.entries = vec![
+        make_rx(rx_alpha, "gpu-1", "GPU-01", "weights.pt"),
+        make_rx(rx_beta, "build-2", "Build-02", "artifact.tar.gz"),
+    ];
+    state.inbox.sent = vec![
+        Dispatch {
+            id: tx_alpha,
+            name: "dataset.csv".into(),
+            machine: "GPU-01".into(),
+            status: Delivery::Sent("/tmp/dataset.csv".into()),
+            time: 2,
+            host: "gpu-1".into(),
+            bytes: 128,
+            source: None,
+            cancel: None,
+            speed: None,
+        },
+        Dispatch {
+            id: tx_legacy,
+            name: "legacy.bin".into(),
+            machine: "LegacyBox".into(),
+            status: Delivery::Sent("/tmp/legacy.bin".into()),
+            time: 1,
+            host: String::new(),
+            bytes: 64,
+            source: None,
+            cancel: None,
+            speed: None,
+        },
+    ];
+
+    state.open_inbox();
+    let mut rt = runtime(state);
+    rt.frame(0.4);
+    rt.frame(0.4);
+
+    // Multi-machine transfer list surfaces compact machine filter pills.
+    assert!(rt.find("inbox-machine-filters").is_some());
+    assert!(rt.find("inbox-machine-filter-all").is_some());
+    assert!(rt.find("inbox-machine-filter-gpu-1").is_some());
+    assert!(rt.find("inbox-machine-filter-build-2").is_some());
+    assert!(rt.find("inbox-machine-filter-name:legacybox").is_some());
+
+    // Filtering by gpu-1 scopes received list, read_targets, and clearable_received.
+    press_button(&mut rt, "inbox-machine-filter-gpu-1");
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.machine_filter.as_deref(), Some("gpu-1"));
+    assert_eq!(
+        rt.state
+            .inbox
+            .matching()
+            .map(|e| e.record.file.id)
+            .collect::<Vec<_>>(),
+        vec![rx_alpha]
+    );
+    assert_eq!(rt.state.inbox.clearable_received(), 1);
+    assert_eq!(rt.state.inbox.read_targets().len(), 1);
+
+    // Switching to Sent preserves the same machine filter across sent records too.
+    press_button(&mut rt, "inbox-sent");
+    rt.frame(0.2);
+    assert!(rt.state.inbox.filter == Filter::Sent);
+    assert_eq!(
+        rt.state
+            .inbox
+            .matching_sent()
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        vec![tx_alpha]
+    );
+    assert_eq!(rt.state.inbox.clearable_sent(), 1);
+
+    // Clicking the row's machine chip toggles the filter off so all sent records return.
+    press_button(&mut rt, &format!("sent-machine-{tx_alpha}"));
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.machine_filter, None);
+    assert_eq!(rt.state.inbox.matching_sent().count(), 2);
+
+    // Legacy empty-host sent records filter cleanly by machine name fallback, and Esc clears it.
+    press_button(&mut rt, &format!("sent-machine-{tx_legacy}"));
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.inbox.machine_filter.as_deref(),
+        Some("name:legacybox")
+    );
+    assert_eq!(
+        rt.state
+            .inbox
+            .matching_sent()
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        vec![tx_legacy]
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert_eq!(rt.state.inbox.machine_filter, None);
+    assert!(rt.state.inbox_open());
+}

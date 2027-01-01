@@ -191,6 +191,8 @@ struct TerminalLeaf {
     pinned: bool,
     title: String,
     subtitle: Option<String>,
+    /// Populated only for terminals inside a Blackboard-enabled workspace that have an agent handle.
+    agent_avatar_handle: Option<String>,
     state_kind: TerminalState,
     tooltip: String,
     focused: bool,
@@ -206,6 +208,8 @@ struct PageBranch {
     cwd: String,
     inspected: bool,
     in_focus_chain: bool,
+    blackboard_enabled: bool,
+    board_unread: usize,
     counts: StatusCounts,
     terminals: Vec<TerminalLeaf>,
 }
@@ -603,6 +607,18 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 if focused {
                     default_selected = Some(t_nav_idx);
                 }
+                let board_enabled_for_page = state.workspace_blackboard_enabled(&page.id);
+                let agent_avatar_handle = if board_enabled_for_page && session.agent_active() {
+                    session.daemon_handle().map(str::to_owned).or_else(|| {
+                        state
+                            .pages
+                            .get(&page.id)
+                            .and_then(|v| v.tab_meta.get(&sid))
+                            .and_then(|m| m.handle.clone())
+                    })
+                } else {
+                    None
+                };
                 terminals.push(TerminalLeaf {
                     nav_idx: t_nav_idx,
                     session_id: sid,
@@ -610,6 +626,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     pinned: state.tab_pinned(sid),
                     title,
                     subtitle,
+                    agent_avatar_handle,
                     state_kind,
                     tooltip: tip,
                     focused,
@@ -625,6 +642,15 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
             nav[p_nav_idx].preferred_child = preferred_leaf_nav
                 .or(first_attn_leaf_nav)
                 .or(first_leaf_nav);
+            let blackboard_enabled = state.workspace_blackboard_enabled(&page.id);
+            #[cfg(unix)]
+            let board_unread = if blackboard_enabled {
+                state.board_unread_for_page(&page.id)
+            } else {
+                0
+            };
+            #[cfg(not(unix))]
+            let board_unread = 0;
             page_branches.push(PageBranch {
                 nav_idx: p_nav_idx,
                 id: page.id.clone(),
@@ -634,6 +660,8 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                 cwd: shorten_display_cwd(&page.cwd, &home, machine.is_local()),
                 inspected: state.inspected_page() == Some(page.id.as_str()),
                 in_focus_chain: is_current,
+                blackboard_enabled,
+                board_unread,
                 counts: page_counts,
                 terminals,
             });
@@ -751,7 +779,9 @@ fn selected_rail(ui: &Ui, key: String) -> El {
 struct CanvasDragMetrics {
     card_y: f32,
     card_h: f32,
-    slot_centers: Vec<f32>,
+    group_top_y: f32,
+    slot_gap: f32,
+    slot_spans: Vec<f32>,
     self_slot: usize,
     min_y: f32,
     max_y: f32,
@@ -766,11 +796,11 @@ fn drag_is_active(state: &AppState, item: &crate::app::OverviewDragItem) -> bool
 
 fn apply_drag_lift(ui: &Ui, card: El) -> El {
     card.fill(ui.raised)
-        .border(1.5, ui.accent.alpha(0.86))
+        .border(1.25, ui.foreground.alpha(if ui.dark { 0.24 } else { 0.20 }))
         .box_shadow(rune::Shadow {
-            y: 8.0,
-            blur: 22.0,
-            color: c(0x000000).alpha(0.42),
+            y: 10.0,
+            blur: 24.0,
+            color: c(0x000000).alpha(if ui.dark { 0.38 } else { 0.16 }),
             ..Default::default()
         })
         .motion(Spring::NONE)
@@ -814,18 +844,28 @@ fn attach_overview_interaction(
         let [_, window_y] = drag.window_point();
         match drag.phase {
             Phase::Down => {
-                let (start_card_y, card_h, min_y, max_y, slot_centers, current_slot) =
-                    match &metrics {
-                        Some(m) => (
-                            m.card_y,
-                            m.card_h,
-                            m.min_y,
-                            m.max_y,
-                            m.slot_centers.clone(),
-                            m.self_slot,
-                        ),
-                        None => (0.0, 0.0, 0.0, 0.0, Vec::new(), 0),
-                    };
+                let (
+                    start_card_y,
+                    card_h,
+                    min_y,
+                    max_y,
+                    group_top_y,
+                    slot_gap,
+                    slot_spans,
+                    current_slot,
+                ) = match &metrics {
+                    Some(m) => (
+                        m.card_y,
+                        m.card_h,
+                        m.min_y,
+                        m.max_y,
+                        m.group_top_y,
+                        m.slot_gap,
+                        m.slot_spans.clone(),
+                        m.self_slot,
+                    ),
+                    None => (0.0, 0.0, 0.0, 0.0, 0.0, ROW_GAP, Vec::new(), 0),
+                };
                 s.overview_drag = Some(crate::app::OverviewDrag {
                     item: item.clone(),
                     start_window_y: window_y,
@@ -834,7 +874,9 @@ fn attach_overview_interaction(
                     card_h,
                     min_y,
                     max_y,
-                    slot_centers,
+                    group_top_y,
+                    slot_gap,
+                    slot_spans,
                     current_slot,
                     anchor_y: window_y,
                     active: false,
@@ -851,27 +893,27 @@ fn attach_overview_interaction(
                         d.active = true;
                     }
                     if d.active {
-                        if !d.slot_centers.is_empty() {
+                        if !d.slot_spans.is_empty() {
                             let live_y = (d.start_card_y + (window_y - d.start_window_y))
                                 .clamp(d.min_y, d.max_y);
                             let live_center = live_y + d.card_h * 0.5;
                             while d.current_slot > 0 {
-                                let mid = (d.slot_centers[d.current_slot - 1]
-                                    + d.slot_centers[d.current_slot])
+                                let mid = (d.slot_center(d.current_slot - 1)
+                                    + d.slot_center(d.current_slot))
                                     * 0.5;
                                 if live_center < mid - MIDPOINT_HYSTERESIS {
-                                    d.current_slot -= 1;
+                                    d.swap_slot(-1);
                                     steps.push(-1);
                                 } else {
                                     break;
                                 }
                             }
-                            while d.current_slot + 1 < d.slot_centers.len() {
-                                let mid = (d.slot_centers[d.current_slot]
-                                    + d.slot_centers[d.current_slot + 1])
+                            while d.current_slot + 1 < d.slot_spans.len() {
+                                let mid = (d.slot_center(d.current_slot)
+                                    + d.slot_center(d.current_slot + 1))
                                     * 0.5;
                                 if live_center > mid + MIDPOINT_HYSTERESIS {
-                                    d.current_slot += 1;
+                                    d.swap_slot(1);
                                     steps.push(1);
                                 } else {
                                     break;
@@ -1399,7 +1441,49 @@ fn page_card(
     if is_dragging {
         card = apply_drag_lift(ui, card);
     }
-    card.child(open_area).child(card_add_button(
+    card = card.child(open_area);
+    // Opt-in Blackboard entry: only visible when this workspace has Blackboard enabled.
+    if page.blackboard_enabled {
+        let board_page_id = page.id.clone();
+        let unread = page.board_unread;
+        let mut pill = button(ui, row())
+            .key(format!("overview-page-board-{}", page.id))
+            .role("button")
+            .label(tr!(ui, "board.tabTitle"))
+            .help(tr!(ui, "board.openFromOverview"))
+            .h(24.)
+            .radius(6.)
+            .center()
+            .shrink_by(0.)
+            .fill(if unread > 0 {
+                ui.foreground.alpha(if ui.dark { 0.09 } else { 0.08 })
+            } else {
+                ui.foreground.alpha(if ui.dark { 0.04 } else { 0.035 })
+            })
+            .hover(ui.foreground.alpha(if ui.dark { 0.12 } else { 0.10 }))
+            .on_press(move |s: &mut AppState| s.open_workspace_blackboard(&board_page_id))
+            .child(symbol(
+                &MESSAGE_SQUARE,
+                12.5,
+                if unread > 0 { ui.foreground } else { ui.muted },
+            ));
+        if unread > 0 {
+            pill = pill
+                .px(6.)
+                .gap(4.)
+                .child(dot(ui.accent).shrink_by(0.))
+                .child(
+                    text(super::chrome::badge_count_text(unread))
+                        .font(label_font(11., 640.).mono())
+                        .color(ui.foreground)
+                        .nowrap(),
+                );
+        } else {
+            pill = pill.w(24.);
+        }
+        card = card.child(pill);
+    }
+    card.child(card_add_button(
         ui,
         format!("overview-page-add-term-{}", page.id),
         tr!(ui, "terminal.add"),
@@ -1421,7 +1505,10 @@ fn terminal_card(
     let state_key = format!("overview-term-signal-{sid}");
     let is_attention = leaf.state_kind.needs_attention();
 
-    let status_el = leaf.state_kind.icon(ui, state_key);
+    let status_el = match &leaf.agent_avatar_handle {
+        Some(handle) => super::avatar::pixel_avatar(ui, handle, 22., 6.),
+        None => leaf.state_kind.icon(ui, state_key),
+    };
     let renaming_field = state
         .tab_renaming
         .as_ref()
@@ -2102,6 +2189,71 @@ pub(super) fn canvas(
         },
     );
 
+    // Compute each node's exact vertical subtree bounds `(top, bottom)` for smooth
+    // variable-height drag metrics and cohesive branch tracking during drag gestures.
+    let mut subtree_bounds: Vec<(f32, f32)> =
+        layout.boxes.iter().map(|b| (b.y, b.y + b.h)).collect();
+    for idx in (0..specs.len()).rev() {
+        let mut top = subtree_bounds[idx].0;
+        let mut bot = subtree_bounds[idx].1;
+        for &c in &specs[idx].children {
+            top = top.min(subtree_bounds[c].0);
+            bot = bot.max(subtree_bounds[c].1);
+        }
+        subtree_bounds[idx] = (top, bot);
+    }
+
+    // Determine if a node is actively being dragged so its whole branch (card + child terminals)
+    // and live Bezier curves track the pointer seamlessly without detaching or snapping.
+    let active_drag_idx = state
+        .overview_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .and_then(|drag| {
+            placed.iter().position(|node| match (node, &drag.item) {
+                (PlacedNode::Machine(b), crate::app::OverviewDragItem::Machine(id)) => &b.id == id,
+                (
+                    PlacedNode::Page(p),
+                    crate::app::OverviewDragItem::Page {
+                        machine_id,
+                        page_id,
+                    },
+                ) => &p.machine_id == machine_id && &p.id == page_id,
+                (
+                    PlacedNode::Terminal(t),
+                    crate::app::OverviewDragItem::Terminal {
+                        page_id,
+                        session_id,
+                    },
+                ) => &t.page_id == page_id && t.session_id == *session_id,
+                _ => false,
+            })
+        });
+
+    let mut visual_boxes = layout.boxes.clone();
+    let mut dragged_subtree = std::collections::HashSet::new();
+    if let (Some(d_idx), Some(drag)) = (active_drag_idx, state.overview_drag.as_ref()) {
+        let live_y = (drag.start_card_y + (drag.current_window_y - drag.start_window_y))
+            .clamp(drag.min_y, drag.max_y);
+        let dy = live_y - layout.boxes[d_idx].y;
+        let mut stack = vec![d_idx];
+        while let Some(cur) = stack.pop() {
+            if dragged_subtree.insert(cur) {
+                for &child in &specs[cur].children {
+                    stack.push(child);
+                }
+            }
+        }
+        visual_boxes[d_idx].y = live_y;
+        for &cur in &dragged_subtree {
+            if cur != d_idx {
+                let max_child_y = (layout.height - visual_boxes[cur].h).max(0.0);
+                visual_boxes[cur].y = (layout.boxes[cur].y + dy).clamp(0.0, max_child_y);
+            }
+        }
+    }
+
+    let is_dragging_any = active_drag_idx.is_some();
     let base_color = ui.foreground.alpha(0.095);
     let origin_color = ui.accent.alpha(0.30);
     let mut base_edges = Vec::with_capacity(edges_meta.len());
@@ -2109,20 +2261,31 @@ pub(super) fn canvas(
     let mut flow_edges: Vec<([f32; 2], [f32; 2], bool)> = Vec::new();
 
     for (p_idx, c_idx, is_mw, is_running, is_selected, is_origin) in edges_meta {
-        let from = layout.boxes[p_idx].right_port();
-        let to = layout.boxes[c_idx].left_port();
+        let from = visual_boxes[p_idx].right_port();
+        let to = visual_boxes[c_idx].left_port();
+        let involves_drag = dragged_subtree.contains(&p_idx) || dragged_subtree.contains(&c_idx);
         base_edges.push(CurveEdge {
             from,
             to,
-            color: if is_origin && !is_selected {
+            color: if involves_drag {
+                ui.foreground.alpha(if ui.dark { 0.24 } else { 0.22 })
+            } else if is_origin && !is_selected {
                 origin_color
+            } else if is_dragging_any {
+                ui.foreground.alpha(0.06)
             } else {
                 base_color
             },
-            width: if is_origin && !is_selected { 1.35 } else { 1.2 },
-            draw_ports: false,
+            width: if involves_drag {
+                1.55
+            } else if is_origin && !is_selected {
+                1.35
+            } else {
+                1.2
+            },
+            draw_ports: involves_drag,
         });
-        if is_selected {
+        if is_selected && !is_dragging_any {
             focus_edges.push(CurveEdge {
                 from,
                 to,
@@ -2131,7 +2294,8 @@ pub(super) fn canvas(
                 draw_ports: true,
             });
         }
-        if is_running && !ui.reduce_motion && flow_edges.len() < MAX_FLOW_EDGES {
+        if is_running && !is_dragging_any && !ui.reduce_motion && flow_edges.len() < MAX_FLOW_EDGES
+        {
             flow_edges.push((from, to, is_mw));
         }
     }
@@ -2140,7 +2304,11 @@ pub(super) fn canvas(
     let focus_scene = graph_canvas::build_edge_scene(layout.width, layout.height, &focus_edges);
     let mut focus_layer = graph_canvas::edge_layer(&focus_scene, layout.width, layout.height)
         .key("overview-focus-chain-edges");
-    if !ui.reduce_motion && !focus_edges.is_empty() && state.control_tab_dir == 0 {
+    if !ui.reduce_motion
+        && !focus_edges.is_empty()
+        && state.control_tab_dir == 0
+        && !is_dragging_any
+    {
         focus_layer = focus_layer.sequence(rune::Sequence::new(EDGE_REVEAL));
     }
 
@@ -2229,41 +2397,56 @@ pub(super) fn canvas(
                 }
             }
         }
-        let assign_group = |indices: &[usize], out: &mut [Option<CanvasDragMetrics>]| {
-            if indices.len() <= 1 {
-                return;
-            }
-            let slot_centers: Vec<f32> = indices
-                .iter()
-                .map(|&idx| {
+        let assign_group =
+            |indices: &[usize], slot_gap: f32, out: &mut [Option<CanvasDragMetrics>]| {
+                if indices.len() <= 1 {
+                    return;
+                }
+                let group_top_y = subtree_bounds[indices[0]].0;
+                let group_bottom_y = subtree_bounds[*indices.last().unwrap()].1;
+                let slot_spans: Vec<f32> = indices
+                    .iter()
+                    .map(|&idx| {
+                        let (top, bot) = subtree_bounds[idx];
+                        (bot - top).max(layout.boxes[idx].h)
+                    })
+                    .collect();
+                for (pos, &idx) in indices.iter().enumerate() {
                     let b = layout.boxes[idx];
-                    b.y + b.h * 0.5
-                })
-                .collect();
-            for (pos, &idx) in indices.iter().enumerate() {
-                let b = layout.boxes[idx];
-                out[idx] = Some(CanvasDragMetrics {
-                    card_y: b.y,
-                    card_h: b.h,
-                    slot_centers: slot_centers.clone(),
-                    self_slot: pos,
-                    min_y: 0.0,
-                    max_y: (layout.height - b.h).max(0.0),
-                });
-            }
-        };
-        assign_group(&machine_slots, &mut drag_metrics);
+                    let min_y = (group_top_y - 6.0).max(0.0);
+                    let max_y = (group_bottom_y - b.h + 6.0)
+                        .max(min_y)
+                        .min((layout.height - b.h).max(0.0));
+                    out[idx] = Some(CanvasDragMetrics {
+                        card_y: b.y,
+                        card_h: b.h,
+                        group_top_y,
+                        slot_gap,
+                        slot_spans: slot_spans.clone(),
+                        self_slot: pos,
+                        min_y,
+                        max_y,
+                    });
+                }
+            };
+        assign_group(&machine_slots, TREE_GAP, &mut drag_metrics);
         for slots in page_slots.values() {
-            assign_group(slots, &mut drag_metrics);
+            assign_group(slots, ROW_GAP, &mut drag_metrics);
         }
         for slots in term_slots.values() {
-            assign_group(slots, &mut drag_metrics);
+            assign_group(slots, ROW_GAP, &mut drag_metrics);
         }
     }
 
-    let mut floating_drag_el: Option<El> = None;
+    let reorder_spring = if ui.reduce_motion {
+        Spring::NONE
+    } else {
+        Spring::snappy(0.24, 0.04)
+    };
+    let mut floating_drag_els: Vec<El> = Vec::new();
     for (idx, node) in placed.into_iter().enumerate() {
         let b = layout.boxes[idx];
+        let vb = visual_boxes[idx];
         let metrics = drag_metrics[idx].clone();
         let (key, item, radius, card_el) = match node {
             PlacedNode::Machine(branch) => {
@@ -2316,26 +2499,32 @@ pub(super) fn canvas(
                 )
             }
         };
-        if let Some(drag) = state.overview_drag.as_ref()
-            && drag.active
-            && drag.item == item
-        {
-            let live_y = (drag.start_card_y + (drag.current_window_y - drag.start_window_y))
-                .clamp(drag.min_y, drag.max_y);
+        if active_drag_idx == Some(idx) {
+            let _ = item;
             graph = graph.child(
                 el().key("overview-drag-ghost")
                     .inert()
                     .absolute(b.x, b.y)
                     .size(b.w, b.h)
                     .radius(radius)
-                    .fill(ui.accent.alpha(0.06))
-                    .border(1., ui.accent.alpha(0.36)),
+                    .fill(ui.foreground.alpha(0.035))
+                    .border(1., ui.foreground.alpha(0.18))
+                    .motion(reorder_spring),
             );
-            floating_drag_el = Some(
+            floating_drag_els.push(
                 row()
                     .key(key)
-                    .absolute(b.x, live_y)
-                    .size(b.w, b.h)
+                    .absolute(vb.x, vb.y)
+                    .size(vb.w, vb.h)
+                    .motion(Spring::NONE)
+                    .child(card_el),
+            );
+        } else if dragged_subtree.contains(&idx) {
+            floating_drag_els.push(
+                row()
+                    .key(key)
+                    .absolute(vb.x, vb.y)
+                    .size(vb.w, vb.h)
                     .motion(Spring::NONE)
                     .child(card_el),
             );
@@ -2345,11 +2534,12 @@ pub(super) fn canvas(
                     .key(key)
                     .absolute(b.x, b.y)
                     .size(b.w, b.h)
+                    .motion(reorder_spring)
                     .child(card_el),
             );
         }
     }
-    if let Some(floating) = floating_drag_el {
+    for floating in floating_drag_els {
         graph = graph.child(floating);
     }
 

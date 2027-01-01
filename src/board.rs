@@ -20,6 +20,8 @@ use crate::app::AppState;
 
 #[cfg(unix)]
 pub(crate) const BOARD_PAGE_SIZE: usize = 100;
+pub(crate) const DEFAULT_BOARD_PANEL_RATIO: f32 = 0.58;
+pub(crate) const DEFAULT_COMPOSER_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WorkspaceInspectorTab {
@@ -38,7 +40,6 @@ pub(crate) enum BoardSection {
     Task,
     Setup,
     Manage,
-    Compose,
 }
 
 /// Only the visible inspector owns the watch. The worker holds a weak reference
@@ -114,9 +115,8 @@ impl SubmittedDraft {
                 board.composer_body = edit("");
                 board.composer_refs = edit("");
                 board.reply_to = None;
-                if board.section == BoardSection::Compose {
-                    board.section = BoardSection::Discussion;
-                }
+                board.compose_extras_open = false;
+                board.composer_preview = false;
             }
             Self::Task {
                 body,
@@ -133,6 +133,7 @@ impl SubmittedDraft {
             }) =>
             {
                 board.task_draft = None;
+                board.task_preview = false;
                 if board.section == BoardSection::Task {
                     board.section = BoardSection::Discussion;
                 }
@@ -165,6 +166,10 @@ enum BoardUpdateKind {
         revision: u64,
         change: BoardChange,
     },
+    Acked {
+        seq: u64,
+        result: Result<(), String>,
+    },
     ExportFile {
         result: Result<PathBuf, String>,
     },
@@ -196,6 +201,8 @@ pub(crate) struct BoardPanelState {
     #[cfg(unix)]
     pending_renames: HashSet<retty_daemon::SessionId>,
     #[cfg(unix)]
+    pub(crate) pending_acks: HashSet<u64>,
+    #[cfg(unix)]
     pub(crate) retry_at: Option<f64>,
     #[cfg(unix)]
     retry_count: u8,
@@ -215,7 +222,20 @@ pub(crate) struct BoardPanelState {
     /// the round and recipient identities to reconcile drafts on return.
     #[cfg(unix)]
     archive_origin: Option<(u64, Vec<BoardMember>)>,
-    pub expanded_messages: HashSet<u64>,
+    /// Sequences whose expand/collapse state was explicitly toggled by the user
+    /// away from [`board_message_default_expanded`].
+    pub toggled_messages: HashSet<u64>,
+    pub expanded_panel: bool,
+    pub panel_ratio: f32,
+    pub composer_height: f32,
+    pub composer_drag: Option<(f32, f32)>,
+    pub composer_at_limit: bool,
+    pub board_panel_height: f32,
+    pub compose_extras_open: bool,
+    /// Two-mode Markdown editor state (`false` = raw Markdown edit, `true` = rendered preview).
+    pub composer_preview: bool,
+    /// Two-mode Markdown editor state for the Pinned Task editor (`false` = edit, `true` = preview).
+    pub task_preview: bool,
     #[cfg(unix)]
     pub task_draft: Option<BoardTaskDraft>,
     pub remove_task_rev: Option<u64>,
@@ -261,6 +281,8 @@ impl Default for BoardPanelState {
             #[cfg(unix)]
             pending_renames: HashSet::new(),
             #[cfg(unix)]
+            pending_acks: HashSet::new(),
+            #[cfg(unix)]
             retry_at: None,
             #[cfg(unix)]
             retry_count: 0,
@@ -277,7 +299,16 @@ impl Default for BoardPanelState {
             viewing_archive: None,
             #[cfg(unix)]
             archive_origin: None,
-            expanded_messages: HashSet::new(),
+            toggled_messages: HashSet::new(),
+            expanded_panel: false,
+            panel_ratio: DEFAULT_BOARD_PANEL_RATIO,
+            composer_height: DEFAULT_COMPOSER_HEIGHT,
+            composer_drag: None,
+            composer_at_limit: false,
+            board_panel_height: 0.0,
+            compose_extras_open: false,
+            composer_preview: false,
+            task_preview: false,
             #[cfg(unix)]
             task_draft: None,
             remove_task_rev: None,
@@ -346,7 +377,8 @@ impl BoardPanelState {
             if live_epoch.is_some_and(|epoch| epoch != snapshot.epoch) {
                 // Retain typed text, but never resolve an old reference against
                 // a reused post number. Task drafts carry their own epoch fence.
-                self.expanded_messages.clear();
+                self.toggled_messages.clear();
+                self.pending_acks.clear();
                 self.full_history = false;
                 self.through = None;
                 self.pending_jump = None;
@@ -367,8 +399,7 @@ impl BoardPanelState {
             self.archive_origin = None;
         }
         let valid_seqs: HashSet<u64> = snapshot.messages.iter().map(|m| m.seq).collect();
-        self.expanded_messages
-            .retain(|seq| valid_seqs.contains(seq));
+        self.toggled_messages.retain(|seq| valid_seqs.contains(seq));
         if archive.is_none() && self.reply_to.is_some_and(|r| !valid_seqs.contains(&r)) {
             self.reply_to = None;
         }
@@ -592,11 +623,18 @@ impl AppState {
                 self.board_ui.full_history = false;
                 self.board_ui.through = None;
                 self.board_ui.pending_jump = None;
+                self.board_ui.pending_acks.clear();
                 self.board_ui.section = BoardSection::Discussion;
                 self.board_ui.participant = None;
             }
             self.board_ui.viewing_archive = None;
-            self.board_ui.expanded_messages.clear();
+            self.board_ui.toggled_messages.clear();
+            self.board_ui.expanded_panel = false;
+            self.board_ui.compose_extras_open = false;
+            self.board_ui.composer_preview = false;
+            self.board_ui.task_preview = false;
+            self.board_ui.composer_drag = None;
+            self.board_ui.composer_at_limit = false;
             self.board_ui.reply_to = None;
             self.board_ui.composer_to = edit("all");
             self.board_ui.composer_body = edit("");
@@ -604,6 +642,80 @@ impl AppState {
             self.board_ui.archive_label = edit("");
             self.board_ui.archive_keep_locked = false;
         }
+    }
+
+    pub(crate) fn workspace_has_active_agent(&self, page_id: &str) -> bool {
+        self.pages.get(page_id).is_some_and(|page| {
+            page.tabs.iter().any(|sid| {
+                self.session(*sid)
+                    .is_some_and(crate::terminal::TerminalSession::agent_active)
+            })
+        })
+    }
+
+    /// True when Workspace Blackboard is enabled for `page_id` (opted in via Workspace Settings,
+    /// or surfaced automatically when a live agent connects unless the user explicitly turned it off).
+    pub(crate) fn workspace_blackboard_enabled(&self, page_id: &str) -> bool {
+        if self
+            .config
+            .page(page_id)
+            .is_some_and(|p| p.blackboard_enabled)
+        {
+            return true;
+        }
+        !self.blackboard_suppressed.contains(page_id) && self.workspace_has_active_agent(page_id)
+    }
+
+    pub(crate) fn set_workspace_blackboard_enabled(&mut self, page_id: &str, enabled: bool) {
+        if let Some(page) = self.config.page_mut(page_id) {
+            page.blackboard_enabled = enabled;
+        } else {
+            return;
+        }
+        if enabled {
+            self.blackboard_suppressed.remove(page_id);
+        } else {
+            self.blackboard_suppressed.insert(page_id.to_owned());
+            if self.board_ui.page_id == page_id
+                && self.board_ui.tab == WorkspaceInspectorTab::Blackboard
+            {
+                self.set_workspace_inspector_tab(WorkspaceInspectorTab::Settings);
+            }
+        }
+        self.save();
+    }
+
+    pub(crate) fn open_workspace_blackboard(&mut self, page_id: &str) {
+        if let Some(page) = self.config.page_mut(page_id)
+            && !page.blackboard_enabled
+        {
+            page.blackboard_enabled = true;
+            self.blackboard_suppressed.remove(page_id);
+            self.save();
+        }
+        self.inspect_page_in_overview(page_id);
+        self.set_workspace_inspector_tab(WorkspaceInspectorTab::Blackboard);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_unread_for_page(&self, page_id: &str) -> usize {
+        if self.board_ui.page_id == page_id {
+            self.board_ui
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.human_unread)
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn board_toggle_composer_preview(&mut self, preview: bool) {
+        self.board_ui.composer_preview = preview;
+    }
+
+    pub(crate) fn board_toggle_task_preview(&mut self, preview: bool) {
+        self.board_ui.task_preview = preview;
     }
 
     pub(crate) fn set_workspace_inspector_tab(&mut self, tab: WorkspaceInspectorTab) {
@@ -617,8 +729,24 @@ impl AppState {
         self.board_ui.confirm_clear = false;
         self.board_ui.confirm_archive = false;
         if tab == WorkspaceInspectorTab::Blackboard {
+            if let Some(page) = self.config.page_mut(&self.board_ui.page_id) {
+                page.blackboard_enabled = true;
+            }
+            self.blackboard_suppressed.remove(&self.board_ui.page_id);
+            self.board_ui.expanded_panel = true;
             self.refresh_workspace_board();
+        } else {
+            self.board_ui.expanded_panel = false;
+            self.board_ui.compose_extras_open = false;
+            self.board_ui.composer_preview = false;
+            self.board_ui.task_preview = false;
+            self.board_ui.composer_drag = None;
+            self.board_ui.composer_at_limit = false;
         }
+    }
+
+    pub(crate) fn board_toggle_expanded(&mut self) {
+        self.board_ui.expanded_panel = !self.board_ui.expanded_panel;
     }
 
     #[cfg(unix)]
@@ -881,6 +1009,24 @@ impl AppState {
                             changed = true;
                         }
                     }
+                    BoardUpdateKind::Acked { seq, result } => {
+                        if update.page_id != self.board_ui.page_id {
+                            continue;
+                        }
+                        self.board_ui.pending_acks.remove(&seq);
+                        changed = true;
+                        if let Err(err) = result {
+                            self.warn(err);
+                        } else if self.board_ui.watch.is_none()
+                            && self.board_ui.snapshot.as_ref().is_some_and(|snap| {
+                                snap.messages
+                                    .iter()
+                                    .any(|m| m.seq == seq && m.unread_for("human"))
+                            })
+                        {
+                            self.refresh_workspace_board();
+                        }
+                    }
                     BoardUpdateKind::ExportFile { result } => {
                         changed = true;
                         match result {
@@ -939,23 +1085,69 @@ impl AppState {
         }
     }
 
+    /// Human-first default visibility: posts directed to `@human`, posts authored by
+    /// the human, and short agent updates render in full without extra clicking; only
+    /// verbose agent-to-agent / `@all` walls of text fold by default.
     #[cfg(unix)]
-    pub(crate) fn board_toggle_message(&mut self, seq: u64) {
-        if !self.board_ui.expanded_messages.remove(&seq) {
-            self.board_ui.expanded_messages.insert(seq);
-            self.board_ack_displayed(seq);
+    pub(crate) fn board_message_default_expanded(
+        msg: &retty_daemon::BoardMessageView,
+        unread_for_human: bool,
+    ) -> bool {
+        if unread_for_human || msg.in_inbox("human") || msg.from.eq_ignore_ascii_case("human") {
+            return true;
+        }
+        match msg.body.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(body) => body.len() <= 360 && body.lines().count() <= 8,
         }
     }
 
-    // Only expanding an addressed post counts as reading it. The observer
-    // will publish the committed snapshot. A receipt never blocks composing.
     #[cfg(unix)]
-    fn board_ack_displayed(&mut self, seq: u64) {
+    pub(crate) fn board_message_expanded(
+        &self,
+        msg: &retty_daemon::BoardMessageView,
+        unread_for_human: bool,
+    ) -> bool {
+        Self::board_message_default_expanded(msg, unread_for_human)
+            ^ self.board_ui.toggled_messages.contains(&msg.seq)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_set_message_expanded(&mut self, seq: u64, want_expanded: bool) {
+        let default = self
+            .board_ui
+            .snapshot
+            .as_ref()
+            .and_then(|snap| {
+                let msg = snap.messages.iter().find(|m| m.seq == seq)?;
+                let unread = snap.archive.is_none()
+                    && snap.human_unread.is_some()
+                    && msg.unread_for("human");
+                Some(Self::board_message_default_expanded(msg, unread))
+            })
+            .unwrap_or(false);
+        if want_expanded == default {
+            self.board_ui.toggled_messages.remove(&seq);
+        } else {
+            self.board_ui.toggled_messages.insert(seq);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_toggle_message(&mut self, seq: u64) {
+        if !self.board_ui.toggled_messages.remove(&seq) {
+            self.board_ui.toggled_messages.insert(seq);
+        }
+    }
+
+    // Human read receipts are explicit: expanding a post only reveals its body,
+    // and only clicking "Mark read" tells agents the human has finished reading.
+    #[cfg(unix)]
+    pub(crate) fn board_ack_message(&mut self, seq: u64) {
         let Some(snap) = &self.board_ui.snapshot else {
             return;
         };
         if snap.archive.is_some()
-            || !self.window_focused
             || !snap
                 .messages
                 .iter()
@@ -963,17 +1155,31 @@ impl AppState {
         {
             return;
         }
+        if !self.board_ui.pending_acks.insert(seq) {
+            return;
+        }
         let Ok(socket) = self.resolve_board_socket(&self.board_ui.machine_id) else {
+            self.board_ui.pending_acks.remove(&seq);
             return;
         };
         let epoch = snap.epoch;
         let page_id = self.board_ui.page_id.clone();
+        let generation = self.board_ui.generation;
+        let tx = self.board_ui.tx.clone();
+        let wake = Arc::clone(&self.wake);
         std::thread::spawn(move || {
-            // A reset or disconnect may race this best-effort receipt. Leave
-            // the unread marker intact until the daemon confirms it.
-            if let Ok(mut client) = connect_board_client(&socket) {
-                let _ = client.board_ack(page_id, "human".into(), epoch, vec![seq]);
-            }
+            let result = connect_board_client(&socket).and_then(|mut client| {
+                client
+                    .board_ack(page_id.clone(), "human".into(), epoch, vec![seq])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send(BoardUpdate {
+                generation,
+                page_id,
+                kind: BoardUpdateKind::Acked { seq, result },
+            });
+            crate::terminal::wake(&wake);
         });
     }
 
@@ -1016,24 +1222,23 @@ impl AppState {
 
     #[cfg(unix)]
     pub(crate) fn board_jump_to(&mut self, seq: u64, tx: &mut Tx) {
-        if let Some(index) = self
-            .board_ui
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.messages.iter().rev().position(|m| m.seq == seq))
-        {
+        if let Some((pos, len)) = self.board_ui.snapshot.as_ref().and_then(|s| {
+            s.messages
+                .iter()
+                .position(|m| m.seq == seq)
+                .map(|pos| (pos, s.messages.len()))
+        }) {
             self.board_select_section(BoardSection::Discussion);
-            if index >= BOARD_PAGE_SIZE {
-                let first = index - index % BOARD_PAGE_SIZE;
-                self.board_ui.through = self
-                    .board_ui
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.messages.iter().rev().nth(first))
+            let dist_from_end = len.saturating_sub(1).saturating_sub(pos);
+            if dist_from_end >= BOARD_PAGE_SIZE {
+                let pages_back = dist_from_end / BOARD_PAGE_SIZE;
+                let end_idx = len.saturating_sub(pages_back * BOARD_PAGE_SIZE);
+                self.board_ui.through = end_idx
+                    .checked_sub(1)
+                    .and_then(|idx| self.board_ui.snapshot.as_ref()?.messages.get(idx))
                     .map(|m| m.seq);
             }
-            self.board_ui.expanded_messages.insert(seq);
-            self.board_ack_displayed(seq);
+            self.board_set_message_expanded(seq, true);
             tx.scroll_into_view(format!("board-msg-toggle-{seq}"));
         } else if !self.board_ui.busy
             && self.board_ui.viewing_archive.is_none()
@@ -1107,6 +1312,45 @@ impl AppState {
         } else {
             self.board_ui.composer_to = edit(clean);
         }
+    }
+
+    /// Multi-select chip toggle for the inline composer recipient bar:
+    /// `@all` resets to broadcasting to all agents; clicking an agent chip
+    /// adds or removes that handle without leaving the discussion.
+    #[cfg(unix)]
+    pub(crate) fn board_toggle_recipient(&mut self, target: &str) {
+        self.board_ui.reply_to = None;
+        let clean = target.trim().trim_start_matches('@');
+        if clean.is_empty() || clean.eq_ignore_ascii_case("all") {
+            self.board_ui.composer_to = edit("all");
+            return;
+        }
+        let mut selected: Vec<String> = self
+            .board_ui
+            .composer_to
+            .text
+            .split(',')
+            .filter_map(|raw| retty_daemon::normalize_handle_token(raw).ok())
+            .filter(|name| !name.eq_ignore_ascii_case("all"))
+            .collect();
+        if let Some(pos) = selected
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(clean))
+        {
+            selected.remove(pos);
+        } else {
+            selected.push(clean.to_owned());
+        }
+        if selected.is_empty() {
+            self.board_ui.composer_to = edit("all");
+        } else {
+            self.board_ui.composer_to = edit(selected.join(","));
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_toggle_compose_extras(&mut self) {
+        self.board_ui.compose_extras_open = !self.board_ui.compose_extras_open;
     }
 
     #[cfg(unix)]
@@ -1244,6 +1488,7 @@ impl AppState {
 
     pub(crate) fn board_edit_task(&mut self) {
         self.board_select_section(BoardSection::Task);
+        self.board_ui.task_preview = false;
         let Some(snapshot) = self.board_ui.snapshot.as_ref() else {
             return;
         };
@@ -1437,7 +1682,7 @@ impl AppState {
     }
 
     pub(crate) fn board_delete_message(&mut self, seq: u64) {
-        self.board_ui.expanded_messages.remove(&seq);
+        self.board_ui.toggled_messages.remove(&seq);
         self.spawn_board_mutation(None, move |client, board_id, epoch| {
             client
                 .board_control_at(
@@ -1530,7 +1775,7 @@ impl AppState {
         self.board_ui.confirm_clear = false;
         self.board_ui.confirm_archive = false;
         self.board_ui.remove_task_rev = None;
-        self.board_ui.expanded_messages.clear();
+        self.board_ui.toggled_messages.clear();
         self.board_ui.pending_jump = None;
         self.fetch_workspace_board(Some(archive_id));
     }
@@ -1539,7 +1784,7 @@ impl AppState {
         if self.board_ui.busy {
             return;
         }
-        self.board_ui.expanded_messages.clear();
+        self.board_ui.toggled_messages.clear();
         self.fetch_workspace_board(None);
     }
 

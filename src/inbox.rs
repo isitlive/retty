@@ -411,6 +411,8 @@ pub struct Inbox {
     viewed: HashSet<FileNotice>,
     changes: Option<Changes>,
     pub filter: Filter,
+    /// Optional machine filter applied across both received and sent transfer histories.
+    pub machine_filter: Option<String>,
     pub search_open: bool,
     pub fetch_open: bool,
     pub path_open: bool,
@@ -479,6 +481,7 @@ impl Inbox {
             removing: HashSet::new(),
             changes: None,
             filter: Filter::All,
+            machine_filter: None,
             search_open: false,
             fetch_open: false,
             path_open: false,
@@ -529,6 +532,105 @@ impl Inbox {
         self.limit = PAGE_SIZE;
     }
 
+    pub fn select_machine_filter(&mut self, machine_key: Option<String>) {
+        if self.machine_filter != machine_key {
+            self.viewed.clear();
+        }
+        self.machine_filter = machine_key;
+        self.actions = None;
+        self.clear_confirmations();
+        self.limit = PAGE_SIZE;
+    }
+
+    pub fn toggle_machine_filter(&mut self, machine_key: String) {
+        if self.machine_filter.as_deref() == Some(machine_key.as_str()) {
+            self.select_machine_filter(None);
+        } else {
+            self.select_machine_filter(Some(machine_key));
+        }
+    }
+
+    pub fn machine_key(host: &str, machine: &str) -> String {
+        let host = host.trim();
+        if !host.is_empty() {
+            host.to_owned()
+        } else {
+            format!("name:{}", machine.trim().to_lowercase())
+        }
+    }
+
+    pub(super) fn matches_machine_filter(&self, host: &str, machine: &str) -> bool {
+        let Some(filter) = self.machine_filter.as_deref() else {
+            return true;
+        };
+        if Self::machine_key(host, machine) == filter {
+            return true;
+        }
+        // Legacy sent receipts saved without `host` still carry the machine label.
+        host.trim().is_empty() && filter.eq_ignore_ascii_case(machine.trim())
+    }
+
+    /// Distinct machines present across both received and sent transfer histories,
+    /// ordered deterministically (Local first, configured machine order, then historical).
+    pub fn transfer_machines(
+        &self,
+        config: &crate::config::AppConfig,
+        messages: &rune_i18n::I18n,
+    ) -> Vec<(String, String)> {
+        let mut labels: HashMap<String, String> = HashMap::new();
+        for entry in &self.entries {
+            let key = Self::machine_key(&entry.record.host, &entry.record.machine);
+            labels.entry(key).or_insert_with(|| {
+                config
+                    .machine(&entry.record.host)
+                    .map(|m| m.display_name(messages).to_owned())
+                    .unwrap_or_else(|| entry.record.sender_name(messages).to_owned())
+            });
+        }
+        for item in &self.sent {
+            let key = Self::machine_key(&item.host, &item.machine);
+            labels.entry(key).or_insert_with(|| {
+                config
+                    .machine(&item.host)
+                    .map(|m| m.display_name(messages).to_owned())
+                    .unwrap_or_else(|| {
+                        if item.host == "local" {
+                            crate::i18n::default_label(&item.machine, messages, "machine.local")
+                                .to_owned()
+                        } else {
+                            item.machine.clone()
+                        }
+                    })
+            });
+        }
+        if let Some(active) = &self.machine_filter {
+            labels.entry(active.clone()).or_insert_with(|| {
+                config
+                    .machine(active)
+                    .map(|m| m.display_name(messages).to_owned())
+                    .unwrap_or_else(|| active.strip_prefix("name:").unwrap_or(active).to_owned())
+            });
+        }
+
+        let mut out = Vec::with_capacity(labels.len());
+        if let Some(label) = labels.remove("local") {
+            out.push(("local".to_owned(), label));
+        }
+        for machine in &config.machines {
+            if let Some(label) = labels.remove(&machine.id) {
+                out.push((machine.id.clone(), label));
+            }
+        }
+        let mut rest: Vec<(String, String)> = labels.into_iter().collect();
+        rest.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then(a.0.cmp(&b.0))
+        });
+        out.extend(rest);
+        out
+    }
+
     pub fn clear_search(&mut self) {
         self.query = rune::TextEdit::new("");
         self.clear_confirmations();
@@ -556,14 +658,15 @@ impl Inbox {
                 Filter::Unread => entry.unread,
                 Filter::Pending => entry.phase != Phase::Received,
                 Filter::Sent => false,
-            }) && (query.is_empty()
-                || entry.record.file.name.to_lowercase().contains(&query)
-                || entry
-                    .record
-                    .sender_name(&crate::i18n::APP)
-                    .to_lowercase()
-                    .contains(&query)
-                || (check_id && entry.record.file.id.to_string().starts_with(&query)))
+            }) && self.matches_machine_filter(&entry.record.host, &entry.record.machine)
+                && (query.is_empty()
+                    || entry.record.file.name.to_lowercase().contains(&query)
+                    || entry
+                        .record
+                        .sender_name(&crate::i18n::APP)
+                        .to_lowercase()
+                        .contains(&query)
+                    || (check_id && entry.record.file.id.to_string().starts_with(&query)))
         })
     }
 

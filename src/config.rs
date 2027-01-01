@@ -569,6 +569,10 @@ pub struct WorkPage {
     /// Commands typed into every new terminal after it starts (e.g. activating a virtualenv).
     #[serde(default)]
     pub init: Vec<String>,
+    /// Opt-in Workspace Blackboard collaboration surface. Normal workspaces keep this false
+    /// so they stay pure terminal workspaces with zero extra Blackboard UI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blackboard_enabled: bool,
 }
 
 impl WorkPage {
@@ -613,6 +617,7 @@ impl WorkPage {
             cwd: machine.default_cwd(),
             env: BTreeMap::new(),
             init: Vec::new(),
+            blackboard_enabled: false,
         }
     }
 
@@ -985,6 +990,10 @@ impl AppConfig {
 
     pub fn page(&self, id: &str) -> Option<&WorkPage> {
         self.pages.iter().find(|page| page.id == id)
+    }
+
+    pub fn page_mut(&mut self, id: &str) -> Option<&mut WorkPage> {
+        self.pages.iter_mut().find(|page| page.id == id)
     }
 
     pub fn active_page(&self) -> &WorkPage {

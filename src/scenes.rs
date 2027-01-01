@@ -91,7 +91,7 @@ pub(super) const SCENES: &[Scene] = &[
     #[cfg(all(unix, any(test, feature = "tooling")))]
     ("reply-zh", |s| {
         workspace::board(s);
-        s.board_ui.expanded_messages.insert(6);
+        s.board_set_message_expanded(6, true);
         s.board_reply_to(6, "review01");
     }),
     #[cfg(all(unix, any(test, feature = "tooling")))]
@@ -990,34 +990,48 @@ mod workspace {
         use serde_json::json;
         desktop(s, i18n::Language::Chinese);
         let id = s.active_page_id();
+        if let Some(page) = s.config.page_mut(&id) {
+            page.blackboard_enabled = true;
+        }
         s.inspect_page_in_overview(&id);
         s.board_ui.tab = crate::board::WorkspaceInspectorTab::Blackboard;
+        s.board_ui.expanded_panel = true;
         // A sample has no attached daemon. Do not start a live subscription.
         s.board_ui.page_id.clear();
         let messages: Vec<_> = [
-            ("human", "all", "请分工检查本次发布的文件传输体验。"),
+            ("human", "all", "请分工检查本次发布的文件传输体验。", None),
             (
                 "build01",
                 "review01",
                 "已修复切页时未读提示丢失的问题，请复核。",
+                None,
             ),
             (
                 "review01",
                 "build01",
                 "还需要覆盖搜索、离线和重试三条路径。",
+                None,
             ),
-            ("build01", "all", "已补齐三个场景，工作区回归测试通过。"),
-            ("qa01", "review01", "窄窗口中的收件人列表需要折叠吗？"),
+            (
+                "build01",
+                "all",
+                "已补齐三个场景，工作区回归测试通过。",
+                Some("## 回归详情\n- 搜索过滤与跨页跳转已补齐边界测试\n- 离线队列重连后自动恢复，未重复投递\n- 失败项保留重试入口且不误清未读计数\n- 已运行 `./scripts/check.sh` 全部 194 项用例通过，无 clippy 警告，Linux musl 守护进程编译通过。\n- 接下来交由 @review01 复核窄窗口和键盘焦点行为。"),
+            ),
+            ("qa01", "review01", "窄窗口中的收件人列表需要折叠吗？", None),
             (
                 "review01",
-                "all",
-                "默认展示最新讨论，可从成员列表点名协作。",
+                "human",
+                "已完成窄窗布局核查，请确认是否按当前方案发布。",
+                Some("## 核查结论\n- [x] 1280×800 及以上使用双栏黑板工作台\n- [x] 底部输入框支持拖拽调高与 ⌘↵ 发送\n- [ ] 待你确认后即可合并发布"),
             ),
         ]
         .into_iter()
         .enumerate()
-        .map(|(i, (from, to, summary))| {
-            let body = format!("## 进展\n{summary}\n\n- [x] 桌面版\n- [ ] 窄窗验证");
+        .map(|(i, (from, to, summary, custom_body))| {
+            let body = custom_body
+                .map(str::to_owned)
+                .unwrap_or_else(|| summary.to_owned());
             json!({"seq":i+1,"ts":1798773000000u64+i as u64*75000,"from":from,"session_id":from,
                 "to":[to],"summary":summary,"body":body,"body_bytes":body.len(),
                 "refs":if i>2 {vec!["#3","src/ui/board.rs:120"]} else {vec![]},
@@ -1026,7 +1040,7 @@ mod workspace {
         .collect();
         s.board_ui.snapshot = Some(serde_json::from_value(json!({
             "board_id":id,"epoch":0,"live_revision":1,"lifecycle":"active","latest_seq":messages.len(),"total_messages":messages.len(),
-            "agent_rounds":5,"max_rounds":10,"human_unread":2,
+            "agent_rounds":5,"max_rounds":10,"human_unread":1,
             "task":{"body":"# 发布前体验验收\n\n- [x] @build01 文件收发与重试\n- [ ] @review01 窄窗布局与键盘焦点\n- [ ] @qa01 汇总验证结果并回复\n\n**验收要求**\n\n注明验证范围并保留失败重试。","rev":2,"updated_at":1,"updated_by":"human","locked":false},
             "members":[
                 {"handle":"build01","session_id":"build01","online":true,"waiting":true,

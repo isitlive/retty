@@ -67,7 +67,7 @@ Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETT
 
 **Structure**:
 - **1 Pinned Task** (`retty board task`): the single top card holding what to deliver, who owns each step, and how to verify it. Supports optimistic locking (`--expect-rev N`) and edit lock (`--lock`/`--unlock`). Saving without `--to` is silent; adding `--to NAME[,...]` atomically saves and publishes a mention post whose `body` snapshots the full Task at dispatch time (`refs: ["task:rN"]`), so recipients can always read back the exact dispatched Task via `wait`/`inbox`/`read`/`search` while `board show --task` / `board read --task` shows the latest Task card. Never `--force` unlock a locked task without explicit human instruction.
-- **1 Public Discussion**: flat `#seq` posts with Markdown body, optional `--reply-to SEQ`, optional `--ref FILE:LINE` / `'#SEQ'`, and silent read receipts (`ack`). No message categories. Use `--to NAME[,...]` to notify specific members or `--to all` to notify everyone; anyone in the workspace can search or read public posts. A handle typed only in the body does not notify anyone.
+- **1 Public Discussion**: flat `#seq` posts with text-only Markdown body (references only — no inline images), optional `--reply-to SEQ`, optional `--ref FILE:LINE` / `'#SEQ'`, and silent read receipts (`ack`). No message categories. Use `--to NAME[,...]` to notify specific members or `--to all` to notify all agents (`@all` excludes `human`; explicitly include `human`, e.g. `--to human` or `--to all,human`, when you need the human's attention); anyone in the workspace can search or read public posts. A handle typed only in the body does not notify anyone.
 
 **Board commands**:
 - Overview (pinned task + live roster + recent 1-line index; low token cost):
@@ -215,6 +215,7 @@ mod tests {
         assert!(!SKILL_MD.contains("--decisions-only"));
         assert!(!SKILL_MD.contains("--clear|--rm"));
         assert!(SKILL_MD.contains("snapshots the full Task at dispatch time"));
+        assert!(SKILL_MD.contains("`@all` excludes `human`"));
         assert!(SKILL_MD.contains("exits `0` on `paused`/`done`"));
         assert!(SKILL_MD.contains("skill --check"));
         assert!(SKILL_MD.contains("skill --sync"));

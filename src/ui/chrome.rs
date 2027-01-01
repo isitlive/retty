@@ -168,6 +168,7 @@ fn escape_returns_to_context(state: &AppState) -> bool {
                 && !files.fetch_open
                 && files.selected.is_empty()
                 && !files.search_open
+                && files.machine_filter.is_none()
         }
         Panel::Settings(form) => {
             form.recording_shortcut.is_none()

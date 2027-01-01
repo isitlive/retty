@@ -161,18 +161,40 @@ fn file_icon_tile(ui: &Ui, icon: &'static rune::Icon, is_failed: bool, is_active
         .child(symbol(icon, 16., fg))
 }
 
-fn machine_chip(ui: &Ui, name: String) -> El {
-    row()
+fn machine_chip(ui: &Ui, state: &AppState, key: String, host: &str, name: String) -> El {
+    let filter_key = crate::inbox::Inbox::machine_key(host, &name);
+    let active = state.inbox.machine_filter.as_deref() == Some(filter_key.as_str());
+    let help = if active {
+        tr!(ui, "inbox.clearMachineFilter").to_owned()
+    } else {
+        tr!(ui, "inbox.filterByMachine", machine = &name)
+    };
+    button(ui, row())
+        .key(key)
+        .role("button")
+        .checked(active)
+        .label(help.clone())
+        .help(help)
         .h(18.)
         .px(6.)
         .shrink_by(0.)
         .center()
         .radius(4.)
-        .fill(ui.foreground.alpha(if ui.dark { 0.065 } else { 0.055 }))
+        .fill(if active {
+            ui.accent.alpha(if ui.dark { 0.22 } else { 0.16 })
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.065 } else { 0.055 })
+        })
+        .hover(if active {
+            ui.accent.alpha(if ui.dark { 0.28 } else { 0.22 })
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.12 } else { 0.10 })
+        })
+        .on_press(move |s: &mut AppState| s.inbox.toggle_machine_filter(filter_key.clone()))
         .child(
             text(name)
-                .font(label_font(11., 520.))
-                .color(ui.muted)
+                .font(label_font(11., if active { 600. } else { 520. }))
+                .color(if active { ui.foreground } else { ui.muted })
                 .nowrap(),
         )
 }
@@ -254,11 +276,19 @@ fn format_eta(ui: &Ui, remaining: u64, rate: u64) -> Option<String> {
 /// not mark the rows below the fold as seen.
 fn observe_notice(row: El, state: &AppState, notice: Option<FileNotice>) -> El {
     let Some(notice) = notice else { return row };
-    if !state.window_focused || !state.inbox.query.text.trim().is_empty() {
+    if !state.window_focused
+        || !state.inbox.query.text.trim().is_empty()
+        || state.inbox.machine_filter.is_some()
+    {
         return row;
     }
     row.on_visible(move |s: &mut AppState, visible, tx| {
-        if visible && s.inbox_open() && s.window_focused && s.inbox.query.text.trim().is_empty() {
+        if visible
+            && s.inbox_open()
+            && s.window_focused
+            && s.inbox.query.text.trim().is_empty()
+            && s.inbox.machine_filter.is_none()
+        {
             s.inbox.note_viewed(notice);
         }
         tx.live_only();
@@ -320,7 +350,13 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                             .color(ui.foreground)
                             .help(tr!(ui, "file.openReceipt", name = file.name)),
                     )
-                    .child(machine_chip(ui, sender)),
+                    .child(machine_chip(
+                        ui,
+                        state,
+                        format!("receipt-machine-{id}"),
+                        &entry.record.host,
+                        sender,
+                    )),
             )
             .child(
                 text(size(file.bytes))
@@ -474,7 +510,13 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                         .color(ui.foreground)
                         .help(file.name.clone()),
                 )
-                .child(machine_chip(ui, sender))
+                .child(machine_chip(
+                    ui,
+                    state,
+                    format!("active-machine-{id}"),
+                    &entry.record.host,
+                    sender,
+                ))
                 .child(el().grow(1.))
                 .child(transfer_actions(ui, state, entry)),
         )
@@ -695,7 +737,13 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
                                     .font(label_font(13., 580.))
                                     .color(ui.foreground),
                             )
-                            .child(machine_chip(ui, item.machine.clone())),
+                            .child(machine_chip(
+                                ui,
+                                state,
+                                format!("sent-machine-{id}"),
+                                &item.host,
+                                item.machine.clone(),
+                            )),
                     )
                     .child(
                         text(label.clone())
@@ -773,7 +821,13 @@ fn sent_row(ui: &Ui, state: &AppState, item: &Dispatch) -> El {
                         .font(label_font(13., 600.))
                         .color(ui.foreground),
                 )
-                .child(machine_chip(ui, item.machine.clone()))
+                .child(machine_chip(
+                    ui,
+                    state,
+                    format!("active-sent-machine-{id}"),
+                    &item.host,
+                    item.machine.clone(),
+                ))
                 .child(el().grow(1.))
                 .child(actions_row),
         )
@@ -992,6 +1046,81 @@ fn filters(ui: &Ui, state: &AppState) -> El {
     group
 }
 
+fn machine_filters(ui: &Ui, state: &AppState) -> Option<El> {
+    let machines = state.inbox.transfer_machines(&state.config, ui.messages);
+    if machines.len() <= 1 && state.inbox.machine_filter.is_none() {
+        return None;
+    }
+    let active = state.inbox.machine_filter.as_deref();
+    let mut strip = row()
+        .key("inbox-machine-filters")
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .flex_wrap();
+    let all_selected = active.is_none();
+    strip = strip.child(
+        button(ui, row())
+            .key("inbox-machine-filter-all")
+            .role("button")
+            .checked(all_selected)
+            .label(tr!(ui, "inbox.allMachines"))
+            .h(26.)
+            .px(10.)
+            .shrink_by(0.)
+            .center()
+            .radius(6.)
+            .fill(if all_selected { ui.raised } else { ui.field_bg })
+            .border(1., if all_selected { ui.border } else { ui.hairline })
+            .hover(ui.raised)
+            .on_press(|s: &mut AppState| s.inbox.select_machine_filter(None))
+            .child(
+                text(tr!(ui, "inbox.allMachines"))
+                    .font(label_font(12., if all_selected { 600. } else { 500. }))
+                    .color(if all_selected {
+                        ui.foreground
+                    } else {
+                        ui.muted
+                    })
+                    .nowrap(),
+            ),
+    );
+    for (key, name) in machines {
+        let selected = active == Some(key.as_str());
+        let is_local = key == "local";
+        let target = key.clone();
+        strip = strip.child(
+            button(ui, row())
+                .key(format!("inbox-machine-filter-{key}"))
+                .role("button")
+                .checked(selected)
+                .label(name.clone())
+                .h(26.)
+                .px(9.)
+                .gap(5.)
+                .shrink_by(0.)
+                .center()
+                .radius(6.)
+                .fill(if selected { ui.raised } else { ui.field_bg })
+                .border(1., if selected { ui.border } else { ui.hairline })
+                .hover(ui.raised)
+                .on_press(move |s: &mut AppState| s.inbox.toggle_machine_filter(target.clone()))
+                .child(symbol(
+                    if is_local { &LAPTOP } else { &SERVER },
+                    12.,
+                    if selected { ui.foreground } else { ui.muted },
+                ))
+                .child(
+                    text(name)
+                        .font(label_font(12., if selected { 600. } else { 500. }))
+                        .color(if selected { ui.foreground } else { ui.muted })
+                        .nowrap(),
+                ),
+        );
+    }
+    Some(strip)
+}
+
 fn day_name(ui: &Ui, day: Option<NaiveDate>, today: NaiveDate) -> String {
     match day {
         Some(t) if t == today => tr!(ui, "inbox.today").to_owned(),
@@ -1026,7 +1155,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
         if dispatches.is_empty() {
             let (title, help) = if inbox.loading() {
                 (tr!(ui, "inbox.loading"), "")
-            } else if !inbox.query.text.trim().is_empty() {
+            } else if !inbox.query.text.trim().is_empty() || inbox.machine_filter.is_some() {
                 (tr!(ui, "inbox.noMatches"), tr!(ui, "inbox.noMatchesHint"))
             } else if inbox.filter == Filter::Pending {
                 (tr!(ui, "inbox.noPending"), tr!(ui, "inbox.noPendingHint"))
@@ -1102,9 +1231,10 @@ fn list(ui: &Ui, state: &AppState) -> El {
     if !inbox.staging_pulls.is_empty() {
         let query = inbox.query.text.trim().to_lowercase();
         for pull in inbox.staging_pulls.iter().filter(|pull| {
-            query.is_empty()
-                || pull.name.to_lowercase().contains(&query)
-                || pull.machine.to_lowercase().contains(&query)
+            inbox.matches_machine_filter("", &pull.machine)
+                && (query.is_empty()
+                    || pull.name.to_lowercase().contains(&query)
+                    || pull.machine.to_lowercase().contains(&query))
         }) {
             queue_rows.push(
                 row()
@@ -1151,7 +1281,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
     if entries.is_empty() && queue_rows.is_empty() {
         let (title, help) = if inbox.loading() {
             (tr!(ui, "inbox.loading"), "")
-        } else if !inbox.query.text.trim().is_empty() {
+        } else if !inbox.query.text.trim().is_empty() || inbox.machine_filter.is_some() {
             (tr!(ui, "inbox.noMatches"), tr!(ui, "inbox.noMatchesHint"))
         } else if inbox.filter == Filter::Unread {
             (tr!(ui, "inbox.noUnread"), tr!(ui, "inbox.noUnreadHint"))
@@ -1921,7 +2051,7 @@ fn history_toolbar_actions(ui: &Ui, state: &AppState) -> El {
     let targets = inbox.read_targets();
     if !targets.is_empty() {
         let count = targets.len();
-        let label = if inbox.query.text.trim().is_empty() {
+        let label = if inbox.query.text.trim().is_empty() && inbox.machine_filter.is_none() {
             tr!(ui, "inbox.readAll", count = count)
         } else {
             tr!(ui, "inbox.readResults", count = count)
@@ -2048,6 +2178,10 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .w_full()
                     .child(filters(ui, state)),
             );
+    }
+
+    if let Some(strip) = machine_filters(ui, state) {
+        page = page.child(strip);
     }
 
     if inbox.search_open {

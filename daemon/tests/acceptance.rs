@@ -2555,6 +2555,11 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
     post("@jade");
     post("fern");
     post("@all");
+    // `@all` broadcasts to agents only; `human` inbox ignores it until mentioned explicitly.
+    assert_eq!(
+        json(jade, &["inbox", "--for", "human", "--unread"])["total_messages"],
+        0
+    );
     let mailbox = json(jade, &["inbox", "--index", "--unread"]);
     let plain = String::from_utf8(call(jade, &["inbox", "--index"]).stdout).unwrap();
     assert!(plain.contains("epoch: 0"), "{plain}");
