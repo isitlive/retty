@@ -260,9 +260,10 @@ line!(
     ROTATE_CCW,
     r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
 );
+// Disconnected: symmetric horizontal link arcs cleanly severed by a 45° slash with generous knockout gaps.
 line!(
     UNPLUG,
-    r#"<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>"#
+    r#"<path d="M9.5 17H7a5 5 0 0 1-3.21-8.83"/><path d="M14.5 7H17a5 5 0 0 1 3.21 8.83"/><path d="M3.5 3.5 20.5 20.5"/>"#
 );
 line!(
     SHIELD_CHECK,

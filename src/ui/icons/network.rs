@@ -6,20 +6,20 @@ use crate::config::Machine;
 use crate::network_state::NetBadgeKind;
 use crate::ui::Ui;
 
-// Direct: clean straight point-to-point arrow (`● ───▶`) — no proxy intermediary.
+// Direct: crisp bidirectional straight arrows (`⇄`) — unobstructed peer-to-peer traffic, no proxy hop.
 line!(
     NET_DIRECT,
-    r#"<circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h13.5m-4.5-4.5L20.5 12 16 16.5"/>"#
+    r#"<path d="M4 7.75h16m-3.75-3.75L20 7.75l-3.75 3.75"/><path d="M20 16.25H4m3.75-3.75L4 16.25l3.75 3.75"/>"#
 );
-// Proxy: traffic routed through a central proxy gateway (`── ◇ ──▶`).
+// Proxy: organic shield gateway housing an optically centered pass-through arrow (`🛡️→`).
 line!(
     NET_PROXY_ENV,
-    r#"<path d="M2.5 12H6.5M17.5 12H21.5m-3-3 3 3-3 3"/><path d="M12 5.5 17.5 12 12 18.5 6.5 12Z"/>"#
+    r#"<path d="M20 12.5c0 4.8-3.4 7.5-7.66 8.95a1 1 0 0 1-.68 0C7.4 20 4 17.3 4 12.5V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M8.25 11.5h7m-2.75-2.75 2.75 2.75-2.75 2.75"/>"#
 );
-// Proxy stale / broken: the same proxy gateway severed by a slash (`── ◇̸ ──`).
+// Proxy stale / broken: the same shield contour cleanly severed by a 45° slash with wide knockout gaps.
 line!(
     NET_PROXY_STALE,
-    r#"<path d="M2.5 12H6.5M17.5 12H21.5"/><path d="M9.5 8.5 12 5.5 17.5 12l-2 2.4M14.5 15.5 12 18.5 6.5 12l2-2.4"/><path d="M4 4l16 16"/>"#
+    r#"<path d="M8.15 4.24C9.27 3.75 10.35 3.06 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1v6.5c0 1.1-.18 2.1-.51 2.99"/><path d="M4 8.2v4.3c0 4.8 3.4 7.5 7.66 8.95a1 1 0 0 0 .68 0c1.28-.43 2.48-.98 3.53-1.67"/><path d="M3.25 3.25 20.75 20.75"/>"#
 );
 line!(
     PORT_FORWARD,
@@ -100,7 +100,7 @@ impl ProxyIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::icons::{GLOBE, UNPLUG, icon_size, stroke_scale};
+    use crate::ui::icons::{GLOBE, PLUG, UNPLUG, icon_size, stroke_scale};
     use rune::text::icon::icon_coverage_scaled;
 
     #[test]
@@ -112,6 +112,7 @@ mod tests {
             &PORT_FORWARD,
             &BLIND_RELAY,
             &GLOBE,
+            &PLUG,
             &UNPLUG,
         ];
         for size in [
@@ -144,6 +145,53 @@ mod tests {
                             "{} and {} look alike at {px}px",
                             glyphs[i].name,
                             glyphs[j].name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redesigned_connection_icons_keep_balanced_ink_and_margin() {
+        let icons = [
+            ProxyIcon::Direct.glyph(),
+            ProxyIcon::Env.glyph(),
+            ProxyIcon::Stale.glyph(),
+            &UNPLUG,
+        ];
+        for size in [
+            icon_size::BADGE,
+            icon_size::INLINE,
+            icon_size::CONTROL,
+            icon_size::LEAD,
+        ] {
+            for scale in [1., 2.] {
+                let px = (size * scale) as u32;
+                let n = px as usize;
+                for glyph in icons {
+                    let mask = icon_coverage_scaled(glyph, px, stroke_scale(size));
+                    assert_eq!(mask.len(), n * n);
+                    let ink: u32 = mask.iter().map(|&v| u32::from(v)).sum();
+                    let full = px * px * 255;
+                    assert!(
+                        ink * 100 > full * 12 && ink * 100 < full * 45,
+                        "{} ink ratio out of balanced range at {px}px: {:.1}%",
+                        glyph.name,
+                        (ink as f32 / full as f32) * 100.0,
+                    );
+                    // Outer 1px border must never hit hard opaque clipping at 2x DPI.
+                    if scale >= 2. {
+                        let edge_clipped = (0..n).any(|i| {
+                            mask[i] == 255
+                                || mask[(n - 1) * n + i] == 255
+                                || mask[i * n] == 255
+                                || mask[i * n + (n - 1)] == 255
+                        });
+                        assert!(
+                            !edge_clipped,
+                            "{} clips against outer canvas edge at {px}px",
+                            glyph.name,
                         );
                     }
                 }
