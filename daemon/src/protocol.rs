@@ -1281,8 +1281,14 @@ fn decode_binary_viewport_frame_p24_into(
             st.first_line = fl;
             shell_changed = true;
         }
-        let emitted_shell = if elide_unchanged_shell && incremental && !shell_changed {
-            None
+        let emitted_shell = if elide_unchanged_shell && incremental {
+            if !shell_changed {
+                None
+            } else if cached.shell.is_none() {
+                Some(crate::shell::State::default())
+            } else {
+                cached.shell.clone()
+            }
         } else {
             cached.shell.clone()
         };
@@ -2320,6 +2326,30 @@ mod tests {
         assert_eq!(d_change.program, None);
         assert_eq!(d_change.bell, 5);
         assert_eq!(d_change.shell, Some(bumped_shell));
+
+        // Clearing `shell` from `Some -> None` on an incremental frame emits an explicit empty
+        // `State` under `elide_unchanged_shell = true` so `Commands::restore` clears desktop state;
+        // a following unchanged incremental frame elides `shell` back to `None`.
+        let mut f_clear_shell = f_change.clone();
+        f_clear_shell.session.revision = 201;
+        f_clear_shell.shell = None;
+        let w_clear_shell = delta_enc.encode_frame(&f_clear_shell).unwrap();
+        let d_clear_shell =
+            decode_binary_viewport_frame_p24_into(&w_clear_shell[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        assert_eq!(d_clear_shell.shell, Some(crate::shell::State::default()));
+        assert_eq!(
+            crate::shell::Commands::restore(d_clear_shell.shell).state(),
+            None
+        );
+
+        let mut f_after_clear = f_clear_shell;
+        f_after_clear.session.revision = 202;
+        let w_after_clear = delta_enc.encode_frame(&f_after_clear).unwrap();
+        let d_after_clear =
+            decode_binary_viewport_frame_p24_into(&w_after_clear[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        assert_eq!(d_after_clear.shell, None);
 
         // (b) 240x80 1-line scroll with OP_SCROLL v2 and 128 OSC 133 commands.
         let id2 = SessionId::new_v4();

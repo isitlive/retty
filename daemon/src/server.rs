@@ -1241,7 +1241,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         }
         Request::Snapshot { id, offset } => {
             let session = find(state, id)?;
-            let frame = if offset == 0 {
+            let mut frame = if offset == 0 {
                 blocking(move || {
                     #[cfg(target_os = "linux")]
                     session.refresh_cwd();
@@ -1251,6 +1251,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             } else {
                 history_frame(session, offset).await?
             };
+            filter_legacy_rgba_pictures(&mut frame.pictures);
             Response::Frame(Box::new(frame))
         }
         Request::Close { id } => {
@@ -1773,6 +1774,17 @@ async fn history_frame_grid(session: Arc<Session>, offset: usize) -> io::Result<
     }
 }
 
+/// Legacy Protocol < 24 clients only understand raw `ImageEncoding::Rgba` bitmaps and
+/// reject compressed `Png`/`Jpeg` payloads as `InvalidData`. Strip compressed pictures on
+/// legacy `< 24` streams/snapshots while keeping Sixel and raw Kitty RGBA working.
+fn filter_legacy_rgba_pictures(pictures: &mut Vec<crate::graphics::Picture>) {
+    pictures.retain(|p| {
+        p.bitmap
+            .as_ref()
+            .is_none_or(|b| b.format == crate::graphics::ImageEncoding::Rgba)
+    });
+}
+
 /// Keep frame pacing bypassed briefly after keyboard input on default-cadence streams
 /// so echoes are not caught behind a 16 ms sleep when background output arrives first.
 /// Explicitly throttled attachments (`interval > MIN_FRAME_INTERVAL_MS`) keep honoring
@@ -1860,6 +1872,7 @@ async fn send_frames(
         };
         // Every attachment starts with pixels. Only consecutive frames of
         // this reliable stream may refer to already delivered bitmaps.
+        filter_legacy_rgba_pictures(&mut frame.pictures);
         for image in &mut frame.pictures {
             if visible.contains(&image.serial) {
                 image.bitmap = None;
@@ -2156,6 +2169,7 @@ async fn send_mux_frames(
             };
             encoded
         } else {
+            filter_legacy_rgba_pictures(&mut frame.pictures);
             for image in &mut frame.pictures {
                 if visible.contains(&image.serial) {
                     image.bitmap = None;

@@ -3578,6 +3578,69 @@ fn protocol_24_mux_v2_delta_binary_credit_op_scroll_and_snapshot_grid() {
         "scrolled binary snapshot must render scrollback content"
     );
 
+    // Emit a Kitty PNG (f=100) image: P24 SnapshotGrid preserves raw compressed PNG while
+    // legacy Snapshot / legacy Mux (< 24) filter it out instead of failing hydration.
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgZGJmAQAAGQAL51pGpAAAAABJRU5ErkJggg==";
+    Frame::write_mux_input(
+        &mut wx,
+        id,
+        format!("printf '\\033[H\\033_Ga=T,f=100,i=42,c=2,r=1,C=1,q=2;{png_b64}\\033\\134PNG_READY\\r\\n'\r")
+            .as_bytes(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut saw_png = false;
+    while !saw_png && Instant::now() < deadline {
+        if let MuxEvent::Frame(f) = Frame::read_mux_event(&mut rx, &mut cache, true).unwrap() {
+            Frame::write_mux_credit(&mut wx, id, true).unwrap();
+            mirror
+                .screen_mut()
+                .apply_viewport_patch(&f.grid_patch)
+                .unwrap();
+            if f.pictures.iter().any(|p| {
+                p.bitmap
+                    .as_ref()
+                    .is_some_and(|b| b.format == retty_daemon::graphics::ImageEncoding::Png)
+            }) {
+                saw_png = true;
+            }
+        }
+    }
+    assert!(saw_png, "P24 MuxV2 must deliver raw compressed PNG picture");
+
+    let p24_snap = Frame::request_snapshot_grid(&mut snap_stream, id, 0).unwrap();
+    assert!(
+        p24_snap.pictures.iter().any(|p| {
+            p.bitmap
+                .as_ref()
+                .is_some_and(|b| b.format == retty_daemon::graphics::ImageEncoding::Png)
+        }),
+        "P24 SnapshotGrid must preserve raw compressed PNG picture"
+    );
+    let legacy_snap = client.snapshot(id, 0).unwrap();
+    assert!(
+        legacy_snap.pictures.iter().all(|p| {
+            p.bitmap
+                .as_ref()
+                .is_none_or(|b| b.format == retty_daemon::graphics::ImageEncoding::Rgba)
+        }),
+        "legacy Snapshot must strip non-RGBA compressed pictures for < 24 compatibility"
+    );
+    let (mut leg_wx, mut leg_rx) = Client::open_mux(&d.socket).unwrap();
+    leg_wx.subscribe(id, None).unwrap();
+    if let MuxEvent::Frame(leg_frame) = leg_rx.recv().unwrap() {
+        assert!(
+            leg_frame.pictures.iter().all(|p| {
+                p.bitmap
+                    .as_ref()
+                    .is_none_or(|b| b.format == retty_daemon::graphics::ImageEncoding::Rgba)
+            }),
+            "legacy Mux (< 24) must strip non-RGBA compressed pictures"
+        );
+    }
+    drop(leg_rx);
+    drop(leg_wx);
+
     // Retire public daemon: SCM_RIGHTS-handed-off Protocol 24 MuxV2 keeps streaming directly from holder.
     client.retire().unwrap();
     d.wait_exit();
