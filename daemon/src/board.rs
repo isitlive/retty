@@ -2010,14 +2010,19 @@ impl BoardStoreInner {
             return Ok(Arc::clone(entry));
         }
         if map.len() >= MAX_BOARDS {
-            map.retain(|_, entry| match entry.state.try_lock() {
-                Ok(slot) => {
-                    !slot.reports.is_empty()
-                        || slot.changed.receiver_count() > 0
-                        || slot.live.receiver_count() > 0
-                        || !slot.pending_receipts.is_empty()
+            map.retain(|_, entry| {
+                if Arc::strong_count(entry) > 1 {
+                    return true;
                 }
-                Err(_) => true,
+                match entry.state.try_lock() {
+                    Ok(slot) => {
+                        !slot.reports.is_empty()
+                            || slot.changed.receiver_count() > 0
+                            || slot.live.receiver_count() > 0
+                            || !slot.pending_receipts.is_empty()
+                    }
+                    Err(_) => true,
+                }
             });
         }
         let entry = Arc::new(BoardEntry::unloaded(board_id));
@@ -7328,14 +7333,19 @@ mod tests {
             h.join().unwrap();
         }
 
-        // Wait for the short background flush window to commit the coalesced batch.
-        std::thread::sleep(RECEIPT_FLUSH_DELAY + Duration::from_millis(60));
-
-        // Verify all 8 receipts were persisted in a small coalesced batch (far fewer than 8 WAL records).
+        // Wait for the short background flush window to commit the coalesced batch
+        // (poll with a generous deadline so heavy CI load cannot make this flaky).
         let board_file = store.board_file(board).unwrap();
         let wal_file = store.wal_file(board).unwrap();
-        let mut replayed = read_board_file(&board_file, board).unwrap();
-        let wal_meta = replay_wal_file(&wal_file, board, &mut replayed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (replayed, wal_meta) = loop {
+            let mut candidate = read_board_file(&board_file, board).unwrap();
+            let meta = replay_wal_file(&wal_file, board, &mut candidate).unwrap();
+            if candidate.messages[1].read_by.len() == 8 || Instant::now() >= deadline {
+                break (candidate, meta);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(replayed.messages[1].read_by.len(), 8);
         assert!(
             wal_meta.records <= 3,
@@ -7395,6 +7405,25 @@ mod tests {
         let snap = reopened.show(board, Some(10), false, false, None).unwrap();
         assert_eq!(snap.messages[1].read_by.len(), 8);
         assert_eq!(snap.messages[2].read_by, ["agent0"]);
+    }
+
+    #[test]
+    fn in_flight_board_entry_is_never_evicted_at_max_boards() {
+        let (_dir, store) = temp_store();
+        let active = store.inner.get_or_create_entry("ws-active").unwrap();
+        // Hold `active` (simulating an in-flight writer/flusher whose `state` lock is unlocked
+        // during disk I/O) while saturating `boards` to MAX_BOARDS + 1.
+        for i in 0..MAX_BOARDS {
+            let _ = store
+                .inner
+                .get_or_create_entry(&format!("ws-idle-{i}"))
+                .unwrap();
+        }
+        let again = store.inner.get_or_create_entry("ws-active").unwrap();
+        assert!(
+            Arc::ptr_eq(&active, &again),
+            "in-flight BoardEntry must never be evicted while referenced"
+        );
     }
 
     #[test]
