@@ -510,6 +510,65 @@ fn batch_ascii_and_utf8_match_single_byte_parsing_across_all_edge_cases() {
 }
 
 #[test]
+fn dec_2027_zwj_does_not_falsely_join_non_extended_pictographic_symbols() {
+    // U+1F700 (Alchemical Symbol) and U+1F800 (Supplemental Arrows-C) are NOT
+    // Extended_Pictographic; per UAX #29 GB11 they must NOT join across ZWJ.
+    for &(label, input, first_cell, second_col, second_cell) in &[
+        (
+            "emoji_zwj_alchemical",
+            "\x1b[?2027h\u{1F600}\u{200D}\u{1F700}",
+            "\u{1F600}\u{200D}",
+            2u16,
+            "\u{1F700}",
+        ),
+        (
+            "alchemical_zwj_emoji",
+            "\x1b[?2027h\u{1F700}\u{200D}\u{1F600}",
+            "\u{1F700}\u{200D}",
+            1u16,
+            "\u{1F600}",
+        ),
+        (
+            "alchemical_zwj_alchemical",
+            "\x1b[?2027h\u{1F700}\u{200D}\u{1F700}",
+            "\u{1F700}\u{200D}",
+            1u16,
+            "\u{1F700}",
+        ),
+        (
+            "emoji_zwj_arrow_c",
+            "\x1b[?2027h\u{1F600}\u{200D}\u{1F800}",
+            "\u{1F600}\u{200D}",
+            2u16,
+            "\u{1F800}",
+        ),
+    ] {
+        let mut p = Parser::new(nz(4), nz(16), 0);
+        p.process(input.as_bytes());
+        assert_eq!(
+            p.screen().cell(0, 0).unwrap().contents(),
+            first_cell,
+            "{label}: first cell mismatch"
+        );
+        assert_eq!(
+            p.screen().cell(0, second_col).unwrap().contents(),
+            second_cell,
+            "{label}: second cell mismatch"
+        );
+    }
+
+    // Genuine Extended_Pictographic ZWJ family still joins into a single wide cell.
+    let mut p = Parser::new(nz(4), nz(16), 0);
+    p.process("\x1b[?2027h👨\u{200D}👩\u{200D}👧".as_bytes());
+    assert_eq!(
+        p.screen().cell(0, 0).unwrap().contents(),
+        "👨\u{200D}👩\u{200D}👧"
+    );
+    assert!(p.screen().cell(0, 0).unwrap().is_wide());
+    assert!(!p.screen().cell(0, 2).unwrap().has_contents());
+}
+
+#[test]
 fn resize_reflow_pretrim_and_single_pass_match_untrimmed_reference() {
     for &(blank_bottom, with_cjk) in &[(false, false), (true, false), (false, true), (true, true)] {
         let cap = 400usize;

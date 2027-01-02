@@ -879,8 +879,8 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let fast_extend_no_widen = matches!(c, '\u{0300}'..='\u{036F}');
         let fast_zwj = c == '\u{200D}';
         let fast_zwj_emoji_join = last_ch == '\u{200D}'
-            && is_fast_standalone_emoji(c)
-            && is_fast_standalone_emoji(base_cell.c);
+            && is_fast_extended_pictographic(c)
+            && is_fast_extended_pictographic(base_cell.c);
         if !fast_extend_no_widen
             && !fast_zwj
             && !fast_zwj_emoji_join
@@ -2112,12 +2112,28 @@ fn may_be_grapheme_prepend(c: char) -> bool {
 
 /// Non-extending emoji blocks (strictly `Extended_Pictographic` or `Other` in
 /// `unicode-segmentation 1.14.0`, excluding skin-tone modifiers `U+1F3FB..=U+1F3FF`).
-/// These can only join onto a previous cell when preceded by ZWJ (`U+200D`) or `Prepend`.
+/// Used ONLY for fast non-joining rejection when the previous scalar is neither ZWJ
+/// (`U+200D`) nor `Prepend`.
 #[inline]
 fn is_fast_standalone_emoji(c: char) -> bool {
     matches!(
         c,
         '\u{1F300}'..='\u{1F3FA}' | '\u{1F400}'..='\u{1F9FF}' | '\u{1FA70}'..='\u{1FAFF}'
+    )
+}
+
+/// Strictly `Extended_Pictographic`-only ranges (exhaustively verified against
+/// `unicode-segmentation` GB11 in `fast_table_tests`) safe for fast ZWJ joins.
+#[inline]
+fn is_fast_extended_pictographic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1F400}'..='\u{1F4FD}'
+            | '\u{1F5FA}'..='\u{1F64F}'
+            | '\u{1F680}'..='\u{1F6C5}'
+            | '\u{1F90C}'..='\u{1F93A}'
+            | '\u{1F947}'..='\u{1F9FF}'
+            | '\u{1FA70}'..='\u{1FAFF}'
     )
 }
 
@@ -2258,6 +2274,35 @@ mod fast_table_tests {
                     "emoji U+{code:04X} unexpectedly joined non-ZWJ base {base:?}"
                 );
             }
+        }
+
+        // Exhaustively verify every scalar in `is_fast_extended_pictographic` satisfies GB11
+        // on both sides of ZWJ (`Extended_Pictographic ZWJ × Extended_Pictographic`).
+        for code in 0x1F300u32..=0x1FAFF {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            if !is_fast_extended_pictographic(c) {
+                continue;
+            }
+            buf.clear();
+            buf.push('\u{1F600}');
+            buf.push('\u{200D}');
+            buf.push(c);
+            assert_eq!(
+                buf.graphemes(true).count(),
+                1,
+                "U+{code:04X} in is_fast_extended_pictographic failed GB11 RHS join"
+            );
+            buf.clear();
+            buf.push(c);
+            buf.push('\u{200D}');
+            buf.push('\u{1F600}');
+            assert_eq!(
+                buf.graphemes(true).count(),
+                1,
+                "U+{code:04X} in is_fast_extended_pictographic failed GB11 LHS join"
+            );
         }
 
         // Exhaustively verify combining diacritics U+0300..=U+036F always extend without widening.
