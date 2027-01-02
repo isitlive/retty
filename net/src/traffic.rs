@@ -309,7 +309,7 @@ pub fn copy_counted<R: Read + ?Sized, W: Write + ?Sized>(
     counters: Option<&TrafficCounters>,
     is_tx: bool,
 ) -> io::Result<u64> {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = crate::CopyBuf::acquire();
     let mut total = 0u64;
     let mut chunks = 0u64;
     let mut dirty_activity = false;
@@ -332,7 +332,7 @@ pub fn copy_counted<R: Read + ?Sized, W: Write + ?Sized>(
                 total = total.saturating_add(added);
                 if let Some(c) = counters {
                     c.record_bytes_quiet(added, is_tx);
-                    if chunks == 0 || chunks.is_multiple_of(16) {
+                    if chunks == 0 || chunks.is_multiple_of(8) {
                         c.touch_activity();
                         dirty_activity = false;
                     } else {

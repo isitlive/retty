@@ -656,10 +656,12 @@ fn serve_register(
     state: &Arc<Mutex<RelayState>>,
     stop: &Arc<AtomicBool>,
 ) {
-    send_status(&mut stream, STATUS_OK);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCmd>(128);
     let generation = {
         let mut guard = state.lock().unwrap();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         guard.next_gen = guard.next_gen.wrapping_add(1).max(1);
         let generation = guard.next_gen;
         if let Some(prev) = guard.nodes.insert(
@@ -676,6 +678,7 @@ fn serve_register(
         }
         generation
     };
+    send_status(&mut stream, STATUS_OK);
 
     let Ok(mut writer) = stream.try_clone() else {
         cleanup_node(state, &node, generation);
@@ -685,12 +688,12 @@ fn serve_register(
     let write_handle = thread::spawn(move || {
         let _ = writer.set_write_timeout(Some(Duration::from_secs(10)));
         while !writer_stop.load(Ordering::Acquire) {
-            match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+            match cmd_rx.recv() {
                 Ok(ControlCmd::Dial(id)) => {
                     let mut frame = [0u8; 1 + STREAM_ID_LEN];
                     frame[0] = CTRL_DIAL;
                     frame[1..].copy_from_slice(&id);
-                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                    if writer.write_all(&frame).is_err() {
                         break;
                     }
                 }
@@ -698,7 +701,7 @@ fn serve_register(
                     let mut frame = [0u8; 1 + STREAM_ID_LEN];
                     frame[0] = CTRL_DIAL_DAEMON;
                     frame[1..].copy_from_slice(&id);
-                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                    if writer.write_all(&frame).is_err() {
                         break;
                     }
                 }
@@ -706,17 +709,16 @@ fn serve_register(
                     let mut frame = [0u8; 1 + STREAM_ID_LEN];
                     frame[0] = CTRL_PROBE_REQ;
                     frame[1..].copy_from_slice(&id);
-                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                    if writer.write_all(&frame).is_err() {
                         break;
                     }
                 }
                 Ok(ControlCmd::Pong) => {
-                    if writer.write_all(&[CTRL_PONG]).is_err() || writer.flush().is_err() {
+                    if writer.write_all(&[CTRL_PONG]).is_err() {
                         break;
                     }
                 }
-                Ok(ControlCmd::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(ControlCmd::Close) | Err(_) => break,
             }
         }
         let _ = writer.shutdown(Shutdown::Both);
@@ -1169,6 +1171,11 @@ fn run_agent_session(
     let writer_clone = stream.try_clone()?;
     {
         let mut guard = signal.0.lock().unwrap();
+        if stop.load(Ordering::Acquire) {
+            connected.store(false, Ordering::Release);
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
         guard.active_stream = stream.try_clone().ok();
     }
     struct ClearStream<'a>(&'a Mutex<AgentSignal>);
@@ -1213,14 +1220,14 @@ fn run_agent_session(
             if let Some(meta) = pending_meta {
                 let frame = encode_meta_frame(&meta);
                 let mut w = ping_writer.lock().unwrap();
-                if w.write_all(&frame).is_err() || w.flush().is_err() {
+                if w.write_all(&frame).is_err() {
                     let _ = w.shutdown(Shutdown::Both);
                     break;
                 }
             }
             if last_ping.elapsed() >= AGENT_HEARTBEAT_INTERVAL {
                 let mut w = ping_writer.lock().unwrap();
-                if w.write_all(&[CTRL_PING]).is_err() || w.flush().is_err() {
+                if w.write_all(&[CTRL_PING]).is_err() {
                     let _ = w.shutdown(Shutdown::Both);
                     break;
                 }
@@ -1229,74 +1236,81 @@ fn run_agent_session(
         }
     });
 
-    // Short read timeout lets us notice `stop` promptly without busy-waiting.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut last_rx = Instant::now();
+    // Block directly up to `CONTROL_IDLE_TIMEOUT`; `RelayAgent::stop()` wakes
+    // `read_exact` immediately by shutting down `active_stream`.
+    let _ = stream.set_read_timeout(Some(CONTROL_IDLE_TIMEOUT));
     let mut op = [0u8; 1];
     let result = loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
         }
         match stream.read_exact(&mut op) {
-            Ok(()) => {
-                last_rx = Instant::now();
-                match op[0] {
-                    CTRL_PONG => {}
-                    CTRL_PROBE_REQ => {
-                        let mut id = [0u8; STREAM_ID_LEN];
-                        if let Err(err) = read_exact_with_stop(&mut stream, &mut id, stop) {
-                            break Err(err);
+            Ok(()) => match op[0] {
+                CTRL_PONG => {}
+                CTRL_PROBE_REQ => {
+                    let mut id = [0u8; STREAM_ID_LEN];
+                    if let Err(err) = stream.read_exact(&mut id) {
+                        if stop.load(Ordering::Acquire) {
+                            break Ok(());
                         }
-                        let mut frame = [0u8; 1 + STREAM_ID_LEN];
-                        frame[0] = CTRL_PROBE_ACK;
-                        frame[1..].copy_from_slice(&id);
-                        let mut w = writer.lock().unwrap();
-                        if let Err(err) = w.write_all(&frame).and_then(|()| w.flush()) {
-                            break Err(err);
-                        }
+                        break Err(err);
                     }
-                    CTRL_DIAL => {
-                        let mut id = [0u8; STREAM_ID_LEN];
-                        if let Err(err) = read_exact_with_stop(&mut stream, &mut id, stop) {
-                            break Err(err);
-                        }
-                        let cfg = config.clone();
-                        let _ = thread::Builder::new()
-                            .name("retty-relay-bridge".into())
-                            .spawn(move || bridge_target(cfg, id));
-                    }
-                    CTRL_DIAL_DAEMON => {
-                        let mut id = [0u8; STREAM_ID_LEN];
-                        if let Err(err) = read_exact_with_stop(&mut stream, &mut id, stop) {
-                            break Err(err);
-                        }
-                        let cfg = config.clone();
-                        let _ = thread::Builder::new()
-                            .name("retty-relay-mesh".into())
-                            .spawn(move || bridge_daemon(cfg, id));
-                    }
-                    _ => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unknown control op",
-                        ));
+                    let mut frame = [0u8; 1 + STREAM_ID_LEN];
+                    frame[0] = CTRL_PROBE_ACK;
+                    frame[1..].copy_from_slice(&id);
+                    let mut w = writer.lock().unwrap();
+                    if let Err(err) = w.write_all(&frame) {
+                        break Err(err);
                     }
                 }
-            }
-            Err(err)
+                CTRL_DIAL => {
+                    let mut id = [0u8; STREAM_ID_LEN];
+                    if let Err(err) = stream.read_exact(&mut id) {
+                        if stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        break Err(err);
+                    }
+                    let cfg = config.clone();
+                    let _ = thread::Builder::new()
+                        .name("retty-relay-bridge".into())
+                        .spawn(move || bridge_target(cfg, id));
+                }
+                CTRL_DIAL_DAEMON => {
+                    let mut id = [0u8; STREAM_ID_LEN];
+                    if let Err(err) = stream.read_exact(&mut id) {
+                        if stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        break Err(err);
+                    }
+                    let cfg = config.clone();
+                    let _ = thread::Builder::new()
+                        .name("retty-relay-mesh".into())
+                        .spawn(move || bridge_daemon(cfg, id));
+                }
+                _ => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unknown control op",
+                    ));
+                }
+            },
+            Err(err) => {
+                if stop.load(Ordering::Acquire) {
+                    break Ok(());
+                }
                 if matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if last_rx.elapsed() > CONTROL_IDLE_TIMEOUT {
+                ) {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "relay control heartbeat timed out",
                     ));
                 }
+                break Err(err);
             }
-            Err(err) => break Err(err),
         }
     };
 
@@ -1306,36 +1320,6 @@ fn run_agent_session(
     let _ = stream.shutdown(Shutdown::Both);
     let _ = ping_thread.join();
     result
-}
-
-fn read_exact_with_stop(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    stop: &Arc<AtomicBool>,
-) -> io::Result<()> {
-    let mut offset = 0;
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    while offset < buf.len() {
-        if stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
-        }
-        match stream.read(&mut buf[offset..]) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            Ok(n) => offset += n,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 fn bridge_target(config: AgentConfig, stream_id: [u8; STREAM_ID_LEN]) {
@@ -1515,12 +1499,12 @@ pub fn connect_stdio(server: &str, node: &str, token: &str) -> io::Result<()> {
 
     let stdin_to_sock = thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = crate::CopyBuf::acquire();
         loop {
             match stdin.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if sock_write.write_all(&buf[..n]).is_err() || sock_write.flush().is_err() {
+                    if sock_write.write_all(&buf[..n]).is_err() {
                         break;
                     }
                 }
@@ -1532,7 +1516,7 @@ pub fn connect_stdio(server: &str, node: &str, token: &str) -> io::Result<()> {
     });
 
     let mut stdout = io::stdout().lock();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = crate::CopyBuf::acquire();
     loop {
         match sock_read.read(&mut buf) {
             Ok(0) => break,

@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_MESSAGE_BYTES: usize = 2048;
@@ -49,7 +49,18 @@ impl LogLevel {
 
 pub type LogSink = fn(LogLevel, &'static str, &str);
 
-static MAX_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Warn as u8);
+const LEVEL_UNINIT: u8 = 0xFF;
+
+static SINK_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Warn as u8);
+static HAS_SINK: AtomicBool = AtomicBool::new(false);
+static ENV_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_UNINIT);
+static ENV_STDERR: AtomicU8 = AtomicU8::new(LEVEL_UNINIT);
+/// Cached effective maximum level for the lock-free `emit()` fast path:
+/// - `LEVEL_UNINIT` (0xFF): not yet initialized (falls through to slow path once)
+/// - `0`: no sink and no env logging enabled (drop everything in 1 atomic load)
+/// - `1..=4`: active maximum `LogLevel`
+static EFFECTIVE_MAX_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_UNINIT);
+static LEVEL_LOCK: Mutex<()> = Mutex::new(());
 static SINK: RwLock<Option<LogSink>> = RwLock::new(None);
 
 /// Parses `RETTY_LOG` / `RETTY_DEBUG` environment variables if explicitly configured.
@@ -77,22 +88,82 @@ pub fn parse_env_level() -> Option<LogLevel> {
     None
 }
 
+fn recompute_effective_locked() -> u8 {
+    let mut env_lvl = ENV_LEVEL.load(Ordering::Acquire);
+    let mut env_stderr = ENV_STDERR.load(Ordering::Acquire);
+    if env_lvl == LEVEL_UNINIT || env_stderr == LEVEL_UNINIT {
+        env_lvl = parse_env_level().map_or(0, |l| l as u8);
+        env_stderr = u8::from(std::env::var_os("RETTY_LOG_STDERR").is_some());
+        ENV_LEVEL.store(env_lvl, Ordering::Release);
+        ENV_STDERR.store(env_stderr, Ordering::Release);
+    }
+    let eff = if HAS_SINK.load(Ordering::Acquire) || env_lvl != 0 || env_stderr != 0 {
+        SINK_LEVEL.load(Ordering::Acquire).max(env_lvl)
+    } else {
+        0
+    };
+    EFFECTIVE_MAX_LEVEL.store(eff, Ordering::Release);
+    eff
+}
+
+/// Refreshes the cached `RETTY_LOG` / `RETTY_DEBUG` / `RETTY_LOG_STDERR` environment state.
+/// Normally initialized lazily once per process; call this if environment variables are
+/// updated dynamically at runtime.
+pub fn refresh_env_cache() {
+    let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env_lvl = parse_env_level().map_or(0, |l| l as u8);
+    let env_stderr = u8::from(std::env::var_os("RETTY_LOG_STDERR").is_some());
+    ENV_LEVEL.store(env_lvl, Ordering::Release);
+    ENV_STDERR.store(env_stderr, Ordering::Release);
+    let _ = recompute_effective_locked();
+}
+
+/// Returns `true` if a message at `level` would pass the current cached filter.
+#[inline]
+pub fn is_enabled(level: LogLevel) -> bool {
+    let max = EFFECTIVE_MAX_LEVEL.load(Ordering::Acquire);
+    if max != LEVEL_UNINIT {
+        return (level as u8) <= max;
+    }
+    let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    (level as u8) <= recompute_effective_locked()
+}
+
 /// Registers a global sink (e.g. desktop ring buffer or daemon file writer) and sets the
 /// active level filter.
 pub fn set_sink(sink: LogSink, level: LogLevel) {
+    let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut guard) = SINK.write() {
         *guard = Some(sink);
     }
-    MAX_LEVEL.store(level as u8, Ordering::Release);
+    HAS_SINK.store(true, Ordering::Release);
+    SINK_LEVEL.store(level as u8, Ordering::Release);
+    let _ = recompute_effective_locked();
 }
 
 /// Emits a redacted diagnostic message to the registered sink (or stderr when
 /// `RETTY_LOG` / `RETTY_LOG_STDERR` is set and no sink is installed).
+#[inline]
 pub fn emit(level: LogLevel, component: &'static str, message: &str) {
-    let env_level = parse_env_level();
-    let max = MAX_LEVEL
-        .load(Ordering::Acquire)
-        .max(env_level.map_or(0, |l| l as u8));
+    let max = EFFECTIVE_MAX_LEVEL.load(Ordering::Acquire);
+    if max != LEVEL_UNINIT && (level as u8) > max {
+        return;
+    }
+    emit_slow(level, component, message);
+}
+
+#[cold]
+#[inline(never)]
+fn emit_slow(level: LogLevel, component: &'static str, message: &str) {
+    let max = {
+        let cur = EFFECTIVE_MAX_LEVEL.load(Ordering::Acquire);
+        if cur == LEVEL_UNINIT {
+            let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            recompute_effective_locked()
+        } else {
+            cur
+        }
+    };
     if (level as u8) > max {
         return;
     }
@@ -105,7 +176,7 @@ pub fn emit(level: LogLevel, component: &'static str, message: &str) {
         sink(level, component, &clean);
         return;
     }
-    if env_level.is_some() || std::env::var_os("RETTY_LOG_STDERR").is_some() {
+    if ENV_LEVEL.load(Ordering::Acquire) != 0 || ENV_STDERR.load(Ordering::Acquire) != 0 {
         let ts = format_timestamp_utc_ms();
         eprintln!("[{ts}] [{}] [{component}] {clean}", level.as_str());
     }
@@ -539,5 +610,56 @@ mod tests {
             format_epoch_ms(1_735_516_800_123),
             "2024-12-30 00:00:00.123Z"
         );
+    }
+
+    #[test]
+    fn emit_fast_path_filters_levels_and_dispatches_to_sink() {
+        use std::sync::atomic::AtomicUsize;
+
+        static SINK_HITS: AtomicUsize = AtomicUsize::new(0);
+        fn test_sink(_level: LogLevel, component: &'static str, _msg: &str) {
+            if component == "test.diag.fastpath" {
+                SINK_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct RestoreDiag;
+        impl Drop for RestoreDiag {
+            fn drop(&mut self) {
+                let _guard = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(mut guard) = SINK.write() {
+                    *guard = None;
+                }
+                HAS_SINK.store(false, Ordering::Release);
+                SINK_LEVEL.store(LogLevel::Warn as u8, Ordering::Release);
+                let _ = recompute_effective_locked();
+            }
+        }
+        let _restore = RestoreDiag;
+
+        SINK_HITS.store(0, Ordering::Relaxed);
+        refresh_env_cache();
+        set_sink(test_sink, LogLevel::Warn);
+
+        if parse_env_level().is_none() {
+            assert!(!is_enabled(LogLevel::Debug));
+            assert!(!is_enabled(LogLevel::Info));
+            assert!(is_enabled(LogLevel::Warn));
+            assert!(is_enabled(LogLevel::Error));
+
+            emit(LogLevel::Debug, "test.diag.fastpath", "dropped debug");
+            emit(LogLevel::Info, "test.diag.fastpath", "dropped info");
+            assert_eq!(SINK_HITS.load(Ordering::Relaxed), 0);
+        }
+
+        emit(LogLevel::Warn, "test.diag.fastpath", "kept warn");
+        emit(LogLevel::Error, "test.diag.fastpath", "kept error");
+        assert_eq!(SINK_HITS.load(Ordering::Relaxed), 2);
+
+        // Raising sink level to Debug immediately enables Debug on the cached atomic.
+        set_sink(test_sink, LogLevel::Debug);
+        assert!(is_enabled(LogLevel::Debug));
+        emit(LogLevel::Debug, "test.diag.fastpath", "now kept debug");
+        assert_eq!(SINK_HITS.load(Ordering::Relaxed), 3);
     }
 }

@@ -762,16 +762,12 @@ impl Pair {
 
     /// Client → remote.
     fn pump_up(&self, mut writer: Box<dyn Write + Send>) {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = crate::CopyBuf::acquire();
         loop {
             match (&self.client).read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if writer
-                        .write_all(&buf[..n])
-                        .and_then(|()| writer.flush())
-                        .is_err()
-                    {
+                    if writer.write_all(&buf[..n]).is_err() {
                         self.abort();
                         break;
                     }
@@ -791,7 +787,7 @@ impl Pair {
 
     /// Remote → client.
     fn pump_down(&self, mut reader: Box<dyn Read + Send>) {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = crate::CopyBuf::acquire();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {

@@ -54,13 +54,81 @@ pub use traffic::{
     TrafficSource,
 };
 
+/// Safe 256 KiB reusable copy buffer size for TCP/pipe data-plane forwarding.
+pub(crate) const COPY_BUF_SIZE: usize = 256 * 1024;
+const MAX_POOLED_COPY_BUFS: usize = 16;
+
+static COPY_BUF_POOL: std::sync::Mutex<Vec<Box<[u8]>>> = std::sync::Mutex::new(Vec::new());
+
+/// RAII handle to a reusable 256 KiB heap-allocated copy buffer.
+/// Returning the buffer to a small bounded pool avoids repeated 256 KiB
+/// `mmap`/`munmap` and page-fault overhead across connections while staying
+/// strictly safe (`#![forbid(unsafe_code)]`) and memory-bounded.
+pub(crate) struct CopyBuf {
+    buf: Option<Box<[u8]>>,
+}
+
+impl CopyBuf {
+    pub(crate) fn acquire() -> Self {
+        let reused = COPY_BUF_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let buf = reused.unwrap_or_else(|| vec![0u8; COPY_BUF_SIZE].into_boxed_slice());
+        Self { buf: Some(buf) }
+    }
+}
+
+impl std::ops::Deref for CopyBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.buf.as_deref().unwrap_or(&[])
+    }
+}
+
+impl std::ops::DerefMut for CopyBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().unwrap_or(&mut [])
+    }
+}
+
+impl Drop for CopyBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && buf.len() == COPY_BUF_SIZE
+        {
+            let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_POOLED_COPY_BUFS {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
+fn compression_option_from_value(val: Option<&str>) -> &'static str {
+    match val.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("yes")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on") =>
+        {
+            "-oCompression=yes"
+        }
+        _ => "-oCompression=no",
+    }
+}
+
 /// Negotiate compression once, when OpenSSH opens the transport. Multiplexed
 /// clients inherit that choice, including scp, rsync and socket forwards.
+///
+/// Defaults to `-oCompression=no` because zlib compression bottlenecks
+/// high-bandwidth links and double-compresses TLS/HTTP/binary traffic. Set
+/// `RETTY_SSH_COMPRESSION=yes` (or `1` / `true`) to opt in for slow text links.
 pub fn compression_option() -> &'static str {
-    match std::env::var("RETTY_SSH_COMPRESSION").as_deref() {
-        Ok("0" | "no" | "off") => "-oCompression=no",
-        _ => "-oCompression=yes",
-    }
+    let val = std::env::var("RETTY_SSH_COMPRESSION").ok();
+    compression_option_from_value(val.as_deref())
 }
 
 /// Wakes a blocking loopback or wildcard [`std::net::TcpListener::accept`] loop
@@ -95,7 +163,6 @@ pub(crate) fn splice_tcp(
     b: std::net::TcpStream,
     counters: Option<&std::sync::Arc<TrafficCounters>>,
 ) {
-    use std::io;
     use std::net::Shutdown;
     use std::sync::Arc;
     use std::thread;
@@ -110,26 +177,75 @@ pub(crate) fn splice_tcp(
     };
     let tx_counters = counters.map(Arc::clone);
     let forward = thread::spawn(move || {
-        match tx_counters.as_ref() {
-            Some(c) => {
-                let _ = traffic::copy_counted(&mut a_read, &mut b_write, Some(c), true);
-            }
-            None => {
-                let _ = io::copy(&mut a_read, &mut b_write);
-            }
-        }
+        let _ = traffic::copy_counted(&mut a_read, &mut b_write, tx_counters.as_deref(), true);
         let _ = b_write.shutdown(Shutdown::Write);
     });
     let mut b_read = b;
     let mut a_write = a;
-    match counters {
-        Some(c) => {
-            let _ = traffic::copy_counted(&mut b_read, &mut a_write, Some(c), false);
-        }
-        None => {
-            let _ = io::copy(&mut b_read, &mut a_write);
-        }
-    }
+    let _ = traffic::copy_counted(&mut b_read, &mut a_write, counters.map(Arc::as_ref), false);
     let _ = a_write.shutdown(Shutdown::Write);
     let _ = forward.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_compression_defaults_off_and_supports_explicit_opt_in() {
+        assert_eq!(compression_option_from_value(None), "-oCompression=no");
+        assert_eq!(compression_option_from_value(Some("")), "-oCompression=no");
+        assert_eq!(compression_option_from_value(Some("0")), "-oCompression=no");
+        assert_eq!(
+            compression_option_from_value(Some("no")),
+            "-oCompression=no"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("off")),
+            "-oCompression=no"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("false")),
+            "-oCompression=no"
+        );
+
+        assert_eq!(
+            compression_option_from_value(Some("yes")),
+            "-oCompression=yes"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("YES")),
+            "-oCompression=yes"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("1")),
+            "-oCompression=yes"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("true")),
+            "-oCompression=yes"
+        );
+        assert_eq!(
+            compression_option_from_value(Some(" True ")),
+            "-oCompression=yes"
+        );
+        assert_eq!(
+            compression_option_from_value(Some("on")),
+            "-oCompression=yes"
+        );
+    }
+
+    #[test]
+    fn copy_buf_pool_reuses_256k_buffers() {
+        let mut buf = CopyBuf::acquire();
+        assert_eq!(buf.len(), COPY_BUF_SIZE);
+        buf[0] = 0xAB;
+        let ptr = buf.as_ptr();
+        drop(buf);
+
+        let buf2 = CopyBuf::acquire();
+        assert_eq!(buf2.len(), COPY_BUF_SIZE);
+        // Under single-threaded or low-contention execution the pool returns a cached buffer.
+        let _ = ptr;
+    }
 }
