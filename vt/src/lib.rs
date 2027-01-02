@@ -11,11 +11,13 @@ mod perform;
 mod screen;
 
 pub use callbacks::Callbacks;
-pub use cell::{Cell, Color};
+pub use cell::{Cell, CellRef, Color};
 pub use format::IncrementalState;
 pub use grid_wire::GridWireState;
 pub use parser::Parser;
-pub use screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
+pub use screen::{
+    CursorStyle, MouseProtocolEncoding, MouseProtocolMode, RowCells, Screen, ScrollDelta,
+};
 
 /// Terminal display width of `text` in grid columns, using the same Unicode width table as the VT
 /// parser.

@@ -16,6 +16,9 @@ const GRAPHICS_LIMIT: usize = 2 * 1024 * 1024;
 enum Framing {
     Text,
     Escape,
+    VteCsi,
+    VteEscIntermediate,
+    VteString,
     Osc(usize),
     OscEscape,
     Apc,
@@ -35,6 +38,8 @@ enum Framing {
 pub struct Parser<CB: Callbacks = ()> {
     parser: vte::Parser,
     framing: Framing,
+    /// Conservative flag: `true` whenever `vte::Parser` may hold an incomplete UTF-8 lead/prefix.
+    partial_utf8: bool,
     graphics: Vec<u8>,
     sixel_params: [u16; 3],
     screen: WrappedScreen<CB>,
@@ -74,6 +79,7 @@ impl<CB: Callbacks> Parser<CB> {
         Self {
             parser: vte::Parser::new(),
             framing: Framing::Text,
+            partial_utf8: false,
             graphics: Vec::new(),
             sixel_params: [0; 3],
             screen: WrappedScreen {
@@ -94,6 +100,7 @@ impl<CB: Callbacks> Parser<CB> {
                     break;
                 }
                 self.parser.advance(&mut self.screen, &bytes[..1]);
+                self.partial_utf8 = true;
                 bytes = &bytes[1..];
             }
         }
@@ -102,18 +109,57 @@ impl<CB: Callbacks> Parser<CB> {
         while let Some(&first) = bytes.first() {
             match self.framing {
                 Text => {
-                    let n = bytes
-                        .iter()
-                        .position(|&b| b == 0x1b)
-                        .map_or(bytes.len(), |i| i + 1);
-                    self.parser.advance(&mut self.screen, &bytes[..n]);
-                    if bytes[n - 1] == 0x1b {
-                        self.framing = Escape;
+                    if self.partial_utf8 {
+                        if first < 0x80 {
+                            self.parser.advance(&mut self.screen, &bytes[..1]);
+                            self.partial_utf8 = false;
+                            if first == 0x1b {
+                                self.framing = Escape;
+                            }
+                            bytes = &bytes[1..];
+                            continue;
+                        }
+                        let n = bytes.iter().position(|&b| b < 0x80).unwrap_or(bytes.len());
+                        self.parser.advance(&mut self.screen, &bytes[..n]);
+                        self.partial_utf8 = std::str::from_utf8(&bytes[..n]).is_err();
+                        bytes = &bytes[n..];
+                        continue;
                     }
-                    bytes = &bytes[n..];
+
+                    if (0x20..=0x7e).contains(&first) {
+                        let n = scan_printable_ascii(bytes);
+                        self.screen.write_ascii_run(&bytes[..n]);
+                        bytes = &bytes[n..];
+                    } else if first == b'\r' {
+                        self.screen.fast_carriage_return();
+                        bytes = &bytes[1..];
+                    } else if first == b'\n' {
+                        self.screen.fast_linefeed();
+                        bytes = &bytes[1..];
+                    } else if first == 0x1b {
+                        self.parser.advance(&mut self.screen, &bytes[..1]);
+                        self.framing = Escape;
+                        bytes = &bytes[1..];
+                    } else if first < 0x80 {
+                        self.parser.advance(&mut self.screen, &bytes[..1]);
+                        bytes = &bytes[1..];
+                    } else {
+                        let n = bytes.iter().position(|&b| b < 0x80).unwrap_or(bytes.len());
+                        match std::str::from_utf8(&bytes[..n]) {
+                            Ok(s) => {
+                                self.screen.write_utf8_run(s);
+                            }
+                            Err(_) => {
+                                self.parser.advance(&mut self.screen, &bytes[..n]);
+                                self.partial_utf8 = true;
+                            }
+                        }
+                        bytes = &bytes[n..];
+                    }
                 }
                 Escape => {
                     self.parser.advance(&mut self.screen, &bytes[..1]);
+                    self.partial_utf8 = false;
                     self.framing = match first {
                         b']' => Osc(0),
                         b'_' => {
@@ -124,11 +170,57 @@ impl<CB: Callbacks> Parser<CB> {
                             self.graphics.clear();
                             DcsPrefix
                         }
-                        0x18 | 0x1a | 0x20..=0x7e => Text,
+                        b'[' => VteCsi,
+                        0x20..=0x2f => VteEscIntermediate,
+                        b'X' | b'^' => VteString,
+                        0x18 | 0x1a | 0x30..=0x7e => Text,
                         _ => Escape,
                     };
                     bytes = &bytes[1..];
                 }
+                VteCsi => {
+                    match bytes
+                        .iter()
+                        .position(|&b| matches!(b, 0x40..=0x7e | 0x18 | 0x1a | 0x1b))
+                    {
+                        Some(idx) => {
+                            self.parser.advance(&mut self.screen, &bytes[..=idx]);
+                            self.framing = if bytes[idx] == 0x1b { Escape } else { Text };
+                            bytes = &bytes[idx + 1..];
+                        }
+                        None => {
+                            self.parser.advance(&mut self.screen, bytes);
+                            break;
+                        }
+                    }
+                }
+                VteEscIntermediate => {
+                    match bytes
+                        .iter()
+                        .position(|&b| matches!(b, 0x30..=0x7e | 0x18 | 0x1a | 0x1b))
+                    {
+                        Some(idx) => {
+                            self.parser.advance(&mut self.screen, &bytes[..=idx]);
+                            self.framing = if bytes[idx] == 0x1b { Escape } else { Text };
+                            bytes = &bytes[idx + 1..];
+                        }
+                        None => {
+                            self.parser.advance(&mut self.screen, bytes);
+                            break;
+                        }
+                    }
+                }
+                VteString => match bytes.iter().position(|&b| matches!(b, 0x18 | 0x1a | 0x1b)) {
+                    Some(idx) => {
+                        self.parser.advance(&mut self.screen, &bytes[..=idx]);
+                        self.framing = if bytes[idx] == 0x1b { Escape } else { Text };
+                        bytes = &bytes[idx + 1..];
+                    }
+                    None => {
+                        self.parser.advance(&mut self.screen, bytes);
+                        break;
+                    }
+                },
                 Osc(_) | Discard => {
                     let n = bytes
                         .iter()
@@ -172,17 +264,23 @@ impl<CB: Callbacks> Parser<CB> {
                 Apc => {
                     if first == b'G' {
                         self.parser = vte::Parser::new();
+                        self.partial_utf8 = false;
                         self.graphics.clear();
                         self.framing = Kitty;
                     } else {
                         self.parser.advance(&mut self.screen, &bytes[..1]);
-                        self.framing = if first == 0x1b { Escape } else { Text };
+                        self.framing = match first {
+                            0x1b => Escape,
+                            0x18 | 0x1a => Text,
+                            _ => VteString,
+                        };
                     }
                     bytes = &bytes[1..];
                 }
                 DcsPrefix => {
                     if matches!(first, b'+' | b'$') && self.graphics.is_empty() {
                         self.parser = vte::Parser::new();
+                        self.partial_utf8 = false;
                         self.graphics.push(first);
                         self.framing = Query;
                         bytes = &bytes[1..];
@@ -194,6 +292,7 @@ impl<CB: Callbacks> Parser<CB> {
                         self.sixel_params = params;
                         self.graphics.clear();
                         self.parser = vte::Parser::new();
+                        self.partial_utf8 = false;
                         self.framing = Sixel;
                         bytes = &bytes[1..];
                         continue;
@@ -209,7 +308,11 @@ impl<CB: Callbacks> Parser<CB> {
                         }
                         _ => {
                             self.forward_dcs_prefix(&[first]);
-                            self.framing = Text;
+                            self.framing = if matches!(first, 0x18 | 0x1a) {
+                                Text
+                            } else {
+                                VteString
+                            };
                         }
                     }
                     bytes = &bytes[1..];
@@ -313,11 +416,13 @@ impl<CB: Callbacks> Parser<CB> {
 
     fn cancel_graphics(&mut self) {
         self.parser = vte::Parser::new();
+        self.partial_utf8 = false;
         self.graphics.clear();
     }
 
     fn cancel_osc(&mut self) {
         self.parser = vte::Parser::new();
+        self.partial_utf8 = false;
         self.screen.callbacks.osc_cancelled(&mut self.screen.screen);
     }
 
@@ -326,6 +431,7 @@ impl<CB: Callbacks> Parser<CB> {
     pub fn reset_for_frame(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
         self.parser = vte::Parser::new();
         self.framing = Framing::Text;
+        self.partial_utf8 = false;
         self.graphics.clear();
         self.sixel_params = [0; 3];
         if self.screen.screen.size() == (rows, cols) && self.screen.screen.scrollback_capacity == 0
@@ -368,6 +474,36 @@ impl<CB: Callbacks> Parser<CB> {
     pub fn screen_and_callbacks_mut(&mut self) -> (&mut Screen, &mut CB) {
         (&mut self.screen.screen, &mut self.screen.callbacks)
     }
+}
+
+/// SWAR 8-byte scanner returning the prefix length of printable ASCII (`0x20..=0x7E`).
+#[inline]
+fn scan_printable_ascii(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const SPACES: u64 = 0x2020_2020_2020_2020;
+
+    let mut i = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        let has_high = w & HIGH;
+        let lo = w & !HIGH;
+        let has_del = (lo + ONES) & HIGH;
+        let has_ctrl = !((lo | HIGH) - SPACES) & HIGH;
+        let bad = has_high | has_del | has_ctrl;
+        if bad != 0 {
+            return i + (bad.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    for &b in tail {
+        if !(0x20..=0x7e).contains(&b) {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn parse_sixel_params(bytes: &[u8]) -> Option<[u16; 3]> {

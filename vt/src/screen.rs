@@ -1,20 +1,107 @@
 use std::fmt;
 use std::num::NonZeroU16;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::{Cursor, Dimensions, Row, Scroll};
+use alacritty_terminal::grid::{Cursor, Dimensions, GridCell as _, Row, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle, Handler as _,
+    CharsetIndex, CursorShape as AlacCursorShape, CursorStyle as AlacCursorStyle, Handler as _,
     Hyperlink as VteHyperlink, NamedPrivateMode, PrivateMode,
 };
 
 use unicode_width::UnicodeWidthChar as _;
 
-use crate::cell::{Attrs, Cell, Color};
+use crate::cell::{Attrs, Cell, CellRef, Color};
+
+static NEXT_SCREEN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Most recent viewport scroll shift recorded on a [`Screen`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ScrollDelta {
+    /// Monotonic scroll sequence counter (`Screen::scroll_seq`).
+    pub seq: u64,
+    /// Zero-based inclusive top row of the scrolled region.
+    pub top: u16,
+    /// Zero-based inclusive bottom row of the scrolled region.
+    pub bottom: u16,
+    /// Signed scroll amount: positive = scroll up (lines moved upward),
+    /// negative = scroll down (lines moved downward).
+    pub delta: i16,
+}
+
+/// Zero-copy iterator over the cells of a visible terminal row.
+#[derive(Clone, Debug)]
+pub struct RowCells<'a> {
+    slice: &'a [AlacCell],
+}
+
+impl<'a> RowCells<'a> {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slice.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slice.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, col: usize) -> Option<CellRef<'a>> {
+        self.slice.get(col).map(CellRef::from_alac)
+    }
+}
+
+impl<'a> Iterator for RowCells<'a> {
+    type Item = CellRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (first, rest) = self.slice.split_first()?;
+        self.slice = rest;
+        Some(CellRef::from_alac(first))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.slice.len();
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.slice.len() {
+            self.slice = &[];
+            return None;
+        }
+        let item = &self.slice[n];
+        self.slice = &self.slice[n + 1..];
+        Some(CellRef::from_alac(item))
+    }
+}
+
+impl DoubleEndedIterator for RowCells<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (last, rest) = self.slice.split_last()?;
+        self.slice = rest;
+        Some(CellRef::from_alac(last))
+    }
+}
+
+impl ExactSizeIterator for RowCells<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.slice.len()
+    }
+}
 
 /// Rune's logical key events support disambiguation, report-all and associated
 /// text, but not alternate key codes or reliable press/repeat/release types.
@@ -140,6 +227,21 @@ pub struct Screen {
     pub(crate) saved_alt_cursor: Cursor<AlacCell>,
     /// Whether `DECSC` / `SCOSC` / `1048h` explicitly saved a cursor position.
     pub(crate) has_saved_cursor: bool,
+    /// Process-unique screen identity so incremental encoders never confuse generations across screens.
+    pub(crate) screen_id: u64,
+    /// Monotonic counter for per-row dirty generations (never reset to 0).
+    pub(crate) gen_counter: u64,
+    /// Per-visible-row monotonic generation tokens (length == `screen_lines`).
+    pub(crate) row_gen: Vec<u64>,
+    /// Monotonic counter incremented on every viewport scroll event.
+    pub(crate) scroll_seq: u64,
+    /// Most recent viewport scroll shift (when `display_offset == 0`).
+    pub(crate) last_scroll: Option<ScrollDelta>,
+    /// Mirror of `alacritty_terminal::Term.active_charset` for zero-cost ASCII fast-path gating.
+    pub(crate) active_charset: CharsetIndex,
+    /// Tracks whether any wide glyph has ever been placed in this screen (allows skipping
+    /// full-history wide-char sanitization on pure single-width shrink reflows).
+    pub(crate) has_wide_chars: bool,
 }
 
 impl fmt::Debug for Screen {
@@ -168,6 +270,11 @@ impl Screen {
             cols: usize::from(cols.get()),
         };
         let term = Term::new(config, &size, VoidListener);
+        let num_rows = usize::from(rows.get());
+        let mut row_gen = Vec::with_capacity(num_rows);
+        for i in 1..=(num_rows as u64) {
+            row_gen.push(i);
+        }
         Self {
             term,
             scrollback_capacity,
@@ -182,7 +289,180 @@ impl Screen {
             saved_primary_cursor: None,
             saved_alt_cursor: Cursor::default(),
             has_saved_cursor: false,
+            screen_id: NEXT_SCREEN_ID.fetch_add(1, Ordering::Relaxed),
+            gen_counter: num_rows as u64,
+            row_gen,
+            scroll_seq: 0,
+            last_scroll: None,
+            active_charset: CharsetIndex::G0,
+            has_wide_chars: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn next_gen(&mut self) -> u64 {
+        self.gen_counter = self.gen_counter.wrapping_add(1);
+        if self.gen_counter == 0 {
+            self.gen_counter = 1;
+        }
+        self.gen_counter
+    }
+
+    /// Marks visible row `vis_row` dirty with a fresh monotonic generation.
+    #[inline]
+    pub(crate) fn mark_row_dirty(&mut self, vis_row: usize) {
+        if vis_row < self.row_gen.len() {
+            let g = self.next_gen();
+            self.row_gen[vis_row] = g;
+        }
+    }
+
+    /// Marks live grid line `line` dirty if it currently falls inside the visible viewport.
+    #[inline]
+    pub(crate) fn mark_live_line_dirty(&mut self, line: Line) {
+        let grid = self.term.grid();
+        let offset = grid.display_offset().min(grid.history_size()) as i32;
+        let vis = line.0 + offset;
+        if vis >= 0 {
+            self.mark_row_dirty(vis as usize);
+        }
+    }
+
+    /// Marks a range of live grid lines `[start..end)` dirty if visible.
+    #[inline]
+    pub(crate) fn mark_live_lines_dirty(&mut self, range: Range<usize>) {
+        let grid = self.term.grid();
+        let offset = grid.display_offset().min(grid.history_size());
+        let rows = self.row_gen.len();
+        let vis_start = range.start.saturating_add(offset);
+        let vis_end = range.end.saturating_add(offset).min(rows);
+        for r in vis_start..vis_end {
+            let g = self.next_gen();
+            self.row_gen[r] = g;
+        }
+    }
+
+    /// Invalidates every visible row with distinct fresh monotonic generations.
+    pub(crate) fn invalidate_all_rows(&mut self) {
+        let rows = self.term.screen_lines();
+        if self.row_gen.len() != rows {
+            self.row_gen.resize(rows, 0);
+        }
+        for r in 0..rows {
+            let g = self.next_gen();
+            self.row_gen[r] = g;
+        }
+    }
+
+    /// Records a vertical scroll-up of `lines` rows within inclusive live region `top..=bottom`.
+    pub(crate) fn record_scroll_up(&mut self, top: u16, bottom: u16, lines: usize) {
+        let rows = self.row_gen.len();
+        if rows == 0 || lines == 0 {
+            return;
+        }
+        if self.term.grid().display_offset() != 0 {
+            self.invalidate_all_rows();
+            return;
+        }
+        let t = usize::from(top).min(rows - 1);
+        let b = usize::from(bottom).min(rows - 1);
+        if t > b {
+            return;
+        }
+        let height = b - t + 1;
+        let k = lines.min(height);
+        if k == height {
+            for r in t..=b {
+                let g = self.next_gen();
+                self.row_gen[r] = g;
+            }
+        } else {
+            self.row_gen[t..=b].rotate_left(k);
+            for r in (b + 1 - k)..=b {
+                let g = self.next_gen();
+                self.row_gen[r] = g;
+            }
+            self.scroll_seq = self.scroll_seq.wrapping_add(1);
+            self.last_scroll = Some(ScrollDelta {
+                seq: self.scroll_seq,
+                top: t as u16,
+                bottom: b as u16,
+                delta: k.min(i16::MAX as usize) as i16,
+            });
+        }
+    }
+
+    /// Records a vertical scroll-down of `lines` rows within inclusive live region `top..=bottom`.
+    pub(crate) fn record_scroll_down(&mut self, top: u16, bottom: u16, lines: usize) {
+        let rows = self.row_gen.len();
+        if rows == 0 || lines == 0 {
+            return;
+        }
+        if self.term.grid().display_offset() != 0 {
+            self.invalidate_all_rows();
+            return;
+        }
+        let t = usize::from(top).min(rows - 1);
+        let b = usize::from(bottom).min(rows - 1);
+        if t > b {
+            return;
+        }
+        let height = b - t + 1;
+        let k = lines.min(height);
+        if k == height {
+            for r in t..=b {
+                let g = self.next_gen();
+                self.row_gen[r] = g;
+            }
+        } else {
+            self.row_gen[t..=b].rotate_right(k);
+            for r in t..(t + k) {
+                let g = self.next_gen();
+                self.row_gen[r] = g;
+            }
+            self.scroll_seq = self.scroll_seq.wrapping_add(1);
+            self.last_scroll = Some(ScrollDelta {
+                seq: self.scroll_seq,
+                top: t as u16,
+                bottom: b as u16,
+                delta: -(k.min(i16::MAX as usize) as i16),
+            });
+        }
+    }
+
+    /// Monotonic generation token of visible `row`, or `0` if out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn row_generation(&self, row: u16) -> u64 {
+        self.row_gen.get(usize::from(row)).copied().unwrap_or(0)
+    }
+
+    /// Slice of monotonic generation tokens for all visible rows (`0..rows`).
+    #[inline]
+    #[must_use]
+    pub fn row_generations(&self) -> &[u64] {
+        &self.row_gen
+    }
+
+    /// Monotonic viewport generation counter bumped on any row mutation or invalidation.
+    #[inline]
+    #[must_use]
+    pub fn viewport_generation(&self) -> u64 {
+        self.gen_counter
+    }
+
+    /// Monotonic scroll counter incremented on every viewport scroll shift.
+    #[inline]
+    #[must_use]
+    pub fn scroll_seq(&self) -> u64 {
+        self.scroll_seq
+    }
+
+    /// Most recent viewport scroll shift recorded while on the live screen.
+    #[inline]
+    #[must_use]
+    pub fn last_scroll(&self) -> Option<ScrollDelta> {
+        self.last_scroll
     }
 
     /// Resize the screen without firing `on_scroll` callbacks.
@@ -243,26 +523,36 @@ impl Screen {
             } else {
                 blank_bottom.min(extra_wrapped)
             };
+            let cap = self.scrollback_capacity;
             if absorb > 0 {
-                let cap = self.scrollback_capacity;
                 let saved_cursor = self.term.grid().saved_cursor.clone();
                 let temp_rows = (old_rows - absorb).max(1);
                 let needed_cap = cap.max(old_history + absorb + extra_wrapped + new_rows);
+                // Pre-trim oldest history rows provably evicted after reflow truncation so
+                // `shrink_columns` does not allocate and immediately discard them.
+                self.pretrim_history_before_shrink(
+                    temp_rows,
+                    old_cols,
+                    new_cols,
+                    cap + new_rows + absorb + 2,
+                    needed_cap,
+                );
                 if needed_cap > cap {
                     self.term.grid_mut().update_history(needed_cap);
                 }
-                self.term.resize(TermSize {
-                    rows: temp_rows,
-                    cols: old_cols,
-                });
+                // `Grid::resize` always runs `shrink_lines(temp_rows)` before
+                // `shrink_columns(true, new_cols)`, so the old 2-step
+                // `(temp_rows, old_cols) -> (temp_rows, new_cols)` collapses into one pass.
                 self.term.resize(TermSize {
                     rows: temp_rows,
                     cols: new_cols,
                 });
-                self.term.resize(TermSize {
-                    rows: new_rows,
-                    cols: new_cols,
-                });
+                if temp_rows != new_rows {
+                    self.term.resize(TermSize {
+                        rows: new_rows,
+                        cols: new_cols,
+                    });
+                }
                 if needed_cap > cap {
                     self.term.grid_mut().update_history(cap);
                 }
@@ -283,30 +573,115 @@ impl Screen {
                 );
                 self.term.grid_mut().saved_cursor = restored_saved;
                 self.clamp_saved_cursors(new_rows, new_cols);
-                sanitize_grid_wide_chars(self.term.grid_mut());
-                self.fix_cursor_after_wide_wrap_shrink(new_cols);
+                if self.has_wide_chars {
+                    sanitize_grid_wide_chars(self.term.grid_mut());
+                    self.fix_cursor_after_wide_wrap_shrink(new_cols);
+                }
                 if !self.autowrap() {
                     self.term.grid_mut().cursor.input_needs_wrap = false;
                 }
                 self.clamp_display_offset();
+                self.invalidate_all_rows();
                 return;
             }
+            // No bottom blanks to absorb: pre-trim provably-evicted history before single reflow,
+            // restoring `max_scroll_limit = cap` so `shrink_columns` retains full history capacity.
+            self.pretrim_history_before_shrink(
+                old_rows,
+                old_cols,
+                new_cols,
+                cap + new_rows + 2,
+                cap,
+            );
         }
         self.term.resize(TermSize {
             rows: new_rows,
             cols: new_cols,
         });
         self.clamp_saved_cursors(new_rows, new_cols);
-        if new_cols < old_cols {
+        if new_cols < old_cols && self.has_wide_chars {
             sanitize_grid_wide_chars(self.term.grid_mut());
         }
-        if !alt && new_cols < old_cols {
+        if !alt && new_cols < old_cols && self.has_wide_chars {
             self.fix_cursor_after_wide_wrap_shrink(new_cols);
         }
         if !self.autowrap() {
             self.term.grid_mut().cursor.input_needs_wrap = false;
         }
         self.clamp_display_offset();
+        self.invalidate_all_rows();
+    }
+
+    /// Trims history rows that are mathematically guaranteed to be evicted by
+    /// `Grid::shrink_columns`'s final `reversed.truncate(max_scroll_limit + lines)`,
+    /// then immediately restores `max_scroll_limit` to `restore_cap`.
+    fn pretrim_history_before_shrink(
+        &mut self,
+        active_rows: usize,
+        old_cols: usize,
+        new_cols: usize,
+        target_phys: usize,
+        restore_cap: usize,
+    ) {
+        let grid = self.term.grid();
+        let old_history = grid.history_size();
+        if old_history <= 256 || grid.display_offset() != 0 || new_cols == 0 {
+            return;
+        }
+        let mut phys_lines = 0usize;
+        let mut logical_cells = 0usize;
+        let oldest = -(old_history as i32);
+        let mut l = (active_rows as i32) - 1;
+        while l >= oldest {
+            let row = &grid[Line(l)];
+            let wrapped = row_wrapped(row);
+            let prev_wrapped = l > oldest && row_wrapped(&grid[Line(l - 1)]);
+            if !wrapped && !prev_wrapped && logical_cells == 0 {
+                // Fast path for single-row unwrapped lines: only scan cells past `new_cols`.
+                let slice = &row[..];
+                let cols = slice.len().min(old_cols);
+                let mut len = 0usize;
+                if cols > new_cols {
+                    for c in (new_cols..cols).rev() {
+                        if !slice[c].is_empty() {
+                            len = c + 1;
+                            break;
+                        }
+                    }
+                }
+                phys_lines += if len == 0 { 1 } else { len.div_ceil(new_cols) };
+                if l < 0 && phys_lines >= target_phys {
+                    let keep = (-l) as usize;
+                    if keep < old_history {
+                        let grid = self.term.grid_mut();
+                        grid.update_history(keep);
+                        grid.update_history(restore_cap);
+                        return;
+                    }
+                    break;
+                }
+                l -= 1;
+                continue;
+            }
+            let row_len = row_shrink_lower_bound_len(row, old_cols, new_cols, wrapped);
+            logical_cells += row_len;
+
+            if !prev_wrapped {
+                phys_lines += logical_cells.div_ceil(new_cols).max(1);
+                logical_cells = 0;
+                if l < 0 && phys_lines >= target_phys {
+                    let keep = (-l) as usize;
+                    if keep < old_history {
+                        let grid = self.term.grid_mut();
+                        grid.update_history(keep);
+                        grid.update_history(restore_cap);
+                        return;
+                    }
+                    break;
+                }
+            }
+            l -= 1;
+        }
     }
 
     fn clamp_saved_cursors(&mut self, rows: usize, cols: usize) {
@@ -426,12 +801,17 @@ impl Screen {
                 self.term
                     .scroll_display(Scroll::Delta(target.min(i32::MAX as usize) as i32));
             }
+            self.invalidate_all_rows();
         }
     }
 
     /// Clear retained scrollback history and return to the live viewport.
     pub fn clear_scrollback(&mut self) {
+        let had_offset = self.term.grid().display_offset() != 0;
         self.term.grid_mut().clear_history();
+        if had_offset {
+            self.invalidate_all_rows();
+        }
     }
 
     /// Current viewport scrollback offset (`0` = live screen).
@@ -631,6 +1011,10 @@ impl Screen {
         self.saved_primary_cursor = None;
         self.saved_alt_cursor = Cursor::default();
         self.has_saved_cursor = false;
+        self.active_charset = CharsetIndex::G0;
+        self.has_wide_chars = false;
+        self.last_scroll = None;
+        self.invalidate_all_rows();
     }
 
     /// Clears OSC 8 hyperlink IDs from all currently visible cells without altering glyphs/attrs.
@@ -664,8 +1048,13 @@ impl Screen {
     pub fn advance_image(&mut self, rows: u16) {
         self.term.grid_mut().cursor.input_needs_wrap = false;
         self.term.carriage_return();
+        let (top, bottom) = self.scroll_regions[usize::from(self.alternate_screen())];
         for _ in 0..rows {
+            let cursor_line = self.term.grid().cursor.point.line.0.max(0) as u16;
             self.term.linefeed();
+            if cursor_line == bottom {
+                self.record_scroll_up(top, bottom, 1);
+            }
         }
     }
 
@@ -690,6 +1079,26 @@ impl Screen {
         Some(Cell::from_alac(
             &self.term.grid()[line][Column(usize::from(col))],
         ))
+    }
+
+    /// Zero-copy borrowed view of the cell at visible `(row, col)` (honoring scrollback offset).
+    #[inline]
+    #[must_use]
+    pub fn cell_ref(&self, row: u16, col: u16) -> Option<CellRef<'_>> {
+        let line = self.visible_line(row)?;
+        let grid_row = &self.term.grid()[line];
+        let slice = &grid_row[..];
+        slice.get(usize::from(col)).map(CellRef::from_alac)
+    }
+
+    /// Zero-copy iterator over all cells in visible `row` (honoring scrollback offset).
+    #[inline]
+    #[must_use]
+    pub fn visible_row_cells(&self, row: u16) -> Option<RowCells<'_>> {
+        let line = self.visible_line(row)?;
+        Some(RowCells {
+            slice: &self.term.grid()[line][..],
+        })
     }
 
     /// Fast FNV-1a content+style fingerprint of visible `row` (honoring scrollback offset).
@@ -1079,7 +1488,10 @@ impl Screen {
         copy.grapheme_cluster = self.grapheme_cluster;
         copy.report_color_scheme = self.report_color_scheme;
         copy.cursor_style = self.cursor_style;
+        copy.active_charset = self.active_charset;
+        copy.has_wide_chars = self.has_wide_chars;
         copy.set_alac_cursor_style(self.cursor_style);
+        copy.invalidate_all_rows();
         copy
     }
 
@@ -1169,6 +1581,43 @@ fn row_occupied_len(row: &Row<AlacCell>, wrapped: bool) -> usize {
     0
 }
 
+/// Strict lower bound on the number of cells this row contributes to its logical
+/// line during `Grid::shrink_columns` (matching `Row::shrink`'s `!GridCell::is_empty`).
+fn row_shrink_lower_bound_len(
+    row: &Row<AlacCell>,
+    old_cols: usize,
+    new_cols: usize,
+    wrapped: bool,
+) -> usize {
+    let slice = &row[..];
+    let cols = slice.len().min(old_cols);
+    if wrapped {
+        if cols >= 1
+            && slice[cols - 1]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            return cols - 1;
+        }
+        return cols;
+    }
+    // Check cells past `new_cols` first: if any is non-empty, `Row::shrink` splits them off.
+    if cols > new_cols {
+        for c in (new_cols..cols).rev() {
+            if !slice[c].is_empty() {
+                return c + 1;
+            }
+        }
+    }
+    // All cells >= new_cols are empty; scan below new_cols only if needed for multi-row lines.
+    for c in (0..cols.min(new_cols)).rev() {
+        if !slice[c].is_empty() {
+            return c + 1;
+        }
+    }
+    0
+}
+
 fn write_row_plain(
     row: &Row<AlacCell>,
     contents: &mut String,
@@ -1240,9 +1689,20 @@ pub(crate) fn sanitize_row_wide_chars(row: &mut Row<AlacCell>) {
         }
         return;
     }
+    const WIDE_ANY: Flags = Flags::WIDE_CHAR
+        .union(Flags::WIDE_CHAR_SPACER)
+        .union(Flags::LEADING_WIDE_CHAR_SPACER);
+    // Fast read-only pre-scan: most rows have zero wide-char flags.
+    if !row[..].iter().any(|cell| cell.flags.intersects(WIDE_ANY)) {
+        return;
+    }
     let mut c = 0;
     while c < cols {
         let flags = row[Column(c)].flags;
+        if !flags.intersects(WIDE_ANY) {
+            c += 1;
+            continue;
+        }
         if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
             && (c + 1 < cols || !flags.contains(Flags::WRAPLINE))
         {

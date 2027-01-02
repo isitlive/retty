@@ -285,3 +285,210 @@ impl Cell {
         self.attrs.inverse
     }
 }
+
+/// Zero-copy borrowed view of a single cell in a terminal row.
+///
+/// Unlike [`Cell`], this borrows directly from the underlying grid row without
+/// copying or UTF-8 encoding the cell's text buffer.
+#[derive(Copy, Clone, Debug)]
+pub struct CellRef<'a>(&'a AlacCell);
+
+impl<'a> CellRef<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_alac(cell: &'a AlacCell) -> Self {
+        Self(cell)
+    }
+
+    /// Materializes an owned [`Cell`] snapshot from this borrowed cell.
+    #[inline]
+    #[must_use]
+    pub fn to_cell(self) -> Cell {
+        Cell::from_alac(self.0)
+    }
+
+    /// Base Unicode scalar of this cell (`'\t'` normalized to `' '`, spacers return `' '`).
+    #[inline]
+    #[must_use]
+    pub fn base_char(self) -> char {
+        if self.is_wide_continuation() || self.is_leading_wide_spacer() || self.0.c == '\t' {
+            ' '
+        } else {
+            self.0.c
+        }
+    }
+
+    /// Any zero-width combining scalars attached to this cell.
+    #[inline]
+    #[must_use]
+    pub fn zerowidth(self) -> Option<&'a [char]> {
+        if self.is_wide_continuation() || self.is_leading_wide_spacer() {
+            return None;
+        }
+        self.0.zerowidth().filter(|zw| !zw.is_empty())
+    }
+
+    /// Whether this cell carries non-blank glyph content.
+    #[inline]
+    #[must_use]
+    pub fn has_contents(self) -> bool {
+        if self.is_wide_continuation() || self.is_leading_wide_spacer() {
+            return false;
+        }
+        let base = if self.0.c == '\t' { ' ' } else { self.0.c };
+        base != ' '
+            || self.0.zerowidth().is_some_and(|zw| !zw.is_empty())
+            || self.0.flags.contains(Flags::WIDE_CHAR)
+    }
+
+    /// Appends the cell's UTF-8 contents (matching [`Cell::contents`]) into `out`.
+    #[inline]
+    pub fn write_contents(self, out: &mut String) {
+        if self.is_wide_continuation() || self.is_leading_wide_spacer() {
+            return;
+        }
+        let base = if self.0.c == '\t' { ' ' } else { self.0.c };
+        let Some(zw) = self.0.zerowidth().filter(|z| !z.is_empty()) else {
+            out.push(base);
+            return;
+        };
+        let mut len = base.len_utf8();
+        if len <= CONTENT_BYTES {
+            out.push(base);
+        } else {
+            return;
+        }
+        for &extra in zw {
+            let n = extra.len_utf8();
+            if len + n > CONTENT_BYTES {
+                break;
+            }
+            out.push(extra);
+            len += n;
+        }
+    }
+
+    /// Encodes this cell's UTF-8 contents into a caller-provided stack buffer
+    /// without heap allocation, returning a slice identical to [`Cell::contents`].
+    #[inline]
+    #[must_use]
+    pub fn encode_contents(self, buf: &mut [u8; 22]) -> &str {
+        if self.is_wide_continuation() || self.is_leading_wide_spacer() {
+            return "";
+        }
+        let base = if self.0.c == '\t' { ' ' } else { self.0.c };
+        let mut len = base.len_utf8();
+        if len <= CONTENT_BYTES {
+            base.encode_utf8(&mut buf[..]);
+        } else {
+            return "";
+        }
+        if let Some(zw) = self.0.zerowidth() {
+            for &extra in zw {
+                let n = extra.len_utf8();
+                if len + n > CONTENT_BYTES {
+                    break;
+                }
+                extra.encode_utf8(&mut buf[len..]);
+                len += n;
+            }
+        }
+        std::str::from_utf8(&buf[..len]).unwrap_or("")
+    }
+
+    /// Whether this cell is the leading half of a double-width character.
+    #[inline]
+    #[must_use]
+    pub fn is_wide(self) -> bool {
+        !self.is_wide_continuation()
+            && !self.is_leading_wide_spacer()
+            && self.0.flags.contains(Flags::WIDE_CHAR)
+    }
+
+    /// Whether this cell is the trailing spacer half of a double-width character.
+    #[inline]
+    #[must_use]
+    pub fn is_wide_continuation(self) -> bool {
+        self.0.flags.contains(Flags::WIDE_CHAR_SPACER)
+    }
+
+    /// Whether this cell is a soft-wrap padding cell before a wrapped wide glyph.
+    #[inline]
+    #[must_use]
+    pub fn is_leading_wide_spacer(self) -> bool {
+        self.0.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn fgcolor(self) -> Color {
+        Color::from_alac(self.0.fg)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bgcolor(self) -> Color {
+        Color::from_alac(self.0.bg)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bold(self) -> bool {
+        self.0.flags.contains(Flags::BOLD)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn dim(self) -> bool {
+        self.0.flags.contains(Flags::DIM)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn italic(self) -> bool {
+        self.0.flags.contains(Flags::ITALIC)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn underline(self) -> bool {
+        self.0.flags.intersects(Flags::ALL_UNDERLINES)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn underline_style(self) -> u8 {
+        let flags = self.0.flags;
+        if !flags.intersects(Flags::ALL_UNDERLINES) {
+            0
+        } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            2
+        } else if flags.contains(Flags::UNDERCURL) {
+            3
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            4
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            5
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn concealed(self) -> bool {
+        self.0.flags.contains(Flags::HIDDEN)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn strikethrough(self) -> bool {
+        self.0.flags.contains(Flags::STRIKEOUT)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn inverse(self) -> bool {
+        self.0.flags.contains(Flags::INVERSE)
+    }
+}
