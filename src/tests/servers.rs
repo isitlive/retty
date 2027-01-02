@@ -183,7 +183,7 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     let mut rt = directory(0);
     rt.update(|s,_|{
         let mut form=import::ImportForm{
-            input:TextEdit::new("Host dev\n HostName dev.invalid\n IdentityFile ~/.ssh/host-key\n User ignored\n Port 44\nHost gh\n HostName github.com\nHost gitlab-runner\n HostName runner.invalid\n IdentityFile ~/.ssh/runner\n"),
+            input:TextEdit::new("Host dev\n HostName dev.invalid\n IdentityFile ~/.ssh/host-key\n User ubuntu\n Port 44\nHost gh\n HostName github.com\nHost gitlab-runner\n HostName runner.invalid\n IdentityFile ~/.ssh/runner\n"),
             ..Default::default()
         };
         form.parse(&s.config);
@@ -223,6 +223,15 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     rt.frame(0.2);
     rt.update(|s, _| {
         if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].user = TextEdit::new("-bad");
+        }
+    });
+    press_button(&mut rt, "form-save");
+    rt.frame(0.2);
+    assert_eq!(rt.state.config.machines.len(), 1, "no partial import on invalid user");
+    rt.update(|s, _| {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].user = TextEdit::new("deploy");
             f.rows[2].address = TextEdit::new("bad address");
         }
     });
@@ -244,7 +253,8 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
         Some(config::home_dir().join(".ssh/host-key"))
     );
     assert_eq!(machines[1].ssh_alias.as_deref(), Some("dev"));
-    assert!(machines[1].user.is_none() && machines[1].port.is_none());
+    assert_eq!(machines[1].user.as_deref(), Some("deploy"));
+    assert!(machines[1].port.is_none());
     assert_eq!(machines[2].host.as_deref(), Some("ci.invalid"));
     assert!(machines[2].identity_file.is_none());
     assert_eq!(machines[2].identity_hints.len(), 1);
