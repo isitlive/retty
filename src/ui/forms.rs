@@ -277,6 +277,16 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 .child(f(4, tr!(ui, "machine.keyHint")))
                 .child(f(5, "~"));
         }
+        if let Some(preview) = servers::editor::ssh_command_preview(ui, state, form, None, false) {
+            body = body.child(preview);
+        }
+        body = body
+            .child(divider(ui))
+            .child(servers::editor::ssh_config_sync_section(
+                ui,
+                form,
+                "form-sync-ssh-config",
+            ));
         if cfg!(unix) {
             body = body.child(divider(ui)).child(daemon).child(share);
         }

@@ -1676,10 +1676,10 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     let shared_key = config.with_file_name("key");
     let mut state = state_with_terminal();
     let mut form = import::ImportForm {
-        // The fixture's alias supplies only its name and endpoint. The imported
-        // login policy must not try this user, port, key or jump command.
+        // The fixture's alias supplies its name, endpoint and valid User; unexpanded
+        // user tokens, port, key and jump command are never imported automatically.
         input: TextEdit::new(
-            "Host lab\n  HostName 127.0.0.1\n  Port 1\n  User wrong\n  IdentityFile /no/such/key\n  ProxyCommand false",
+            "Host lab\n  HostName 127.0.0.1\n  Port 1\n  User %r\n  IdentityFile /no/such/key\n  ProxyCommand false",
         ),
         ..Default::default()
     };

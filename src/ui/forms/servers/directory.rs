@@ -304,25 +304,45 @@ fn machine_row(
     let current = servers.selected() == Some(&id);
     let name = machine.display_name(ui.messages).to_owned();
     let subtitle = servers.result_address(machine);
-    let (phase, tint) = match state.host_phase(&id) {
-        HostPhase::Idle => (tr!(ui, "host.phaseIdle"), ui.faint),
-        HostPhase::Attached if state.machine_presence(&id).connecting => {
-            (tr!(ui, "session.connecting"), ui.warning)
-        }
-        HostPhase::Attached => (tr!(ui, "host.phaseAttached"), ui.online),
-        HostPhase::Detached => (tr!(ui, "host.phaseDetached"), ui.accent),
-    };
+    let (phase, tint, test_error): (String, rune::Color, Option<&str>) =
+        match servers.active_test_state(&state.config, &id) {
+            Some(crate::ssh_config::ConnectionTestState::Testing { .. }) => {
+                (tr!(ui, "servers.testing").to_owned(), ui.warning, None)
+            }
+            Some(crate::ssh_config::ConnectionTestState::Passed { elapsed_ms, .. }) => (
+                tr!(ui, "servers.testPassed", ms = *elapsed_ms),
+                ui.online,
+                None,
+            ),
+            Some(crate::ssh_config::ConnectionTestState::Failed { error, .. }) => (
+                tr!(ui, "servers.testFailed").to_owned(),
+                ui.danger,
+                Some(error.as_str()),
+            ),
+            None => match state.host_phase(&id) {
+                HostPhase::Idle => (tr!(ui, "host.phaseIdle").to_owned(), ui.faint, None),
+                HostPhase::Attached if state.machine_presence(&id).connecting => {
+                    (tr!(ui, "session.connecting").to_owned(), ui.warning, None)
+                }
+                HostPhase::Attached => (tr!(ui, "host.phaseAttached").to_owned(), ui.online, None),
+                HostPhase::Detached => (tr!(ui, "host.phaseDetached").to_owned(), ui.accent, None),
+            },
+        };
     let dirty = if current {
         state.active_server_changed()
     } else {
         servers.drafts.contains_key(&id)
+    };
+    let help = match test_error {
+        Some(err) => tooltip::status(&name, Some(phase.as_str()), [subtitle.as_str(), err]),
+        None => tooltip::status(&name, Some(phase.as_str()), [subtitle.as_str()]),
     };
     let mut item = button(ui, row())
         .key(format!("server-settings-{id}"))
         .role("button")
         .checked(current)
         .label(format!("{name} · {subtitle} · {phase}"))
-        .help(tooltip::status(&name, Some(phase), [&subtitle]))
+        .help(help)
         .h(52.)
         .w_full()
         .center_y()

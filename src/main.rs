@@ -57,6 +57,7 @@ use retty_daemon::shell;
 #[path = "../daemon/src/shell.rs"]
 mod shell;
 mod split;
+mod ssh_config;
 mod storage;
 mod tab_title;
 mod terminal;

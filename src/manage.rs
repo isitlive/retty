@@ -260,6 +260,8 @@ pub struct MachineForm {
     pub advanced: bool,
     pub remote_daemon: bool,
     pub share_network: bool,
+    pub sync_ssh_config: bool,
+    pub ssh_config_exists: bool,
     pub error: Option<String>,
 }
 
@@ -1959,6 +1961,8 @@ impl AppState {
                 advanced: true,
                 remote_daemon: m.remote_daemon,
                 share_network: m.share_network,
+                sync_ssh_config: false,
+                ssh_config_exists: false,
                 error: None,
             },
             None => MachineForm {
@@ -1971,6 +1975,8 @@ impl AppState {
                 advanced: false,
                 remote_daemon: cfg!(unix),
                 share_network: false,
+                sync_ssh_config: false,
+                ssh_config_exists: false,
                 error: None,
             },
         }
@@ -2285,6 +2291,7 @@ impl AppState {
             form.advanced = true;
             return false;
         }
+        let sync_ssh_config = !is_local && form.sync_ssh_config;
         let optional = |text: String| (!text.is_empty()).then_some(text);
         let mut parsed_routes = Vec::new();
         if !is_local {
@@ -2551,6 +2558,7 @@ impl AppState {
                 jump.relay_token = Some(relay.token.clone());
             }
         }
+        let machine_for_sync = sync_ssh_config.then(|| machine.clone());
         self.config.upsert_machine(machine);
         #[cfg(unix)]
         if share_changed {
@@ -2568,6 +2576,9 @@ impl AppState {
         }
         self.reveal_saved_server(&id);
         self.save();
+        if let Some(synced) = machine_for_sync {
+            self.sync_machine_to_ssh_config(&synced);
+        }
         #[cfg(unix)]
         if !cfg!(test) || std::env::var_os("RETTY_TEST_SSH_CONFIG").is_some() {
             for (jump_id, relay) in jump_provisions {
@@ -2575,6 +2586,51 @@ impl AppState {
             }
         }
         true
+    }
+
+    fn effective_ssh_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.ssh_config_dir_override {
+            return dir.clone();
+        }
+        crate::ssh_config::ssh_dir()
+    }
+
+    pub fn toggle_sync_ssh_config(&mut self) {
+        let default_key = self.config.default_identity_file.clone();
+        let ssh_dir = self.effective_ssh_dir();
+        let Some(form) = self.active_machine_form_mut() else {
+            return;
+        };
+        form.sync_ssh_config = !form.sync_ssh_config;
+        form.ssh_config_exists = if form.sync_ssh_config {
+            crate::ssh_config::machine_from_form(form, default_key.as_deref())
+                .ok()
+                .and_then(|m| crate::ssh_config::SshConfigEntry::from_machine(&m))
+                .is_some_and(|entry| {
+                    crate::ssh_config::ssh_config_has_alias_on_disk(&ssh_dir, &entry.alias)
+                })
+        } else {
+            false
+        };
+    }
+
+    fn sync_machine_to_ssh_config(&mut self, machine: &Machine) {
+        let Some(entry) = crate::ssh_config::SshConfigEntry::from_machine(machine) else {
+            self.warn(tr!("servers.syncSshConfigRelayUnsupported"));
+            return;
+        };
+        match crate::ssh_config::write_ssh_config_entry(&self.effective_ssh_dir(), &entry) {
+            Ok(crate::ssh_config::UpsertOutcome::Added) => {
+                self.acknowledge(tr!("servers.syncSshConfigAdded", alias = entry.alias));
+            }
+            Ok(crate::ssh_config::UpsertOutcome::Updated) => {
+                self.acknowledge(tr!("servers.syncSshConfigUpdated", alias = entry.alias));
+            }
+            Err(error) => {
+                self.warn(tr!("servers.syncSshConfigFailed", error = error));
+            }
+        }
     }
 
     /// Removes a remote machine, its pages and their terminals.

@@ -183,7 +183,7 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     let mut rt = directory(0);
     rt.update(|s,_|{
         let mut form=import::ImportForm{
-            input:TextEdit::new("Host dev\n HostName dev.invalid\n IdentityFile ~/.ssh/host-key\n User ignored\n Port 44\nHost gh\n HostName github.com\nHost gitlab-runner\n HostName runner.invalid\n IdentityFile ~/.ssh/runner\n"),
+            input:TextEdit::new("Host dev\n HostName dev.invalid\n IdentityFile ~/.ssh/host-key\n User ubuntu\n Port 44\nHost gh\n HostName github.com\nHost gitlab-runner\n HostName runner.invalid\n IdentityFile ~/.ssh/runner\n"),
             ..Default::default()
         };
         form.parse(&s.config);
@@ -223,6 +223,19 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
     rt.frame(0.2);
     rt.update(|s, _| {
         if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].user = TextEdit::new("-bad");
+        }
+    });
+    press_button(&mut rt, "form-save");
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.config.machines.len(),
+        1,
+        "no partial import on invalid user"
+    );
+    rt.update(|s, _| {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].user = TextEdit::new("deploy");
             f.rows[2].address = TextEdit::new("bad address");
         }
     });
@@ -244,7 +257,8 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
         Some(config::home_dir().join(".ssh/host-key"))
     );
     assert_eq!(machines[1].ssh_alias.as_deref(), Some("dev"));
-    assert!(machines[1].user.is_none() && machines[1].port.is_none());
+    assert_eq!(machines[1].user.as_deref(), Some("deploy"));
+    assert!(machines[1].port.is_none());
     assert_eq!(machines[2].host.as_deref(), Some("ci.invalid"));
     assert!(machines[2].identity_file.is_none());
     assert_eq!(machines[2].identity_hints.len(), 1);
@@ -369,4 +383,185 @@ fn quick_address_supplies_editable_defaults_without_masking_a_channel_override()
     assert_eq!(routes[1].destination(), "other@backup.invalid");
     assert_eq!(routes[1].port, Some(2223));
     assert!(s.sessions.is_empty());
+}
+
+#[test]
+fn server_editor_live_ssh_preview_maps_tokens_and_invalidates_stale_test_state() {
+    let mut rt = directory(2);
+    assert!(rt.find("server-ssh-preview").is_some());
+    assert!(rt.find("server-ssh-preview-copy").is_some());
+    assert!(rt.find("server-test-connection").is_some());
+
+    // Clicking the username token focuses the top username field (`server-user`).
+    press_button(&mut rt, "ssh-preview-part-0");
+    rt.frame(0.2);
+    assert_eq!(focused_key(&rt).as_deref(), Some("server-user"));
+
+    // Invalid draft fails fast on test without launching any terminal session,
+    // turning the server's test status to Failed and updating the left dot.
+    rt.update(|s, _| *s.server_field(2) = TextEdit::new("-bad"));
+    rt.frame(0.2);
+    press_button(&mut rt, "server-test-connection");
+    rt.frame(0.2);
+    assert!(matches!(
+        browser(&rt).active_test_state(&rt.state.config, "node-1"),
+        Some(crate::ssh_config::ConnectionTestState::Failed { .. })
+    ));
+    assert!(rt.find("server-test-status").is_some());
+
+    // Editing the username clears the stale test state automatically.
+    rt.update(|s, _| *s.server_field(2) = TextEdit::new("deploy"));
+    rt.frame(0.2);
+    assert!(
+        browser(&rt)
+            .active_test_state(&rt.state.config, "node-1")
+            .is_none()
+    );
+    assert!(rt.find("server-test-status").is_none());
+
+    // A matching Passed result shows on the status strip and left indicator.
+    let fp = browser(&rt)
+        .current_test_fingerprint(&rt.state.config, "node-1")
+        .unwrap();
+    rt.update(|s, _| {
+        if let Panel::Settings(f) = &mut s.panel {
+            f.servers.test_results.insert(
+                "node-1".into(),
+                crate::ssh_config::ConnectionTestState::Passed {
+                    elapsed_ms: 18,
+                    fingerprint: fp,
+                },
+            );
+        }
+    });
+    rt.frame(0.2);
+    assert!(matches!(
+        browser(&rt).active_test_state(&rt.state.config, "node-1"),
+        Some(crate::ssh_config::ConnectionTestState::Passed { elapsed_ms: 18, .. })
+    ));
+    assert!(rt.find("server-test-status").is_some());
+    assert!(rt.state.sessions.is_empty());
+}
+
+#[test]
+fn add_server_can_opt_in_to_sync_ssh_config_and_deduplicate_on_reimport() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = "Host other\n    HostName 192.0.2.99\n    User root\n";
+    std::fs::write(dir.path().join("config"), existing).unwrap();
+
+    let mut s = AppState::with_config(local_config());
+    s.ssh_config_dir_override = Some(dir.path().to_path_buf());
+    s.open_machine_form(None);
+    s.form_field(0).text = "gpu-lab".into();
+    s.form_field(1).text = "ubuntu@192.0.2.40:2222".into();
+    s.toggle_sync_ssh_config();
+    assert!(s.active_machine_form().unwrap().sync_ssh_config);
+    assert!(!s.active_machine_form().unwrap().ssh_config_exists);
+    assert!(s.save_machine_form());
+
+    let written = std::fs::read_to_string(dir.path().join("config")).unwrap();
+    assert!(written.contains("Host other\n    HostName 192.0.2.99\n    User root"));
+    assert!(
+        written.contains("Host gpu-lab\n    HostName 192.0.2.40\n    User ubuntu\n    Port 2222")
+    );
+
+    // Updating the same server with sync enabled detects overwrite and replaces Host gpu-lab.
+    let id = s
+        .config
+        .machines
+        .iter()
+        .find(|m| !m.is_local())
+        .unwrap()
+        .id
+        .clone();
+    s.edit_server(&id);
+    s.server_field(2).text = "deploy".into();
+    s.toggle_sync_ssh_config();
+    assert!(s.active_machine_form().unwrap().ssh_config_exists);
+    assert!(s.save_machine_form());
+
+    let updated = std::fs::read_to_string(dir.path().join("config")).unwrap();
+    assert!(
+        updated.contains("Host gpu-lab\n    HostName 192.0.2.40\n    User deploy\n    Port 2222")
+    );
+    assert!(!updated.contains("User ubuntu"));
+
+    // Re-importing the updated ~/.ssh/config recognizes `gpu-lab` as already saved, leaving only `other`.
+    let mut import_form = import::ImportForm {
+        input: TextEdit::new(updated),
+        ..Default::default()
+    };
+    import_form.parse(&s.config);
+    assert_eq!(import_form.rows.len(), 1);
+    assert_eq!(import_form.rows[0].machine.name, "other");
+    assert_eq!(import_form.rows[0].machine.user.as_deref(), Some("root"));
+}
+
+#[test]
+fn stale_connection_test_callbacks_are_discarded_by_probe_id_fence() {
+    let mut rt = directory(1);
+    let fp = browser(&rt)
+        .current_test_fingerprint(&rt.state.config, "node-1")
+        .unwrap();
+    rt.update(|s, _| {
+        if let Panel::Settings(f) = &mut s.panel {
+            f.servers.test_results.insert(
+                "node-1".into(),
+                crate::ssh_config::ConnectionTestState::Testing {
+                    probe_id: 2,
+                    fingerprint: fp.clone(),
+                },
+            );
+            f.servers
+                .enqueue_test_done_for_test(crate::ssh_config::ConnectionTestDone {
+                    machine_id: "node-1".into(),
+                    probe_id: 1,
+                    fingerprint: fp.clone(),
+                    result: Err("stale failure".into()),
+                });
+        }
+    });
+    rt.frame(0.1);
+    assert!(matches!(
+        browser(&rt).active_test_state(&rt.state.config, "node-1"),
+        Some(crate::ssh_config::ConnectionTestState::Testing { probe_id: 2, .. })
+    ));
+
+    rt.update(|s, _| {
+        if let Panel::Settings(f) = &mut s.panel {
+            f.servers
+                .enqueue_test_done_for_test(crate::ssh_config::ConnectionTestDone {
+                    machine_id: "node-1".into(),
+                    probe_id: 2,
+                    fingerprint: fp.clone(),
+                    result: Ok(24),
+                });
+        }
+    });
+    rt.frame(0.1);
+    assert!(matches!(
+        browser(&rt).active_test_state(&rt.state.config, "node-1"),
+        Some(crate::ssh_config::ConnectionTestState::Passed { elapsed_ms: 24, .. })
+    ));
+}
+
+#[test]
+fn add_server_modal_renders_live_preview_and_ssh_config_sync_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = directory(0);
+    rt.update(|s, _| {
+        s.ssh_config_dir_override = Some(dir.path().to_path_buf());
+        s.open_machine_form(None);
+        s.form_field(0).text = "devbox".into();
+        s.form_field(1).text = "alice@192.0.2.50:2222".into();
+    });
+    rt.frame(0.3);
+    assert!(rt.find("server-ssh-preview").is_some());
+    assert!(rt.find("form-sync-ssh-config").is_some());
+    assert!(rt.find("ssh-config-sync-preview").is_none());
+
+    press_button(&mut rt, "form-sync-ssh-config");
+    rt.frame(0.3);
+    assert!(rt.find("ssh-config-sync-preview").is_some());
+    assert!(rt.state.sessions.is_empty());
 }

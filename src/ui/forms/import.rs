@@ -134,6 +134,59 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         })
         .child(check)
         .child(name_col);
+    let user = if c.machine.ssh_alias.is_some() {
+        let label = tr!(ui, "machine.user");
+        let trimmed = c.user.text.trim();
+        text_input(&c.user, field_font().mono())
+            .key(format!("import-user-{index}"))
+            .label(format!("{name} · {label}"))
+            .placeholder(tr!(ui, "servers.loginHint"), ui.faint)
+            .single_line()
+            .w_full()
+            .h(34.)
+            .px(10.)
+            .py(6.)
+            .color(ui.foreground)
+            .fill(ui.field_bg)
+            .radius(7.)
+            .border(
+                1.,
+                if picked && !trimmed.is_empty() && !crate::import::valid_user(trimmed) {
+                    ui.danger
+                } else {
+                    ui.border
+                },
+            )
+            .hover_border(ui.faint)
+            .on_edit(move |s: &mut AppState| {
+                if let Some(ControlModal::Import(f)) = &mut s.control_modal
+                    && let Some(row) = f.rows.get_mut(index)
+                {
+                    &mut row.user
+                } else {
+                    &mut s.scratch
+                }
+            })
+    } else {
+        let shown = c
+            .machine
+            .user
+            .as_deref()
+            .unwrap_or(tr!(ui, "servers.loginHint"));
+        let tone = if c.machine.user.is_some() {
+            ui.body
+        } else {
+            ui.muted
+        };
+        row().w_full().center_y().h(34.).child(
+            text(shown.to_owned())
+                .help(shown.to_owned())
+                .min_w(0.)
+                .truncate_fade()
+                .font(field_font().mono())
+                .color(tone),
+        )
+    };
     let address = if c.machine.ssh_alias.is_some() {
         let label = tr!(ui, "import.address");
         text_input(&c.address, field_font().mono())
@@ -183,11 +236,12 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         .key(format!("import-row-{index}"))
         .w_full()
         .py(if ui.panel.short { 6. } else { 11. })
-        .gap(if ui.panel.width < 810. { 10. } else { 32. })
+        .gap(if ui.panel.width < 810. { 8. } else { 20. })
         .border_sides([0., 0., 1., 0.], ui.border)
-        .child(column(3.).child(checkbox))
-        .child(column(4.).pt(2.).child(address))
-        .child(column(3.).pt(2.).child(key_picker(ui, form, c, index)))
+        .child(column(2.5).child(checkbox))
+        .child(column(1.8).pt(2.).child(user))
+        .child(column(3.2).pt(2.).child(address))
+        .child(column(2.5).pt(2.).child(key_picker(ui, form, c, index)))
 }
 
 fn heading(ui: &Ui) -> El {
@@ -202,11 +256,12 @@ fn heading(ui: &Ui) -> El {
         .w_full()
         .h(if ui.panel.short { 26. } else { 36. })
         .center_y()
-        .gap(if ui.panel.width < 810. { 10. } else { 32. })
+        .gap(if ui.panel.width < 810. { 8. } else { 20. })
         .border_sides([0., 0., 1., 0.], ui.border)
-        .child(column(3.).child(label(tr!(ui, "servers.name")).pl(28.)))
-        .child(column(4.).child(label(tr!(ui, "import.address"))))
-        .child(column(3.).child(label(tr!(ui, "servers.key"))))
+        .child(column(2.5).child(label(tr!(ui, "servers.name")).pl(28.)))
+        .child(column(1.8).child(label(tr!(ui, "machine.user"))))
+        .child(column(3.2).child(label(tr!(ui, "import.address"))))
+        .child(column(2.5).child(label(tr!(ui, "servers.key"))))
 }
 
 pub(super) fn view(ui: &Ui, form: &ImportForm, nested: bool) -> El {

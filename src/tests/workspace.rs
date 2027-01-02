@@ -2387,7 +2387,7 @@ fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root()
     let mut cfg = local_config();
     cfg.pages[0].cwd = config::home_dir();
     let mut rt = runtime(AppState::with_config(cfg));
-    rt.state.ensure_terminal();
+    rt.update(|s, _| s.ensure_terminal());
     rt.frame(0.0);
     let t1 = rt.state.focused_id().unwrap();
 
@@ -2403,13 +2403,13 @@ fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root()
             .is_some_and(|p| p == subdir)
     }));
 
-    rt.state.add_terminal();
+    rt.update(|s, _| s.add_terminal());
     rt.frame(0.1);
     let t2 = rt.state.focused_id().unwrap();
     assert_eq!(rt.state.session(t2).unwrap().cwd, subdir);
 
     // Tab menu exposes one-click "Set current dir as workspace root" and locks page.cwd to proj-a.
-    rt.state.open_terminal_menu(t1);
+    rt.update(|s, _| s.open_terminal_menu(t1));
     rt.frame(0.2);
     let set_key = format!("set-workspace-cwd-{t1}");
     assert!(rt.find(&set_key).is_some());
@@ -2431,7 +2431,7 @@ fn add_terminal_inherits_cwd_when_workspace_uses_home_and_locks_after_set_root()
             .is_some_and(|p| p == other_dir)
     }));
 
-    rt.state.add_terminal();
+    rt.update(|s, _| s.add_terminal());
     rt.frame(0.1);
     let t3 = rt.state.focused_id().unwrap();
     assert_eq!(rt.state.session(t3).unwrap().cwd, subdir);

@@ -1,5 +1,5 @@
 //! Discover explicit OpenSSH aliases without executing Match/ProxyCommand or copying secrets.
-//! Use only the alias, explicit HostName and opt-in IdentityFile hints. Login policy belongs to Retty.
+//! Use the alias, explicit HostName, User and opt-in IdentityFile hints. Port and proxy policy belong to Retty.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,7 @@ pub struct Candidate {
     pub machine: Machine,
     pub selected: bool,
     /// Staged separately so edits never change the current search results.
+    pub user: TextEdit,
     pub address: TextEdit,
     pub provider: Option<&'static str>,
 }
@@ -48,6 +49,18 @@ impl ImportForm {
             .filter_map(|m| m.ssh_alias.as_ref().or(m.host.as_ref()))
             .map(|name| name.to_ascii_lowercase())
             .collect();
+        let endpoint = |m: &Machine| {
+            (
+                m.host.as_deref().unwrap_or_default().to_ascii_lowercase(),
+                m.user.clone(),
+            )
+        };
+        let saved_manual_endpoints: HashSet<_> = config
+            .machines
+            .iter()
+            .filter(|m| !m.is_local() && m.ssh_alias.is_none() && m.host.is_some())
+            .map(endpoint)
+            .collect();
         let address = |m: &Machine| {
             (
                 m.host.as_deref().unwrap_or_default().to_ascii_lowercase(),
@@ -61,16 +74,19 @@ impl ImportForm {
             .into_iter()
             .filter(|m| {
                 if let Some(alias) = &m.ssh_alias {
-                    aliases.insert(alias.to_ascii_lowercase())
+                    let unique_alias = aliases.insert(alias.to_ascii_lowercase());
+                    unique_alias && !saved_manual_endpoints.contains(&endpoint(m))
                 } else {
                     seen.insert(address(m))
                 }
             })
             .map(|machine| {
                 let provider = provider(&machine);
+                let user = TextEdit::new(machine.user.as_deref().unwrap_or_default());
                 let address = TextEdit::new(machine.host.as_deref().unwrap_or_default());
                 Candidate {
                     machine,
+                    user,
                     address,
                     selected: provider.is_none(),
                     provider,
@@ -100,11 +116,17 @@ impl ImportForm {
     pub fn prepare(&mut self) -> bool {
         for row in self.rows.iter_mut().filter(|row| row.selected) {
             if row.machine.ssh_alias.is_some() {
+                let user = row.user.text.trim();
+                if !user.is_empty() && !valid_user(user) {
+                    self.summary = tr!("import.userError", name = &row.machine.name);
+                    return false;
+                }
                 let address = row.address.text.trim();
                 if !valid_host(address) {
                     self.summary = tr!("import.addressError", name = &row.machine.name);
                     return false;
                 }
+                row.machine.user = (!user.is_empty()).then(|| user.to_owned());
                 row.machine.host = Some(address.to_owned());
                 row.machine.identity_file = row
                     .machine
@@ -184,7 +206,11 @@ impl ImportForm {
                     || c.machine
                         .host
                         .as_deref()
-                        .is_some_and(|h| h.to_lowercase().contains(&query)))
+                        .is_some_and(|h| h.to_lowercase().contains(&query))
+                    || c.machine
+                        .user
+                        .as_deref()
+                        .is_some_and(|u| u.to_lowercase().contains(&query)))
         })
     }
 
@@ -379,11 +405,23 @@ pub fn same_destination(saved: &Machine, incoming: &Machine) -> bool {
         return false;
     }
     if let Some(alias) = incoming.ssh_alias.as_ref() {
-        return saved
+        let alias_match = saved
             .ssh_alias
             .as_ref()
             .or(saved.host.as_ref())
             .is_some_and(|a| a.eq_ignore_ascii_case(alias));
+        if alias_match {
+            return true;
+        }
+        return saved.ssh_alias.is_none()
+            && saved
+                .host
+                .as_deref()
+                .zip(incoming.host.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && saved.user == incoming.user
+            && (incoming.port.is_none()
+                || saved.port.unwrap_or(22) == incoming.port.unwrap_or(22));
     }
     saved.destination() == incoming.destination()
         && saved.port.unwrap_or(22) == incoming.port.unwrap_or(22)
@@ -442,6 +480,7 @@ struct Source {
     hosts: Vec<Machine>,
     by_alias: std::collections::HashMap<String, usize>,
     resolved: HashSet<usize>,
+    resolved_user: HashSet<usize>,
     skipped: usize,
     bytes: usize,
 }
@@ -527,7 +566,7 @@ impl Source {
                         }
                     }
                 }
-                "hostname" | "identityfile" if !active.is_empty() => {
+                "hostname" | "user" | "identityfile" if !active.is_empty() => {
                     let args = words(tail);
                     let [raw] = args.as_slice() else { continue };
                     if key.eq_ignore_ascii_case("hostname") {
@@ -541,6 +580,15 @@ impl Source {
                         for &i in &active {
                             if self.resolved.insert(i) {
                                 self.hosts[i].host = Some(host.to_owned());
+                            }
+                        }
+                    } else if key.eq_ignore_ascii_case("user") {
+                        if !valid_user(raw) {
+                            continue;
+                        }
+                        for &i in &active {
+                            if self.resolved_user.insert(i) {
+                                self.hosts[i].user = Some(raw.to_owned());
                             }
                         }
                     } else if identity_path(raw).is_some() {
@@ -697,7 +745,8 @@ Include ~/.ssh/more"#,
         assert_eq!(form.matching().count(), 2);
         let machine = &form.rows[0].machine;
         assert_eq!(machine.ssh_alias.as_deref(), Some("example"));
-        assert_eq!(machine.destination().as_deref(), Some("192.0.2.10"));
+        assert_eq!(machine.user.as_deref(), Some("someone"));
+        assert_eq!(machine.destination().as_deref(), Some("someone@192.0.2.10"));
         assert_eq!(
             machine.identity_hints,
             [
@@ -708,7 +757,6 @@ Include ~/.ssh/more"#,
         assert!(
             machine.identity_file.is_none()
                 && machine.port.is_none()
-                && machine.user.is_none()
                 && machine.proxy_jump.is_none()
         );
         let command = machine.target().launch(Path::new("/"), &[], &[]);
@@ -718,6 +766,33 @@ Include ~/.ssh/more"#,
             crate::latency::Endpoint::machine(machine),
             Some(crate::latency::Endpoint::Direct("192.0.2.10".into(), 22))
         );
+    }
+
+    #[test]
+    fn ssh_config_user_follows_first_match_and_rejects_tokens() {
+        let cfg = AppConfig::default();
+        let mut form = ImportForm {
+            input: TextEdit::new(
+                "Host first\n  HostName 192.0.2.11\n  User alice\n  User bob\n\
+Host token-user\n  HostName 192.0.2.12\n  User %r\n\
+Host bad-flag\n  HostName 192.0.2.13\n  User -oProxyCommand=bad\n\
+Host eq-user\n  HostName=192.0.2.14\n  User=deploy\n",
+            ),
+            ..Default::default()
+        };
+        form.parse(&cfg);
+        assert_eq!(form.rows.len(), 4);
+        assert_eq!(form.rows[0].machine.user.as_deref(), Some("alice"));
+        assert_eq!(form.rows[0].user.text, "alice");
+        assert!(form.rows[1].machine.user.is_none());
+        assert!(form.rows[2].machine.user.is_none());
+        assert_eq!(form.rows[3].machine.user.as_deref(), Some("deploy"));
+
+        form.rows[0].user = TextEdit::new("-bad");
+        assert!(!form.prepare());
+        form.rows[0].user = TextEdit::new("carol");
+        assert!(form.prepare());
+        assert_eq!(form.rows[0].machine.user.as_deref(), Some("carol"));
     }
 
     #[test]
