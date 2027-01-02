@@ -7,12 +7,77 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use retty_daemon::{Client, MuxEvent, SessionId, SessionInfo, Size, Status};
+use retty_daemon::{Frame, MuxEvent, SessionId, SessionInfo, Size, Status};
+
+struct MuxStreamWriter {
+    stream: UnixStream,
+    p24: bool,
+}
+
+impl MuxStreamWriter {
+    fn subscribe(&mut self, id: SessionId, interval_ms: Option<u64>) -> io::Result<()> {
+        Frame::write_mux_subscribe(&mut self.stream, id, interval_ms)
+    }
+
+    fn unsubscribe(&mut self, id: SessionId) -> io::Result<()> {
+        Frame::write_mux_unsubscribe(&mut self.stream, id)
+    }
+
+    fn credit(&mut self, id: SessionId) -> io::Result<()> {
+        Frame::write_mux_credit(&mut self.stream, id, self.p24)
+    }
+
+    fn set_interval(&mut self, id: SessionId, interval: Duration) -> io::Result<()> {
+        let ms = interval.as_millis().try_into().unwrap_or(u64::MAX);
+        Frame::write_mux_interval(&mut self.stream, id, ms)
+    }
+
+    fn input(&mut self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        Frame::write_mux_input(&mut self.stream, id, bytes)
+    }
+
+    fn resize(&mut self, id: SessionId, size: Size) -> io::Result<()> {
+        Frame::write_mux_resize(&mut self.stream, id, size)
+    }
+
+    fn set_palette(&mut self, id: SessionId, colors: crate::queries::Colors) -> io::Result<()> {
+        Frame::write_mux_palette(&mut self.stream, id, colors)
+    }
+
+    fn clear_history(&mut self, id: SessionId) -> io::Result<()> {
+        Frame::write_mux_clear_history(&mut self.stream, id)
+    }
+
+    fn close(&mut self, id: SessionId) -> io::Result<()> {
+        Frame::write_mux_close(&mut self.stream, id)
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(Shutdown::Both)
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.stream.shutdown(Shutdown::Write)
+    }
+}
+
+struct MuxStreamReader {
+    stream: UnixStream,
+    cache: HashMap<SessionId, Frame>,
+}
+
+impl MuxStreamReader {
+    fn recv(&mut self) -> io::Result<MuxEvent> {
+        Frame::read_mux_event(&mut self.stream, &mut self.cache, true)
+    }
+}
 
 use super::{DaemonMailbox, DaemonSession, SessionTransport, SharedPacing, ended_status};
 use crate::terminal::SharedWaker;
@@ -197,9 +262,17 @@ fn spawn_mux(
     waker: SharedWaker,
     lease: Box<dyn Any + Send>,
 ) -> Result<DaemonSession, (io::Error, Box<dyn Any + Send>)> {
-    let (mut writer, mut reader) = match Client::open_mux(socket) {
-        Ok(pair) => pair,
+    let (writer_stream, reader_stream, p24) = match Frame::open_mux_v24(socket) {
+        Ok(triple) => triple,
         Err(err) => return Err((err, lease)),
+    };
+    let mut writer = MuxStreamWriter {
+        stream: writer_stream,
+        p24,
+    };
+    let mut reader = MuxStreamReader {
+        stream: reader_stream,
+        cache: HashMap::new(),
     };
     let (tx, rx) = mpsc::channel::<MuxCmd>();
     let id = info.id;
@@ -604,7 +677,8 @@ mod tests {
             let (mut conn, _) = listener.accept().unwrap();
             let (tag, body) = read_frame(&mut conn).unwrap();
             assert_eq!(tag, 1);
-            assert!(std::str::from_utf8(&body).unwrap().contains("\"mux\""));
+            let handshake = std::str::from_utf8(&body).unwrap();
+            assert!(handshake.contains("\"mux_v2\"") || handshake.contains("\"mux\""));
             write_json_ack(&mut conn).unwrap();
 
             while let Ok((tag, body)) = read_frame(&mut conn) {
@@ -653,5 +727,161 @@ mod tests {
         server.join().unwrap();
         assert!(echoed_after_drop.load(Ordering::Acquire));
         drop(first);
+    }
+
+    #[test]
+    fn legacy_p23_mux_fallback_sends_json_credit_and_p24_sends_binary_0x87_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::new_v4();
+        let info = SessionInfo {
+            id,
+            pid: std::process::id(),
+            shell: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+            initial_cwd: dir.path().to_path_buf(),
+            size: Size { rows: 4, cols: 20 },
+            status: Status::Running,
+            revision: 1,
+            cwd: None,
+            capabilities: retty_daemon::SessionCapabilities::CURRENT,
+            network: None,
+            handle: None,
+            handle_manual: false,
+            agent_active: false,
+            workspace_id: None,
+        };
+
+        // 1. Mock Protocol 23 daemon: rejects `mux_v2` with InvalidData, accepts legacy `mux`,
+        //    emits v1 `0x83` frame, and expects JSON `mux_credit`.
+        let p23_sock = dir.path().join("p23.sock");
+        let p23_listener = UnixListener::bind(&p23_sock).unwrap();
+        let p23_info = info.clone();
+        let p23_srv = std::thread::spawn(move || {
+            let (mut conn, _) = p23_listener.accept().unwrap();
+            let (tag, body) = read_frame(&mut conn).unwrap();
+            assert_eq!(tag, 1);
+            assert!(std::str::from_utf8(&body).unwrap().contains("\"mux_v2\""));
+            let err = br#"{"error":{"code":"invalid_data","message":"unknown variant `mux_v2`"}}"#;
+            let mut resp = vec![1];
+            resp.extend_from_slice(&(err.len() as u32).to_be_bytes());
+            resp.extend_from_slice(err);
+            conn.write_all(&resp).unwrap();
+
+            let (tag, body) = read_frame(&mut conn).unwrap();
+            assert_eq!(tag, 1);
+            assert!(std::str::from_utf8(&body).unwrap().contains("\"mux\""));
+            write_json_ack(&mut conn).unwrap();
+
+            let (tag, body) = read_frame(&mut conn).unwrap();
+            assert_eq!(tag, 1);
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("mux_subscribe")
+            );
+
+            // Send one legacy v1 `0x83` frame.
+            let mut parser =
+                retty_vt::Parser::new(4u16.try_into().unwrap(), 20u16.try_into().unwrap(), 0);
+            parser.process(b"legacy-p23");
+            let (patch, _) = parser.screen().encode_viewport_patch(None);
+            let frame = Frame {
+                session: p23_info,
+                offset: 0,
+                history_rows: 0,
+                alternate_screen: false,
+                title: String::new(),
+                application_cursor: false,
+                bracketed_paste: false,
+                vt: String::new(),
+                incremental: false,
+                grid_patch: patch,
+                links: Vec::new(),
+                pictures: Vec::new(),
+                cwd: None,
+                clipboard: None,
+                bell: 0,
+                program: None,
+                shell: None,
+            };
+            let meta = serde_json::to_vec(&frame).unwrap();
+            let total = 4 + meta.len() + frame.grid_patch.len();
+            let mut v1 = Vec::with_capacity(5 + total);
+            v1.push(0x83);
+            v1.extend_from_slice(&(total as u32).to_be_bytes());
+            v1.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+            v1.extend_from_slice(&meta);
+            v1.extend_from_slice(&frame.grid_patch);
+            conn.write_all(&v1).unwrap();
+
+            // Client MUST send legacy JSON MuxCredit (tag == 1), NOT binary 0x87.
+            let (credit_tag, credit_body) = read_frame(&mut conn).unwrap();
+            assert_eq!(credit_tag, 1);
+            assert!(
+                std::str::from_utf8(&credit_body)
+                    .unwrap()
+                    .contains("\"mux_credit\"")
+            );
+        });
+
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let p23_sess =
+            open_mux_session(&p23_sock, &info, Arc::clone(&waker), Box::new(())).unwrap();
+        p23_srv.join().unwrap();
+        drop(p23_sess);
+
+        // 2. Mock Protocol 24 daemon: accepts `mux_v2`, emits P24 `0x83` frame,
+        //    and expects 21-byte binary `0x87` credit.
+        let p24_sock = dir.path().join("p24.sock");
+        let p24_listener = UnixListener::bind(&p24_sock).unwrap();
+        let p24_info = info.clone();
+        let p24_srv = std::thread::spawn(move || {
+            let (mut conn, _) = p24_listener.accept().unwrap();
+            let (tag, body) = read_frame(&mut conn).unwrap();
+            assert_eq!(tag, 1);
+            assert!(std::str::from_utf8(&body).unwrap().contains("\"mux_v2\""));
+            write_json_ack(&mut conn).unwrap();
+
+            let (tag, body) = read_frame(&mut conn).unwrap();
+            assert_eq!(tag, 1);
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("mux_subscribe")
+            );
+
+            // Send one minimal P24 baseline `0x83` frame.
+            let mut parser =
+                retty_vt::Parser::new(4u16.try_into().unwrap(), 20u16.try_into().unwrap(), 0);
+            parser.process(b"hello-p24");
+            let (patch, _) = parser.screen().encode_viewport_patch_v2(None);
+            let delta = serde_json::json!({ "session": p24_info });
+            let delta_bytes = serde_json::to_vec(&delta).unwrap();
+            let total = 31 + 4 + delta_bytes.len() + patch.len();
+            let mut p24 = Vec::with_capacity(5 + total);
+            p24.push(0x83);
+            p24.extend_from_slice(&(total as u32).to_be_bytes());
+            p24.push(0x24);
+            p24.extend_from_slice(id.as_bytes());
+            p24.extend_from_slice(&1u64.to_be_bytes());
+            p24.extend_from_slice(&0u32.to_be_bytes());
+            // HAS_DELTA_META (0x0040) | RESET_STATE (0x0100)
+            p24.extend_from_slice(&0x0140u16.to_be_bytes());
+            p24.extend_from_slice(&(delta_bytes.len() as u32).to_be_bytes());
+            p24.extend_from_slice(&delta_bytes);
+            p24.extend_from_slice(&patch);
+            conn.write_all(&p24).unwrap();
+
+            // Client MUST send 21-byte binary 0x87 MuxCredit.
+            let (credit_tag, credit_body) = read_frame(&mut conn).unwrap();
+            assert_eq!(credit_tag, 0x87);
+            assert_eq!(credit_body.len(), 16);
+            assert_eq!(credit_body.as_slice(), id.as_bytes());
+        });
+
+        let p24_sess =
+            open_mux_session(&p24_sock, &info, Arc::clone(&waker), Box::new(())).unwrap();
+        p24_srv.join().unwrap();
+        drop(p24_sess);
     }
 }

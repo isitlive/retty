@@ -10,7 +10,7 @@ const MAX_BYTES: usize = 128 * 1024;
 
 /// A single visible row, in terminal columns (end exclusive).
 #[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hyperlink {
     row: u16,
     start: u16,
@@ -201,6 +201,12 @@ impl Links {
     /// Restores links into row metadata so subsequent edits and resizes remain exact.
     #[cfg(unix)]
     pub fn restore_on(&mut self, screen: &mut Screen, links: &[Hyperlink]) {
+        if links.is_empty() && self.spans.is_empty() {
+            if self.pending.is_some() {
+                self.cancel(screen);
+            }
+            return;
+        }
         self.clear(screen);
         screen.clear_visible_hyperlinks();
         for link in links.iter().take(MAX_SPANS) {
@@ -463,5 +469,36 @@ mod tests {
                 .visible(restored.screen())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn empty_restore_on_skips_clear_when_spans_empty_and_clears_when_non_empty() {
+        let mut p = parser();
+        p.process(b"plain text");
+        {
+            let (screen, events) = p.screen_and_callbacks_mut();
+            // No spans, no incoming links: fast path is a no-op and does not allocate/panic.
+            events.links.restore_on(screen, &[]);
+            assert!(events.links.spans.is_empty());
+        }
+
+        // Restoring a link then clearing with empty slice clears both spans and screen cells.
+        let link = Hyperlink {
+            row: 0,
+            start: 0,
+            end: 5,
+            url: "https://example.org".into(),
+        };
+        {
+            let (screen, events) = p.screen_and_callbacks_mut();
+            events.links.restore_on(screen, &[link]);
+            assert_eq!(events.links.at(screen, 0, 2), Some("https://example.org"));
+            assert!(screen.has_visible_hyperlinks());
+
+            events.links.restore_on(screen, &[]);
+            assert!(events.links.spans.is_empty());
+            assert!(!screen.has_visible_hyperlinks());
+            assert_eq!(events.links.at(screen, 0, 2), None);
+        }
     }
 }

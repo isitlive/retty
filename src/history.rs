@@ -4,8 +4,87 @@ use crate::app::AppState;
 use crate::terminal::{SharedWaker, TerminalSession, wake};
 use retty_daemon::{Client, Frame, SessionId, TextRange};
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
+
+fn connect_snapshot_stream(socket: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket)?;
+    let timeout = Some(Duration::from_secs(15));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    Ok(stream)
+}
+
+struct SnapshotConn {
+    socket: PathBuf,
+    use_grid: bool,
+    stream: Option<UnixStream>,
+    legacy: Option<Client>,
+}
+
+impl SnapshotConn {
+    fn new(socket: PathBuf) -> Self {
+        let stream = connect_snapshot_stream(&socket).ok();
+        Self {
+            socket,
+            use_grid: true,
+            stream,
+            legacy: None,
+        }
+    }
+
+    fn fetch(&mut self, id: SessionId, offset: usize) -> Option<Frame> {
+        if self.use_grid {
+            let attempt = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+                .and_then(|s| Frame::request_snapshot_grid(s, id, offset));
+            match attempt {
+                Ok(frame) => return Some(frame),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    // Peer predates Protocol 24 binary snapshots; switch to legacy JSON snapshot.
+                    self.use_grid = false;
+                    self.stream = None;
+                }
+                Err(_) => {
+                    // A snapshot is read-only, so replaying it once after an idle channel
+                    // disappears cannot repeat user input.
+                    self.stream = connect_snapshot_stream(&self.socket).ok();
+                    let s = self.stream.as_mut()?;
+                    match Frame::request_snapshot_grid(s, id, offset) {
+                        Ok(frame) => return Some(frame),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                            ) =>
+                        {
+                            self.use_grid = false;
+                            self.stream = None;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        self.legacy
+            .as_mut()
+            .and_then(|c| c.snapshot(id, offset).ok())
+            .or_else(|| {
+                self.legacy = Client::connect(&self.socket).ok();
+                self.legacy.as_mut()?.snapshot(id, offset).ok()
+            })
+    }
+}
 
 pub struct ViewportUpdate {
     pub frame: Option<Frame>,
@@ -40,18 +119,10 @@ impl Viewport {
         let (requests, rx) = mpsc::channel::<(u64, usize)>();
         let (tx, ready) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut client = Client::connect(&socket).ok();
+            let mut conn = SnapshotConn::new(socket);
             while let Ok(item) = rx.recv() {
                 let (seq, offset) = rx.try_iter().last().unwrap_or(item);
-                let frame = client
-                    .as_mut()
-                    .and_then(|c| c.snapshot(id, offset).ok())
-                    .or_else(|| {
-                        // A snapshot is read-only, so replaying it once after
-                        // an idle channel disappears cannot repeat user input.
-                        client = Client::connect(&socket).ok();
-                        client.as_mut()?.snapshot(id, offset).ok()
-                    });
+                let frame = conn.fetch(id, offset);
                 if tx.send((seq, frame)).is_err() {
                     break;
                 }
@@ -410,5 +481,58 @@ mod tests {
         let update = viewport.receive(6, 56, 106, 12).unwrap();
         assert_eq!(update.offset, 56);
         assert!(update.latest);
+    }
+
+    #[test]
+    fn snapshot_conn_falls_back_cleanly_on_legacy_p23_daemon() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("legacy-snap.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let frame = snapshot_frame(12, 100, 5);
+        let id = frame.session.id;
+        let expected = frame.clone();
+
+        let server = std::thread::spawn(move || {
+            let read_req = |conn: &mut std::os::unix::net::UnixStream| {
+                let mut hdr = [0u8; 5];
+                conn.read_exact(&mut hdr).unwrap();
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len];
+                conn.read_exact(&mut body).unwrap();
+                String::from_utf8(body).unwrap()
+            };
+            let write_json = |conn: &mut std::os::unix::net::UnixStream, body: &[u8]| {
+                let mut buf = vec![1];
+                buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                buf.extend_from_slice(body);
+                conn.write_all(&buf).unwrap();
+            };
+
+            // First connection gets `snapshot_grid` -> reject like a Protocol < 24 daemon.
+            let (mut conn1, _) = listener.accept().unwrap();
+            let req1 = read_req(&mut conn1);
+            assert!(req1.contains("\"snapshot_grid\""));
+            write_json(
+                &mut conn1,
+                br#"{"error":{"code":"invalid_data","message":"unknown variant `snapshot_grid`"}}"#,
+            );
+
+            // Second connection gets legacy `snapshot` -> reply with Response::Frame JSON.
+            let (mut conn2, _) = listener.accept().unwrap();
+            let req2 = read_req(&mut conn2);
+            assert!(req2.contains("\"snapshot\""));
+            let resp = serde_json::json!({ "frame": expected });
+            write_json(&mut conn2, &serde_json::to_vec(&resp).unwrap());
+        });
+
+        let mut conn = SnapshotConn::new(sock);
+        let got = conn.fetch(id, 12).expect("legacy fallback must succeed");
+        assert!(!conn.use_grid);
+        assert_eq!(got.offset, 12);
+        assert_eq!(got.vt, "offset-12");
+        server.join().unwrap();
     }
 }

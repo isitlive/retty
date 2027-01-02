@@ -3495,3 +3495,116 @@ fn board_wait_unread_mode_and_follow_ride_resets_without_cursor() {
     assert_eq!(snap.total_messages, 1);
     assert_eq!(snap.latest_seq, 1);
 }
+
+#[test]
+fn protocol_24_mux_v2_delta_binary_credit_op_scroll_and_snapshot_grid() {
+    use retty_daemon::{Frame, MuxEvent, PROTOCOL_VERSION};
+    use std::collections::HashMap;
+    use std::num::NonZeroU16;
+    use std::os::unix::net::UnixStream;
+
+    let mut d = Daemon::start();
+    let mut client = d.client();
+    assert_eq!(client.hello().unwrap().protocol, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, 24);
+
+    let id = client.create(spec(d._dir.path())).unwrap().id;
+    let (mut wx, mut rx, is_p24) = Frame::open_mux_v24(&d.socket).unwrap();
+    assert!(is_p24, "Protocol 24 daemon must negotiate MuxV2");
+    Frame::write_mux_subscribe(&mut wx, id, None).unwrap();
+
+    let mut cache: HashMap<SessionId, Frame> = HashMap::new();
+    let mut mirror = retty_vt::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+    );
+
+    // Drain initial full baseline frame.
+    let first = loop {
+        if let MuxEvent::Frame(f) = Frame::read_mux_event(&mut rx, &mut cache, true).unwrap() {
+            Frame::write_mux_credit(&mut wx, id, true).unwrap();
+            mirror
+                .screen_mut()
+                .apply_viewport_patch(&f.grid_patch)
+                .unwrap();
+            break f;
+        }
+    };
+    assert!(first.vt.is_empty() && !first.grid_patch.is_empty());
+
+    // Emit scrollback lines + OSC 133 marker so OP_SCROLL v2 and SnapshotGrid are both exercised.
+    Frame::write_mux_input(
+        &mut wx,
+        id,
+        b"printf '\\033]133;A\\007'; i=1; while [ $i -le 40 ]; do echo \"P24_LINE_$i\"; i=$((i+1)); done; printf '\\033]133;D;0\\007'\r",
+    )
+    .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut saw_line40 = false;
+    while !saw_line40 && Instant::now() < deadline {
+        match Frame::read_mux_event(&mut rx, &mut cache, true).unwrap() {
+            MuxEvent::Frame(f) => {
+                Frame::write_mux_credit(&mut wx, id, true).unwrap();
+                mirror
+                    .screen_mut()
+                    .apply_viewport_patch(&f.grid_patch)
+                    .unwrap();
+                if mirror.screen().contents().contains("P24_LINE_40") {
+                    saw_line40 = true;
+                }
+            }
+            MuxEvent::Ack { error, .. } => assert!(error.is_none()),
+            MuxEvent::Ended { error, .. } => panic!("unexpected ended: {error}"),
+        }
+    }
+    assert!(saw_line40, "did not observe P24_LINE_40 over MuxV2");
+
+    // Binary scrollback SnapshotGrid returns GridWire patch (no ANSI vt) and omits redundant shell.
+    let mut snap_stream = UnixStream::connect(&d.socket).unwrap();
+    snap_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    snap_stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    let scrolled = Frame::request_snapshot_grid(&mut snap_stream, id, 10).unwrap();
+    assert_eq!(scrolled.offset, 10);
+    assert!(scrolled.vt.is_empty());
+    assert!(!scrolled.grid_patch.is_empty());
+    assert!(
+        scrolled.shell.is_none(),
+        "scrollback SnapshotGrid should omit redundant shell history"
+    );
+    let scrolled_screen = scrolled.screen().unwrap();
+    assert!(
+        scrolled_screen.contents().contains("P24_LINE_"),
+        "scrolled binary snapshot must render scrollback content"
+    );
+
+    // Retire public daemon: SCM_RIGHTS-handed-off Protocol 24 MuxV2 keeps streaming directly from holder.
+    client.retire().unwrap();
+    d.wait_exit();
+    assert!(!d.socket.exists());
+
+    Frame::write_mux_input(&mut wx, id, b"echo P24_SURVIVED_RETIRE\r").unwrap();
+    let mut survived = false;
+    let deadline = Instant::now() + TIMEOUT;
+    while !survived && Instant::now() < deadline {
+        match Frame::read_mux_event(&mut rx, &mut cache, true).unwrap() {
+            MuxEvent::Frame(f) => {
+                Frame::write_mux_credit(&mut wx, id, true).unwrap();
+                mirror
+                    .screen_mut()
+                    .apply_viewport_patch(&f.grid_patch)
+                    .unwrap();
+                if mirror.screen().contents().contains("P24_SURVIVED_RETIRE") {
+                    survived = true;
+                }
+            }
+            MuxEvent::Ack { error, .. } => assert!(error.is_none()),
+            MuxEvent::Ended { error, .. } => panic!("P24 MuxV2 died on retire: {error}"),
+        }
+    }
+    assert!(survived);
+    drop(rx);
+    drop(wx);
+    let d2 = Daemon::start_in(d.into_dir());
+    d2.client().shutdown(true).unwrap();
+}

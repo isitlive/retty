@@ -794,6 +794,39 @@ impl Session {
         now: Instant,
         grid: &mut retty_vt::GridWireState,
     ) -> Result<Frame, Instant> {
+        self.ready_frame_grid_with_options(offset, now, Some(grid), false)
+    }
+
+    pub(crate) fn ready_frame_grid_v2(
+        &self,
+        offset: usize,
+        now: Instant,
+        grid: &mut retty_vt::GridWireState,
+    ) -> Result<Frame, Instant> {
+        self.ready_frame_grid_with_options(offset, now, Some(grid), true)
+    }
+
+    pub(crate) fn ready_snapshot_grid(
+        &self,
+        offset: usize,
+        now: Instant,
+    ) -> Result<Frame, Instant> {
+        self.ready_frame_grid_with_options(offset, now, None, false)
+    }
+
+    pub(crate) fn snapshot_grid(&self, offset: usize) -> Frame {
+        let mut term = self.term();
+        term.parser.callbacks_mut().replies.expire();
+        Self::build_frame_grid(&mut term, offset, None, false)
+    }
+
+    fn ready_frame_grid_with_options(
+        &self,
+        offset: usize,
+        now: Instant,
+        grid: Option<&mut retty_vt::GridWireState>,
+        allow_scroll: bool,
+    ) -> Result<Frame, Instant> {
         let mut term = self.term();
         let replies = &mut term.parser.callbacks_mut().replies;
         replies.expire_at(now);
@@ -802,6 +835,20 @@ impl Session {
         {
             return Err(until);
         }
+        Ok(Self::build_frame_grid(
+            &mut term,
+            offset,
+            grid,
+            allow_scroll,
+        ))
+    }
+
+    fn build_frame_grid(
+        term: &mut Term,
+        offset: usize,
+        grid: Option<&mut retty_vt::GridWireState>,
+        allow_scroll: bool,
+    ) -> Frame {
         let session = term.info();
         let parser = &mut term.parser;
         let history_rows = parser.screen().scrollback_len();
@@ -812,11 +859,16 @@ impl Session {
             .frozen()
             .filter(|_| offset == 0 && session.status == Status::Running);
         let screen = frozen.unwrap_or_else(|| parser.screen());
-        let (grid_patch, incremental) = if offset == 0 && frozen.is_none() {
-            screen.encode_viewport_patch(Some(grid))
-        } else {
-            grid.reset();
-            screen.encode_viewport_patch(None)
+        let is_snapshot = grid.is_none();
+        let (grid_patch, incremental) = match grid {
+            Some(state) if offset == 0 && frozen.is_none() => {
+                screen.encode_viewport_patch_with_options(Some(state), allow_scroll)
+            }
+            Some(state) => {
+                state.reset();
+                screen.encode_viewport_patch_with_options(None, false)
+            }
+            None => screen.encode_viewport_patch_with_options(None, false),
         };
         let frame = Frame {
             session,
@@ -843,10 +895,16 @@ impl Session {
             clipboard: events.clipboard.clone(),
             bell: events.bell,
             program: events.program.current(),
-            shell: events.shell.state(),
+            // Scrollback snapshots omit redundant OSC 133 command history (desktop retains
+            // the live stream's command boundaries across scrollback navigation).
+            shell: if is_snapshot && offset > 0 {
+                None
+            } else {
+                events.shell.state()
+            },
         };
         parser.screen_mut().set_scrollback(0);
-        Ok(frame)
+        frame
     }
 
     fn build_frame(

@@ -1,13 +1,39 @@
 //! Keep Rune pixel handles stable across adjacent frames. The cache belongs to
 //! the session, not the parser (managed viewports replace their parser).
-use crate::graphics::{Bitmap, Picture};
+use crate::graphics::{Bitmap, ImageEncoding, MAX_PIXELS, Picture};
 use rune::{El, Pixels, Spring, el};
 use std::{cell::RefCell, sync::Arc};
 
 #[derive(Default)]
 pub(crate) struct Cache {
     pub remote: Vec<Picture>,
-    textures: RefCell<Vec<(Arc<Bitmap>, Pixels)>>,
+    textures: RefCell<Vec<(Arc<Bitmap>, Option<Pixels>)>>,
+}
+
+fn decode_bitmap_pixels(bitmap: &Bitmap) -> Option<Pixels> {
+    match bitmap.format {
+        ImageEncoding::Rgba => {
+            let expected = (bitmap.width as usize)
+                .checked_mul(bitmap.height as usize)?
+                .checked_mul(4)?;
+            if expected == 0 || bitmap.rgba.len() != expected {
+                return None;
+            }
+            Some(Pixels::from_rgba(
+                bitmap.width,
+                bitmap.height,
+                bitmap.rgba.clone(),
+            ))
+        }
+        ImageEncoding::Png | ImageEncoding::Jpeg => {
+            let (w, h, rgba) =
+                rune::image::decode_embedded_raster_rgba(&bitmap.rgba, 4096, MAX_PIXELS as u64)?;
+            if w != bitmap.width || h != bitmap.height {
+                return None;
+            }
+            Some(Pixels::from_rgba(w, h, rgba))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,10 +114,13 @@ impl Cache {
                 .iter()
                 .position(|(old, _)| Arc::ptr_eq(bitmap, old))
                 .unwrap_or_else(|| {
-                    let data = Pixels::from_rgba(bitmap.width, bitmap.height, bitmap.rgba.clone());
+                    let data = decode_bitmap_pixels(bitmap);
                     textures.push((bitmap.clone(), data));
                     textures.len() - 1
                 });
+            let Some(pixels) = textures[idx].1.as_ref() else {
+                continue;
+            };
             body = body.child(
                 el().key(format!("terminal-picture-{}", p.serial))
                     .motion(Spring::NONE)
@@ -102,7 +131,7 @@ impl Cache {
                         el().motion(Spring::NONE)
                             .absolute(rect.image_left, rect.image_top)
                             .size(rect.image_width, rect.image_height)
-                            .pixels(&textures[idx].1),
+                            .pixels(pixels),
                     ),
             );
         }
@@ -126,6 +155,7 @@ mod tests {
             bitmap: Some(Arc::new(Bitmap {
                 width: 72,
                 height: 48,
+                format: ImageEncoding::Rgba,
                 rgba: vec![255; 72 * 48 * 4],
             })),
         }
@@ -203,5 +233,125 @@ mod tests {
         let picture = picture(0, 0, PictureLayout::default());
         assert!(placement(&picture, 0.0, 20.0, (4, 10), 0).is_none());
         assert!(placement(&picture, f32::NAN, 20.0, (4, 10), 0).is_none());
+    }
+
+    #[test]
+    fn desktop_decodes_raw_png_jpeg_and_legacy_rgba_bitmaps() {
+        // Real 4x3 PNG encoded with Rune's PNG encoder and decoded on Desktop.
+        let rgba: Vec<u8> = (0..(4 * 3))
+            .flat_map(|i| [(i * 17) as u8, (i * 31) as u8, (i * 47) as u8, 255])
+            .collect();
+        let png_bytes = rune::encode_png_rgba8(4, 3, &rgba).unwrap();
+        let png_bitmap = Bitmap {
+            width: 4,
+            height: 3,
+            format: ImageEncoding::Png,
+            rgba: png_bytes,
+        };
+        let png_px = decode_bitmap_pixels(&png_bitmap).expect("valid PNG must decode");
+        assert_eq!(png_px.size(), (4, 3));
+
+        // Real 1x1 baseline grayscale JPEG (SOI + DQT + SOF0 + DHT + SOS + scan + EOI).
+        let jpeg_bytes: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xDB, 0x00, 0x43, 0x00, // DQT table 0 (64 bytes of 1s)
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+            0x11, 0x00, // SOF0 1x1 1-comp
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x00, // DHT DC0: 0 -> sym 0
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x00, // DHT AC0: 0 -> EOB
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+            0x00, // DC=0, AC=EOB (bits 00...)
+            0xFF, 0xD9, // EOI
+        ];
+        let jpeg_bitmap = Bitmap {
+            width: 1,
+            height: 1,
+            format: ImageEncoding::Jpeg,
+            rgba: jpeg_bytes,
+        };
+        let jpeg_px = decode_bitmap_pixels(&jpeg_bitmap).expect("valid JPEG must decode");
+        assert_eq!(jpeg_px.size(), (1, 1));
+
+        // Legacy Protocol < 24 RGBA bitmap still decodes cleanly.
+        let rgba_bitmap = Bitmap {
+            width: 4,
+            height: 3,
+            format: ImageEncoding::Rgba,
+            rgba,
+        };
+        let rgba_px = decode_bitmap_pixels(&rgba_bitmap).expect("legacy RGBA must decode");
+        assert_eq!(rgba_px.size(), (4, 3));
+
+        // Corrupt compressed payload fails gracefully without panicking.
+        let corrupt = Bitmap {
+            width: 4,
+            height: 3,
+            format: ImageEncoding::Png,
+            rgba: b"not-a-valid-png".to_vec(),
+        };
+        assert!(decode_bitmap_pixels(&corrupt).is_none());
+    }
+
+    #[test]
+    fn protocol_24_1024x1024_png_wire_size_and_desktop_decode() {
+        // Realistic 1024x1024 synthetic UI/chart image (banded colors + grid lines).
+        let mut rgba = vec![0u8; 1024 * 1024 * 4];
+        for y in 0..1024usize {
+            for x in 0..1024usize {
+                let idx = (y * 1024 + x) * 4;
+                let grid = (x % 64 == 0) || (y % 64 == 0);
+                rgba[idx] = if grid { 60 } else { (x / 4) as u8 };
+                rgba[idx + 1] = if grid { 80 } else { (y / 4) as u8 };
+                rgba[idx + 2] = if grid { 120 } else { ((x ^ y) / 8) as u8 };
+                rgba[idx + 3] = 255;
+            }
+        }
+        let png_bytes = rune::encode_png_rgba8(1024, 1024, &rgba).unwrap();
+
+        // Legacy Protocol 23 wire size: RGBA base64 inside JSON Picture.
+        let legacy_pic = Picture {
+            serial: 1,
+            row: 0,
+            col: 0,
+            cols: 80,
+            rows: 40,
+            layout: PictureLayout::default(),
+            bitmap: Some(Arc::new(Bitmap {
+                width: 1024,
+                height: 1024,
+                format: ImageEncoding::Rgba,
+                rgba,
+            })),
+        };
+        let p23_json_bytes = serde_json::to_vec(&legacy_pic).unwrap().len();
+
+        // Protocol 24 raw binary attachment wire size (header + raw PNG, zero base64):
+        // 5-byte outer + 31-byte P24 header + 4-byte pic_len + 2-byte count + 19-byte meta + 13-byte bitmap hdr + png.len()
+        let p24_wire_bytes = 5 + 31 + 4 + 2 + 19 + 13 + png_bytes.len();
+
+        // Desktop decodes compressed PNG back into exact 1024x1024 Pixels.
+        let p24_bitmap = Bitmap {
+            width: 1024,
+            height: 1024,
+            format: ImageEncoding::Png,
+            rgba: png_bytes.clone(),
+        };
+        let decoded = decode_bitmap_pixels(&p24_bitmap).expect("1024x1024 PNG must decode");
+        assert_eq!(decoded.size(), (1024, 1024));
+        eprintln!(
+            "[BENCH-PNG-1024] p23_rgba_base64_json={} B, p24_raw_png_bin={} B (png={} B), ratio={:.1}x",
+            p23_json_bytes,
+            p24_wire_bytes,
+            png_bytes.len(),
+            p23_json_bytes as f64 / p24_wire_bytes as f64
+        );
+        assert!(
+            p24_wire_bytes * 50 < p23_json_bytes,
+            "expected >50x wire reduction on 1024x1024 PNG (p23={p23_json_bytes}, p24={p24_wire_bytes})"
+        );
     }
 }

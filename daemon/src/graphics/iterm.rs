@@ -1,10 +1,7 @@
-use std::io::Cursor;
-
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader};
 
 const MAX_AXIS: u32 = 4096;
-const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = super::MAX_COMPRESSED_BYTES;
 
 #[derive(Clone, Copy)]
 enum Dimension {
@@ -116,7 +113,7 @@ pub(super) fn decode(params: &[&[u8]]) -> Option<super::Command> {
         return None;
     }
 
-    let bitmap = decode_image(&bytes)?;
+    let bitmap = decode_image(bytes)?;
     let (cols, pixel_width) = match width {
         Dimension::Auto => (0, None),
         Dimension::Cells(cols) => (cols, None),
@@ -187,49 +184,54 @@ fn check_axis(axis: u32) -> Option<()> {
     (axis <= MAX_AXIS).then_some(())
 }
 
-fn check_image_dimensions(width: u32, height: u32) -> Option<()> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    check_axis(width)?;
-    check_axis(height)?;
-    let pixels = (width as usize).checked_mul(height as usize)?;
-    (pixels <= super::MAX_PIXELS).then_some(())
-}
-
-fn decode_image(bytes: &[u8]) -> Option<super::Bitmap> {
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let format = reader.format()?;
-    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
-        return None;
-    }
-
-    // Header check rejects obviously oversized images before decoding; `super::decode_image`
-    // also enforces `Limits` (4096x4096, 16 MiB alloc) for both PNG and JPEG.
-    let (width, height) = reader.into_dimensions().ok()?;
-    check_image_dimensions(width, height)?;
-
-    let bitmap = super::decode_image(bytes, true)?;
-    if bitmap.width != width || bitmap.height != height {
-        return None;
-    }
-    Some(bitmap)
+fn decode_image(bytes: Vec<u8>) -> Option<super::Bitmap> {
+    super::validate_compressed_image(bytes, true)
 }
 
 #[cfg(test)]
 mod tests {
     use base64::engine::general_purpose::STANDARD;
-    use image::{DynamicImage, ImageFormat};
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
 
     use super::*;
 
-    fn image(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
-        let image = DynamicImage::new_rgb8(width, height);
-        let mut encoded = Cursor::new(Vec::new());
-        image.write_to(&mut encoded, format).unwrap();
-        encoded.into_inner()
+    fn test_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[0, 0, 0, 0, 255]).unwrap();
+        let idat = encoder.finish().unwrap();
+        push_png_chunk(&mut out, b"IDAT", &idat);
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+
+    fn test_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let w = width as u16;
+        let h = height as u16;
+        let mut out = vec![0xFF, 0xD8];
+        // SOF0 marker with 8-bit precision and 3 components (YCbCr).
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        // Minimal SOS header + EOI.
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        out.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+        out
     }
 
     fn decode_options(options: &[&str], bytes: &[u8]) -> Option<super::super::Command> {
@@ -260,7 +262,7 @@ mod tests {
 
     #[test]
     fn decodes_inline_png_and_pixel_hints() {
-        let bytes = image(16, 32, ImageFormat::Png);
+        let bytes = test_png(16, 32);
         let command = decode_options(
             &[
                 "name=aW1hZ2UucG5n",
@@ -283,7 +285,8 @@ mod tests {
             } => {
                 assert_eq!(id, 0);
                 assert_eq!((bitmap.width, bitmap.height), (16, 32));
-                assert_eq!(bitmap.rgba.len(), 16 * 32 * 4);
+                assert_eq!(bitmap.format, super::super::ImageEncoding::Png);
+                assert_eq!(bitmap.rgba, bytes);
                 // Pixel requests stay exact instead of being rounded to cells.
                 assert_eq!((cols, rows), (0, 0));
                 assert_eq!(layout.pixel_width, Some(16));
@@ -297,11 +300,13 @@ mod tests {
 
     #[test]
     fn decodes_jpeg_without_rounding_pixel_hints_to_cells() {
-        let bytes = image(9, 17, ImageFormat::Jpeg);
+        let bytes = test_jpeg(9, 17);
         let command = decode_options(&["width=9px", "height=17px", "inline=1"], &bytes).unwrap();
         match command {
             super::super::Command::Show { bitmap, layout, .. } => {
                 assert_eq!((bitmap.width, bitmap.height), (9, 17));
+                assert_eq!(bitmap.format, super::super::ImageEncoding::Jpeg);
+                assert_eq!(bitmap.rgba, bytes);
                 assert_eq!(layout.pixel_width, Some(9));
                 assert_eq!(layout.pixel_height, Some(17));
             }
@@ -311,7 +316,7 @@ mod tests {
 
     #[test]
     fn supports_auto_and_cell_dimensions() {
-        let bytes = image(2, 2, ImageFormat::Png);
+        let bytes = test_png(2, 2);
         for options in [
             &["width=auto", "height=auto", "inline=1"][..],
             &["width=0", "height=0px", "inline=1"][..],
@@ -336,7 +341,7 @@ mod tests {
 
     #[test]
     fn requires_the_iterm_file_inline_form() {
-        let bytes = image(1, 1, ImageFormat::Png);
+        let bytes = test_png(1, 1);
         assert!(decode_options(&[], &bytes).is_none());
         assert!(decode_options(&["inline=0"], &bytes).is_none());
         assert!(decode_options(&["inline=true"], &bytes).is_none());
@@ -352,7 +357,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_or_ambiguous_options() {
-        let bytes = image(1, 1, ImageFormat::Png);
+        let bytes = test_png(1, 1);
         for options in [
             &["width=4097", "inline=1"][..],
             &["height=4097px", "inline=1"][..],
@@ -370,7 +375,7 @@ mod tests {
 
     #[test]
     fn checks_declared_and_actual_input_sizes() {
-        let bytes = image(1, 1, ImageFormat::Png);
+        let bytes = test_png(1, 1);
         let correct = format!("size={}", bytes.len());
         assert!(decode_options(&[&correct, "inline=1"], &bytes).is_some());
         let incorrect = format!("size={}", bytes.len() + 1);
@@ -389,7 +394,7 @@ mod tests {
         let invalid = [b"1337".as_slice(), b"File=inline=1:*".as_slice()];
         assert!(decode(&invalid).is_none());
 
-        let bytes = image(1, 1, ImageFormat::Png);
+        let bytes = test_png(1, 1);
         let param = format!("File=inline=1:{}", STANDARD.encode(bytes));
         let trailing = [
             b"1337".as_slice(),
@@ -402,8 +407,10 @@ mod tests {
     #[test]
     fn rejects_oversized_image_dimensions() {
         for (width, height) in [(4097, 1), (1, 4097), (1025, 1024)] {
-            let bytes = image(width, height, ImageFormat::Png);
+            let bytes = test_png(width, height);
             assert!(decode_options(&["inline=1"], &bytes).is_none());
+            let jpeg = test_jpeg(width, height);
+            assert!(decode_options(&["inline=1"], &jpeg).is_none());
         }
     }
 

@@ -9,19 +9,63 @@ mod iterm;
 mod kitty;
 mod sixel;
 
-const MAX_PIXELS: usize = 1_048_576;
+pub const MAX_PIXELS: usize = 1_048_576;
+pub const MAX_COMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGES: usize = 32;
+
+/// Encoding of [`Bitmap::rgba`] bytes.
+///
+/// Protocol 24 passes compressed PNG/JPEG inline images verbatim from the daemon
+/// to Desktop so the remote daemon avoids decoding and base64-RGBA blowup.
+/// Sixel, raw Kitty RGB/RGBA, and `< 24` daemons use `Rgba`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageEncoding {
+    #[default]
+    Rgba,
+    Png,
+    Jpeg,
+}
+
+impl ImageEncoding {
+    fn is_rgba(&self) -> bool {
+        matches!(self, Self::Rgba)
+    }
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::Rgba => 0,
+            Self::Png => 1,
+            Self::Jpeg => 2,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Rgba),
+            1 => Some(Self::Png),
+            2 => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "ImageEncoding::is_rgba")]
+    pub format: ImageEncoding,
     #[serde(with = "wire")]
     pub rgba: Vec<u8>,
 }
 impl std::fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Bitmap({}x{})", self.width, self.height)
+        write!(
+            f,
+            "Bitmap({}x{}, {:?})",
+            self.width, self.height, self.format
+        )
     }
 }
 
@@ -41,34 +85,63 @@ mod wire {
 }
 
 impl Bitmap {
-    fn valid(&self) -> bool {
-        (1..=4096).contains(&self.width)
-            && (1..=4096).contains(&self.height)
-            && self.rgba.len() == (self.width * self.height) as usize * 4
-            && self.rgba.len() <= MAX_PIXELS * 4
+    pub(crate) fn decoded_byte_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        if !(1..=4096).contains(&self.width) || !(1..=4096).contains(&self.height) {
+            return false;
+        }
+        let Some(decoded_len) = self.decoded_byte_len() else {
+            return false;
+        };
+        if decoded_len > MAX_PIXELS * 4 {
+            return false;
+        }
+        match self.format {
+            ImageEncoding::Rgba => self.rgba.len() == decoded_len,
+            ImageEncoding::Png => {
+                !self.rgba.is_empty()
+                    && self.rgba.len() <= MAX_COMPRESSED_BYTES
+                    && validate_png_header(&self.rgba) == Some((self.width, self.height))
+            }
+            ImageEncoding::Jpeg => {
+                !self.rgba.is_empty()
+                    && self.rgba.len() <= MAX_COMPRESSED_BYTES
+                    && validate_jpeg_header(&self.rgba) == Some((self.width, self.height))
+            }
+        }
     }
 }
 
-pub(super) fn decode_image(bytes: &[u8], allow_jpeg: bool) -> Option<Bitmap> {
-    use image::{ImageFormat, ImageReader, Limits};
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(16 << 20);
-    let mut reader = if allow_jpeg {
-        ImageReader::new(io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?
-    } else {
-        ImageReader::with_format(io::Cursor::new(bytes), ImageFormat::Png)
-    };
-    let format = reader.format()?;
-    if format != ImageFormat::Png && !(allow_jpeg && format == ImageFormat::Jpeg) {
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Reads raw IHDR `(width, height)` from a PNG header without applying dimension bounds,
+/// allowing Kitty to distinguish `ENOSPC` (oversized dimensions) from `EINVAL`.
+pub(super) fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE {
         return None;
     }
-    reader.limits(limits);
-    let image = reader.decode().ok()?.into_rgba8();
-    let (width, height) = image.dimensions();
+    if u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) != 13
+        || &bytes[12..16] != b"IHDR"
+    {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+/// Validates a PNG byte stream's signature, IHDR header, dimensions (`1..=4096`, `<= MAX_PIXELS`),
+/// and chunk framing (`IDAT` + `IEND` within bounds, `<= MAX_COMPRESSED_BYTES`).
+pub(crate) fn validate_png_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 33 || bytes.len() > MAX_COMPRESSED_BYTES {
+        return None;
+    }
+    let (width, height) = parse_png_ihdr_dimensions(bytes)?;
     if width == 0
         || height == 0
         || width > 4096
@@ -77,22 +150,155 @@ pub(super) fn decode_image(bytes: &[u8], allow_jpeg: bool) -> Option<Bitmap> {
     {
         return None;
     }
-    let rgba = image.into_raw();
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() != expected_len {
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    let compression = bytes[26];
+    let filter = bytes[27];
+    let interlace = bytes[28];
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth || compression != 0 || filter != 0 || interlace > 1 {
         return None;
     }
-    Some(Bitmap {
-        width,
-        height,
-        rgba,
-    })
+    let mut pos = 8usize;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    let mut chunks = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 || chunks >= 4096 {
+            return None;
+        }
+        chunks += 1;
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let next = pos.checked_add(12)?.checked_add(len)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if kind == b"IDAT" {
+            saw_idat = true;
+        } else if kind == b"IEND" {
+            if len != 0 {
+                return None;
+            }
+            saw_iend = true;
+            break;
+        }
+        pos = next;
+    }
+    (saw_idat && saw_iend).then_some((width, height))
 }
 
-fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
-    decode_image(bytes, false)
+/// Validates a JPEG byte stream's SOI marker, segment framing, SOF dimensions (`1..=4096`,
+/// `<= MAX_PIXELS`), and presence of an SOS scan header (`<= MAX_COMPRESSED_BYTES`).
+pub(crate) fn validate_jpeg_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 20 || bytes.len() > MAX_COMPRESSED_BYTES {
+        return None;
+    }
+    if bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut segments = 0usize;
+    while pos < bytes.len() {
+        if segments >= 1024 {
+            return None;
+        }
+        segments += 1;
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            // Standalone markers without a length payload.
+            0x01 | 0xD0..=0xD7 | 0xD8 => continue,
+            // EOI or stuffed zero before SOS -> invalid/empty scan.
+            0xD9 | 0x00 => return None,
+            // SOS: must follow a valid SOF, and its header length must fit.
+            0xDA => {
+                if bytes.len() - pos < 2 {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos.checked_add(seg_len)? > bytes.len() {
+                    return None;
+                }
+                return dims;
+            }
+            _ => {
+                if bytes.len() - pos < 2 {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos.checked_add(seg_len)? > bytes.len() {
+                    return None;
+                }
+                // SOF0..SOF15 except DHT (0xC4), JPG (0xC8), DAC (0xCC).
+                if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                    if seg_len < 8 {
+                        return None;
+                    }
+                    let precision = bytes[pos + 2];
+                    let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+                    let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+                    let components = bytes[pos + 7];
+                    if !matches!(precision, 8 | 12) || !matches!(components, 1 | 3 | 4) {
+                        return None;
+                    }
+                    if width == 0
+                        || height == 0
+                        || width > 4096
+                        || height > 4096
+                        || (width as usize).checked_mul(height as usize)? > MAX_PIXELS
+                    {
+                        return None;
+                    }
+                    dims = Some((width, height));
+                }
+                pos += seg_len;
+            }
+        }
+    }
+    None
+}
+
+/// Validates a PNG or JPEG byte buffer without decoding pixels, returning a passthrough [`Bitmap`].
+pub(super) fn validate_compressed_image(bytes: Vec<u8>, allow_jpeg: bool) -> Option<Bitmap> {
+    if bytes.len() > MAX_COMPRESSED_BYTES {
+        return None;
+    }
+    if bytes.starts_with(PNG_SIGNATURE) {
+        let (width, height) = validate_png_header(&bytes)?;
+        return Some(Bitmap {
+            width,
+            height,
+            format: ImageEncoding::Png,
+            rgba: bytes,
+        });
+    }
+    if allow_jpeg && bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let (width, height) = validate_jpeg_header(&bytes)?;
+        return Some(Bitmap {
+            width,
+            height,
+            format: ImageEncoding::Jpeg,
+            rgba: bytes,
+        });
+    }
+    None
 }
 
 #[derive(Debug, PartialEq)]
@@ -272,12 +478,183 @@ pub(crate) fn hydrate(items: &mut [Picture], previous: &[Picture]) -> io::Result
         {
             return Err(bad());
         }
-        bytes += b.rgba.len();
+        bytes += b.decoded_byte_len().ok_or_else(bad)?;
         if bytes > MAX_PIXELS * 4 {
             return Err(bad());
         }
     }
     Ok(())
+}
+
+pub(crate) fn pictures_meta_eq(a: &[Picture], b: &[Picture]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.serial == y.serial
+                && x.row == y.row
+                && x.col == y.col
+                && x.cols == y.cols
+                && x.rows == y.rows
+                && x.layout == y.layout
+        })
+}
+
+/// Encodes visible pictures into a compact raw-binary payload (zero base64 overhead).
+/// Any picture whose `serial` is in `known_serials` omits its bitmap bytes so the peer
+/// hydrates the existing `Arc<Bitmap>` from its cache.
+pub(crate) fn encode_pictures_binary(
+    items: &[Picture],
+    known_serials: &[u64],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let count = u16::try_from(items.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many pictures"))?;
+    if usize::from(count) > MAX_IMAGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many pictures",
+        ));
+    }
+    out.extend_from_slice(&count.to_be_bytes());
+    for p in items {
+        out.extend_from_slice(&p.serial.to_be_bytes());
+        out.extend_from_slice(&p.row.to_be_bytes());
+        out.extend_from_slice(&p.col.to_be_bytes());
+        out.extend_from_slice(&p.cols.to_be_bytes());
+        out.extend_from_slice(&p.rows.to_be_bytes());
+        let include_bitmap = p.bitmap.is_some() && !known_serials.contains(&p.serial);
+        let mut flags = 0u8;
+        if p.layout.auto_width {
+            flags |= 1 << 0;
+        }
+        if p.layout.auto_height {
+            flags |= 1 << 1;
+        }
+        if p.layout.preserve_aspect {
+            flags |= 1 << 2;
+        }
+        if p.layout.pixel_width.is_some() {
+            flags |= 1 << 3;
+        }
+        if p.layout.pixel_height.is_some() {
+            flags |= 1 << 4;
+        }
+        if include_bitmap {
+            flags |= 1 << 5;
+        }
+        out.push(flags);
+        if let Some(pw) = p.layout.pixel_width {
+            out.extend_from_slice(&pw.to_be_bytes());
+        }
+        if let Some(ph) = p.layout.pixel_height {
+            out.extend_from_slice(&ph.to_be_bytes());
+        }
+        if include_bitmap && let Some(b) = p.bitmap.as_ref() {
+            let data_len = u32::try_from(b.rgba.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "picture data length overflow")
+            })?;
+            out.push(b.format.as_u8());
+            out.extend_from_slice(&b.width.to_be_bytes());
+            out.extend_from_slice(&b.height.to_be_bytes());
+            out.extend_from_slice(&data_len.to_be_bytes());
+            out.extend_from_slice(&b.rgba);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a raw-binary pictures section produced by [`encode_pictures_binary`].
+pub(crate) fn decode_pictures_binary(data: &[u8]) -> io::Result<Vec<Picture>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid binary terminal image");
+    if data.len() < 2 {
+        return Err(bad());
+    }
+    let count = usize::from(u16::from_be_bytes([data[0], data[1]]));
+    if count > MAX_IMAGES {
+        return Err(bad());
+    }
+    let mut pos = 2usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if data.len().saturating_sub(pos) < 19 {
+            return Err(bad());
+        }
+        let serial = u64::from_be_bytes(data[pos..pos + 8].try_into().unwrap());
+        let row = i32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        let col = u16::from_be_bytes([data[pos + 12], data[pos + 13]]);
+        let cols = u16::from_be_bytes([data[pos + 14], data[pos + 15]]);
+        let rows = u16::from_be_bytes([data[pos + 16], data[pos + 17]]);
+        let flags = data[pos + 18];
+        pos += 19;
+        if flags & 0b1100_0000 != 0 {
+            return Err(bad());
+        }
+        let pixel_width = if flags & (1 << 3) != 0 {
+            if data.len().saturating_sub(pos) < 4 {
+                return Err(bad());
+            }
+            let v = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            Some(v)
+        } else {
+            None
+        };
+        let pixel_height = if flags & (1 << 4) != 0 {
+            if data.len().saturating_sub(pos) < 4 {
+                return Err(bad());
+            }
+            let v = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            Some(v)
+        } else {
+            None
+        };
+        let bitmap = if flags & (1 << 5) != 0 {
+            if data.len().saturating_sub(pos) < 13 {
+                return Err(bad());
+            }
+            let format = ImageEncoding::from_u8(data[pos]).ok_or_else(bad)?;
+            let width = u32::from_be_bytes(data[pos + 1..pos + 5].try_into().unwrap());
+            let height = u32::from_be_bytes(data[pos + 5..pos + 9].try_into().unwrap());
+            let data_len = u32::from_be_bytes(data[pos + 9..pos + 13].try_into().unwrap()) as usize;
+            pos += 13;
+            let max_len = match format {
+                ImageEncoding::Rgba => MAX_PIXELS * 4,
+                ImageEncoding::Png | ImageEncoding::Jpeg => MAX_COMPRESSED_BYTES,
+            };
+            if data_len > max_len || data.len().saturating_sub(pos) < data_len {
+                return Err(bad());
+            }
+            let rgba = data[pos..pos + data_len].to_vec();
+            pos += data_len;
+            Some(Arc::new(Bitmap {
+                width,
+                height,
+                format,
+                rgba,
+            }))
+        } else {
+            None
+        };
+        out.push(Picture {
+            serial,
+            row,
+            col,
+            cols,
+            rows,
+            layout: PictureLayout {
+                auto_width: flags & (1 << 0) != 0,
+                auto_height: flags & (1 << 1) != 0,
+                pixel_width,
+                pixel_height,
+                preserve_aspect: flags & (1 << 2) != 0,
+            },
+            bitmap,
+        });
+    }
+    if pos != data.len() {
+        return Err(bad());
+    }
+    Ok(out)
 }
 
 struct Stored {
@@ -360,12 +737,23 @@ impl Graphics {
         let line = screen.scrollback_len() as i32 + i32::from(row);
         self.images
             .retain(|s| s.alt != alt || (s.picture.row, s.picture.col) != (line, col));
-        let mut bytes = bitmap.rgba.len();
+        let mut bytes = bitmap.decoded_byte_len().unwrap_or(0);
         for item in &self.images {
-            bytes += item.picture.bitmap.as_ref().unwrap().rgba.len();
+            bytes += item
+                .picture
+                .bitmap
+                .as_ref()
+                .and_then(|b| b.decoded_byte_len())
+                .unwrap_or(0);
         }
         while bytes > 4 * MAX_PIXELS || self.images.len() >= MAX_IMAGES {
-            bytes -= self.images.remove(0).picture.bitmap.unwrap().rgba.len();
+            bytes -= self
+                .images
+                .remove(0)
+                .picture
+                .bitmap
+                .and_then(|b| b.decoded_byte_len())
+                .unwrap_or(0);
         }
         self.serial = self.serial.wrapping_add(1);
         self.images.push(Stored {
@@ -438,6 +826,7 @@ mod tests {
             bitmap: Some(Arc::new(Bitmap {
                 width: 1,
                 height: 1,
+                format: ImageEncoding::Rgba,
                 rgba: vec![0; 4],
             })),
         }
@@ -650,6 +1039,7 @@ mod tests {
                         bitmap: Bitmap {
                             width: 1,
                             height: 1,
+                            format: ImageEncoding::Rgba,
                             rgba: vec![0, 0, 0, 255],
                         },
                         cols: 1,
@@ -685,10 +1075,126 @@ mod tests {
             picture.bitmap = Some(Arc::new(Bitmap {
                 width: 1024,
                 height: 1024,
+                format: ImageEncoding::Rgba,
                 rgba: vec![0; MAX_PIXELS * 4],
             }));
             picture
         };
         assert!(hydrate(&mut [large(), large()], &[]).is_err());
+    }
+
+    #[test]
+    fn raw_png_and_jpeg_validators_and_binary_picture_codec_enforce_bounds() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgZGJmAQAAGQAL51pGpAAAAABJRU5ErkJggg==")
+            .unwrap();
+        assert_eq!(validate_png_header(&png), Some((1, 1)));
+        // Truncated PNG (missing IEND) is rejected.
+        assert_eq!(validate_png_header(&png[..png.len() - 4]), None);
+        // Oversized dimensions in IHDR are rejected.
+        let mut wide = png.clone();
+        wide[16..20].copy_from_slice(&4097u32.to_be_bytes());
+        assert_eq!(validate_png_header(&wide), None);
+        let mut mega = png.clone();
+        mega[16..20].copy_from_slice(&1025u32.to_be_bytes());
+        mega[20..24].copy_from_slice(&1024u32.to_be_bytes());
+        assert_eq!(validate_png_header(&mega), None);
+
+        // Minimal valid JPEG header + SOF0 + SOS + EOI.
+        let mut jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x20, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00,
+            0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(validate_jpeg_header(&jpeg), Some((32, 16)));
+        // Missing SOS fails.
+        assert_eq!(validate_jpeg_header(&jpeg[..21]), None);
+        // Oversized JPEG dimensions fail.
+        jpeg[7..9].copy_from_slice(&1025u16.to_be_bytes());
+        jpeg[9..11].copy_from_slice(&1024u16.to_be_bytes());
+        assert_eq!(validate_jpeg_header(&jpeg), None);
+
+        // Binary picture round-trip carries raw PNG verbatim (no base64) and hydrates cached serials.
+        let pic = Picture {
+            serial: 77,
+            row: 3,
+            col: 5,
+            cols: 2,
+            rows: 1,
+            layout: PictureLayout {
+                pixel_width: Some(16),
+                pixel_height: Some(16),
+                preserve_aspect: true,
+                ..PictureLayout::default()
+            },
+            bitmap: Some(Arc::new(Bitmap {
+                width: 1,
+                height: 1,
+                format: ImageEncoding::Png,
+                rgba: png.clone(),
+            })),
+        };
+        let mut bin_full = Vec::new();
+        encode_pictures_binary(std::slice::from_ref(&pic), &[], &mut bin_full).unwrap();
+        assert_eq!(
+            bin_full.len(),
+            2 + 19 + 8 + 13 + png.len(),
+            "binary picture must carry raw PNG without base64 blowup"
+        );
+        let mut decoded = decode_pictures_binary(&bin_full).unwrap();
+        hydrate(&mut decoded, &[]).unwrap();
+        assert_eq!(
+            decoded[0].bitmap.as_ref().unwrap().format,
+            ImageEncoding::Png
+        );
+        assert_eq!(decoded[0].bitmap.as_ref().unwrap().rgba, png);
+
+        // Second frame with same serial omits bitmap bytes and reuses Arc via hydrate.
+        let mut bin_ref = Vec::new();
+        encode_pictures_binary(&[pic], &[77], &mut bin_ref).unwrap();
+        assert_eq!(bin_ref.len(), 2 + 19 + 8);
+        let mut decoded_ref = decode_pictures_binary(&bin_ref).unwrap();
+        assert!(decoded_ref[0].bitmap.is_none());
+        hydrate(&mut decoded_ref, &decoded).unwrap();
+        assert!(Arc::ptr_eq(
+            decoded_ref[0].bitmap.as_ref().unwrap(),
+            decoded[0].bitmap.as_ref().unwrap()
+        ));
+
+        // Aggregate decoded pixel budget rejects > MAX_PIXELS * 4 even when compressed bytes are tiny.
+        let mut huge_png = Vec::new();
+        huge_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1024u32.to_be_bytes());
+        ihdr.extend_from_slice(&1024u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        huge_png.extend_from_slice(&13u32.to_be_bytes());
+        huge_png.extend_from_slice(b"IHDR");
+        huge_png.extend_from_slice(&ihdr);
+        huge_png.extend_from_slice(&0u32.to_be_bytes());
+        huge_png.extend_from_slice(&1u32.to_be_bytes());
+        huge_png.extend_from_slice(b"IDAT");
+        huge_png.push(0);
+        huge_png.extend_from_slice(&0u32.to_be_bytes());
+        huge_png.extend_from_slice(&0u32.to_be_bytes());
+        huge_png.extend_from_slice(b"IEND");
+        huge_png.extend_from_slice(&0u32.to_be_bytes());
+        let huge_pic = || Picture {
+            serial: 99,
+            row: 0,
+            col: 0,
+            cols: 10,
+            rows: 10,
+            layout: PictureLayout::default(),
+            bitmap: Some(Arc::new(Bitmap {
+                width: 1024,
+                height: 1024,
+                format: ImageEncoding::Png,
+                rgba: huge_png.clone(),
+            })),
+        };
+        assert!(hydrate(&mut [huge_pic()], &[]).is_ok());
+        assert!(hydrate(&mut [huge_pic(), huge_pic()], &[]).is_err());
     }
 }

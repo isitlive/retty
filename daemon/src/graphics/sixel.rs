@@ -184,6 +184,7 @@ pub(super) fn decode(params: &[u16], data: &[u8]) -> Option<super::Bitmap> {
     Some(super::Bitmap {
         width,
         height,
+        format: super::ImageEncoding::Rgba,
         rgba,
     })
 }

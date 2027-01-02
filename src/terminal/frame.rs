@@ -82,7 +82,9 @@ impl TerminalSession {
         if !(frame.incremental && frame.clipboard.is_none()) {
             t.clipboard.clone_from(&frame.clipboard);
         }
-        t.shell = crate::shell::Commands::restore(frame.shell.clone());
+        if !(frame.incremental && frame.shell.is_none()) {
+            t.shell = crate::shell::Commands::restore(frame.shell.clone());
+        }
     }
 
     pub(super) fn apply_frame(&mut self, frame: &retty_daemon::Frame) {
@@ -168,7 +170,10 @@ impl TerminalSession {
         let (screen, tracker) = self.parser.screen_and_callbacks_mut();
         tracker.links.restore_on(screen, &frame.links);
         self.pictures.remote.clone_from(&frame.pictures);
-        tracker.title = (!frame.title.is_empty()).then(|| frame.title.clone());
+        let next_title = (!frame.title.is_empty()).then_some(frame.title.as_str());
+        if tracker.title.as_deref() != next_title {
+            tracker.title = next_title.map(str::to_owned);
+        }
         tracker.cwd = if self.remote && !self.hosted_remote {
             frame.cwd.clone()
         } else {
@@ -186,7 +191,9 @@ impl TerminalSession {
             frame.clipboard.clone()
         };
         (tracker.bell, tracker.program) = (frame.bell, frame.program);
-        tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
+        if !((frame.incremental || frame.offset > 0) && frame.shell.is_none()) {
+            tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
+        }
         if frame.session.revision >= self.history_revision {
             (self.history_revision, self.history) = (frame.session.revision, frame.history_rows);
         }

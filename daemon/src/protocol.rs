@@ -10,17 +10,35 @@ pub type TextRange = ((usize, u16), (usize, u16));
 const VERSION: u8 = 1;
 /// Binary framing version byte for raw PTY input: `[0x82, len_be_u32, id(16), raw_bytes...]`.
 pub(crate) const BINARY_INPUT_FRAME: u8 = 0x82;
-/// Binary framing version byte for `ViewportGrid` frames: `[0x83, total_len, meta_len, meta_json, grid_patch]`.
+/// Binary framing version byte for `ViewportGrid` frames:
+/// - Protocol 20-23: `[0x83, total_len, meta_len, meta_json, grid_patch]`.
+/// - Protocol 24+:   `[0x83, total_len, 0x24, fixed_hdr(30), opt_sections..., grid_patch]`.
 pub(crate) const BINARY_VIEWPORT_FRAME: u8 = 0x83;
 /// Binary framing version byte for mux control/input ACK: `[0x84, 20, id(16), err_code_u32]`.
 pub(crate) const MUX_ACK_FRAME: u8 = 0x84;
 /// Binary framing version byte for mux session termination: `[0x85, len, id(16), err_code_u8, msg_utf8]`.
 pub(crate) const MUX_ENDED_FRAME: u8 = 0x85;
+/// Binary framing version byte for Protocol 24 mux credit: `[0x87, 16, id(16)]` (21 bytes total).
+pub(crate) const BINARY_MUX_CREDIT_FRAME: u8 = 0x87;
+/// Leading body magic byte distinguishing Protocol 24 binary delta `0x83` frames from Protocol 20-23
+/// frames (whose 4-byte `meta_len <= RESPONSE_LIMIT` always starts with `0x00` or `0x01`).
+const P24_VIEWPORT_MAGIC: u8 = 0x24;
+
+const P24_FLAG_INCREMENTAL: u16 = 1 << 0;
+const P24_FLAG_ALTERNATE_SCREEN: u16 = 1 << 1;
+const P24_FLAG_APPLICATION_CURSOR: u16 = 1 << 2;
+const P24_FLAG_BRACKETED_PASTE: u16 = 1 << 3;
+const P24_FLAG_HAS_OFFSET: u16 = 1 << 4;
+const P24_FLAG_HAS_SHELL_FIRST_LINE: u16 = 1 << 5;
+const P24_FLAG_HAS_DELTA_META: u16 = 1 << 6;
+const P24_FLAG_HAS_PICTURES_BIN: u16 = 1 << 7;
+const P24_FLAG_RESET_STATE: u16 = 1 << 8;
+const P24_FLAGS_KNOWN: u16 = 0x01FF;
 
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        23
+        24
     };
 }
 
@@ -420,6 +438,11 @@ pub(crate) enum Request {
         id: SessionId,
         offset: usize,
     },
+    /// Protocol 24: returns a binary `0x83` `GridWire` viewport snapshot instead of JSON-escaped VT.
+    SnapshotGrid {
+        id: SessionId,
+        offset: usize,
+    },
     Close {
         id: SessionId,
     },
@@ -496,6 +519,9 @@ pub(crate) enum Request {
     },
     /// Protocol 20: switches this connection into a multiplexed framed host stream.
     Mux,
+    /// Protocol 24: multiplexed framed host stream with binary delta `0x83`, `OP_SCROLL` v2,
+    /// binary `0x87` `MuxCredit`, and raw binary PNG/JPEG picture attachments.
+    MuxV2,
     /// Protocol 20: subscribes `id` on an active `Mux` connection.
     MuxSubscribe {
         id: SessionId,
@@ -789,6 +815,9 @@ pub(crate) fn encode_binary_viewport_frame(frame: &Frame) -> io::Result<Vec<u8>>
 }
 
 pub(crate) fn decode_binary_viewport_frame(body: &[u8]) -> io::Result<Frame> {
+    if body.first() == Some(&P24_VIEWPORT_MAGIC) {
+        return decode_binary_viewport_frame_p24_into(body, None, false);
+    }
     if body.len() < 4 || body.len() > RESPONSE_LIMIT {
         return Err(invalid("invalid binary viewport frame length"));
     }
@@ -800,6 +829,765 @@ pub(crate) fn decode_binary_viewport_frame(body: &[u8]) -> io::Result<Frame> {
     let mut frame: Frame = decode(&body[4..patch_start])?;
     frame.grid_patch = body[patch_start..].to_vec();
     Ok(frame)
+}
+
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<Option<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DeltaMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<SessionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<crate::hyperlinks::Hyperlink>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    cwd: Option<Option<PathBuf>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    clipboard: Option<Option<(u64, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bell: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    program: Option<Option<crate::program::Signal>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    shell: Option<Option<crate::shell::State>>,
+}
+
+impl DeltaMeta {
+    fn is_empty(&self) -> bool {
+        self.session.is_none()
+            && self.size.is_none()
+            && self.title.is_none()
+            && self.links.is_none()
+            && self.cwd.is_none()
+            && self.clipboard.is_none()
+            && self.bell.is_none()
+            && self.program.is_none()
+            && self.shell.is_none()
+    }
+}
+
+fn session_info_eq_ignoring_rev_and_size(a: &SessionInfo, b: &SessionInfo) -> bool {
+    a.id == b.id
+        && a.pid == b.pid
+        && a.shell == b.shell
+        && a.args == b.args
+        && a.initial_cwd == b.initial_cwd
+        && a.status == b.status
+        && a.cwd == b.cwd
+        && a.capabilities == b.capabilities
+        && a.network == b.network
+        && a.handle == b.handle
+        && a.handle_manual == b.handle_manual
+        && a.agent_active == b.agent_active
+        && a.workspace_id == b.workspace_id
+}
+
+/// Per-subscriber Protocol 24 metadata delta encoder.
+///
+/// Steady-state dirty-row frames emit ONLY a 31-byte fixed binary header (+ 5-byte frame header)
+/// and `grid_patch` — 0 bytes of JSON when metadata is unchanged.
+#[derive(Default)]
+pub(crate) struct MuxDeltaEncoder {
+    initialized: bool,
+    session: Option<SessionInfo>,
+    title: String,
+    links: Vec<crate::hyperlinks::Hyperlink>,
+    pictures: Vec<crate::graphics::Picture>,
+    cwd: Option<PathBuf>,
+    clipboard_seq: Option<u64>,
+    bell: u64,
+    program: Option<crate::program::Signal>,
+    shell: Option<crate::shell::State>,
+}
+
+impl MuxDeltaEncoder {
+    pub(crate) fn encode_frame(&mut self, frame: &Frame) -> io::Result<Vec<u8>> {
+        let mut flags = 0u16;
+        if frame.incremental {
+            flags |= P24_FLAG_INCREMENTAL;
+        }
+        if frame.alternate_screen {
+            flags |= P24_FLAG_ALTERNATE_SCREEN;
+        }
+        if frame.application_cursor {
+            flags |= P24_FLAG_APPLICATION_CURSOR;
+        }
+        if frame.bracketed_paste {
+            flags |= P24_FLAG_BRACKETED_PASTE;
+        }
+        let offset_u32 =
+            u32::try_from(frame.offset).map_err(|_| invalid("viewport offset overflow"))?;
+        if offset_u32 != 0 {
+            flags |= P24_FLAG_HAS_OFFSET;
+        }
+        let history_u32 = u32::try_from(frame.history_rows)
+            .map_err(|_| invalid("viewport history_rows overflow"))?;
+
+        let mut delta = DeltaMeta::default();
+        let mut shell_first_line: Option<u64> = None;
+        let mut pictures_bin: Option<Vec<u8>> = None;
+
+        if !self.initialized {
+            flags |= P24_FLAG_RESET_STATE;
+            delta.session = Some(frame.session.clone());
+            if !frame.title.is_empty() {
+                delta.title = Some(frame.title.clone());
+            }
+            if !frame.links.is_empty() {
+                delta.links = Some(frame.links.clone());
+            }
+            if frame.cwd.is_some() {
+                delta.cwd = Some(frame.cwd.clone());
+            }
+            if frame.clipboard.is_some() {
+                delta.clipboard = Some(frame.clipboard.clone());
+            }
+            if frame.bell != 0 {
+                delta.bell = Some(frame.bell);
+            }
+            if frame.program.is_some() {
+                delta.program = Some(frame.program);
+            }
+            if frame.shell.is_some() {
+                delta.shell = Some(frame.shell.clone());
+            }
+            if !frame.pictures.is_empty() {
+                let mut bin = Vec::new();
+                crate::graphics::encode_pictures_binary(&frame.pictures, &[], &mut bin)?;
+                pictures_bin = Some(bin);
+            }
+
+            self.initialized = true;
+            self.session = Some(frame.session.clone());
+            self.title.clone_from(&frame.title);
+            self.links.clone_from(&frame.links);
+            self.pictures.clone_from(&frame.pictures);
+            self.cwd.clone_from(&frame.cwd);
+            self.clipboard_seq = frame.clipboard.as_ref().map(|(seq, _)| *seq);
+            self.bell = frame.bell;
+            self.program = frame.program;
+            self.shell.clone_from(&frame.shell);
+        } else {
+            if let Some(prev_session) = &mut self.session {
+                if !session_info_eq_ignoring_rev_and_size(prev_session, &frame.session) {
+                    delta.session = Some(frame.session.clone());
+                    *prev_session = frame.session.clone();
+                } else if prev_session.size != frame.session.size {
+                    delta.size = Some(frame.session.size);
+                    prev_session.size = frame.session.size;
+                }
+            }
+            if self.title != frame.title {
+                delta.title = Some(frame.title.clone());
+                self.title.clone_from(&frame.title);
+            }
+            if self.links != frame.links {
+                delta.links = Some(frame.links.clone());
+                self.links.clone_from(&frame.links);
+            }
+            if self.cwd != frame.cwd {
+                delta.cwd = Some(frame.cwd.clone());
+                self.cwd.clone_from(&frame.cwd);
+            }
+            let cur_clip_seq = frame.clipboard.as_ref().map(|(seq, _)| *seq);
+            if self.clipboard_seq != cur_clip_seq {
+                delta.clipboard = Some(frame.clipboard.clone());
+                self.clipboard_seq = cur_clip_seq;
+            }
+            if self.bell != frame.bell {
+                delta.bell = Some(frame.bell);
+                self.bell = frame.bell;
+            }
+            if self.program != frame.program {
+                delta.program = Some(frame.program);
+                self.program = frame.program;
+            }
+            if self.shell != frame.shell {
+                match (&self.shell, &frame.shell) {
+                    (Some(prev), Some(cur)) if prev.commands == cur.commands => {
+                        shell_first_line = Some(cur.first_line);
+                        if let Some(prev_mut) = &mut self.shell {
+                            prev_mut.first_line = cur.first_line;
+                        }
+                    }
+                    _ => {
+                        delta.shell = Some(frame.shell.clone());
+                        self.shell.clone_from(&frame.shell);
+                    }
+                }
+            }
+            if !crate::graphics::pictures_meta_eq(&self.pictures, &frame.pictures) {
+                let known: Vec<u64> = self.pictures.iter().map(|p| p.serial).collect();
+                let mut bin = Vec::new();
+                crate::graphics::encode_pictures_binary(&frame.pictures, &known, &mut bin)?;
+                pictures_bin = Some(bin);
+                self.pictures.clone_from(&frame.pictures);
+            }
+        }
+
+        if shell_first_line.is_some() {
+            flags |= P24_FLAG_HAS_SHELL_FIRST_LINE;
+        }
+        let delta_bytes = if delta.is_empty() {
+            None
+        } else {
+            flags |= P24_FLAG_HAS_DELTA_META;
+            Some(serde_json::to_vec(&delta)?)
+        };
+        if pictures_bin.is_some() {
+            flags |= P24_FLAG_HAS_PICTURES_BIN;
+        }
+
+        let mut total_len = 31usize;
+        if offset_u32 != 0 {
+            total_len += 4;
+        }
+        if shell_first_line.is_some() {
+            total_len += 8;
+        }
+        if let Some(ref meta) = delta_bytes {
+            total_len = total_len
+                .checked_add(4)
+                .and_then(|n| n.checked_add(meta.len()))
+                .ok_or_else(|| invalid("viewport delta overflow"))?;
+        }
+        if let Some(ref pics) = pictures_bin {
+            total_len = total_len
+                .checked_add(4)
+                .and_then(|n| n.checked_add(pics.len()))
+                .ok_or_else(|| invalid("viewport pictures overflow"))?;
+        }
+        total_len = total_len
+            .checked_add(frame.grid_patch.len())
+            .ok_or_else(|| invalid("viewport frame overflow"))?;
+        if total_len > RESPONSE_LIMIT {
+            return Err(invalid("oversized viewport frame"));
+        }
+
+        let mut buf = Vec::with_capacity(5 + total_len);
+        buf.push(BINARY_VIEWPORT_FRAME);
+        buf.extend_from_slice(&(total_len as u32).to_be_bytes());
+        buf.push(P24_VIEWPORT_MAGIC);
+        buf.extend_from_slice(frame.session.id.as_bytes());
+        buf.extend_from_slice(&frame.session.revision.to_be_bytes());
+        buf.extend_from_slice(&history_u32.to_be_bytes());
+        buf.extend_from_slice(&flags.to_be_bytes());
+        if offset_u32 != 0 {
+            buf.extend_from_slice(&offset_u32.to_be_bytes());
+        }
+        if let Some(fl) = shell_first_line {
+            buf.extend_from_slice(&fl.to_be_bytes());
+        }
+        if let Some(ref meta) = delta_bytes {
+            buf.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+            buf.extend_from_slice(meta);
+        }
+        if let Some(ref pics) = pictures_bin {
+            buf.extend_from_slice(&(pics.len() as u32).to_be_bytes());
+            buf.extend_from_slice(pics);
+        }
+        buf.extend_from_slice(&frame.grid_patch);
+        Ok(buf)
+    }
+}
+
+pub(crate) fn encode_binary_snapshot_p24(frame: &Frame) -> io::Result<Vec<u8>> {
+    MuxDeltaEncoder::default().encode_frame(frame)
+}
+
+fn decode_binary_viewport_frame_p24_into(
+    body: &[u8],
+    mut cache: Option<&mut std::collections::HashMap<SessionId, Frame>>,
+    elide_unchanged_shell: bool,
+) -> io::Result<Frame> {
+    if body.len() < 31 || body.len() > RESPONSE_LIMIT || body[0] != P24_VIEWPORT_MAGIC {
+        return Err(invalid("invalid protocol 24 binary viewport frame"));
+    }
+    let session_id = SessionId::from_bytes(body[1..17].try_into().unwrap());
+    let revision = u64::from_be_bytes(body[17..25].try_into().unwrap());
+    let history_rows = u32::from_be_bytes(body[25..29].try_into().unwrap()) as usize;
+    let flags = u16::from_be_bytes([body[29], body[30]]);
+    if flags & !P24_FLAGS_KNOWN != 0 {
+        return Err(invalid("unknown protocol 24 viewport flags"));
+    }
+    if history_rows > crate::session::MAX_SCROLLBACK {
+        return Err(invalid(
+            "invalid history_rows in protocol 24 viewport frame",
+        ));
+    }
+    let mut pos = 31usize;
+    let offset = if flags & P24_FLAG_HAS_OFFSET != 0 {
+        if body.len().saturating_sub(pos) < 4 {
+            return Err(invalid("truncated protocol 24 offset"));
+        }
+        let v = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        v
+    } else {
+        0
+    };
+    if offset > history_rows {
+        return Err(invalid("invalid history offset"));
+    }
+    let shell_first_line = if flags & P24_FLAG_HAS_SHELL_FIRST_LINE != 0 {
+        if body.len().saturating_sub(pos) < 8 {
+            return Err(invalid("truncated protocol 24 shell_first_line"));
+        }
+        let v = u64::from_be_bytes(body[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        Some(v)
+    } else {
+        None
+    };
+    let delta = if flags & P24_FLAG_HAS_DELTA_META != 0 {
+        if body.len().saturating_sub(pos) < 4 {
+            return Err(invalid("truncated protocol 24 delta_meta length"));
+        }
+        let meta_len = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let end = pos
+            .checked_add(meta_len)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| invalid("truncated protocol 24 delta_meta"))?;
+        let d: DeltaMeta = decode(&body[pos..end])?;
+        pos = end;
+        d
+    } else {
+        DeltaMeta::default()
+    };
+    let pictures_bin = if flags & P24_FLAG_HAS_PICTURES_BIN != 0 {
+        if body.len().saturating_sub(pos) < 4 {
+            return Err(invalid("truncated protocol 24 pictures length"));
+        }
+        let pic_len = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let end = pos
+            .checked_add(pic_len)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| invalid("truncated protocol 24 pictures"))?;
+        let pics = crate::graphics::decode_pictures_binary(&body[pos..end])?;
+        pos = end;
+        Some(pics)
+    } else {
+        None
+    };
+    let grid_patch = body[pos..].to_vec();
+
+    let incremental = flags & P24_FLAG_INCREMENTAL != 0;
+    let alternate_screen = flags & P24_FLAG_ALTERNATE_SCREEN != 0;
+    let application_cursor = flags & P24_FLAG_APPLICATION_CURSOR != 0;
+    let bracketed_paste = flags & P24_FLAG_BRACKETED_PASTE != 0;
+    let reset_state = flags & P24_FLAG_RESET_STATE != 0;
+
+    // Fast path: update cached subscriber frame in place without cloning unchanged 128-command `shell`.
+    if !reset_state
+        && let Some(map) = cache.as_deref_mut()
+        && let Some(cached) = map.get_mut(&session_id)
+    {
+        if let Some(mut s) = delta.session {
+            if s.id != session_id {
+                return Err(invalid("mismatched session id in protocol 24 delta"));
+            }
+            s.size.validate()?;
+            s.revision = revision;
+            cached.session = s;
+        } else {
+            cached.session.revision = revision;
+            if let Some(sz) = delta.size {
+                sz.validate()?;
+                cached.session.size = sz;
+            }
+        }
+        cached.offset = offset;
+        cached.history_rows = history_rows;
+        cached.alternate_screen = alternate_screen;
+        cached.application_cursor = application_cursor;
+        cached.bracketed_paste = bracketed_paste;
+        cached.incremental = incremental;
+        if let Some(t) = delta.title {
+            cached.title = t;
+        }
+        if let Some(l) = delta.links {
+            cached.links = l;
+        }
+        if let Some(c) = delta.cwd {
+            cached.cwd = c;
+        }
+        if let Some(b) = delta.bell {
+            cached.bell = b;
+        }
+        if let Some(p) = delta.program {
+            cached.program = p;
+        }
+        let emitted_clipboard = if let Some(c) = delta.clipboard {
+            cached.clipboard.clone_from(&c);
+            c
+        } else if incremental {
+            None
+        } else {
+            cached.clipboard.clone()
+        };
+        if let Some(mut pics) = pictures_bin {
+            crate::graphics::hydrate(&mut pics, &cached.pictures)?;
+            cached.pictures = pics;
+        }
+        let mut shell_changed = false;
+        if let Some(mut opt) = delta.shell {
+            if let (Some(fl), Some(st)) = (shell_first_line, &mut opt) {
+                st.first_line = fl;
+            }
+            cached.shell = opt;
+            shell_changed = true;
+        } else if let Some(fl) = shell_first_line
+            && let Some(st) = &mut cached.shell
+        {
+            st.first_line = fl;
+            shell_changed = true;
+        }
+        let emitted_shell = if elide_unchanged_shell && incremental && !shell_changed {
+            None
+        } else {
+            cached.shell.clone()
+        };
+        return Ok(Frame {
+            session: cached.session.clone(),
+            offset,
+            history_rows,
+            alternate_screen,
+            title: cached.title.clone(),
+            application_cursor,
+            bracketed_paste,
+            vt: String::new(),
+            incremental,
+            grid_patch,
+            links: cached.links.clone(),
+            pictures: cached.pictures.clone(),
+            cwd: cached.cwd.clone(),
+            clipboard: emitted_clipboard,
+            bell: cached.bell,
+            program: cached.program,
+            shell: emitted_shell,
+        });
+    }
+
+    // Baseline / reset path (first frame of subscription or standalone binary snapshot).
+    let mut session = delta
+        .session
+        .ok_or_else(|| invalid("missing baseline session metadata"))?;
+    if session.id != session_id {
+        return Err(invalid("mismatched session id in protocol 24 baseline"));
+    }
+    session.size.validate()?;
+    session.revision = revision;
+
+    let mut pictures = pictures_bin.unwrap_or_default();
+    if !pictures.is_empty() {
+        crate::graphics::hydrate(&mut pictures, &[])?;
+    }
+    let mut shell = delta.shell.flatten();
+    if let (Some(fl), Some(st)) = (shell_first_line, &mut shell) {
+        st.first_line = fl;
+    }
+    let frame = Frame {
+        session,
+        offset,
+        history_rows,
+        alternate_screen,
+        title: delta.title.unwrap_or_default(),
+        application_cursor,
+        bracketed_paste,
+        vt: String::new(),
+        incremental,
+        grid_patch,
+        links: delta.links.unwrap_or_default(),
+        pictures,
+        cwd: delta.cwd.flatten(),
+        clipboard: delta.clipboard.flatten(),
+        bell: delta.bell.unwrap_or(0),
+        program: delta.program.flatten(),
+        shell,
+    };
+    if let Some(map) = cache {
+        let mut stored = frame.clone();
+        stored.grid_patch = Vec::new();
+        map.insert(session_id, stored);
+    }
+    Ok(frame)
+}
+
+pub(crate) fn encode_mux_credit(id: SessionId) -> [u8; 21] {
+    let mut buf = [0u8; 21];
+    buf[0] = BINARY_MUX_CREDIT_FRAME;
+    buf[1..5].copy_from_slice(&16u32.to_be_bytes());
+    buf[5..21].copy_from_slice(id.as_bytes());
+    buf
+}
+
+pub(crate) fn decode_mux_credit(body: &[u8]) -> io::Result<SessionId> {
+    if body.len() != 16 {
+        return Err(invalid("invalid binary mux credit frame length"));
+    }
+    Ok(SessionId::from_bytes(body.try_into().unwrap()))
+}
+
+impl Frame {
+    /// Opens a multiplexed host connection, negotiating Protocol 24 (`MuxV2`) with automatic
+    /// fallback to Protocol 20-23 (`Mux`) on older daemons or legacy holders.
+    /// Returns `(writer_stream, reader_stream, is_protocol_24)`.
+    pub fn open_mux_v24(
+        path: &std::path::Path,
+    ) -> io::Result<(
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+        bool,
+    )> {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let connect = || -> io::Result<UnixStream> {
+            let s = UnixStream::connect(path)?;
+            s.set_read_timeout(Some(Duration::from_secs(15)))?;
+            s.set_write_timeout(Some(Duration::from_secs(15)))?;
+            Ok(s)
+        };
+        let mut stream = connect()?;
+        write_message(&mut stream, &Request::MuxV2, REQUEST_LIMIT)?;
+        let p24 = match read_message::<Response>(&mut stream, RESPONSE_LIMIT) {
+            Ok(Response::Ack) => true,
+            Ok(Response::Error {
+                code: ErrorCode::InvalidData | ErrorCode::Unsupported,
+                ..
+            }) => {
+                write_message(&mut stream, &Request::Mux, REQUEST_LIMIT)?;
+                match read_message::<Response>(&mut stream, RESPONSE_LIMIT)? {
+                    Response::Ack => false,
+                    Response::Error { code, message } => {
+                        return Err(io::Error::new(code.into(), message));
+                    }
+                    _ => return Err(invalid("unexpected mux handshake response")),
+                }
+            }
+            Ok(Response::Error { code, message }) => {
+                return Err(io::Error::new(code.into(), message));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                stream = connect()?;
+                write_message(&mut stream, &Request::Mux, REQUEST_LIMIT)?;
+                match read_message::<Response>(&mut stream, RESPONSE_LIMIT)? {
+                    Response::Ack => false,
+                    Response::Error { code, message } => {
+                        return Err(io::Error::new(code.into(), message));
+                    }
+                    _ => return Err(invalid("unexpected mux handshake response")),
+                }
+            }
+            Err(err) => return Err(err),
+            Ok(_) => return Err(invalid("unexpected mux handshake response")),
+        };
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        let reader = stream.try_clone()?;
+        Ok((stream, reader, p24))
+    }
+
+    pub fn write_mux_subscribe(
+        writer: &mut impl Write,
+        id: SessionId,
+        interval_ms: Option<u64>,
+    ) -> io::Result<()> {
+        write_message(
+            writer,
+            &Request::MuxSubscribe { id, interval_ms },
+            REQUEST_LIMIT,
+        )
+    }
+
+    pub fn write_mux_unsubscribe(writer: &mut impl Write, id: SessionId) -> io::Result<()> {
+        write_message(writer, &Request::MuxUnsubscribe { id }, REQUEST_LIMIT)
+    }
+
+    /// Sends one frame credit: 21-byte binary `0x87` on Protocol 24, or JSON fallback on `< 24`.
+    pub fn write_mux_credit(
+        writer: &mut impl Write,
+        id: SessionId,
+        binary_v24: bool,
+    ) -> io::Result<()> {
+        if binary_v24 {
+            writer.write_all(&encode_mux_credit(id))
+        } else {
+            write_message(writer, &Request::MuxCredit { id }, REQUEST_LIMIT)
+        }
+    }
+
+    pub fn write_mux_interval(writer: &mut impl Write, id: SessionId, ms: u64) -> io::Result<()> {
+        write_message(writer, &Request::MuxInterval { id, ms }, REQUEST_LIMIT)
+    }
+
+    pub fn write_mux_input(writer: &mut impl Write, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        bytes.chunks(INPUT_LIMIT).try_for_each(|chunk| {
+            let frame = encode_binary_input(id, chunk)?;
+            writer.write_all(&frame)
+        })
+    }
+
+    pub fn write_mux_resize(writer: &mut impl Write, id: SessionId, size: Size) -> io::Result<()> {
+        write_message(writer, &Request::Resize { id, size }, REQUEST_LIMIT)
+    }
+
+    pub fn write_mux_palette(
+        writer: &mut impl Write,
+        id: SessionId,
+        colors: crate::queries::Colors,
+    ) -> io::Result<()> {
+        write_message(writer, &Request::Palette { id, colors }, REQUEST_LIMIT)
+    }
+
+    pub fn write_mux_clear_history(writer: &mut impl Write, id: SessionId) -> io::Result<()> {
+        write_message(writer, &Request::ClearHistory { id }, REQUEST_LIMIT)
+    }
+
+    pub fn write_mux_close(writer: &mut impl Write, id: SessionId) -> io::Result<()> {
+        write_message(writer, &Request::Close { id }, REQUEST_LIMIT)
+    }
+
+    /// Reads one event from a Protocol 20-23 or Protocol 24 multiplexed stream.
+    ///
+    /// Maintains per-session delta and picture caches in `cache`. When `elide_unchanged_shell`
+    /// is true, steady-state Protocol 24 incremental frames omit unchanged `shell` command arrays
+    /// (`frame.shell = None`) while retaining them in `cache`.
+    pub fn read_mux_event(
+        reader: &mut impl Read,
+        cache: &mut std::collections::HashMap<SessionId, Frame>,
+        elide_unchanged_shell: bool,
+    ) -> io::Result<crate::MuxEvent> {
+        let mut header = [0u8; 5];
+        reader.read_exact(&mut header)?;
+        let (tag, len) = raw_frame_length(header, RESPONSE_LIMIT)?;
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        match tag {
+            BINARY_VIEWPORT_FRAME => {
+                if body.first() == Some(&P24_VIEWPORT_MAGIC) {
+                    let frame = decode_binary_viewport_frame_p24_into(
+                        &body,
+                        Some(cache),
+                        elide_unchanged_shell,
+                    )?;
+                    Ok(crate::MuxEvent::Frame(Box::new(frame)))
+                } else {
+                    let mut frame = decode_binary_viewport_frame(&body)?;
+                    frame.session.size.validate()?;
+                    if frame.history_rows > crate::session::MAX_SCROLLBACK
+                        || frame.offset > frame.history_rows
+                    {
+                        return Err(invalid("invalid history offset"));
+                    }
+                    let prev_pics = cache
+                        .get(&frame.session.id)
+                        .map_or(&[][..], |f| f.pictures.as_slice());
+                    crate::graphics::hydrate(&mut frame.pictures, prev_pics)?;
+                    let mut stored = frame.clone();
+                    stored.grid_patch = Vec::new();
+                    cache.insert(frame.session.id, stored);
+                    Ok(crate::MuxEvent::Frame(Box::new(frame)))
+                }
+            }
+            MUX_ACK_FRAME => {
+                let (id, error) = decode_mux_ack(&body)?;
+                Ok(crate::MuxEvent::Ack { id, error })
+            }
+            MUX_ENDED_FRAME => {
+                let (id, error) = decode_mux_ended(&body)?;
+                cache.remove(&id);
+                Ok(crate::MuxEvent::Ended { id, error })
+            }
+            _ => Err(invalid("unexpected mux frame tag")),
+        }
+    }
+
+    /// Requests a Protocol 24 binary `GridWire` viewport snapshot (`SnapshotGrid`).
+    /// Returns `Err(Unsupported | InvalidData)` when the peer predates Protocol 24 so callers
+    /// can fall back cleanly to legacy `Client::snapshot`.
+    pub fn request_snapshot_grid(
+        stream: &mut std::os::unix::net::UnixStream,
+        id: SessionId,
+        offset: usize,
+    ) -> io::Result<Frame> {
+        write_message(stream, &Request::SnapshotGrid { id, offset }, REQUEST_LIMIT)?;
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header)?;
+        let (tag, len) = raw_frame_length(header, RESPONSE_LIMIT)?;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body)?;
+        match tag {
+            BINARY_VIEWPORT_FRAME => {
+                let frame = decode_binary_viewport_frame_p24_into(&body, None, false)?;
+                if frame.session.id != id {
+                    return Err(invalid("wrong session in binary snapshot"));
+                }
+                Ok(frame)
+            }
+            VERSION => match decode::<Response>(&body)? {
+                Response::Frame(mut frame) => {
+                    frame.session.size.validate()?;
+                    if frame.session.id != id {
+                        return Err(invalid("wrong session in snapshot"));
+                    }
+                    if frame.history_rows > crate::session::MAX_SCROLLBACK
+                        || frame.offset > frame.history_rows
+                    {
+                        return Err(invalid("invalid history offset"));
+                    }
+                    crate::graphics::hydrate(&mut frame.pictures, &[])?;
+                    Ok(*frame)
+                }
+                Response::Error { code, message } => Err(io::Error::new(code.into(), message)),
+                _ => Err(invalid("unexpected snapshot response")),
+            },
+            _ => Err(invalid("unexpected snapshot frame tag")),
+        }
+    }
 }
 
 pub(crate) fn encode_mux_ack(id: SessionId, error: Option<&io::Error>) -> Vec<u8> {
@@ -889,6 +1677,12 @@ pub(crate) fn raw_frame_length(header: [u8; 5], json_limit: usize) -> io::Result
             }
             Ok((version, len))
         }
+        BINARY_MUX_CREDIT_FRAME => {
+            if len != 16 {
+                return Err(invalid("invalid binary mux credit frame length"));
+            }
+            Ok((version, len))
+        }
         crate::fd_pass::HANDOFF_FRAME => {
             if !(1..=REQUEST_LIMIT).contains(&len) {
                 return Err(invalid("invalid handoff frame length"));
@@ -935,7 +1729,7 @@ pub(crate) fn write_message(
     writer.write_all(&encode(message, limit)?)
 }
 
-/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 20 frames.
+/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 20-24 frames.
 pub fn fuzz_wire_frame(data: &[u8]) {
     if let Some(&tag) = data.first()
         && data.len() >= 5
@@ -950,7 +1744,58 @@ pub fn fuzz_wire_frame(data: &[u8]) {
                 return;
             }
             BINARY_VIEWPORT_FRAME => {
-                if let Ok(frame) = decode_binary_viewport_frame(body) {
+                if body.first() == Some(&P24_VIEWPORT_MAGIC) {
+                    if let Ok(frame) = decode_binary_viewport_frame_p24_into(body, None, false) {
+                        let _ = frame.screen();
+                    }
+                    if body.len() >= 17 {
+                        let sid = SessionId::from_bytes(body[1..17].try_into().unwrap());
+                        let mut cache = std::collections::HashMap::new();
+                        cache.insert(
+                            sid,
+                            Frame {
+                                session: SessionInfo {
+                                    id: sid,
+                                    pid: 1,
+                                    shell: PathBuf::from("/bin/sh"),
+                                    args: Vec::new(),
+                                    initial_cwd: PathBuf::from("/"),
+                                    size: Size { rows: 4, cols: 10 },
+                                    status: Status::Running,
+                                    revision: 0,
+                                    cwd: None,
+                                    capabilities: SessionCapabilities::CURRENT,
+                                    network: None,
+                                    handle: None,
+                                    handle_manual: false,
+                                    agent_active: false,
+                                    workspace_id: None,
+                                },
+                                offset: 0,
+                                history_rows: 0,
+                                alternate_screen: false,
+                                title: String::new(),
+                                application_cursor: false,
+                                bracketed_paste: false,
+                                vt: String::new(),
+                                incremental: false,
+                                grid_patch: Vec::new(),
+                                links: Vec::new(),
+                                pictures: Vec::new(),
+                                cwd: None,
+                                clipboard: None,
+                                bell: 0,
+                                program: None,
+                                shell: None,
+                            },
+                        );
+                        if let Ok(frame) =
+                            decode_binary_viewport_frame_p24_into(body, Some(&mut cache), true)
+                        {
+                            let _ = frame.screen();
+                        }
+                    }
+                } else if let Ok(frame) = decode_binary_viewport_frame(body) {
                     let _ = frame.screen();
                 }
                 return;
@@ -963,9 +1808,16 @@ pub fn fuzz_wire_frame(data: &[u8]) {
                 let _ = decode_mux_ended(body);
                 return;
             }
+            BINARY_MUX_CREDIT_FRAME => {
+                let _ = decode_mux_credit(body);
+                return;
+            }
             _ => {}
         }
     }
+    let _ = crate::graphics::validate_png_header(data);
+    let _ = crate::graphics::validate_jpeg_header(data);
+    let _ = crate::graphics::decode_pictures_binary(data);
     let mut parser = retty_vt::Parser::new(
         std::num::NonZeroU16::new(4).unwrap(),
         std::num::NonZeroU16::new(10).unwrap(),
@@ -1251,5 +2103,376 @@ mod tests {
             Size { rows: 1, cols: 80 }.validate().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    fn make_128_commands(first_line: u64) -> crate::shell::State {
+        let commands = (0..128u64)
+            .map(|i| crate::shell::Command {
+                prompt: crate::shell::Position {
+                    line: first_line + i * 3,
+                    column: 0,
+                },
+                input: Some(crate::shell::Position {
+                    line: first_line + i * 3,
+                    column: 12,
+                }),
+                output: Some(crate::shell::Position {
+                    line: first_line + i * 3 + 1,
+                    column: 0,
+                }),
+                end: Some(crate::shell::Position {
+                    line: first_line + i * 3 + 2,
+                    column: 0,
+                }),
+                exit_code: Some((i % 2) as u32),
+            })
+            .collect();
+        crate::shell::State {
+            first_line,
+            commands,
+        }
+    }
+
+    fn test_session_info(id: SessionId, rows: u16, cols: u16, revision: u64) -> SessionInfo {
+        SessionInfo {
+            id,
+            pid: 4242,
+            shell: PathBuf::from("/bin/zsh"),
+            args: vec!["-l".into()],
+            initial_cwd: PathBuf::from("/home/dev/workspace"),
+            size: Size { rows, cols },
+            status: Status::Running,
+            revision,
+            cwd: Some(PathBuf::from("/home/dev/workspace/project")),
+            capabilities: SessionCapabilities::CURRENT,
+            network: Some(SessionNetworkInfo {
+                requested: RequestedNetMode::EnvOnly,
+                actual_driver: ActualNetDriver::Env,
+                health: SessionNetHealth::Working,
+                capability: SessionNetCapability::DualStack,
+                reason: None,
+                upstream_port: Some(21000),
+                upstream_generation: 1,
+            }),
+            handle: Some("term01".into()),
+            handle_manual: false,
+            agent_active: false,
+            workspace_id: Some("ws-main".into()),
+        }
+    }
+
+    #[test]
+    fn binary_mux_credit_0x87_round_trips_and_rejects_malformed() {
+        let id = SessionId::new_v4();
+        let bin = encode_mux_credit(id);
+        assert_eq!(bin.len(), 21);
+        assert_eq!(bin[0], BINARY_MUX_CREDIT_FRAME);
+        let (tag, len) = raw_frame_length(bin[..5].try_into().unwrap(), REQUEST_LIMIT).unwrap();
+        assert_eq!(tag, BINARY_MUX_CREDIT_FRAME);
+        assert_eq!(len, 16);
+        assert_eq!(decode_mux_credit(&bin[5..]).unwrap(), id);
+
+        let json_credit = encode(&Request::MuxCredit { id }, REQUEST_LIMIT).unwrap();
+        assert!(json_credit.len() >= 65);
+        assert!(bin.len() * 3 < json_credit.len());
+
+        // Malformed lengths are rejected cleanly.
+        let mut bad_hdr = [BINARY_MUX_CREDIT_FRAME, 0, 0, 0, 15];
+        assert!(raw_frame_length(bad_hdr, REQUEST_LIMIT).is_err());
+        bad_hdr[4] = 17;
+        assert!(raw_frame_length(bad_hdr, REQUEST_LIMIT).is_err());
+        assert!(decode_mux_credit(&[0u8; 15]).is_err());
+        assert!(decode_mux_credit(&[0u8; 17]).is_err());
+    }
+
+    #[test]
+    fn protocol_24_steady_state_echo_spinner_scroll_and_delta_transitions() {
+        use std::collections::HashMap;
+        use std::num::NonZeroU16;
+
+        let id = SessionId::new_v4();
+        let mut parser = retty_vt::Parser::new(
+            NonZeroU16::new(40).unwrap(),
+            NonZeroU16::new(120).unwrap(),
+            4000,
+        );
+        parser.process(b"user@host:~/project$ ");
+
+        let mut grid_v1 = retty_vt::GridWireState::default();
+        let mut grid_v2 = retty_vt::GridWireState::default();
+        let mut delta_enc = MuxDeltaEncoder::default();
+        let mut dec_cache: HashMap<SessionId, Frame> = HashMap::new();
+
+        let base_shell = make_128_commands(100);
+        let make_frame = |rev: u64,
+                          patch: Vec<u8>,
+                          inc: bool,
+                          history_rows: usize,
+                          shell: Option<crate::shell::State>| Frame {
+            session: test_session_info(id, 40, 120, rev),
+            offset: 0,
+            history_rows,
+            alternate_screen: false,
+            title: "dev@host: ~/project".into(),
+            application_cursor: false,
+            bracketed_paste: true,
+            vt: String::new(),
+            incremental: inc,
+            grid_patch: patch,
+            links: Vec::new(),
+            pictures: Vec::new(),
+            cwd: Some(PathBuf::from("/home/dev/workspace/project")),
+            clipboard: Some((1, "copied-text".into())),
+            bell: 2,
+            program: Some((1, crate::program::State::Working)),
+            shell,
+        };
+
+        // Initial baseline frame (rev 1).
+        let (p1_v1, inc1_v1) = parser.screen().encode_viewport_patch(Some(&mut grid_v1));
+        let (p1_v2, inc1_v2) = parser.screen().encode_viewport_patch_v2(Some(&mut grid_v2));
+        let f1_v1 = make_frame(1, p1_v1, inc1_v1, 500, Some(base_shell.clone()));
+        let f1_v2 = make_frame(1, p1_v2, inc1_v2, 500, Some(base_shell.clone()));
+        let wire1_v1 = encode_binary_viewport_frame(&f1_v1).unwrap();
+        let wire1_v2 = delta_enc.encode_frame(&f1_v2).unwrap();
+        let d1 = decode_binary_viewport_frame_p24_into(&wire1_v2[5..], Some(&mut dec_cache), true)
+            .unwrap();
+        assert_eq!(d1.session, f1_v2.session);
+        assert_eq!(d1.shell, Some(base_shell.clone()));
+        assert_eq!(d1.title, "dev@host: ~/project");
+        assert!(wire1_v1.len() > 10_000);
+
+        // (a1) Steady-state 1-char echo with 128 OSC 133 commands.
+        parser.process(b"a");
+        let (pe_v1, ince_v1) = parser.screen().encode_viewport_patch(Some(&mut grid_v1));
+        let (pe_v2, ince_v2) = parser.screen().encode_viewport_patch_v2(Some(&mut grid_v2));
+        let fe_v1 = make_frame(2, pe_v1, ince_v1, 500, Some(base_shell.clone()));
+        let fe_v2 = make_frame(2, pe_v2, ince_v2, 500, Some(base_shell.clone()));
+        let wire_echo_v1 = encode_binary_viewport_frame(&fe_v1).unwrap();
+        let wire_echo_v2 = delta_enc.encode_frame(&fe_v2).unwrap();
+        assert!(
+            wire_echo_v2.len() <= 100,
+            "P24 1-char echo must be <= 100 B (got {} B vs P23 {} B)",
+            wire_echo_v2.len(),
+            wire_echo_v1.len()
+        );
+        // Zero JSON metadata on steady-state frame.
+        let echo_flags = u16::from_be_bytes([wire_echo_v2[34], wire_echo_v2[35]]);
+        assert_eq!(echo_flags & P24_FLAG_HAS_DELTA_META, 0);
+        assert_eq!(echo_flags & P24_FLAG_HAS_PICTURES_BIN, 0);
+        let de =
+            decode_binary_viewport_frame_p24_into(&wire_echo_v2[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        assert_eq!(de.session.revision, 2);
+        assert!(de.incremental);
+        assert!(
+            de.shell.is_none(),
+            "unchanged shell should be elided on desktop"
+        );
+        assert!(
+            de.clipboard.is_none(),
+            "unchanged clipboard should be elided"
+        );
+        assert_eq!(de.title, "dev@host: ~/project");
+        assert_eq!(de.bell, 2);
+
+        // (a2) 100-frame 60Hz spinner stream.
+        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let mut spinner_v1_total = 0usize;
+        let mut spinner_v2_total = 0usize;
+        for i in 0..100usize {
+            parser.process(format!("\r{} Building step {i:02}/99...", spinner[i % 10]).as_bytes());
+            let (pv1, iv1) = parser.screen().encode_viewport_patch(Some(&mut grid_v1));
+            let (pv2, iv2) = parser.screen().encode_viewport_patch_v2(Some(&mut grid_v2));
+            let fv1 = make_frame(3 + i as u64, pv1, iv1, 500, Some(base_shell.clone()));
+            let fv2 = make_frame(3 + i as u64, pv2, iv2, 500, Some(base_shell.clone()));
+            spinner_v1_total += encode_binary_viewport_frame(&fv1).unwrap().len();
+            let w2 = delta_enc.encode_frame(&fv2).unwrap();
+            spinner_v2_total += w2.len();
+            let _ = decode_binary_viewport_frame_p24_into(&w2[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        }
+        assert!(
+            spinner_v2_total * 100 < spinner_v1_total,
+            "100-frame spinner must be >100x smaller (P24={spinner_v2_total} B vs P23={spinner_v1_total} B)"
+        );
+
+        // Delta transitions: title clear, cwd clear, program clear, bell bump, shell.first_line bump.
+        let mut f_change = fe_v2.clone();
+        f_change.session.revision = 200;
+        f_change.title = String::new();
+        f_change.cwd = None;
+        f_change.program = None;
+        f_change.bell = 5;
+        let mut bumped_shell = base_shell.clone();
+        bumped_shell.first_line = 101;
+        f_change.shell = Some(bumped_shell.clone());
+        let w_change = delta_enc.encode_frame(&f_change).unwrap();
+        let change_flags = u16::from_be_bytes([w_change[34], w_change[35]]);
+        assert_ne!(change_flags & P24_FLAG_HAS_SHELL_FIRST_LINE, 0);
+        // `shell` commands array must NOT be serialized when only `first_line` changed.
+        assert!(w_change.len() < 300, "delta was {} B", w_change.len());
+        let d_change =
+            decode_binary_viewport_frame_p24_into(&w_change[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        assert_eq!(d_change.title, "");
+        assert_eq!(d_change.cwd, None);
+        assert_eq!(d_change.program, None);
+        assert_eq!(d_change.bell, 5);
+        assert_eq!(d_change.shell, Some(bumped_shell));
+
+        // (b) 240x80 1-line scroll with OP_SCROLL v2 and 128 OSC 133 commands.
+        let id2 = SessionId::new_v4();
+        let mut big = retty_vt::Parser::new(
+            NonZeroU16::new(80).unwrap(),
+            NonZeroU16::new(240).unwrap(),
+            4000,
+        );
+        for row in 0..80 {
+            big.process(format!("row-{row:03} {}\r\n", "x".repeat(180)).as_bytes());
+        }
+        let mut g2_v1 = retty_vt::GridWireState::default();
+        let mut g2_v2 = retty_vt::GridWireState::default();
+        let mut enc2 = MuxDeltaEncoder::default();
+        let mut mirror2 = retty_vt::Parser::new(
+            NonZeroU16::new(80).unwrap(),
+            NonZeroU16::new(240).unwrap(),
+            0,
+        );
+        let (bf1, binc1) = big.screen().encode_viewport_patch(Some(&mut g2_v1));
+        let (bf2, binc2) = big.screen().encode_viewport_patch_v2(Some(&mut g2_v2));
+        let big_shell = make_128_commands(50);
+        let mut big_frame = Frame {
+            session: test_session_info(id2, 80, 240, 1),
+            offset: 0,
+            history_rows: 1000,
+            alternate_screen: false,
+            title: "big".into(),
+            application_cursor: false,
+            bracketed_paste: false,
+            vt: String::new(),
+            incremental: binc2,
+            grid_patch: bf2,
+            links: Vec::new(),
+            pictures: Vec::new(),
+            cwd: None,
+            clipboard: None,
+            bell: 0,
+            program: None,
+            shell: Some(big_shell.clone()),
+        };
+        let w_big0 = enc2.encode_frame(&big_frame).unwrap();
+        let d_big0 =
+            decode_binary_viewport_frame_p24_into(&w_big0[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        mirror2
+            .screen_mut()
+            .apply_viewport_patch(&d_big0.grid_patch)
+            .unwrap();
+        let _ = (bf1, binc1);
+
+        // Scroll 1 line on 240x80 with shell.first_line incrementing (absolute command coords unchanged).
+        big.process(b"new-bottom-line-080\r\n");
+        let (sp_v1, sinc_v1) = big.screen().encode_viewport_patch(Some(&mut g2_v1));
+        let (sp_v2, sinc_v2) = big.screen().encode_viewport_patch_v2(Some(&mut g2_v2));
+        let mut scrolled_shell = big_shell;
+        scrolled_shell.first_line = 51;
+        let mut big_v1 = big_frame.clone();
+        big_v1.session.revision = 2;
+        big_v1.history_rows = 1001;
+        big_v1.incremental = sinc_v1;
+        big_v1.grid_patch = sp_v1;
+        big_v1.shell = Some(scrolled_shell.clone());
+        let wire_scroll_v1 = encode_binary_viewport_frame(&big_v1).unwrap();
+
+        big_frame.session.revision = 2;
+        big_frame.history_rows = 1001;
+        big_frame.incremental = sinc_v2;
+        big_frame.grid_patch = sp_v2;
+        big_frame.shell = Some(scrolled_shell);
+        let wire_scroll_v2 = enc2.encode_frame(&big_frame).unwrap();
+        assert!(
+            wire_scroll_v2.len() <= 200,
+            "P24 240x80 1-line scroll must be <= 200 B (got {} B vs P23 {} B)",
+            wire_scroll_v2.len(),
+            wire_scroll_v1.len()
+        );
+        let d_scroll =
+            decode_binary_viewport_frame_p24_into(&wire_scroll_v2[5..], Some(&mut dec_cache), true)
+                .unwrap();
+        mirror2
+            .screen_mut()
+            .apply_viewport_patch(&d_scroll.grid_patch)
+            .unwrap();
+        assert_eq!(mirror2.screen().contents(), big.screen().contents());
+        assert_eq!(d_scroll.shell.as_ref().unwrap().first_line, 51);
+        assert_eq!(d_scroll.shell.as_ref().unwrap().commands.len(), 128);
+        eprintln!(
+            "[BENCH-WIRE] 40x120_128cmd_echo: p23={} B -> p24={} B ({:.1}x) | 100f_spinner: p23={} B -> p24={} B ({:.1}x) | 240x80_1line_scroll: p23={} B -> p24={} B ({:.1}x)",
+            wire_echo_v1.len(),
+            wire_echo_v2.len(),
+            wire_echo_v1.len() as f64 / wire_echo_v2.len() as f64,
+            spinner_v1_total,
+            spinner_v2_total,
+            spinner_v1_total as f64 / spinner_v2_total as f64,
+            wire_scroll_v1.len(),
+            wire_scroll_v2.len(),
+            wire_scroll_v1.len() as f64 / wire_scroll_v2.len() as f64,
+        );
+    }
+
+    #[test]
+    fn fuzz_wire_frame_handles_protocol_24_frames_and_mutations() {
+        use std::num::NonZeroU16;
+        let id = SessionId::new_v4();
+        let credit = encode_mux_credit(id);
+        for len in 0..=credit.len() {
+            fuzz_wire_frame(&credit[..len]);
+        }
+
+        let mut parser =
+            retty_vt::Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(10).unwrap(), 0);
+        parser.process(b"hello");
+        let mut grid = retty_vt::GridWireState::default();
+        let (patch1, inc1) = parser.screen().encode_viewport_patch_v2(Some(&mut grid));
+        let mut enc = MuxDeltaEncoder::default();
+        let frame1 = Frame {
+            session: test_session_info(id, 4, 10, 1),
+            offset: 0,
+            history_rows: 0,
+            alternate_screen: false,
+            title: "t".into(),
+            application_cursor: false,
+            bracketed_paste: false,
+            vt: String::new(),
+            incremental: inc1,
+            grid_patch: patch1,
+            links: Vec::new(),
+            pictures: Vec::new(),
+            cwd: None,
+            clipboard: None,
+            bell: 0,
+            program: None,
+            shell: None,
+        };
+        let wire1 = enc.encode_frame(&frame1).unwrap();
+        for len in 0..=wire1.len() {
+            fuzz_wire_frame(&wire1[..len]);
+        }
+
+        parser.process(b"!");
+        let (patch2, inc2) = parser.screen().encode_viewport_patch_v2(Some(&mut grid));
+        let mut frame2 = frame1;
+        frame2.session.revision = 2;
+        frame2.incremental = inc2;
+        frame2.grid_patch = patch2;
+        let wire2 = enc.encode_frame(&frame2).unwrap();
+        for len in 0..=wire2.len() {
+            fuzz_wire_frame(&wire2[..len]);
+        }
+        // Flip reserved flag bits and verify graceful error without panic.
+        let mut mutated = wire2.clone();
+        mutated[34] |= 0x80;
+        fuzz_wire_frame(&mutated);
     }
 }

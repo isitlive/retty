@@ -14,7 +14,6 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 base64 = "0.22"
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 uuid = { workspace = true, features = ["serde"] }
 nix = { workspace = true, features = ["fs", "user", "signal", "process", "socket", "term", "uio", "poll"] }
 portable-pty = { workspace = true }

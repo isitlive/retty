@@ -33,7 +33,7 @@ version: "#,
 retty_version: ="#,
     env!("CARGO_PKG_VERSION"),
     r#"
-protocol: 23
+protocol: 24
 repository: https://github.com/isitlive/retty
 ---
 

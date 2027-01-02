@@ -15,8 +15,6 @@ const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHED_IMAGES: usize = 1024;
 const MAX_CONTROL_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 256;
-// RGBA scanlines can have one filter byte per row, in addition to PNG chunks.
-const MAX_INFLATED_BYTES: usize = MAX_CACHE_BYTES + 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Kitty {
@@ -449,11 +447,11 @@ impl Kitty {
             100 => {
                 let decoded = decode_base64(payload)?;
                 let png = if compressed {
-                    inflate(&decoded, MAX_INFLATED_BYTES)?
+                    inflate(&decoded, super::MAX_COMPRESSED_BYTES)?
                 } else {
                     decoded
                 };
-                decode_png_bitmap(&png)
+                decode_png_bitmap(png)
             }
             _ => Err(Error::unsupported("unsupported pixel format")),
         }
@@ -488,6 +486,7 @@ impl Kitty {
             return Ok(super::Bitmap {
                 width,
                 height,
+                format: super::ImageEncoding::Rgba,
                 rgba: decoded,
             });
         }
@@ -499,6 +498,7 @@ impl Kitty {
         Ok(super::Bitmap {
             width,
             height,
+            format: super::ImageEncoding::Rgba,
             rgba,
         })
     }
@@ -659,19 +659,19 @@ fn dimensions(width: u32, height: u32, channels: usize) -> Result<(usize, usize)
     Ok((pixels, bytes))
 }
 
-fn decode_png_bitmap(data: &[u8]) -> Result<super::Bitmap, Error> {
-    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if data.len() < 24 || &data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
-        return Err(Error::invalid("invalid PNG image"));
+fn decode_png_bitmap(data: Vec<u8>) -> Result<super::Bitmap, Error> {
+    if data.len() > super::MAX_COMPRESSED_BYTES {
+        return Err(Error::too_large("PNG image exceeds 2 MiB"));
     }
-    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    let (_, expected_len) = dimensions(width, height, 4)?;
+    let (width, height) = super::parse_png_ihdr_dimensions(&data)
+        .ok_or_else(|| Error::invalid("invalid PNG image"))?;
+    dimensions(width, height, 4)?;
 
-    let bitmap = super::decode_png(data).ok_or_else(|| Error::invalid("invalid PNG image"))?;
-    if bitmap.width != width || bitmap.height != height || bitmap.rgba.len() != expected_len {
+    let bitmap = super::validate_compressed_image(data, false)
+        .ok_or_else(|| Error::invalid("invalid PNG image"))?;
+    if bitmap.width != width || bitmap.height != height {
         return Err(Error::invalid(
-            "PNG decoder returned inconsistent dimensions",
+            "PNG header validator returned inconsistent dimensions",
         ));
     }
     Ok(bitmap)
@@ -702,6 +702,7 @@ mod tests {
         super::super::Bitmap {
             width: 1,
             height: 1,
+            format: super::super::ImageEncoding::Rgba,
             rgba: rgba.to_vec(),
         }
     }
@@ -808,7 +809,8 @@ mod tests {
         match command {
             Some(super::super::Command::Show { bitmap, .. }) => {
                 assert_eq!((bitmap.width, bitmap.height), (1, 1));
-                assert_eq!(bitmap.rgba, [1, 2, 3, 4]);
+                assert_eq!(bitmap.format, super::super::ImageEncoding::Png);
+                assert_eq!(bitmap.rgba, png);
             }
             _ => panic!("expected PNG show command"),
         }
@@ -997,6 +999,7 @@ mod tests {
         let large = super::super::Bitmap {
             width: 1024,
             height: 1024,
+            format: super::super::ImageEncoding::Rgba,
             rgba: vec![0; 4 * 1024 * 1024],
         };
         by_size.cache_insert(1, large);

@@ -421,7 +421,11 @@ async fn handle_with_first(
             && !crate::holder::terminal(req)
             && !matches!(
                 req,
-                Request::Hello | Request::Shutdown { .. } | Request::SetSessionHandle { .. }
+                Request::Hello
+                    | Request::Shutdown { .. }
+                    | Request::SetSessionHandle { .. }
+                    | Request::MuxV2
+                    | Request::SnapshotGrid { .. }
             )
         {
             return Err(protocol::invalid("invalid holder request"));
@@ -491,6 +495,34 @@ async fn handle_with_first(
                     }
                 }
             }
+            Ok(Request::MuxV2) if state.holder.is_some() => {
+                let pool = state.holder.as_ref().unwrap();
+                if !pool.has_previous() && pool.current.protocol >= 24 {
+                    let holder_path = pool.current.path.clone();
+                    let client_std = reader
+                        .reunite(writer)
+                        .map_err(io::Error::other)?
+                        .into_std()?;
+                    blocking(move || crate::fd_pass::send_handoff(&holder_path, &raw, &client_std))
+                        .await?;
+                    return Ok(());
+                }
+                if !pool.has_previous() && pool.current.protocol >= 20 {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "holder predates protocol 24 mux",
+                    ))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mux unavailable during holder transition",
+                    ))
+                }
+            }
+            Ok(Request::MuxV2) => {
+                write_response(&mut writer, &Response::Ack).await?;
+                return serve_mux(state, reader, writer, true).await;
+            }
             Ok(Request::Mux) if state.holder.is_some() => {
                 let pool = state.holder.as_ref().unwrap();
                 if !pool.has_previous() && pool.current.protocol >= 20 {
@@ -510,8 +542,52 @@ async fn handle_with_first(
             }
             Ok(Request::Mux) => {
                 write_response(&mut writer, &Response::Ack).await?;
-                return serve_mux(state, reader, writer).await;
+                return serve_mux(state, reader, writer, false).await;
             }
+            Ok(Request::SnapshotGrid { id, .. }) if state.holder.is_some() => {
+                let pool = state.holder.as_ref().unwrap();
+                let h = pool.owner_by_id(&id);
+                if h.protocol < 24 {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "holder predates protocol 24 binary snapshot",
+                    ))
+                } else {
+                    if !matches!(&pipe, Some((path, _)) if path == &h.path) {
+                        pipe = Some((h.path.clone(), UnixStream::connect(&h.path).await?));
+                    }
+                    let (_, upstream) = pipe.as_mut().unwrap();
+                    upstream.write_all(&raw).await?;
+                    let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
+                        .await?
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                    writer.write_all(&raw_resp).await?;
+                    continue;
+                }
+            }
+            Ok(Request::SnapshotGrid { id, offset }) => match find(&state, id) {
+                Ok(session) => {
+                    let frame = if offset == 0 {
+                        blocking(move || {
+                            #[cfg(target_os = "linux")]
+                            session.refresh_cwd();
+                            Ok(session.snapshot_grid(0))
+                        })
+                        .await
+                    } else {
+                        history_frame_grid(session, offset).await
+                    };
+                    match frame {
+                        Ok(frame) => {
+                            let encoded = protocol::encode_binary_snapshot_p24(&frame)?;
+                            writer.write_all(&encoded).await?;
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
             Ok(req @ Request::Create { .. }) if !state.private => {
                 create_terminal(&state, req).await
             }
@@ -1204,6 +1280,8 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::CachePut { .. }
         | Request::DialTcp { .. }
         | Request::Mux
+        | Request::MuxV2
+        | Request::SnapshotGrid { .. }
         | Request::MuxSubscribe { .. }
         | Request::MuxUnsubscribe { .. }
         | Request::MuxCredit { .. }
@@ -1666,6 +1744,35 @@ async fn history_frame(session: Arc<Session>, offset: usize) -> io::Result<crate
     }
 }
 
+async fn history_frame_grid(session: Arc<Session>, offset: usize) -> io::Result<crate::Frame> {
+    let mut changes = session.subscribe();
+    let cap = std::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        changes.mark_unchanged();
+        let target = Arc::clone(&session);
+        let result = blocking(move || {
+            #[cfg(target_os = "linux")]
+            target.refresh_cwd();
+            Ok(target.ready_snapshot_grid(offset, std::time::Instant::now()))
+        })
+        .await?;
+        let until = match result {
+            Ok(frame) => return Ok(frame),
+            Err(until) => until,
+        };
+        if std::time::Instant::now() >= cap && until > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "scrollback redraw in progress",
+            ));
+        }
+        tokio::select! {
+            _ = sleep_until(until.min(cap).into()) => {},
+            _ = changes.changed() => {},
+        }
+    }
+}
+
 /// Keep frame pacing bypassed briefly after keyboard input on default-cadence streams
 /// so echoes are not caught behind a 16 ms sleep when background output arrives first.
 /// Explicitly throttled attachments (`interval > MIN_FRAME_INTERVAL_MS`) keep honoring
@@ -1815,6 +1922,7 @@ async fn serve_mux(
     state: State,
     mut reader: OwnedReadHalf,
     mut writer: OwnedWriteHalf,
+    p24: bool,
 ) -> io::Result<()> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let writer_task = tokio::spawn(async move {
@@ -1827,6 +1935,15 @@ async fn serve_mux(
     });
     let mut subs: HashMap<SessionId, MuxSub> = HashMap::new();
     while let Some(raw) = read_raw_frame(&mut reader, REQUEST_LIMIT).await? {
+        if raw[0] == protocol::BINARY_MUX_CREDIT_FRAME {
+            if let Ok(id) = protocol::decode_mux_credit(&raw[5..])
+                && let Some(sub) = subs.get(&id)
+                && sub.credits.available_permits() < 2
+            {
+                sub.credits.add_permits(1);
+            }
+            continue;
+        }
         if raw[0] == protocol::BINARY_INPUT_FRAME {
             let Ok((id, bytes)) = protocol::decode_binary_input_body(&raw[5..]) else {
                 continue;
@@ -1867,6 +1984,7 @@ async fn serve_mux(
                             interval_rx,
                             Arc::clone(&credits),
                             tx,
+                            p24,
                         ));
                         subs.insert(
                             id,
@@ -1960,9 +2078,11 @@ async fn send_mux_frames(
     mut interval: watch::Receiver<Duration>,
     credits: Arc<tokio::sync::Semaphore>,
     out_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    p24: bool,
 ) {
     let mut visible = Vec::new();
     let mut grid_state = retty_vt::GridWireState::default();
+    let mut delta_enc = protocol::MuxDeltaEncoder::default();
     let mut sent_clipboard_seq = 0u64;
     let mut changes = session.subscribe();
     let mut input_rx = session.subscribe_input();
@@ -2013,7 +2133,12 @@ async fn send_mux_frames(
                     .await;
                 return;
             }
-            match session.ready_frame_grid(0, std::time::Instant::now(), &mut grid_state) {
+            let ready = if p24 {
+                session.ready_frame_grid_v2(0, std::time::Instant::now(), &mut grid_state)
+            } else {
+                session.ready_frame_grid(0, std::time::Instant::now(), &mut grid_state)
+            };
+            match ready {
                 Ok(frame) => break frame,
                 Err(until) => {
                     tokio::select! {
@@ -2023,28 +2148,36 @@ async fn send_mux_frames(
                 }
             }
         };
-        for image in &mut frame.pictures {
-            if visible.contains(&image.serial) {
-                image.bitmap = None;
-            }
-        }
-        visible.clear();
-        visible.extend(frame.pictures.iter().map(|p| p.serial));
-        if frame.incremental {
-            if let Some((seq, _)) = &frame.clipboard {
-                if *seq == sent_clipboard_seq {
-                    frame.clipboard = None;
-                } else {
-                    sent_clipboard_seq = *seq;
-                }
-            }
-        } else {
-            sent_clipboard_seq = frame.clipboard.as_ref().map_or(0, |(seq, _)| *seq);
-        }
         let exited = frame.session.status != Status::Running;
         let sent = Instant::now();
-        let Ok(encoded) = protocol::encode_binary_viewport_frame(&frame) else {
-            return;
+        let encoded = if p24 {
+            let Ok(encoded) = delta_enc.encode_frame(&frame) else {
+                return;
+            };
+            encoded
+        } else {
+            for image in &mut frame.pictures {
+                if visible.contains(&image.serial) {
+                    image.bitmap = None;
+                }
+            }
+            visible.clear();
+            visible.extend(frame.pictures.iter().map(|p| p.serial));
+            if frame.incremental {
+                if let Some((seq, _)) = &frame.clipboard {
+                    if *seq == sent_clipboard_seq {
+                        frame.clipboard = None;
+                    } else {
+                        sent_clipboard_seq = *seq;
+                    }
+                }
+            } else {
+                sent_clipboard_seq = frame.clipboard.as_ref().map_or(0, |(seq, _)| *seq);
+            }
+            let Ok(encoded) = protocol::encode_binary_viewport_frame(&frame) else {
+                return;
+            };
+            encoded
         };
         if out_tx.send(encoded).await.is_err() {
             return;
