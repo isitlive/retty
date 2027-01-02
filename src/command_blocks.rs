@@ -36,10 +36,7 @@ pub fn shortcut(event: &KeyEvent) -> Option<Action> {
 
 pub fn shortcut_with(
     event: &KeyEvent,
-    overrides: &std::collections::BTreeMap<
-        crate::shortcuts::ShortcutAction,
-        crate::shortcuts::KeyBinding,
-    >,
+    overrides: &crate::shortcuts::ShortcutOverrides,
 ) -> Option<Action> {
     use crate::shortcuts::ShortcutAction;
     match crate::shortcuts::match_action(

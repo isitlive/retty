@@ -749,13 +749,13 @@ pub struct AppConfig {
     /// Last app version for which the user completed or deferred the OS permissions check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions_checked_version: Option<String>,
-    /// User-customized application keyboard shortcuts (only non-default overrides are stored).
+    /// User-customized application keyboard shortcuts (only non-default overrides or explicit unbinds are stored).
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
         deserialize_with = "crate::shortcuts::deserialize_shortcuts"
     )]
-    pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
+    pub shortcuts: crate::shortcuts::ShortcutOverrides,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;

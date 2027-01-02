@@ -51,12 +51,12 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 .font(field_font())
                 .color(ui.foreground),
         )
-        .child(
+        .children((!hint.is_empty()).then(|| {
             text(hint)
                 .shrink_by(0.)
                 .font(type_::MONO_CAPTION)
-                .color(ui.muted),
-        )
+                .color(ui.muted)
+        }))
     };
 
     let cmd_item =

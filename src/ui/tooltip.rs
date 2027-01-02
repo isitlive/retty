@@ -45,8 +45,10 @@ pub(super) fn action_shortcut(title: &str, shortcut: &str) -> String {
 
 /// Formats an action title paired with the user's active binding for `shortcut_action`.
 pub(super) fn action_for(title: &str, state: &AppState, shortcut_action: ShortcutAction) -> String {
-    let key = effective_binding(&state.config.shortcuts, shortcut_action).display();
-    action_shortcut(title, &key)
+    match effective_binding(&state.config.shortcuts, shortcut_action) {
+        Some(binding) => action_shortcut(title, &binding.display()),
+        None => action(title),
+    }
 }
 
 /// Formats an action title followed by a single concise detail line (omitted if empty).

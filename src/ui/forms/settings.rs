@@ -1359,13 +1359,18 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
             let label = action.label(ui.messages);
             let id = action.id();
             let recording = form.recording_shortcut == Some(action);
+            let binding = effective_binding(&form.shortcuts, action);
+            let unbound = binding.is_none();
             let customized = is_customized(&form.shortcuts, action);
             let binding_text = if recording {
                 tr!(ui, "shortcuts.recording").to_owned()
             } else {
-                effective_binding(&form.shortcuts, action).display()
+                binding.map_or_else(
+                    || tr!(ui, "shortcuts.unbound").to_owned(),
+                    crate::shortcuts::KeyBinding::display,
+                )
             };
-            let pill = button(ui, row())
+            let mut pill = button(ui, row())
                 .key(format!("shortcut-bind-{id}"))
                 .role("button")
                 .label(format!("{label}: {binding_text}"))
@@ -1375,6 +1380,8 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                 .radius(6.)
                 .fill(if recording {
                     ui.accent.alpha(0.18)
+                } else if unbound {
+                    rune::Color::TRANSPARENT
                 } else if customized {
                     ui.raised
                 } else {
@@ -1384,6 +1391,8 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                     1.,
                     if recording {
                         ui.accent
+                    } else if unbound {
+                        ui.border
                     } else if customized {
                         ui.accent.alpha(0.45)
                     } else {
@@ -1395,11 +1404,15 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                     text(binding_text)
                         .font(if recording {
                             label_font(12., 600.)
+                        } else if unbound {
+                            label_font(11.5, 500.)
                         } else {
                             type_::MONO_CAPTION
                         })
                         .color(if recording {
                             ui.accent
+                        } else if unbound {
+                            ui.faint
                         } else if customized {
                             ui.foreground
                         } else {
@@ -1407,6 +1420,9 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                         })
                         .nowrap(),
                 );
+            if unbound && !recording {
+                pill = pill.border_dash(3., 3.);
+            }
             let mut line = row()
                 .key(format!("shortcut-row-{id}"))
                 .w_full()
@@ -1423,6 +1439,18 @@ fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
                         .truncate_fade(),
                 )
                 .child(pill);
+            if !unbound {
+                line = line.child(
+                    glyph_button(
+                        ui,
+                        format!("shortcut-clear-{id}"),
+                        tr!(ui, "shortcuts.clear"),
+                        &CLOSE,
+                        move |s, _| s.clear_shortcut(action),
+                    )
+                    .size(24., 24.),
+                );
+            }
             if customized {
                 line = line.child(
                     glyph_button(

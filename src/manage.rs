@@ -57,7 +57,7 @@ pub struct SettingsForm {
     pub download_dir: Option<PathBuf>,
     pub auto_check_updates: bool,
     pub debug_log: bool,
-    pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
+    pub shortcuts: crate::shortcuts::ShortcutOverrides,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
     pub shortcut_error: Option<String>,
     pub error: Option<String>,
@@ -1320,7 +1320,9 @@ impl AppState {
     }
 
     pub fn shortcut_label(&self, action: crate::shortcuts::ShortcutAction) -> String {
-        crate::shortcuts::effective_binding(&self.config.shortcuts, action).display()
+        crate::shortcuts::effective_binding(&self.config.shortcuts, action)
+            .map(crate::shortcuts::KeyBinding::display)
+            .unwrap_or_default()
     }
 
     pub fn start_shortcut_record(&mut self, action: crate::shortcuts::ShortcutAction) {
@@ -1349,6 +1351,14 @@ impl AppState {
             form.shortcut_error = None;
             return true;
         }
+        let no_mods = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.shift;
+        if no_mods && matches!(event.key, rune::Key::Backspace | rune::Key::Delete) {
+            form.shortcuts.insert(action, None);
+            form.recording_shortcut = None;
+            form.shortcut_error = None;
+            self.apply_settings_now();
+            return true;
+        }
         let messages = form.appearance.language.messages();
         let Some(binding) = crate::shortcuts::KeyBinding::from_event(event) else {
             form.shortcut_error = Some(tr!(@get messages, "shortcuts.needModifier").to_owned());
@@ -1374,7 +1384,7 @@ impl AppState {
         if binding == action.default_binding() {
             form.shortcuts.remove(&action);
         } else {
-            form.shortcuts.insert(action, binding);
+            form.shortcuts.insert(action, Some(binding));
         }
         form.recording_shortcut = None;
         form.shortcut_error = None;
@@ -1382,8 +1392,27 @@ impl AppState {
         true
     }
 
+    pub fn clear_shortcut(&mut self, action: crate::shortcuts::ShortcutAction) {
+        if let Panel::Settings(form) = &mut self.panel {
+            form.shortcuts.insert(action, None);
+            if form.recording_shortcut == Some(action) {
+                form.recording_shortcut = None;
+            }
+            form.shortcut_error = None;
+            self.apply_settings_now();
+        }
+    }
+
     pub fn reset_shortcut(&mut self, action: crate::shortcuts::ShortcutAction) {
         if let Panel::Settings(form) = &mut self.panel {
+            let messages = form.appearance.language.messages();
+            if let Some(conflict) =
+                crate::shortcuts::find_conflict(&form.shortcuts, action, action.default_binding())
+            {
+                let name = conflict.label(messages);
+                form.shortcut_error = Some(tr!(@get messages, "shortcuts.conflict", action = name));
+                return;
+            }
             form.shortcuts.remove(&action);
             if form.recording_shortcut == Some(action) {
                 form.recording_shortcut = None;
