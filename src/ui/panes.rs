@@ -156,18 +156,15 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         let mut tracks = state.cursor_tracks.borrow_mut();
         if let Some(cursor) = rendered.cursor {
             let target = cursor.rect(cell, line_height);
-            let target_opacity = if cursor_on { 1.0 } else { 0.14 };
             let track = tracks
                 .entry(slot)
                 .or_insert_with(|| crate::app::CursorTrack {
                     rect: rune::Live::new(target),
-                    opacity: rune::Live::new(target_opacity),
                     session_id: id,
                     grid: session_grid,
                     scroll: scroll_offset,
                     last_input_version: input_version,
                     last_rect: target,
-                    last_opacity: target_opacity,
                     was_visible: false,
                 });
             let same_context = track.was_visible
@@ -185,17 +182,11 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 && (target[0] - track.last_rect[0]).abs() <= cell * 2.0 + 0.01;
             if !same_context {
                 track.rect.snap(target);
-                track.opacity.snap(target_opacity);
-            } else {
-                if track.last_rect != target {
-                    if should_glide {
-                        track.rect.set(target);
-                    } else {
-                        track.rect.snap(target);
-                    }
-                }
-                if (track.last_opacity - target_opacity).abs() > f32::EPSILON {
-                    track.opacity.set(target_opacity);
+            } else if track.last_rect != target {
+                if should_glide {
+                    track.rect.set(target);
+                } else {
+                    track.rect.snap(target);
                 }
             }
             track.session_id = id;
@@ -205,14 +196,8 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 track.last_input_version = input_version;
             }
             track.last_rect = target;
-            track.last_opacity = target_opacity;
             track.was_visible = true;
-            Some((
-                cursor.shape(),
-                target,
-                track.rect.clone(),
-                track.opacity.clone(),
-            ))
+            Some((cursor.shape(), target, track.rect.clone()))
         } else {
             if let Some(track) = tracks.get_mut(&slot) {
                 track.was_visible = false;
@@ -304,32 +289,29 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .min_h(0.0)
             .shrink()
             .clip_rounded(0.0);
-        if let Some((shape, target, rect_live, op_live)) = animated_cursor {
+        if let Some((shape, target, rect_live)) = animated_cursor {
             let is_block = shape == crate::render::CursorShape::Block;
-            output = output.child(
-                el().key(format!("terminal-cursor-{slot}"))
-                    .motion(Spring::NONE)
-                    .inert()
-                    .absolute(target[0], target[1])
-                    .size(target[2], target[3])
-                    .radius(if is_block { 2.5 } else { 1.0 })
-                    .fill(c(ui.terminal.cursor))
-                    .box_shadow(rune::Shadow {
-                        blur: if is_block { 8.0 } else { 6.0 },
-                        color: c(ui.terminal.cursor).alpha(0.32),
-                        ..Default::default()
-                    })
-                    .live_rect(rect_live.smooth(Spring::snappy(0.08, 0.0)))
-                    .live_opacity(
-                        op_live.smooth_with(rune::Curve::tween(0.18, rune::Easing::EASE_IN_OUT)),
-                    )
-                    .motion_blur(
-                        rune::MotionBlur::auto()
-                            .with_shutter_angle(120.0)
-                            .with_max_radius(8.0)
-                            .with_smooth_shutter(true),
-                    ),
-            );
+            // Discrete blink without a 180ms GPU opacity tween or motion_blur so
+            // Rune's spatial_draw_chunks and partial-damage remain active while typing,
+            // and idle terminals render 0 fps once blinking pauses.
+            let mut cursor_el = el()
+                .key(format!("terminal-cursor-{slot}"))
+                .motion(Spring::NONE)
+                .inert()
+                .absolute(target[0], target[1])
+                .size(target[2], target[3])
+                .radius(if is_block { 2.5 } else { 1.0 })
+                .fill(c(ui.terminal.cursor))
+                .opacity(if cursor_on { 1.0 } else { 0.14 })
+                .live_rect(rect_live.smooth(Spring::snappy(0.08, 0.0)));
+            if cursor_on {
+                cursor_el = cursor_el.box_shadow(rune::Shadow {
+                    blur: if is_block { 8.0 } else { 6.0 },
+                    color: c(ui.terminal.cursor).alpha(0.32),
+                    ..Default::default()
+                });
+            }
+            output = output.child(cursor_el);
         }
         let mut grid_el = rune::grid(cols.get(), cell, line_height, rendered.rows)
             .key(format!("terminal-output-{slot}"))

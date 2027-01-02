@@ -655,18 +655,24 @@ impl AppState {
             self.notify_hud.preview_until(),
         );
         let visible = self.visible_terminal_id();
-        if self.window_focused
-            && let Some(sid) = visible
-        {
-            self.notify_center.mark_session_read(sid);
-        }
-        let mut effects = self.notify_core.step(
-            NotifyEvent::FocusChanged {
-                window_focused: self.window_focused,
-                focused_session: visible,
-            },
-            clock,
-        );
+        let focus_state = (self.window_focused, visible);
+        let mut effects = if self.last_notify_focus != Some(focus_state) {
+            self.last_notify_focus = Some(focus_state);
+            if self.window_focused
+                && let Some(sid) = visible
+            {
+                self.notify_center.mark_session_read(sid);
+            }
+            self.notify_core.step(
+                NotifyEvent::FocusChanged {
+                    window_focused: self.window_focused,
+                    focused_session: visible,
+                },
+                clock,
+            )
+        } else {
+            Vec::new()
+        };
 
         let lang = self.config.appearance.language.messages();
         let mut home: Option<std::path::PathBuf> = None;
@@ -714,10 +720,10 @@ impl AppState {
 
     fn poll_notify_push(&mut self, clock: f64, tx: &mut Tx) {
         let _ = self.notify_push.poll_test_result();
-        let push_cfg = self.config.notify_push.clone();
-        if !push_cfg.enabled || !push_cfg.is_configured() {
+        if !self.config.notify_push.enabled || !self.config.notify_push.is_configured() {
             return;
         }
+        let push_cfg = self.config.notify_push.clone();
         let lang = self.config.appearance.language.messages();
         let focused_sid = self.focused_id();
         let window_focused = self.window_focused;
@@ -814,12 +820,22 @@ impl AppState {
         effects: Vec<NotifyEffect>,
         tx: Option<&mut Tx>,
     ) -> bool {
-        let now = Instant::now();
+        if effects.is_empty() {
+            if let Some(tx) = tx
+                && self.notify_core.active_alerts().is_empty()
+                && !self.notify_core.has_pending()
+            {
+                tx.cancel_wake(super::wake::NOTIFY_CORE);
+            }
+            return false;
+        }
+        let mut now: Option<Instant> = None;
         let mut min_wake: Option<std::time::Duration> = None;
         let mut changed = false;
         for effect in effects {
             match effect {
                 NotifyEffect::SyncHud(alerts) => {
+                    let now = *now.get_or_insert_with(Instant::now);
                     self.notify_center.record_alerts(&alerts, now);
                     let extra = self.notify_center.hidden_unread_count(&alerts);
                     let theme = crate::ui::UiTheme::for_state(self);

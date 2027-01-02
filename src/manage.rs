@@ -1789,21 +1789,24 @@ impl AppState {
 
     pub(crate) fn poll_settings_live(&mut self) -> bool {
         let changed = if let Panel::Settings(form) = &mut self.panel {
-            let cur = [
-                form.fields[0].text.clone(),
-                form.notify_push.target.text.clone(),
-                form.notify_push.keywords.text.clone(),
-                form.scroll_lines.text.clone(),
-                form.line_height.text.clone(),
-                form.scrollback_lines.text.clone(),
-                form.word_chars.text.clone(),
+            let current = [
+                form.fields[0].text.as_str(),
+                form.notify_push.target.text.as_str(),
+                form.notify_push.keywords.text.as_str(),
+                form.scroll_lines.text.as_str(),
+                form.line_height.text.as_str(),
+                form.scrollback_lines.text.as_str(),
+                form.word_chars.text.as_str(),
             ];
-            if cur != form.last_text_fields {
-                form.last_text_fields = cur;
-                true
-            } else {
-                false
+            let mut dirty = false;
+            for (saved, cur) in form.last_text_fields.iter_mut().zip(current) {
+                if saved.as_str() != cur {
+                    saved.clear();
+                    saved.push_str(cur);
+                    dirty = true;
+                }
             }
+            dirty
         } else {
             false
         };

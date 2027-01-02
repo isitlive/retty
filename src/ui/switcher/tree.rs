@@ -2023,7 +2023,7 @@ fn sync_flow_runtime(
     flow_edges: &[([f32; 2], [f32; 2], bool)],
 ) -> Option<rune::LiveShape> {
     let mut flow = state.overview_flow.borrow_mut();
-    if flow_edges.is_empty() || reduce_motion {
+    if flow_edges.is_empty() || reduce_motion || !state.window_focused {
         flow.active = false;
         flow.player = None;
         flow.signature = 0;

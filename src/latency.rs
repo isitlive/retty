@@ -505,6 +505,10 @@ struct Sample {
     due: f64,
     pending: Option<Pending>,
     history: History,
+    #[cfg(unix)]
+    last_passive_ack: u64,
+    #[cfg(unix)]
+    last_passive_clock: f64,
 }
 
 impl Sample {
@@ -516,6 +520,10 @@ impl Sample {
             due: clock + 0.55,
             pending: None,
             history: History::default(),
+            #[cfg(unix)]
+            last_passive_ack: 0,
+            #[cfg(unix)]
+            last_passive_clock: f64::NEG_INFINITY,
         }
     }
 
@@ -628,7 +636,58 @@ impl Probes {
             due: f64::INFINITY,
             pending: None,
             history,
+            #[cfg(unix)]
+            last_passive_ack: 0,
+            #[cfg(unix)]
+            last_passive_clock: f64::NEG_INFINITY,
         });
+    }
+
+    #[cfg(unix)]
+    fn record_passive_tunnel_rtt_at(
+        &mut self,
+        idx: usize,
+        ack_seq: u64,
+        rtt: Duration,
+        clock: f64,
+    ) -> bool {
+        let Some(sample) = self.0.get_mut(idx) else {
+            return false;
+        };
+        if sample.last_passive_ack == ack_seq {
+            return false;
+        }
+        if sample.reading != Reading::Pending && clock - sample.last_passive_clock < 2.0 {
+            return false;
+        }
+        sample.last_passive_ack = ack_seq;
+        sample.last_passive_clock = clock;
+        sample.apply(
+            Measurement {
+                reading: Reading::Timed(rtt),
+                service: Service::Tunnel,
+            },
+            clock,
+        );
+        true
+    }
+
+    #[cfg(all(test, unix))]
+    fn record_passive_tunnel_rtt(
+        &mut self,
+        socket: &std::path::Path,
+        ack_seq: u64,
+        rtt: Duration,
+        clock: f64,
+    ) -> bool {
+        let Some(idx) = self
+            .0
+            .iter()
+            .position(|s| matches!(&s.target, Endpoint::Tunnel(p) if p == socket))
+        else {
+            return false;
+        };
+        self.record_passive_tunnel_rtt_at(idx, ack_seq, rtt, clock)
     }
 
     /// Request an immediate refresh without clearing the last completed
@@ -646,7 +705,7 @@ impl Probes {
 
     fn poll(
         &mut self,
-        targets: &[Endpoint],
+        targets: &[(Endpoint, bool)],
         clock: f64,
         tx: &mut rune::Tx,
         waker: &SharedWaker,
@@ -659,11 +718,11 @@ impl Probes {
         // cannot cause unbounded worker creation. Never apply to a new key.
         self.0.retain(|s| {
             s.pending.is_some()
-                || targets.contains(&s.target)
+                || targets.iter().any(|(target, _)| target == &s.target)
                 || (s.reading != Reading::Pending && clock < s.due)
         });
         let mut min_wake: Option<Duration> = None;
-        for target in targets {
+        for (target, periodic) in targets {
             let busy = self.0.iter().filter(|s| s.pending.is_some()).count();
             let sample = if let Some(s) = self.0.iter_mut().find(|s| s.target == *target) {
                 s
@@ -672,7 +731,12 @@ impl Probes {
                 changed = true;
                 self.0.last_mut().unwrap()
             };
-            if clock >= sample.due && sample.pending.is_none() && busy < MAX_WORKERS {
+            // Idle background targets only run a one-shot probe on connect/reconnect
+            // (or explicit retry); periodic re-probing runs only while a latency UI is open.
+            let needs_probe =
+                *periodic || sample.reading == Reading::Pending || sample.due == f64::NEG_INFINITY;
+            if needs_probe && clock >= sample.due && sample.pending.is_none() && busy < MAX_WORKERS
+            {
                 let (send, rx) = mpsc::channel();
                 let key = target.clone();
                 let waker = waker.clone();
@@ -695,7 +759,7 @@ impl Probes {
                     .max(Duration::from_millis(10));
                 min_wake = Some(min_wake.map_or(delay, |cur| cur.min(delay)));
             }
-            if sample.due > clock {
+            if needs_probe && sample.due > clock {
                 let delay = Duration::from_secs_f64((sample.due - clock).min(30.))
                     .max(Duration::from_millis(10));
                 min_wake = Some(min_wake.map_or(delay, |cur| cur.min(delay)));
@@ -816,37 +880,115 @@ impl AppState {
         if crate::is_headless_run() {
             return false;
         }
+        let interactive_surface = self.overview_graph_open()
+            || self.inspected_machine().is_some()
+            || matches!(
+                self.control_modal,
+                Some(ControlModal::Machine(_) | ControlModal::ConnectPicker { .. })
+            );
+        if !interactive_surface {
+            self.probe_hover = None;
+            let has_pending = self.probes.0.iter().any(|s| s.pending.is_some());
+            if !has_pending {
+                let machine = self.config.machine(self.current_machine_id());
+                if machine.is_none_or(Machine::is_local) && self.probes.0.is_empty() {
+                    tx.cancel_wake(crate::app::wake::LATENCY);
+                    return false;
+                }
+                #[cfg(unix)]
+                if machine.is_some_and(|m| !m.is_local()) {
+                    let passive_hit = self
+                        .focused_session()
+                        .filter(|session| session.hosted_remote && session.alive())
+                        .and_then(|session| session.daemon())
+                        .and_then(|daemon| {
+                            let idx = self.probes.0.iter().position(|s| {
+                                matches!(&s.target, Endpoint::Tunnel(p) if p == &daemon.socket)
+                                    && s.reading != Reading::Pending
+                                    && s.due != f64::NEG_INFINITY
+                            })?;
+                            Some((idx, daemon.latest_ack_rtt()))
+                        });
+                    if let Some((idx, ack)) = passive_hit {
+                        let mut changed = false;
+                        if let Some((ack_seq, rtt)) = ack {
+                            changed |= self
+                                .probes
+                                .record_passive_tunnel_rtt_at(idx, ack_seq, rtt, clock);
+                        }
+                        tx.cancel_wake(crate::app::wake::LATENCY);
+                        return changed;
+                    }
+                }
+            }
+        }
         if self.probes.0.is_empty()
             && matches!(self.panel, Panel::None)
+            && self.control_modal.is_none()
             && self.config.machines.iter().all(Machine::is_local)
         {
             return false;
         }
-        let mut targets = Vec::new();
-        targets.extend(self.status_endpoint());
+        let mut passive_changed = false;
+        #[cfg(unix)]
+        {
+            let passive_update = self
+                .focused_session()
+                .filter(|session| session.hosted_remote && session.alive())
+                .and_then(|session| session.daemon())
+                .and_then(|daemon| {
+                    let (ack_seq, rtt) = daemon.latest_ack_rtt()?;
+                    let idx = self.probes.0.iter().position(
+                        |s| matches!(&s.target, Endpoint::Tunnel(p) if p == &daemon.socket),
+                    )?;
+                    Some((idx, ack_seq, rtt))
+                });
+            if let Some((idx, ack_seq, rtt)) = passive_update {
+                passive_changed |= self
+                    .probes
+                    .record_passive_tunnel_rtt_at(idx, ack_seq, rtt, clock);
+            }
+        }
+        let mut targets: Vec<(Endpoint, bool)> = Vec::new();
+        let mut push_target = |endpoint: Endpoint, periodic: bool| {
+            if let Some((_, existing_periodic)) = targets.iter_mut().find(|(e, _)| e == &endpoint) {
+                *existing_periodic |= periodic;
+            } else {
+                targets.push((endpoint, periodic));
+            }
+        };
+        if let Some(endpoint) = self.status_endpoint() {
+            // One-shot probe on connect/reconnect; do not spawn threads every 10s while idle.
+            push_target(endpoint, false);
+        }
+        let periodic_ui = self.window_focused;
         if self.overview_graph_open() {
             for machine in &self.config.machines {
                 if !machine.is_local() && self.machine_active(&machine.id) {
-                    if let Some(endpoint) = self.machine_endpoint(machine)
-                        && !targets.contains(&endpoint)
-                    {
-                        targets.push(endpoint);
+                    if let Some(endpoint) = self.machine_endpoint(machine) {
+                        push_target(endpoint, periodic_ui);
                     }
                     if machine.has_multiple_routes() {
                         for route in machine.all_routes() {
-                            if let Some(endpoint) = Endpoint::route(&route)
-                                && !targets.contains(&endpoint)
-                            {
-                                targets.push(endpoint);
+                            if let Some(endpoint) = Endpoint::route(&route) {
+                                push_target(endpoint, periodic_ui);
                             }
                         }
                     }
                 }
             }
         }
-        self.extend_connection_targets(&mut targets);
+        let mut inspected_targets = Vec::new();
+        self.extend_connection_targets(&mut inspected_targets);
+        for endpoint in inspected_targets {
+            push_target(endpoint, periodic_ui);
+        }
         match &self.control_modal {
-            Some(ControlModal::Machine(form)) => targets.extend(Endpoint::draft(form)),
+            Some(ControlModal::Machine(form)) => {
+                if let Some(endpoint) = Endpoint::draft(form) {
+                    push_target(endpoint, periodic_ui);
+                }
+            }
             // The directory is a local editor. Looking through a large set of
             // offline servers must never launch SSH or probe arbitrary hosts.
             Some(ControlModal::ConnectPicker {
@@ -860,16 +1002,20 @@ impl AppState {
                     0
                 };
                 let mut options = self.connection_options(&query.text);
-                if let Some(machine) = options.nth(current) {
-                    targets.extend(Endpoint::machine(machine));
+                if let Some(machine) = options.nth(current)
+                    && let Some(endpoint) = Endpoint::machine(machine)
+                {
+                    push_target(endpoint, periodic_ui);
                 }
-                if let Some(id) = self.probe_hover.as_deref() {
-                    targets.extend(self.config.machine(id).and_then(Endpoint::machine));
+                if let Some(id) = self.probe_hover.as_deref()
+                    && let Some(endpoint) = self.config.machine(id).and_then(Endpoint::machine)
+                {
+                    push_target(endpoint, periodic_ui);
                 }
             }
             _ => self.probe_hover = None,
         }
-        self.probes.poll(&targets, clock, tx, &self.wake)
+        passive_changed | self.probes.poll(&targets, clock, tx, &self.wake)
     }
 
     pub(crate) fn connection_options(&self, query: &str) -> impl Iterator<Item = &Machine> {
@@ -1115,5 +1261,51 @@ mod tests {
         );
         assert!(timeout(&io::Error::from(io::ErrorKind::TimedOut)));
         assert!(timeout(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_periodic_tunnel_stays_silent_after_measurement_and_accepts_passive_rtt() {
+        let socket = std::path::PathBuf::from("/tmp/retty-test-idle-tunnel.sock");
+        let target = Endpoint::Tunnel(socket.clone());
+        let mut probes = Probes::default();
+        probes.insert_for_test(
+            target.clone(),
+            Service::Tunnel,
+            vec![Observation {
+                at: Instant::now(),
+                reading: Reading::Timed(Duration::from_millis(12)),
+            }],
+        );
+        // Simulate a past due time as if 10s+ elapsed while idle in Work Mode.
+        probes.0[0].due = 10.0;
+        let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut tx = rune::Tx::default();
+        // periodic = false: must NOT spawn a probe thread even when clock >= due.
+        assert!(!probes.poll(&[(target.clone(), false)], 25.0, &mut tx, &waker));
+        assert!(
+            probes.0[0].pending.is_none(),
+            "idle Work Mode tunnel must not spawn periodic probe threads"
+        );
+        assert_eq!(
+            probes.get(&target),
+            Some(Reading::Timed(Duration::from_millis(12)))
+        );
+
+        // Passive RTT from active terminal input ACKs updates reading without spawning a thread.
+        assert!(probes.record_passive_tunnel_rtt(&socket, 1, Duration::from_millis(7), 26.0));
+        assert_eq!(
+            probes.get(&target),
+            Some(Reading::Timed(Duration::from_millis(7)))
+        );
+        assert!(probes.0[0].pending.is_none());
+        // Same ack_seq is ignored; rapid updates within 2s are throttled.
+        assert!(!probes.record_passive_tunnel_rtt(&socket, 1, Duration::from_millis(6), 27.0));
+        assert!(!probes.record_passive_tunnel_rtt(&socket, 2, Duration::from_millis(6), 27.0));
+        assert!(probes.record_passive_tunnel_rtt(&socket, 2, Duration::from_millis(6), 28.5));
+        assert_eq!(
+            probes.get(&target),
+            Some(Reading::Timed(Duration::from_millis(6)))
+        );
     }
 }

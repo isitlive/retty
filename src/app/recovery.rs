@@ -20,6 +20,13 @@ pub(super) struct Recovery {
     epoch: Instant,
     scroll: HashMap<usize, usize>,
     local: Option<(usize, mpsc::Receiver<Restored>)>,
+    dirty: bool,
+    next_due_ms: Option<u64>,
+    last_clock_ms: u64,
+    last_window_focused: Option<bool>,
+    last_sessions_sig: Option<u64>,
+    #[cfg(test)]
+    tick_count: usize,
 }
 
 impl Default for Recovery {
@@ -29,8 +36,19 @@ impl Default for Recovery {
             epoch: Instant::now(),
             scroll: HashMap::new(),
             local: None,
+            dirty: true,
+            next_due_ms: None,
+            last_clock_ms: 0,
+            last_window_focused: None,
+            last_sessions_sig: None,
+            #[cfg(test)]
+            tick_count: 0,
         }
     }
+}
+
+fn clock_to_ms(clock: f64) -> Option<u64> {
+    (clock.is_finite() && clock >= 0.0).then(|| (clock * 1000.0).floor() as u64)
 }
 
 impl Recovery {
@@ -52,10 +70,12 @@ impl AppState {
     /// The actual validation is asynchronous and coalesced per machine.
     pub fn network_changed(&mut self) {
         let _ = self.recovery.core.step(RecoveryEvent::NetworkChanged);
+        self.recovery.dirty = true;
     }
 
     pub(crate) fn cancel_recovery(&mut self, id: usize) {
         let _ = self.recovery.core.step(RecoveryEvent::CancelSession { id });
+        self.recovery.dirty = true;
         self.recovery.scroll.remove(&id);
         if self.recovery.local.as_ref().is_some_and(|job| job.0 == id) {
             self.recovery.local = None;
@@ -66,6 +86,7 @@ impl AppState {
         let _ = self.recovery.core.step(RecoveryEvent::CancelHost {
             host: host.to_owned(),
         });
+        self.recovery.dirty = true;
     }
 
     pub(crate) fn finish_probe(
@@ -86,6 +107,7 @@ impl AppState {
             ok,
             error,
         });
+        self.recovery.dirty = true;
         for effect in effects {
             if let RecoveryEffect::DisconnectHostSessions { host, error } = effect {
                 crate::debug_log::log(
@@ -138,7 +160,37 @@ impl AppState {
             .collect()
     }
 
-    pub(super) fn poll_recovery(&mut self, tx: &mut Tx) -> bool {
+    fn recovery_sessions_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.sessions.len().hash(&mut hasher);
+        for session in &self.sessions {
+            session.id.hash(&mut hasher);
+            session.hosted_remote.hash(&mut hasher);
+            session.daemon_id().is_some().hash(&mut hasher);
+            if let Some(page) = self.config.page(&session.page_id) {
+                page.machine_id.hash(&mut hasher);
+            }
+            let status_tag: u8 = match session.status() {
+                SessionStatus::Running => 0,
+                SessionStatus::Connecting(_) => 1,
+                SessionStatus::Lost(reason) => {
+                    if crate::deploy::needs_login(reason) {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                SessionStatus::Dormant => 4,
+                SessionStatus::Exited(_) => 5,
+                SessionStatus::Missing => 6,
+            };
+            status_tag.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    pub(super) fn poll_recovery(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
 
         let saved_scroll = &mut self.recovery.scroll;
@@ -176,6 +228,7 @@ impl AppState {
                         .recovery
                         .core
                         .step(RecoveryEvent::LocalReattachFinished { id });
+                    self.recovery.dirty = true;
                     if let Some(slot) = self.session_mut(id) {
                         changed = true;
                         match result.unwrap_or_else(|_| Err(tr!("host.interrupted").into())) {
@@ -216,8 +269,31 @@ impl AppState {
                     || (s.daemon_id().is_some() && matches!(s.status(), SessionStatus::Lost(_)))
             });
         if !needs_tick {
+            self.recovery.next_due_ms = None;
+            self.recovery.last_sessions_sig = None;
+            self.recovery.dirty = false;
             tx.cancel_wake(super::wake::RECOVERY);
             return changed;
+        }
+
+        let sessions_sig = self.recovery_sessions_fingerprint();
+        let now_clock_ms = clock_to_ms(clock);
+        if !self.recovery.dirty
+            && self.recovery.last_window_focused == Some(self.window_focused)
+            && self.recovery.last_sessions_sig == Some(sessions_sig)
+            && let (Some(now_ms), Some(due_ms)) = (now_clock_ms, self.recovery.next_due_ms)
+            && now_ms >= self.recovery.last_clock_ms
+            && now_ms < due_ms
+        {
+            return changed;
+        }
+
+        self.recovery.dirty = false;
+        self.recovery.last_window_focused = Some(self.window_focused);
+        self.recovery.last_sessions_sig = Some(sessions_sig);
+        #[cfg(test)]
+        {
+            self.recovery.tick_count += 1;
         }
 
         let now_mono_ms = self.recovery.now_mono_ms();
@@ -239,6 +315,7 @@ impl AppState {
                             .recovery
                             .core
                             .step(RecoveryEvent::ProbeSpawnRejected { host, probe_id });
+                        self.recovery.dirty = true;
                     }
                 }
                 RecoveryEffect::DisconnectHostSessions { host, error } => {
@@ -273,8 +350,21 @@ impl AppState {
         }
         if let Some(delay) = min_wake {
             tx.wake_after_key(super::wake::RECOVERY, delay);
+            if let Some(now_ms) = now_clock_ms {
+                self.recovery.last_clock_ms = now_ms;
+                let delay_ms = delay.as_millis().min(u64::MAX as u128) as u64;
+                self.recovery.next_due_ms = Some(now_ms.saturating_add(delay_ms));
+            } else {
+                self.recovery.next_due_ms = None;
+            }
         } else {
             tx.cancel_wake(super::wake::RECOVERY);
+            if let Some(now_ms) = now_clock_ms {
+                self.recovery.last_clock_ms = now_ms;
+                self.recovery.next_due_ms = Some(u64::MAX);
+            } else {
+                self.recovery.next_due_ms = None;
+            }
         }
 
         changed
@@ -373,7 +463,8 @@ mod state_tests {
             .now_mono_ms()
             .saturating_add(HEALTH_INTERVAL_MS);
         state.recovery.core.set_next_health_ms(Some(due));
-        state.poll_recovery(&mut Tx::default());
+        state.recovery.dirty = true;
+        state.poll_recovery(state.last_clock, &mut Tx::default());
     }
 
     #[test]
@@ -444,5 +535,43 @@ mod state_tests {
             .disconnect(SessionStatus::Lost("Permission denied (publickey)".into()));
         quiet_poll(&mut state);
         assert!(!state.recovery.core.has_remote_retry(&host));
+    }
+
+    #[test]
+    fn steady_state_poll_skips_recovery_snapshots_until_next_due_ms_or_event() {
+        let (mut state, _host, ids) = remote_state(1);
+        let due = state
+            .recovery
+            .now_mono_ms()
+            .saturating_add(HEALTH_INTERVAL_MS);
+        state.recovery.core.set_next_health_ms(Some(due));
+
+        let mut tx = Tx::default();
+        state.poll_recovery(1.0, &mut tx);
+        assert_eq!(state.recovery.tick_count, 1);
+        assert!(state.recovery.next_due_ms.is_some());
+
+        // Steady-state polls before next_due_ms must skip core.step(Tick) and snapshot allocation.
+        for step in 1..20 {
+            state.poll_recovery(1.0 + step as f64 * 0.5, &mut tx);
+        }
+        assert_eq!(state.recovery.tick_count, 1);
+
+        // Once clock reaches next_due_ms (30s health interval), Tick runs again.
+        let due_secs = state.recovery.next_due_ms.unwrap() as f64 / 1000.0;
+        state.poll_recovery(due_secs, &mut tx);
+        assert_eq!(state.recovery.tick_count, 2);
+
+        // Explicit recovery event or session status transition wakes immediately before next_due_ms.
+        state.network_changed();
+        state.poll_recovery(due_secs + 0.1, &mut tx);
+        assert_eq!(state.recovery.tick_count, 3);
+
+        state
+            .session_mut(ids[0])
+            .unwrap()
+            .disconnect(SessionStatus::Lost("reset".into()));
+        state.poll_recovery(due_secs + 0.2, &mut tx);
+        assert_eq!(state.recovery.tick_count, 4);
     }
 }

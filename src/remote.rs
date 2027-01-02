@@ -5,6 +5,7 @@ pub(crate) mod pacing;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,12 @@ type DaemonMailbox = FrameMailbox<MailboxItem, SessionStatus>;
 /// Frame rate for terminals nobody is looking at.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(1);
 const FOREGROUND_INTERVAL: Duration = Duration::from_millis(16);
+const DAEMON_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const DAEMON_POLL_MAX_BACKOFF: Duration = Duration::from_millis(16);
+
+fn next_daemon_poll_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(DAEMON_POLL_MAX_BACKOFF)
+}
 
 #[derive(Clone)]
 enum PacingSink {
@@ -33,6 +40,13 @@ enum PacingSink {
     },
 }
 
+/// Lock-free snapshot of the latest passive input-ACK RTT for zero-alloc latency reads.
+#[derive(Default)]
+struct PassiveAckRtt {
+    seq: AtomicU64,
+    micros: AtomicU64,
+}
+
 /// Shares one scheduler between input ACKs, visibility changes and delivered
 /// frames. The attachment handle serializes credit and interval writes.
 #[derive(Clone)]
@@ -40,6 +54,7 @@ struct SharedPacing {
     state: Arc<Mutex<AdaptivePacer>>,
     sink: PacingSink,
     started: Instant,
+    passive_ack: Arc<PassiveAckRtt>,
 }
 
 impl SharedPacing {
@@ -48,6 +63,7 @@ impl SharedPacing {
             state: Arc::new(Mutex::new(AdaptivePacer::default())),
             sink: PacingSink::Legacy(Arc::new(stream)),
             started,
+            passive_ack: Arc::default(),
         }
     }
 
@@ -56,6 +72,7 @@ impl SharedPacing {
             state: Arc::new(Mutex::new(AdaptivePacer::default())),
             sink: PacingSink::Mux { id, tx },
             started,
+            passive_ack: Arc::default(),
         }
     }
 
@@ -94,6 +111,27 @@ impl SharedPacing {
         if let Ok(mut pacer) = self.state.lock() {
             pacer.input_acked(now, round_trip);
         }
+        let sample_us = round_trip.as_micros().min(u64::MAX as u128) as u64;
+        let prev_seq = self.passive_ack.seq.load(Ordering::Relaxed);
+        let smoothed_us = if prev_seq == 0 {
+            sample_us
+        } else {
+            let prev_us = self.passive_ack.micros.load(Ordering::Relaxed);
+            ((u128::from(prev_us) * 7 + u128::from(sample_us)) / 8) as u64
+        };
+        self.passive_ack
+            .micros
+            .store(smoothed_us, Ordering::Relaxed);
+        self.passive_ack.seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn latest_ack_rtt(&self) -> Option<(u64, Duration)> {
+        let seq = self.passive_ack.seq.load(Ordering::Acquire);
+        if seq == 0 {
+            return None;
+        }
+        let us = self.passive_ack.micros.load(Ordering::Relaxed);
+        Some((seq, Duration::from_micros(us)))
     }
 
     fn set_visible(&self, visible: bool) {
@@ -195,11 +233,19 @@ impl DaemonLink {
         }
         start_daemon(&socket)?;
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut backoff = DAEMON_POLL_INITIAL_BACKOFF;
         loop {
             match Self::connect(socket.clone()) {
                 Ok(link) => return Ok(link),
                 Err(error) if Instant::now() >= deadline => return Err(error),
-                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+                Err(_) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Self::connect(socket);
+                    }
+                    std::thread::sleep(backoff.min(remaining));
+                    backoff = next_daemon_poll_backoff(backoff);
+                }
             }
         }
     }
@@ -224,8 +270,14 @@ impl DaemonLink {
             return false;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Client::connect(&self.socket).is_ok() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(40));
+        let mut backoff = DAEMON_POLL_INITIAL_BACKOFF;
+        while Client::connect(&self.socket).is_ok() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = next_daemon_poll_backoff(backoff);
         }
         Client::connect(&self.socket).is_err()
     }
@@ -632,6 +684,11 @@ impl DaemonSession {
         self.pacing.as_ref()?.snapshot()
     }
 
+    /// Lock-free, zero-allocation passive RTT from active terminal input ACKs.
+    pub(crate) fn latest_ack_rtt(&self) -> Option<(u64, Duration)> {
+        self.pacing.as_ref()?.latest_ack_rtt()
+    }
+
     /// Slows the frame stream down while the terminal isn't visible.
     pub fn set_visible(&self, visible: bool) {
         if let Some(pacing) = &self.pacing {
@@ -989,5 +1046,16 @@ mod tests {
         drop(session);
         stop.store(true, Ordering::Release);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_poll_backoff_doubles_from_1ms_to_16ms_cap() {
+        let mut delay = DAEMON_POLL_INITIAL_BACKOFF;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(delay.as_millis());
+            delay = next_daemon_poll_backoff(delay);
+        }
+        assert_eq!(seen, vec![1, 2, 4, 8, 16, 16]);
     }
 }

@@ -312,25 +312,46 @@ impl AppState {
         let connected = self.hosts.has_connections();
         #[cfg(not(unix))]
         let connected = false;
-        // Refresh connection state and traffic only when visible or a tunnel/host exists.
-        if connections_open || connected || !self.forward_urls.is_empty() {
-            let interval = if connections_open { 1.0 } else { 4.0 };
-            if clock - self.last_tools_tick >= interval {
+        // Refresh connection state and traffic at 1 Hz only while the machine details
+        // inspector is visible and focused. When hidden, opportunistically prune on
+        // event-driven polls without arming a 4 s background wakeup timer.
+        if connections_open && self.window_focused {
+            const VISIBLE_INTERVAL: f64 = 1.0;
+            if clock - self.last_tools_tick >= VISIBLE_INTERVAL {
                 self.last_tools_tick = clock;
                 #[cfg(unix)]
-                {
+                if connected {
                     changed |= self.hosts.expire_disconnected();
                 }
-                let before = self.forward_urls.len();
-                let mappings = self.forwards.list();
-                self.forward_urls
-                    .retain(|id, _| mappings.iter().any(|m| m.id == *id));
-                changed |= self.forward_urls.len() != before;
+                if !self.forward_urls.is_empty() {
+                    let before = self.forward_urls.len();
+                    let mappings = self.forwards.list();
+                    self.forward_urls
+                        .retain(|id, _| mappings.iter().any(|m| m.id == *id));
+                    changed |= self.forward_urls.len() != before;
+                }
                 changed |= self.tick_network_ui();
             }
-            tx.wake_at_key(super::wake::TOOLS_TICK, self.last_tools_tick + interval);
+            tx.wake_at_key(
+                super::wake::TOOLS_TICK,
+                self.last_tools_tick + VISIBLE_INTERVAL,
+            );
         } else {
             tx.cancel_wake(super::wake::TOOLS_TICK);
+            if (connected || !self.forward_urls.is_empty()) && clock - self.last_tools_tick >= 4.0 {
+                self.last_tools_tick = clock;
+                #[cfg(unix)]
+                if connected {
+                    changed |= self.hosts.expire_disconnected();
+                }
+                if !self.forward_urls.is_empty() {
+                    let before = self.forward_urls.len();
+                    let mappings = self.forwards.list();
+                    self.forward_urls
+                        .retain(|id, _| mappings.iter().any(|m| m.id == *id));
+                    changed |= self.forward_urls.len() != before;
+                }
+            }
         }
         changed
     }

@@ -85,13 +85,20 @@ impl std::ops::Deref for Toast {
 }
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const CURSOR_BLINK_IDLE_PAUSE_SECS: f64 = 10.0;
 
 /// Discrete caret timing lives in the app because block cursors invert terminal text spans.
 /// Its deadline is absolute, so ordinary output polls do not postpone the next blink.
+/// After `CURSOR_BLINK_IDLE_PAUSE_SECS` of terminal/input inactivity, blinking pauses with
+/// the cursor steadily visible so an idle terminal produces 0 wakeups and renders 0 fps.
 #[derive(Debug)]
 struct CursorBlink {
     visible: bool,
     deadline: Option<f64>,
+    pause_at: Option<f64>,
+    paused: bool,
+    activity_pending: bool,
+    tracked_session: Option<(usize, u64)>,
 }
 
 impl Default for CursorBlink {
@@ -99,24 +106,62 @@ impl Default for CursorBlink {
         Self {
             visible: true,
             deadline: None,
+            pause_at: None,
+            paused: false,
+            activity_pending: false,
+            tracked_session: None,
         }
     }
 }
 
 impl CursorBlink {
+    fn note_activity(&mut self) {
+        self.activity_pending = true;
+    }
+
     fn advance(&mut self, clock: f64, active: bool) -> (bool, Option<Duration>) {
         if !active || !clock.is_finite() {
+            let tracked = self.tracked_session;
             *self = Self::default();
+            self.tracked_session = tracked;
             return (false, None);
         }
+        let interval = CURSOR_BLINK_INTERVAL.as_secs_f64();
+        if std::mem::take(&mut self.activity_pending) {
+            self.pause_at = Some(clock + CURSOR_BLINK_IDLE_PAUSE_SECS);
+            if self.paused {
+                self.paused = false;
+                let changed = !self.visible;
+                self.visible = true;
+                self.deadline = Some(clock + interval);
+                return (changed, Some(CURSOR_BLINK_INTERVAL));
+            }
+        }
+        if self.paused {
+            self.visible = true;
+            self.deadline = None;
+            return (false, None);
+        }
+        let pause_at = *self
+            .pause_at
+            .get_or_insert(clock + CURSOR_BLINK_IDLE_PAUSE_SECS);
+        if clock >= pause_at {
+            self.paused = true;
+            let changed = !self.visible;
+            self.visible = true;
+            self.deadline = None;
+            return (changed, None);
+        }
         let Some(deadline) = self.deadline else {
-            self.deadline = Some(clock + CURSOR_BLINK_INTERVAL.as_secs_f64());
-            return (true, Some(CURSOR_BLINK_INTERVAL));
+            let next = clock + interval;
+            self.deadline = Some(next);
+            let wake = (next.min(pause_at) - clock).max(0.0);
+            return (true, Some(Duration::from_secs_f64(wake)));
         };
         if clock < deadline {
-            return (false, Some(Duration::from_secs_f64(deadline - clock)));
+            let wake = (deadline.min(pause_at) - clock).max(0.0);
+            return (false, Some(Duration::from_secs_f64(wake)));
         }
-        let interval = CURSOR_BLINK_INTERVAL.as_secs_f64();
         let steps = ((clock - deadline) / interval).floor() as u64 + 1;
         let was_visible = self.visible;
         if steps % 2 == 1 {
@@ -124,9 +169,10 @@ impl CursorBlink {
         }
         let next = deadline + steps as f64 * interval;
         self.deadline = Some(next);
+        let wake = (next.min(pause_at) - clock).max(0.0);
         (
             was_visible != self.visible,
-            Some(Duration::from_secs_f64(next - clock)),
+            Some(Duration::from_secs_f64(wake)),
         )
     }
 }
@@ -136,6 +182,10 @@ pub struct AppState {
     pub tray: crate::tray::StatusMenu,
     applied_fonts: Option<crate::appearance::Fonts>,
     applied_scheme: Option<rune::ColorScheme>,
+    palette_key: Option<(crate::appearance::Theme, crate::appearance::Accent, bool)>,
+    palette_rev: u64,
+    cached_palette: crate::queries::Colors,
+    last_palette_sync: Option<(u64, u64)>,
     pub font_catalog: crate::appearance::FontCatalog,
     pub language_picker: rune_kit_core::SelectState,
     pub font_pickers: [rune_kit_core::ComboboxState; 2],
@@ -329,6 +379,7 @@ pub struct AppState {
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
     pub(crate) last_aux_chime_at: Option<f64>,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
+    pub(super) last_notify_focus: Option<(bool, Option<usize>)>,
     attention_stack: notify::AttentionStack,
     pub(crate) return_hovered: bool,
     pub(crate) last_clock: f64,
@@ -360,13 +411,11 @@ pub(crate) struct SelectionAutoScroll {
 
 pub(crate) struct CursorTrack {
     pub rect: rune::Live<[f32; 4]>,
-    pub opacity: rune::Live<f32>,
     pub session_id: usize,
     pub grid: (u16, u16),
     pub scroll: usize,
     pub last_input_version: u64,
     pub last_rect: [f32; 4],
-    pub last_opacity: f32,
     pub was_visible: bool,
 }
 
@@ -743,6 +792,10 @@ impl AppState {
             applied_fonts: None,
             tray: Default::default(),
             applied_scheme: None,
+            palette_key: None,
+            palette_rev: 0,
+            cached_palette: [0; 19],
+            last_palette_sync: None,
             font_catalog: Default::default(),
             language_picker: Default::default(),
             font_pickers: Default::default(),
@@ -886,6 +939,7 @@ impl AppState {
             chime_player: crate::notify::sound::ChimePlayer::new(false),
             last_aux_chime_at: None,
             notify_push: Default::default(),
+            last_notify_focus: None,
             attention_stack: Default::default(),
             return_hovered: false,
             last_clock: 0.0,
@@ -1495,6 +1549,7 @@ impl AppState {
         }
         if regained {
             self.last_focus_regained_at = Some(clock);
+            self.cursor_blink.note_activity();
             #[cfg(unix)]
             self.network_changed();
             #[cfg(any(target_os = "macos", test))]
@@ -1971,7 +2026,9 @@ impl AppState {
             changed |= self.poll_history(tx);
             self.inbox
                 .set_visible(self.inbox_open() || self.inbox.has_active_transfer());
-            self.inbox.auto_save_dir = self.config.download_dir.clone();
+            if self.inbox.auto_save_dir != self.config.download_dir {
+                self.inbox.auto_save_dir = self.config.download_dir.clone();
+            }
             let mut issue = None;
             changed |= self
                 .inbox
@@ -2000,10 +2057,34 @@ impl AppState {
         let mut more = false;
         let mut min_sync_delay: Option<Duration> = None;
         let mut active_tab_titles_changed = false;
+        let mut focused_output_changed = false;
         let terminal_active = self.terminal_active();
-        let colors = self.terminal_colors();
+        let cur_palette_key = (
+            self.appearance().theme,
+            self.appearance().accent,
+            self.system_dark.get(),
+        );
+        if self.palette_key != Some(cur_palette_key) {
+            self.palette_key = Some(cur_palette_key);
+            self.palette_rev = self.palette_rev.wrapping_add(1).max(1);
+            self.cached_palette = self.terminal_colors();
+        }
         let session_count = self.sessions.len();
         if session_count != 0 {
+            let sessions_palette_sig = {
+                let mut sig = session_count as u64;
+                for s in &self.sessions {
+                    sig = sig.rotate_left(13) ^ (s.id as u64) ^ s.instance().rotate_left(7);
+                }
+                sig
+            };
+            if self.last_palette_sync != Some((self.palette_rev, sessions_palette_sig)) {
+                let colors = self.cached_palette;
+                for session in &mut self.sessions {
+                    session.set_palette(colors);
+                }
+                self.last_palette_sync = Some((self.palette_rev, sessions_palette_sig));
+            }
             self.drain_cursor %= session_count;
             let check_exit = self.last_exit_check < 0.0 || clock - self.last_exit_check >= 0.25;
             if check_exit {
@@ -2019,13 +2100,15 @@ impl AppState {
                     // permanently starve the sessions behind it of the shared budget.
                     let index = (self.drain_cursor + offset) % session_count;
                     let session = &mut self.sessions[index];
-                    session.set_palette(colors);
                     let title_rev_before = (session.page_id == self.config.active_page_id)
                         .then(|| session.tab_title_revision());
                     let (session_changed, session_more) =
                         session.drain_output_within(&mut drain_budget, check_exit && round == 0);
                     if session_changed {
                         self.reattaching_notify_seed.remove(&session.id);
+                        if Some(session.id) == focused {
+                            focused_output_changed = true;
+                        }
                     }
                     if let Some(before) = title_rev_before
                         && session.tab_title_revision() != before
@@ -2145,6 +2228,16 @@ impl AppState {
             .then(|| self.expire_command_flash(clock));
         changed |= cmd_wake == Some(None);
         wake::set_deadline(tx, wake::COMMAND_FLASH, cmd_wake.flatten());
+        let focused_track = self
+            .focused_session()
+            .map(|session| (session.id, session.input_version()));
+        if self.cursor_blink.tracked_session != focused_track
+            || focused_output_changed
+            || self.focus_requested
+        {
+            self.cursor_blink.tracked_session = focused_track;
+            self.cursor_blink.note_activity();
+        }
         let blink_active = terminal_active
             && self.preedit.is_empty()
             && !self.cursor_reduce_motion()
@@ -2164,7 +2257,7 @@ impl AppState {
         #[cfg(unix)]
         {
             changed |= self.poll_direct_shares();
-            changed |= self.poll_recovery(tx);
+            changed |= self.poll_recovery(clock, tx);
         }
         if self
             .confirm_delete
@@ -2234,11 +2327,26 @@ impl AppState {
         }
         changed |= self.poll_tools_and_network(clock, tx);
         {
-            let flow_visible = self.overview_graph_open()
+            let overview_open = self.overview_graph_open();
+            let has_working = overview_open
+                && self.sessions.iter().any(|s| {
+                    !matches!(
+                        s.status(),
+                        SessionStatus::Lost(_)
+                            | SessionStatus::Exited(_)
+                            | SessionStatus::Missing
+                            | SessionStatus::Dormant
+                    ) && self.session_activity(s.id)
+                        == crate::core::notify::SessionActivity::Working
+                        && self.terminal_alert(s).is_none()
+                });
+            let motion_allowed = !self.reduce_motion() && !self.system_reduced_motion.get();
+            let flow_visible = overview_open
+                && has_working
+                && self.window_focused
                 && self.control_modal.is_none()
                 && !self.confirming_removal()
-                && !self.reduce_motion()
-                && !self.system_reduced_motion.get();
+                && motion_allowed;
             let flow_wake = {
                 let mut flow = self.overview_flow.borrow_mut();
                 if flow_visible && flow.active {
@@ -2247,6 +2355,11 @@ impl AppState {
                         .as_mut()
                         .and_then(|p| p.step_and_sync(clock, false, true, &live).next_wake_at)
                 } else {
+                    if !overview_open || !has_working || !motion_allowed {
+                        flow.active = false;
+                        flow.player = None;
+                        flow.signature = 0;
+                    }
                     None
                 }
             };
@@ -2317,25 +2430,58 @@ impl AppState {
         }
         wake::set_deadline(tx, wake::TOAST, toast_wake);
         // Tabs switched or panes swapped without a layout change still need the right size.
-        let fit_key = (
-            self.config.active_page_id.clone(),
-            self.visible_ids().to_vec(),
-            self.main_width.to_bits(),
-            self.main_height.to_bits(),
-            self.config.font_size.to_bits(),
-            self.config.line_height.to_bits(),
-        );
-        if self.last_fit_key.as_ref() != Some(&fit_key) {
+        let main_w = self.main_width.to_bits();
+        let main_h = self.main_height.to_bits();
+        let font_size = self.config.font_size.to_bits();
+        let line_height = self.config.line_height.to_bits();
+        let fit_unchanged = {
+            let visible = self.visible_ids();
+            self.last_fit_key.as_ref().is_some_and(
+                |(page_id, prev_visible, prev_w, prev_h, prev_font, prev_line)| {
+                    page_id == &self.config.active_page_id
+                        && prev_visible.as_slice() == visible
+                        && *prev_w == main_w
+                        && *prev_h == main_h
+                        && *prev_font == font_size
+                        && *prev_line == line_height
+                },
+            )
+        };
+        if !fit_unchanged {
             // A tab or notification jump can remove the captured divider
             // before pointer-up. Divider paths are local to one split tree.
-            if let Some((_, previous, ..)) = &self.last_fit_key
-                && *previous != fit_key.1
-            {
+            let visible_changed = self
+                .last_fit_key
+                .as_ref()
+                .is_some_and(|(_, previous, ..)| previous.as_slice() != self.visible_ids());
+            if visible_changed {
                 self.tree_divider_start = None;
                 self.divider_start = None;
             }
             self.reapply_terminal_metrics();
-            self.last_fit_key = Some(fit_key);
+            let visible_after = self.visible_ids().to_vec();
+            if let Some((page_id, prev_visible, prev_w, prev_h, prev_font, prev_line)) =
+                &mut self.last_fit_key
+            {
+                if page_id != &self.config.active_page_id {
+                    page_id.clear();
+                    page_id.push_str(&self.config.active_page_id);
+                }
+                *prev_visible = visible_after;
+                *prev_w = main_w;
+                *prev_h = main_h;
+                *prev_font = font_size;
+                *prev_line = line_height;
+            } else {
+                self.last_fit_key = Some((
+                    self.config.active_page_id.clone(),
+                    visible_after,
+                    main_w,
+                    main_h,
+                    font_size,
+                    line_height,
+                ));
+            }
         }
         if let Panel::Settings(form) = &mut self.panel
             && form.tab == crate::manage::SettingsTab::Servers
@@ -2520,5 +2666,94 @@ mod cursor_tests {
         );
         assert!(blink.visible);
         assert_eq!(wake, Some(Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn cursor_blink_pauses_after_idle_timeout_and_resumes_on_activity() {
+        let mut blink = CursorBlink::default();
+        let (changed, wake) = blink.advance(1.0, true);
+        assert!(changed && blink.visible);
+        assert_eq!(wake, Some(Duration::from_millis(500)));
+
+        // Still blinking just before the 10s idle pause boundary (at t = 10.5 -> hidden).
+        let (changed, wake) = blink.advance(10.5, true);
+        assert!(changed && !blink.visible);
+        assert_eq!(wake, Some(Duration::from_millis(500)));
+
+        // At t = 11.0 (10s after start), blink pauses with cursor steadily visible and 0 wakeups.
+        let (changed, wake) = blink.advance(11.0, true);
+        assert!(changed && blink.visible && blink.paused);
+        assert_eq!(wake, None);
+
+        // Repeated idle ticks stay completely silent (0 wakeups, 0 dirty frames).
+        for t in [11.5, 15.0, 60.0] {
+            assert_eq!(blink.advance(t, true), (false, None));
+            assert!(blink.visible && blink.paused);
+        }
+
+        // Input/focus/output activity immediately resumes blinking.
+        blink.note_activity();
+        let (changed, wake) = blink.advance(60.2, true);
+        assert!(!changed && blink.visible && !blink.paused);
+        assert_eq!(wake, Some(Duration::from_millis(500)));
+
+        let (changed, wake) = blink.advance(60.7, true);
+        assert!(changed && !blink.visible);
+        assert_eq!(wake, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn steady_state_poll_dirty_gates_palette_fit_notify_and_overview_flow() {
+        let mut state = AppState::with_config(AppConfig::default());
+        state.add_terminal();
+        let mut tx = Tx::default();
+
+        // Warm up initial poll so scheme, fonts, palette, fit_key, and focus are established.
+        let _ = state.poll(0.0, &mut tx);
+        let initial_palette_rev = state.palette_rev;
+        let initial_palette_sync = state.last_palette_sync;
+        let initial_notify_focus = state.last_notify_focus;
+        assert!(initial_palette_rev >= 1);
+        assert!(initial_palette_sync.is_some());
+        assert!(state.last_fit_key.is_some());
+        assert_eq!(initial_notify_focus, Some((true, state.focused_id())));
+
+        // Let cursor blink pause after 10s of inactivity.
+        let _ = state.poll(10.5, &mut tx);
+        assert!(state.cursor_blink.paused);
+
+        // Steady-state idle poll reports no changes and preserves dirty-gated state.
+        let mut idle_tx = Tx::default();
+        assert!(!state.poll(11.0, &mut idle_tx));
+        assert_eq!(state.palette_rev, initial_palette_rev);
+        assert_eq!(state.last_palette_sync, initial_palette_sync);
+        assert_eq!(state.last_notify_focus, initial_notify_focus);
+
+        // Changing accent advances palette_rev and re-syncs sessions once.
+        state.config.appearance.accent = crate::appearance::Accent::Teal;
+        let _ = state.poll(11.1, &mut tx);
+        assert_eq!(state.palette_rev, initial_palette_rev + 1);
+        assert_ne!(state.last_palette_sync, initial_palette_sync);
+
+        // Overview flow stays inactive when no session is Working.
+        state.switch_control_tab(OverviewTab::Graph);
+        state.overview_flow.borrow_mut().active = true;
+        let _ = state.poll(11.2, &mut tx);
+        assert!(
+            !state.overview_flow.borrow().active,
+            "OVERVIEW_FLOW must stop when no session is Working"
+        );
+
+        // Sending input to the focused terminal resumes cursor blinking on the next poll.
+        state.dismiss_panel();
+        let _ = state.poll(11.3, &mut tx);
+        let _ = state.poll(22.0, &mut tx);
+        assert!(state.cursor_blink.paused);
+        state.focused_session().unwrap().send(b"a".to_vec());
+        let _ = state.poll(22.1, &mut tx);
+        assert!(
+            !state.cursor_blink.paused,
+            "cursor blink must resume immediately on terminal input"
+        );
     }
 }
