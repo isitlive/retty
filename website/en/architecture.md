@@ -10,7 +10,7 @@ Retty concentrates reconnects, paste guards, alert denoising, permission onboard
 | --- | --- | --- |
 | `core/` (`retty-core`) | 5 synchronous control-plane state machines (`HostLifecycleCore`, `PasteUploadCore`, `NotifyCore`, `RecoveryCore`, `PermissionsCore`) | All platforms; **zero I/O, zero threads, zero wall clock (`Instant::now`/`SystemTime::now`), zero UI/daemon deps** |
 | `src/` (`retty`) | Dual-plane Rune desktop UI, Shell adapters, BSP splits, Files, unified error strip, redacted Debug Logs, updater | macOS / Linux / Windows (Windows: local ConPTY + standard SSH) |
-| `daemon/` (`retty-daemon`) | Protocol `23` (`HostMux`, `ViewportGrid`, `SCM_RIGHTS` handoff, read-only `ListDir`, Workspace Blackboard, configurable scrollback), `pty-holder`, `boards` / `outbox` / `cache` / `inbox`, Mesh Relay, CLI | Unix hosts, embedded static musl for Linux servers |
+| `daemon/` (`retty-daemon`) | Protocol `24` (`HostMux`, `0x83` binary delta & `OP_SCROLL v2`, `SCM_RIGHTS` handoff, read-only `ListDir`, Workspace Blackboard WAL & streaming watch, configurable scrollback), `pty-holder`, `boards` / `outbox` / `cache` / `inbox`, Mesh Relay, CLI | Unix hosts, embedded static musl for Linux servers |
 | `vt/` (`retty-vt`) | UI-free VT100/ANSI/OSC parser, soft-wrap reflow, DEC 2026/2027 | All platforms |
 | `net/` (`retty-net`) | URL classification, on-demand SSH forwarding, reverse mixed proxy, Blind Relay, redacted diagnostics | All platforms; **`#![forbid(unsafe_code)]`** |
 

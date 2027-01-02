@@ -1,6 +1,6 @@
 # Retty 实现与验证
 
-当前实现（`v2.10.2`，Daemon 协议 `23`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
+当前实现（`v3.0.0`，Daemon 协议 `24`）落实 [产品设计](design.md) 的三层对象模型与 [架构与状态约束](architecture.md) 的五节点边界。构建与使用入口见 [README](../README.md)。
 
 ---
 
@@ -10,15 +10,15 @@
 | :--- | :--- |
 | **纯核控制面** | `core/src/`（`retty-core`）：`HostLifecycleCore`、`PasteUploadCore`、`NotifyCore`（含聚焦响铃统一路由）、`RecoveryCore`、`PermissionsCore` 五个零 I/O、零墙钟状态机，由 `core/src/contracts.rs` 机械守护。 |
 | **启动与持久化** | `src/app.rs` 恢复活跃工作区与终端；`src/storage.rs` 后台合并写入 `config.json` / `state.json`（同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`），损坏配置文件自动切入临时工作区并拒绝覆写原字节。 |
-| **双模态 UI 与图标** | `src/ui.rs`、`src/ui/tabs.rs`、`src/ui/switcher/`、`src/ui/tools.rs`、`src/ui/tools_network.rs` 实现横向/竖向双模式工作模态（左卡采用双行轻卡片并支持拖宽限位）与全屏三标签控制模态（总览图 + 右侧等高控制卡 / 文件传输 / 设置）；`src/ui/icons.rs` 与 `src/ui/icons/network.rs` 提供 24pt 光学尺寸图标族与精简的 `ProxyIcon` 语义映射。 |
-| **Workspace 共享黑板** | `daemon/src/{board,board_cli}.rs`、`src/board.rs`、`src/ui/{board,markdown}.rs` 实现协议 `23` 工作区黑板（成员自报与编号、公开帖子与静默回执、收件箱、唯一置顶 Task 与点名派发、待命说明一键复制、按帖引用、检索、阻塞或流式监听、归档与导出）及桌面端工作区黑板面板。 |
+| **双模态 UI 与图标** | `src/ui.rs`、`src/ui/tabs.rs`、`src/ui/switcher/`、`src/ui/tools.rs`、`src/ui/tools_network.rs` 实现横向/竖向双模式工作模态（含固定黑板标签与黑板模式终端联动状态点、左卡双行轻卡片与拖宽限位）与全屏三标签控制模态（总览图 + 右侧等高控制卡 / 文件传输 / 设置）；`src/ui/icons.rs` 与 `src/ui/icons/network.rs` 提供 24pt 光学尺寸图标族与全新设计的网络状态图标（直连 / 代理 / 代理异常 / 断连）。 |
+| **Workspace 共享黑板** | `daemon/src/{board,board_cli}.rs`、`src/board.rs`、`src/ui/{board,markdown}.rs`、`core/src/notify.rs` 实现协议 `24` 工作区黑板（CRC32 WAL 原子压缩、流式 `board_watch_stream`、成员 `scope`/`branch`/`cwd` 自报与编号、公开帖子与合并被动回执、收件箱、`@human` 与未认领提醒、唯一置顶 Task 与点名派发、待命说明一键复制、按帖引用、检索、阻塞或流式监听、归档与导出）及工作模态独立固定黑板标签（Pinned Board Tab）。 |
 | **统一报错条与诊断日志** | `src/ui/error_strip.rs` 在顶部居中统一呈现 `active_errors`；`src/debug_log.rs` 与 `net/src/diag.rs` 提供单锁 600 条脱敏内存缓冲、可选 2 MiB 滚动文件日志 `logs/retty.log`（`--debug` / `RETTY_LOG`）及 **设置 → 诊断日志** 报告导出。 |
 | **外观、终端偏好与快捷键** | `src/appearance.rs`、`src/shortcuts.rs`、`src/ui/forms/settings/` 提供主题/字号/行高/光标/滚动速度/滚回深度/`Option as Meta`/词元字符集配置、实时终端预览、分类快捷键自定义与冲突检测；`i18n/app/` 中英文案经 `build.rs` 编译校验。 |
 | **BSP 多页分屏** | `src/split.rs`、`src/app/groups.rs`、`src/app/restore.rs` 实现递归 BSP 分屏树、6 预设可视化 `SplitComposer`、拖拽切分与互换、单窗格放大及比例持久化。 |
-| **终端引擎与输入** | `vt/`（`retty-vt`）、`src/terminal.rs`、`src/app/input.rs`、`src/interact.rs`、`src/render.rs`、`src/history.rs` 实现软折行重排、可配置 `500–100,000` 行滚回、IME 预编辑、Kitty/iTerm2/Sixel 内联图片、OSC 8/52/133/7501、DEC 2026/2027 与增量网格渲染缓存。 |
+| **终端引擎与输入** | `vt/`（`retty-vt`）、`src/terminal.rs`、`src/app/input.rs`、`src/interact.rs`、`src/render.rs`、`src/history.rs` 实现零唤醒空载调度、后台线程 Direct PTY 解析、零拷贝 `row_gen` 网格渲染与矢量方框/块元素绘制、单遍软折行重排、可配置 `500–100,000` 行滚回、IME 预编辑、Kitty/iTerm2/Sixel 原始 PNG/JPEG 透传内联图片、OSC 8/52/133/7501 与 DEC 2026/2027。 |
 | **远端部署与组件运维** | `src/deploy.rs`、`src/hosts.rs`、`src/hosts/components.rs` 复用 SSH 探测架构与组件状态，自动上传内嵌双架构静态 musl `retty-daemon`（SHA-256 校验 + `--ensure [--restart]` 平滑替换主控核心）；总览机器控制卡支持 `retty-daemon` 巡检、重装与卸载。 |
-| **网络转发、混合代理与 Mesh** | `net/`（`#![forbid(unsafe_code)]`）实现链接重写、按需端口转发、反向混合代理（HTTP/CONNECT、SOCKS5、SOCKS4a + 系统代理接力）与 Blind Relay / Mesh。 |
-| **双向文件与剪贴板** | `src/inbox/`、`src/upload.rs`、`src/paste.rs` 与 `daemon/src/{transfer,cache,cli}.rs` 实现只读目录浏览、断点续传下载、多机广播上传（`rsync`/`scp`/SSH stdin）、SHA-256 收据与 `PasteGuard` 远端粘贴上传。 |
+| **网络转发、混合代理与 Mesh** | `net/`（`#![forbid(unsafe_code)]`）实现链接重写、按需端口转发、HTTP/1.1 keep-alive 连接池与 DNS 缓存反向混合代理（HTTP/CONNECT、SOCKS5、SOCKS4a + 系统代理接力）、零空载唤醒 Blind Relay / Mesh 与高速 `mesh exec`。 |
+| **双向文件与剪贴板** | `src/inbox/`、`src/upload.rs`、`src/paste.rs` 与 `daemon/src/{transfer,cache,cli}.rs` 实现只读目录浏览、BDP 慢启动与 256 KiB 缓冲并发断点续传下载（同盘硬链接导出）、多机广播上传（`rsync`/`scp`/SSH stdin）、SHA-256 收据与 `PasteGuard` 远端粘贴上传。 |
 | **批量导入与托盘** | `src/import.rs` 离线解析 `~/.ssh/config`（含 `Include`）与粘贴地址并去重；`src/tray.rs` 驱动原生状态栏摘要菜单。 |
 
 ---
@@ -26,7 +26,7 @@
 ## 2. 自动化验证矩阵
 
 ### 日常与 CI 统一入口（`./scripts/check.sh`）
-单条命令串联以下全部门禁（`v2.10.2` 全绿）：
+单条命令串联以下全部门禁（`v3.0.0` 全绿）：
 1. `cargo fmt --all -- --check`
 2. `python3 -I -m unittest discover -s scripts -p 'test_*.py' -v`（12 项脚本单测：版本门禁、Homebrew Cask 渲染、Rune 上游同步与二分）
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`

@@ -46,7 +46,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # 安装指定版本
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v2.10.2
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v3.0.0
 
 # 卸载 Retty.app 与 CLI 软链（不删除配置、文件传输记录或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -58,8 +58,8 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --unin
 
 | Mac | 校验命令 |
 | --- | --- |
-| Apple 芯片 | `shasum -a 256 -c Retty-2.10.2-arm64.dmg.sha256` |
-| Intel | `shasum -a 256 -c Retty-2.10.2-x86_64.dmg.sha256` |
+| Apple 芯片 | `shasum -a 256 -c Retty-3.0.0-arm64.dmg.sha256` |
+| Intel | `shasum -a 256 -c Retty-3.0.0-x86_64.dmg.sha256` |
 
 确认输出为 `OK` 后，打开磁盘映像，将 `Retty.app` 拖入「应用程序」。当前版本使用本地签名，未经过 Apple 公证。如果首次打开提示无法验证开发者，请先确认下载来源和校验结果，再运行以下命令。
 
@@ -77,8 +77,8 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
-  sha256sum -c retty_2.10.2_amd64.deb.sha256
-  sudo apt install ./retty_2.10.2_amd64.deb
+  sha256sum -c retty_3.0.0_amd64.deb.sha256
+  sudo apt install ./retty_3.0.0_amd64.deb
   ```
 - **通用发行版（`.tar.gz`）**：
   ```bash
@@ -98,7 +98,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 在 PowerShell 中计算安装包的 SHA-256 值，与同名 `.sha256` 文件中的值核对。两者一致后再安装。
 
 ```powershell
-Get-FileHash .\Retty-2.10.2-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-3.0.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info 自动更新与调试启动
@@ -116,7 +116,7 @@ retty --debug            # 开启文件级脱敏诊断日志（logs/retty.log）
 
 1. **打开即进入工作模态**：首次启动自动打开本机终端，独享 100% 窗口宽度。
 2. **连接远端服务器**：按 `⌘ Shift O`（Linux / Windows `Ctrl Shift O`）或按 `⌘ K`（`Ctrl Shift K`）进入控制模态「总览」，点击 **+ 连接机器**，或在 **设置 → 服务器** 从 `~/.ssh/config`（自动解析 `Include`）批量导入。
-3. **自动部署与机器控制**：首次连接 Linux 服务器时，Retty 自动校验并上传内嵌的静态 musl `retty-daemon`（协议 `23`）。在总览中选中远端机器卡即可管理延迟曲线、端口转发与网络共享开关（展开 **连接详情** 可查看和重装/卸载远端组件）；选中工作区卡可查看配置与 **工作区黑板**。
+3. **自动部署与机器控制**：首次连接 Linux 服务器时，Retty 自动校验并上传内嵌的静态 musl `retty-daemon`（协议 `24`，兼容 `20–23`）。在总览中选中远端机器卡即可管理延迟曲线、端口转发与网络共享开关（展开 **连接详情** 可查看和重装/卸载远端组件）；选中工作区卡可调整配置并开启 **黑板模式**（在工作模态固定显示专属黑板标签）。
 4. **自由分屏与双模式标签栏**：在工作模态中按 `⌘ D` / `⌘ Shift D`（Linux / Windows `Ctrl Shift D` / `Ctrl Alt D`）向右或向下直接分屏，或使用分屏编排器一键应用预设布局；在 **设置 → 外观** 中可随时切换横向顶栏或左侧竖向双卡片侧栏。
 5. **双向文件传输与 CLI 协作**：按 `⌘ Shift I`（Linux `Ctrl Shift I`）打开控制模态「文件传输」浏览远端目录或上传下载；远端脚本与 Agent 可直接运行 `retty board show`、`retty send ./report.pdf` 或 `retty context --json`。
 

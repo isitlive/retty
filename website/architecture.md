@@ -10,7 +10,7 @@ Retty 将重连、粘贴保护、通知、权限引导与主机代际决策集�
 | --- | --- | --- |
 | `core/`（`retty-core`） | 5 大纯同步控制面状态机（`HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `PermissionsCore`） | 全平台；**零 I/O、零线程、零墙钟（`Instant::now`/`SystemTime::now`）、零 UI/daemon 依赖** |
 | `src/`（`retty`） | Rune 双模态桌面客户端、Shell 适配器、BSP 分屏、文件收发箱、统一报错条与脱敏诊断日志、自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH） |
-| `daemon/`（`retty-daemon`） | 协议 `23`（`HostMux` / `ViewportGrid` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace 共享黑板 / 可配置滚回）、`pty-holder`、`boards` / `outbox` / `cache` / `inbox`、Mesh Relay 与 CLI | Unix 主机，内嵌静态 musl 部署至 Linux 服务器 |
+| `daemon/`（`retty-daemon`） | 协议 `24`（`HostMux` / `0x83` 二进制增量帧与 `OP_SCROLL v2` / `SCM_RIGHTS` 热接管 / 只读 `ListDir` / Workspace 共享黑板 WAL 与流式订阅 / 可配置滚回）、`pty-holder`、`boards` / `outbox` / `cache` / `inbox`、Mesh Relay 与 CLI | Unix 主机，内嵌静态 musl 部署至 Linux 服务器 |
 | `vt/`（`retty-vt`） | VT100/ANSI/OSC 解析器、软折行重排、DEC 2026/2027 | 全平台；零 UI 依赖 |
 | `net/`（`retty-net`） | URL 识别与重写、按需端口转发、反向混合代理、Blind Relay 与脱敏诊断日志 | 全平台；**`#![forbid(unsafe_code)]`** |
 

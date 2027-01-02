@@ -18,11 +18,11 @@ hero:
 
 features:
   - title: Survive disconnects and live upgrades
-    details: Automatically deploys an embedded static musl daemon (Protocol 23) over SSH on Linux. Dual-process isolation keeps shells, directories, and up to 100k lines of scrollback alive.
+    details: Automatically deploys an embedded static musl daemon (Protocol 24, backwards-compatible with 20–23) over SSH on Linux. Dual-process isolation and binary delta frames keep shells, directories, and up to 100k lines of scrollback alive.
     link: /en/guide/remote-daemon
     linkText: Remote sessions
   - title: Dual-plane workspace, vertical tabs & blackboard
-    details: Switch between a full-width top bar or a resizable left vertical sidebar card with recursive BSP splits. Press ⌘K for Overview, Workspace Blackboard, Files, and Settings.
+    details: Switch between a full-width top bar or a resizable left vertical sidebar card with a pinned Workspace Blackboard tab and recursive BSP splits. Press ⌘K for Overview, Files, and Settings.
     link: /en/guide/workspace
     linkText: Organize your workspace
   - title: Forwarding, network sharing & Mesh

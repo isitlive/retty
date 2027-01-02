@@ -80,23 +80,26 @@ def run(tmp):
         assert snapshot()["human_unread"] == 2
 
         # Centers in a 1280 × 800 window with one workspace and one shell.
-        ui.click(30, 22)
+        # Click the Work Mode board unread badge to enable Board Mode and open the
+        # standalone pinned Board Tab directly.
+        wait_for(lambda: snapshot()["human_unread"] == 2, "initial human unread")
         ui.capture("board-overview")
-        ui.click(545, 403)
-        ui.click(1008, 120)
+        ui.click(244, 22)  # Work Mode board badge -> pinned Board Tab (For me)
+        ui.click(85, 104)  # All posts
         ui.capture("board-posts")
-        ui.click(85, 190)  # For me (explicit @human mentions only)
+        ui.click(85, 140)  # For me (explicit @human mentions only)
+        ui.click(455, 74)  # All @me (keeps #5 visible after marking read)
         assert snapshot()["human_unread"] == 2
         ui.capture("board-inbox")
-        ui.click(584, 418)  # Mark #5 read manually
+        ui.click(584, 368)  # Mark #5 read manually
         wait_for(lambda: snapshot()["human_unread"] == 1, "mark #5 read")
-        ui.click(480, 358)  # Jump from #5 ref to #3 (must NOT auto-ack #3)
+        ui.click(480, 308)  # Jump from #5 ref to #3 (must NOT auto-ack #3)
         ui.capture("board-jump")
         assert snapshot()["human_unread"] == 1
-        ui.click(584, 228)  # Mark #3 read manually
+        ui.click(584, 178)  # Mark #3 read manually
         wait_for(lambda: snapshot()["human_unread"] == 0, "mark #3 read")
         assert [m["seq"] for m in snapshot()["messages"] if m.get("read_by")] == [3, 5]
-        ui.click(430, 228)  # Reply to #3
+        ui.click(430, 178)  # Reply to #3
         ui.type_text("review ready")
         board("post", "--to", "human", "--body", "A new post during editing")
         ui.capture("board-drafting")
@@ -110,15 +113,15 @@ def run(tmp):
 
         # Copy the shared standby prompt, then paste it into an isolated task to
         # verify its actual clipboard payload without invoking an external agent.
-        ui.click(85, 342)  # Agent setup
+        ui.click(85, 294)  # Agent setup
         ui.capture("board-setup")
-        ui.click(600, 192)  # Copy standby prompt
+        ui.click(600, 142)  # Copy standby prompt
         wait_for(ui.clipboard_ready, "standby prompt on clipboard")
-        ui.click(85, 268)  # Task
+        ui.click(85, 220)  # Task
         ui.capture("board-task")
-        ui.click(1080, 152)  # Edit or assign
+        ui.click(1080, 102)  # Edit or assign
         ui.capture("board-editor")
-        ui.click(520, 320)
+        ui.click(520, 270)
         ui.keys("Control_L", "a")
         ui.keys("Control_L", "v")
         ui.capture("board-prompt-paste")
@@ -126,15 +129,15 @@ def run(tmp):
         wait_for(lambda: snapshot()["latest_seq"] == 8, "silent task save")
         silent = snapshot()
         prompt = silent["task"]["body"]
-        assert "RETTY_CLI" in prompt and "inbox" in prompt and "paused" in prompt, prompt
+        assert "RETTY_CLI" in prompt and "board wait" in prompt and "paused" in prompt, prompt
         assert len(silent["messages"]) == 5
-        ui.click(85, 268)  # Task
-        ui.click(1080, 152)  # Edit or assign
-        ui.click(520, 320)
+        ui.click(85, 220)  # Task
+        ui.click(1080, 102)  # Edit or assign
+        ui.click(520, 270)
         ui.keys("Control_L", "a")
         ui.type_text("check the files")
         ui.capture("board-edit-dispatch")
-        ui.click(485, 598)  # The one live agent assignee chip
+        ui.click(485, 586)  # The one live agent assignee chip
         ui.capture("board-assignee")
         ui.click(1080, 766)  # Save and assign
         wait_for(lambda: snapshot()["latest_seq"] == 9, "targeted task save")
@@ -151,7 +154,7 @@ def run(tmp):
         assert quiet_post["to"] == [] and quiet_post["body"] == "A quiet public discussion note", quiet_post
         assert snapshot()["human_unread"] == unread_before_quiet_post
         ui.capture("board-dispatched")
-        ui.click(30, 22)
+        ui.keys("Control_L", "Shift_L", "bracketright")  # Return from pinned Board Tab to shell
         print("PASS  standby clipboard, silent task edit and addressed assignment")
 
         def receive():
@@ -172,7 +175,7 @@ def run(tmp):
 
         batch = receive()
         ui.capture("board-horizontal")
-        ui.click(244, 22)  # Badge beside the workspace switch
+        ui.click(286, 22)  # File badge beside the board badge and workspace switch
         ui.capture("board-files")
         assert not any(p.exists() for p in batch.values())
         ui.click(30, 22)

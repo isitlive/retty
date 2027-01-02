@@ -18,11 +18,11 @@ hero:
 
 features:
   - title: 关窗不掉线，升级不断连
-    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 23），双进程隔离保留活跃 Shell、目录与最高 10 万行滚回历史。
+    details: 首次 SSH 连接自动部署内嵌静态 musl daemon（协议 24，兼容 20–23），双进程隔离与二进制差分帧保留活跃 Shell、目录与最高 10 万行滚回历史。
     link: /guide/remote-daemon
     linkText: 了解远端托管
   - title: 双模态工作区、双模式标签与黑板
-    details: 工作模态支持横向顶栏或左侧竖向双卡片侧栏、任意递归 BSP 分屏与 6 种预设；按 ⌘K 进入控制模态管理总览、工作区共享黑板、文件传输与设置。
+    details: 工作模态支持横向顶栏或左侧竖向双卡片侧栏、固定工作区黑板标签、任意递归 BSP 分屏与 6 种预设；按 ⌘K 进入控制模态管理总览、文件传输与设置。
     link: /guide/workspace
     linkText: 管理工作区
   - title: 自动转发、网络共享与 Mesh

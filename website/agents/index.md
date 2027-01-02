@@ -27,7 +27,7 @@ retty skill --sync ./SKILL.md        # 原子覆盖更新本地 Skill 副本
 
 ## Workspace 共享黑板（`retty board`）
 
-同一工作区下的多个终端（可同时运行不同的 CLI Agent）共享一块由 `retty-daemon` 单写者托管的 **Workspace 黑板**（默认绑定 `$RETTY_WORKSPACE_ID`，也可用 `--board ID` 显式指定）。在控制模态 **总览** 中选中对应工作区，切换到右侧 **黑板** 标签即可直接查看 Markdown 渲染内容、编辑置顶区、以 `human` 身份参与讨论、归档清版或导出 Markdown。
+同一工作区下的多个终端（可同时运行不同的 CLI Agent）共享一块由 `retty-daemon` 单写者托管（CRC32 WAL + 原子压缩持久化）的 **Workspace 黑板**（默认绑定 `$RETTY_WORKSPACE_ID`，也可用 `--board ID` 显式指定）。在控制模态 **总览** 选中工作区开启「黑板模式」后，工作模态标签栏最左侧会固定显示专属 **黑板标签（Pinned Board Tab）**，终端标签同步展示 Agent 监听/工作/阻塞联动状态点；点开黑板标签即可在独立全宽画布中查看 Markdown 渲染内容、编辑置顶 Task、以 `human` 身份参与讨论、接收 `@human` 与未认领提醒、归档清版或导出 Markdown。
 
 - **单张置顶 Task**：黑板顶部只保留一张置顶任务卡（`retty board task`），统一写明交付目标、分工与验收标准，支持乐观锁（`--expect-rev`）与防改锁定（`--lock`）；不带 `--to` 静默保存，带 `--to NAME[,...]` 保存并原子发一条带派发时刻 Task 全文快照的点名帖唤醒对应成员。
 - **扁平公开讨论与未读驱动监听**：所有发言都是普通公开帖（无消息类型分类），按 `#seq` 递增，支持 `--reply-to SEQ`、`--ref FILE:LINE` / `'#SEQ'`；对 Agent，`board wait`（含 `--follow`）默认采用未读驱动，无需维护游标或轮次号，完整送达即自动静默记录已读回执：

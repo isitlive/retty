@@ -14,7 +14,7 @@ Retty strictly separates terminal use from cross-machine management so there is 
 Control Mode **Overview** displays online machines, workspaces, and terminals as a clean 3-tier tree:
 
 - The active Work Mode path (`Machine ↔ Workspace ↔ Focused Terminal`) uses calm monochrome elevation cues;
-- Workspace cards can be **dragged up or down directly to reorder**; clicking a workspace opens a dual-tab right inspector for **Settings** (name, root dir, env vars, startup commands) and **Blackboard** (single pinned Task dispatch, public discussion & human inbox, silent read receipts, member status cards, copyable standby prompt, archiving/reset, and Markdown export);
+- Workspace cards can be **dragged up or down directly to reorder**; clicking a workspace opens its right inspector for **Settings** (name, root dir, env vars, startup commands) and a **Board Mode** toggle—enabling Board Mode pins a standalone **Board Tab** at the start of Work Mode's tab bar (full-width canvas for single pinned Task dispatch, public discussion & human inbox, silent read receipts, `@human` & unpicked alerts, member status cards, copyable standby prompt, archiving/reset, and Markdown export) with live agent linkage dots on terminal tabs;
 - Hovering a node reveals a `+` action to grow a workspace or terminal in place, while `+ Connect machine` and a collapsible **Offline** list sit neatly at the bottom of column 1;
 - Clicking any remote machine card (or pressing `⌘ Shift B` / `Ctrl Alt B` from Work Mode) opens a full-height, resizable **right-side machine inspector** focused on everyday controls:
   - Live latency chart and 3-tier coloring (`< 50 ms` green / `50–120 ms` amber / `≥ 120 ms` red);

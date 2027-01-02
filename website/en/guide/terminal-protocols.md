@@ -23,7 +23,7 @@ Startup and probe sequences have been verified against **Claude Code**, **Codex 
 
 ### Configurable Terminal Preferences
 
-Available under **Settings → Appearance** and **More preferences**, applying consistently to local PTYs and remote Protocol `23` daemons:
+Available under **Settings → Appearance** and **More preferences**, applying consistently to local PTYs and remote Protocol `24` daemons:
 
 - **Scrollback depth (`scrollback_lines`)**: default `4,000` lines, configurable from `500` to `100,000` (passed to remote hosts via Protocol `21+` `Request::Create { scrollback }`).
 - **Scroll speed (`scroll_lines`)**: `1–20` lines per wheel notch (default `3`); synthetic TUI mouse/alternate-scroll steps are capped at 200 per event to prevent floods.

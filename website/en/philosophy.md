@@ -8,7 +8,7 @@ Retty has one clear focus: **a native, cross-machine, persistent terminal worksp
 
 ### 1. Persistent cross-machine sessions with zero remote setup
 
-The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune) for native GPU rendering—no Electron and no WebView. When connecting to a Linux host over SSH, Retty reuses your system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` / `aarch64`, Protocol `23`):
+The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune) for native GPU rendering—no Electron and no WebView. When connecting to a Linux host over SSH, Retty reuses your system OpenSSH and uploads an embedded static musl `retty-daemon` (`x86_64` / `aarch64`, Protocol `24`):
 
 - **Zero remote prerequisites**: no Rust toolchain, no `root`, no `systemd` service, and no edits to `.bashrc` or `.zshrc`;
 - Listens only on a private Unix socket under `~/.retty/remote/` with no public TCP ports;
@@ -18,8 +18,8 @@ The desktop app is built with Rust and [Rune](https://github.com/anomalyco/rune)
 
 Stay focused when typing and manage everything cleanly when switching context:
 
-- **Work Mode (Use Plane)** defaults to a full-width top tab bar (or an optional resizable vertical left sidebar card) with arbitrary recursive BSP splits and a visual 6-preset split composer;
-- **Control Mode (Control Plane)** consolidates the Overview graph, Workspace Blackboard, read-only remote file browsing, SHA-256 verified file transfers, Settings, and redacted Debug Logs into one full-screen surface that never disturbs background terminal focus.
+- **Work Mode (Use Plane)** defaults to a full-width top tab bar (or an optional resizable vertical left sidebar card) with an opt-in pinned Workspace Blackboard tab, arbitrary recursive BSP splits, and a visual 6-preset split composer;
+- **Control Mode (Control Plane)** consolidates the Overview graph, read-only remote file browsing, SHA-256 verified file transfers, Settings, and redacted Debug Logs into one full-screen surface that never disturbs background terminal focus.
 
 ### 3. One stateless interface for scripts and CLI agents
 

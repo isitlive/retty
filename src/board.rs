@@ -3,7 +3,9 @@
 //! All daemon I/O runs off the UI thread with monotonic generation guards so stale
 //! responses from previously active workspaces are silently discarded.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]

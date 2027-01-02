@@ -63,6 +63,7 @@ pub(super) fn dedup_remote_program<'a>(
 
 /// At-a-glance Board Mode linkage status shown on each Terminal Tab when Board Mode is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum BoardLinkageStatus {
     /// Actively parked on `retty board wait` (`member.waiting == true`).
     Listening,
@@ -142,6 +143,7 @@ fn board_linkage_visuals(ui: &Ui, status: BoardLinkageStatus) -> (rune::Color, &
     }
 }
 
+#[cfg(unix)]
 fn board_linkage_dot(ui: &Ui, status: BoardLinkageStatus, key: String) -> El {
     let (color, label) = board_linkage_visuals(ui, status);
     let diameter = match status {
@@ -454,7 +456,7 @@ pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
 fn tab_tooltip_for_members(
     ui: &Ui,
     state: &AppState,
-    page_id: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] page_id: &str,
     members: &[usize],
     signal: Option<(SignalBadge, usize)>,
     board_mode: bool,

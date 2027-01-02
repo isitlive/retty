@@ -929,6 +929,7 @@ impl AppState {
         {
             return false;
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut passive_changed = false;
         #[cfg(unix)]
         {

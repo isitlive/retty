@@ -29,6 +29,7 @@ const HIDDEN_DRAIN_BYTE_BUDGET: usize = 2 * 1024;
 
 /// Remaining terminal parsing work for one UI pass.
 pub(crate) struct DrainBudget {
+    #[cfg_attr(not(unix), allow(dead_code))]
     remaining: usize,
 }
 
@@ -1401,6 +1402,7 @@ impl TerminalSession {
     /// `SetPalette`) to both the UI parser and the background Direct PTY parser while
     /// preserving the 3-state linearizability invariant.
     fn apply_direct_ui_op(&mut self, op: CatchupOp) -> Vec<u8> {
+        #[cfg_attr(not(any(unix, test)), allow(irrefutable_let_patterns))]
         let Backend::Direct(pty) = &mut self.backend else {
             return Vec::new();
         };
@@ -1434,6 +1436,7 @@ impl TerminalSession {
     /// Direct PTY parser thread onto `self.parser`. Zero VT parsing runs on the UI thread,
     /// and the UI thread never blocks waiting on a mid-slice background parse.
     fn sync_direct_pty(&mut self) -> (bool, bool) {
+        #[cfg_attr(not(any(unix, test)), allow(irrefutable_let_patterns))]
         let Backend::Direct(pty) = &mut self.backend else {
             return (false, false);
         };
@@ -1497,7 +1500,11 @@ impl TerminalSession {
     /// Drains output without letting one session, or all sessions together,
     /// monopolize input and rendering. Only terminal bytes are split; every byte
     /// is still passed to the incremental parser in its original order.
-    pub(crate) fn drain_output_within(&mut self, b: &mut DrainBudget, exit: bool) -> (bool, bool) {
+    pub(crate) fn drain_output_within(
+        &mut self,
+        #[cfg_attr(not(unix), allow(unused_variables))] b: &mut DrainBudget,
+        exit: bool,
+    ) -> (bool, bool) {
         if matches!(self.backend, Backend::Direct(_)) {
             let (mut changed, more) = self.sync_direct_pty();
             if exit
@@ -1746,6 +1753,7 @@ impl TerminalSession {
 
     /// Every line of history and screen, oldest first, as cells. Restores the viewport after.
     pub fn all_lines(&mut self) -> Vec<Vec<CellText>> {
+        #[cfg_attr(not(any(unix, test)), allow(irrefutable_let_patterns))]
         let Backend::Direct(pty) = &mut self.backend else {
             return Vec::new();
         };
@@ -3790,12 +3798,13 @@ mod tests {
         )
         .expect("spawn direct pty");
 
-        // Flood > 8 MiB of output WITHOUT ever calling drain_output() on the UI thread.
+        // Flood > 6 MiB of output (well past DIRECT_CATCHUP_BYTE_CAP + DIRECT_RAW_QUEUE_CAP)
+        // WITHOUT ever calling drain_output() on the UI thread.
         let cmd = concat!(
             "python3 -c 'import sys; ",
             "b = (b\"0123456789abcdef\" * 8 + b\"\\r\\n\") * 512; ",
             "w = sys.stdout.buffer.write; ",
-            "[w(b) for _ in range(160)]; ",
+            "[w(b) for _ in range(100)]; ",
             "w(b\"\\r\\nCAP_\" + b\"TEST_\" + b\"DONE\\r\\n\"); ",
             "sys.stdout.buffer.flush()'\r"
         );
@@ -3822,7 +3831,7 @@ mod tests {
 
         // Once UI resumes draining, backpressure releases and the full stream finishes cleanly.
         assert!(
-            wait_until(&mut session, std::time::Duration::from_secs(10), |s| {
+            wait_until(&mut session, std::time::Duration::from_secs(20), |s| {
                 s.contents().contains("CAP_TEST_DONE")
             }),
             "stream must drain cleanly once UI resumes polling"

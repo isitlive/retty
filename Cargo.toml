@@ -14,7 +14,7 @@ default-members = [".", "daemon"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "2.10.2"
+version = "3.0.0"
 license = "MIT"
 
 [profile.release]

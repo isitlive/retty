@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `2.10.2`，Daemon 协议 `23`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `3.0.0`，Daemon 协议 `24`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -58,7 +58,7 @@ flowchart TB
   DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
   subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Blind Relay)"]
-    Daemon["4. Retty Daemon (daemon/ · 协议 23 · pty-holder 进程池)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 24 · pty-holder 进程池)"]
     DaemonDB["Daemon 持久化目录 (outbox · boards · cache · inbox · relay.json)"]
   end
 
@@ -73,7 +73,7 @@ flowchart TB
 
   DiskIO -- "唯一写者" --> DeskDB
   HostRT <-- "SSH ControlMaster / 独立 Forward & 反向代理通道" --> Daemon
-  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 23)" --> Daemon
+  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 24)" --> Daemon
   TermRT <-- "ViewportGrid 脏行帧 / 二进制 Input" --> Daemon
 
   Daemon -- "唯一写者" --> DaemonDB
@@ -184,9 +184,9 @@ stateDiagram-v2
 - **BSP 递归分屏**：[`src/split.rs`](../src/split.rs) 以不可变二叉树维护任意切分与比例，支持拖拽边缘重切/交换与 6 种预设的图形化编排器（`SplitComposer`）。
 - **统一报错条与脱敏诊断日志**：所有错误统一汇入 `AppState::active_errors`，在屏幕上方居中以 [`src/ui/error_strip.rs`](../src/ui/error_strip.rs) 渲染（按来源去重、支持单条/全部关闭与一键复制/查看日志）；[`src/debug_log.rs`](../src/debug_log.rs) 维护单锁 600 条脱敏内存环形缓冲与可选后台单线程轮转日志 `<config_dir>/logs/retty.log`（受 `AppConfig::debug_log` / `--debug` / `RETTY_LOG` 控制），并在 **设置 → 诊断日志** 提供筛选与脱敏诊断报告导出。
 
-### 3.7 协议 23、反向混合代理网络共享与无状态 CLI
+### 3.7 协议 24、反向混合代理网络共享与无状态 CLI
 
-- **Daemon 协议 23** 提供 Workspace 共享黑板控制面（`BoardShow`、`BoardRead`、`BoardSearch`、`BoardTask`、`BoardPost`、`BoardWait`、`BoardControl`、`BoardStatus`、`BoardWatch`、`BoardAck`），按 `$RETTY_WORKSPACE_ID` 隔离在 `<socket>.boards/<id>/board.json` 单写者持久化，收敛为单张置顶 Task（CAS 版本号、可选 `--lock` 与 `--to` 原子派发）+ 扁平公开消息流（可选 `--reply-to` 因果链与 `--ref`）、全库检索/爬楼原语及零轮询事件推送等待；`retty skill` 新增 `--check VER` 与 `--sync FILE` 支持 Agent 按需自检与原子刷新本地 Skill 副本。延续协议 `21` 的可配置滚回，`retty-daemon --ensure --restart <sock>` 原地替换主控进程并保留 `pty-holder` 现场。
+- **Daemon 协议 24** 在兼容协议 `20–23` 守护进程的基础上，引入 `0x83` 二进制增量画面帧、`ViewportGrid` `OP_SCROLL v2` 硬件级滚动移位、`0x87` `MuxCredit` 流控信用帧、二进制 `SnapshotGrid` 快照与原始 PNG/JPEG 内联图片透传；Workspace 共享黑板控制面（`BoardShow`、`BoardRead`、`BoardSearch`、`BoardTask`、`BoardPost`、`BoardWait`、`BoardControl`、`BoardStatus`、`BoardWatch`、`BoardWatchStream`、`BoardAck`）按 `$RETTY_WORKSPACE_ID` 隔离在 `<socket>.boards/<id>/board.json`（配合 CRC32 帧化 WAL 与原子压缩）单写者持久化，收敛为单张置顶 Task（CAS 版本号、可选 `--lock` 与 `--to` 原子派发）+ 扁平公开消息流（可选 `--reply-to` 因果链与 `--ref`）、成员 `scope`/`branch`/`cwd` 上报、全库检索/爬楼原语及零轮询流式事件推送；`retty skill` 支持 `--check VER` 与 `--sync FILE` 按需自检与原子刷新本地 Skill 副本。延续协议 `21` 的可配置滚回，`retty-daemon --ensure --restart <sock>` 原地替换主控进程并保留 `pty-holder` 现场。
 - **成员身份**按工作区分配，终端创建、自报与手动改名在公开守护进程中串行分配编号，再将名称同步到拥有会话的 `pty-holder`。终端帧携带名称、手动标记和 Agent 活跃状态。发帖时把在线收件人的会话 ID 和原始点名一起保存，回执也绑定会话。热重启或复用旧号都不改变已投递帖子的归属。
 - **黑板实时更新**使用 `BoardSnapshot.live_revision` 追踪消息、成员和回执变化。公开讨论按 `to` 决定提醒范围，收件箱在分页前筛选。对 Agent，`BoardWait` 默认未读驱动（省略 `after` 时自动投递未读并静默跨过清版/归档，无需维护游标或 `epoch`；显式 `after` 保留给 `tail`、`human` 和历史重放），完整消息经 `BoardWait`、`BoardRead`（非 `--index`、非归档）或 `inbox` 送达时被动静默写入 `read_by`（回执上限已满时不阻塞投递）；对桌面端 `human`，仍由 `BoardAck` 按 `epoch` 和明确编号写入（回复随发帖一起确认原帖）。回执通过同一 `board.json` 单写者持久化，不增加消息序号或唤醒 `BoardWait`。`pause`/`resume`/`done` 仅更新 `lifecycle` 状态并唤醒监听者，不再向公开消息流写入系统消息（历史遗留系统记录仍兼容校验）；`done` 同时禁止发帖与修改 Task。
 - **成员和桌面订阅**由 daemon 按工作区与真实运行中的会话关联。`BoardStatus` 存放本轮内存自报，昵称变更保留本轮各段消息对应的旧称。切换工作区、关闭面板或查看归档时释放 `BoardWatch`。连续版本直接推送成员或回执，错过版本时重新读取快照。桌面用工作区和请求代次丢弃迟到事件，重连时重新读取基线。底层保留 `epoch` 并在清版或归档时递增：跨轮回复、桌面编辑、确认和显式游标拼接继续校验轮次，但 Agent 工作流与 CLI 文本输出不暴露 `epoch`。
@@ -203,7 +203,7 @@ stateDiagram-v2
 | [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的五个控制面状态机 | 全平台 |
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发、反向混合代理、Blind Relay / Mesh 与脱敏诊断日志 | 全平台 |
-| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `23` 会话守护进程、`pty-holder` 进程池、`HostMux`、Workspace 黑板、`outbox`/`cache`/`inbox`、Mesh 中继、CLI 与 Skill 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `24` 会话守护进程、`pty-holder` 进程池、`HostMux`、Workspace 黑板、`outbox`/`cache`/`inbox`、Mesh 中继、CLI 与 Skill 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
 ---
 
@@ -214,7 +214,7 @@ stateDiagram-v2
 | **1. Core 边界契约（毫秒级）** | [`core/src/contracts.rs`](../core/src/contracts.rs) | 五个纯核的状态迁移、版本栅栏、聚焦响铃策略、虚拟时钟边界与兄弟零串扰 | `cargo test --locked -p retty-core` |
 | **2. Daemon 存储与安全契约** | [`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | 待发文件队列路径穿越拦截、SHA-256 完整性校验、兄弟传输隔离，以及 Workspace 黑板路径安全、损坏免疫、跨工作区隔离与零轮询 `wait` 唤醒契约 | `cargo test --locked -p retty-daemon --test contracts` |
 | **3. Shell、架构纯度与叠加模态（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs)、[`src/tests/layout_audit.rs`](../src/tests/layout_audit.rs) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 单写者与零厂商硬编码、损坏 `config.json` 保护、叠加模态零 PTY 泄漏、真实 daemon OSC 隔离与升级代际、全视图布局审计与 `ddmin` 随机操作回归 | `cargo test --locked -p retty --bin retty tests::contracts::` |
-| **4. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 23/图形解析 `cargo-fuzz` 与真实尺度测试、Mesh 三节点路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `./scripts/check.sh`、`sh scripts/test-ssh.sh` |
+| **4. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 24/图形解析 `cargo-fuzz` 与真实尺度测试、Mesh 三节点路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32 接缝回归 | `./scripts/check.sh`、`sh scripts/test-ssh.sh` |
 
 ---
 

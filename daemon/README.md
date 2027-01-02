@@ -13,7 +13,7 @@
 | `src/lib.rs` | 公开 API、默认 socket 路径（优先 `$XDG_RUNTIME_DIR/retty/daemon.sock`，回退 `$HOME/.retty/daemon.sock`）、`run_service`（双进程）与 `run_blocking`（单进程嵌入）。 |
 | `build.rs` | 对 `daemon/` 源码与根 `Cargo.lock` 计算跨架构确定性构建指纹 `RETTY_BUILD_FINGERPRINT`。 |
 | `src/main.rs` | 独立进程入口：`--socket PATH`、`--ensure [--restart] PATH`、`--version`、`--help`，以及共享的 CLI 子命令与内部 `--pty-holder`。 |
-| `src/protocol.rs` | 控制面协议（当前 `PROTOCOL_VERSION = 23`）、消息编解码、帧长度上限、二进制 `Input`（`0x82`）与 `ViewportGrid` 脏行编码。 |
+| `src/protocol.rs` | 控制面协议（当前 `PROTOCOL_VERSION = 24`）、消息编解码、帧长度上限、二进制 `Input`（`0x82`）、二进制脏行帧（`0x83`）、`MuxCredit`（`0x87`）与 `ViewportGrid` `OP_SCROLL v2` 编码。 |
 | `src/server.rs` | Tokio Unix socket 服务端：请求分发、会话表、订阅节流、只读 `ListDir`、`DialTcp`、优雅停服与 `retire`。 |
 | `src/holder.rs` | `pty-holder` 私有 PTY 进程管理、协议校验、`SCM_RIGHTS` 热接管与零拷贝转发。 |
 | `src/mux.rs` | `HostMux` 单连接多路复用客户端（每台主机 1 条连接 + 2 个线程承载所有终端订阅、输入与控制 RPC）。 |
@@ -36,17 +36,22 @@
 
 ---
 
-## 协议（当前版本：`23`）
+## 协议（当前版本：`24`）
 
 ### 帧格式与兼容性
 - 每条帧均采用 **`1 字节帧版本 + 4 字节大端长度 + 载荷`** 封装：
   - 版本 `1`：UTF-8 JSON 控制帧（请求上限 `300 KiB`，响应上限 `16 MiB`）；
   - 版本 `0x82`：二进制 `Input` 帧（`16 字节 SessionId + 最多 64 KiB` 原始输入字节）；
+  - 版本 `0x83`：二进制 `MuxDelta` 增量画面帧（支持 `ViewportGrid` `OP_SCROLL v2` 与原始 PNG/JPEG 透传）；
+  - 版本 `0x87`：二进制 `MuxCredit` 滑动窗口信用帧；
   - `ViewportGrid` 二进制脏行帧用于 `HostMux` 高频低带宽画面同步。
-- 协议版本由 `hello` 返回的 `DaemonInfo.protocol`（当前 `PROTOCOL_VERSION = 23`）声明，与帧格式版本解耦。
+- 协议版本由 `hello` 返回的 `DaemonInfo.protocol`（当前 `PROTOCOL_VERSION = 24`）声明，与帧格式版本解耦，桌面端向下兼容协议 `20–23` 守护进程。
 - `build_id()` 格式为 `"<version>+protocol.<PROTOCOL_VERSION>+<64位源码指纹>"`。任何协议结构调整都必须递增 `PROTOCOL_VERSION`。
 
 ### 协议演进要点（近期版本）
+- **协议 24**：
+  - **高性能二进制数据面**：引入 `0x83` 二进制增量画面帧、`ViewportGrid` `OP_SCROLL v2` 硬件级滚动移位、`0x87` `MuxCredit` 流控信用帧、二进制 `SnapshotGrid` 历史快照以及原始 PNG/JPEG 内联图片透传（免重复解码/Base64 膨胀）；旧协议 `< 24` 自动降级兼容。
+  - **Workspace 黑板 WAL 与流式订阅**：引入 CRC32 帧化 WAL 与原子压缩持久化（保留损坏免疫）、合并被动已读回执落盘、`board_watch_stream` 持续流式事件推送与工作区级摘要流（支持未读、`@human` 提醒与未认领帖状态同步），并扩展 `board status` 的 `scope`/`branch`/`cwd` 字段与高速 `mesh exec`。
 - **协议 23**：
   - 黑板收敛为**单张置顶 Task（`board_task`，支持 `--to` 保存并原子派发且在通知帖 `body` 快照派发时刻全文）+ 扁平公开讨论**（移除 `goal`/`rules`/自定义多置顶卡、消息类型与按决策导出），引入 `board_status`、`board_watch` 和 `board_ack`，支持成员自报、按工作区编号、实时成员与回执增量更新，以及带 `epoch` 游标的跨轮 `board_wait`（CLI 支持 `--follow` 流式输出）。终端帧携带 `handle_manual` 和 `agent_active`，点名与已读按会话隔离。
   - **升级注意**：黑板客户端与守护进程须同步升级；黑板存储 schema 升至 v2，不会自动迁移旧版 schema 1 的 `board.json`（读到旧格式会进入损坏/版本拒写保护，绝不覆写原字节），升级前请先用旧版 CLI 导出留存。
@@ -104,7 +109,7 @@ retty relay host|join|leave|policy|status
 ```
 
 ### `--ensure` 与 `--ensure --restart`
-- `retty-daemon --ensure /abs/path/daemon.sock`：若同构建已在运行则直接返回；若旧构建空闲则安全停止并拉起新进程；若兼容旧构建（协议 `7..=23`）仍有活跃会话则调用 `retire` 替换主控进程并保留 `pty-holder` 现场。
+- `retty-daemon --ensure /abs/path/daemon.sock`：若同构建已在运行则直接返回；若旧构建空闲则安全停止并拉起新进程；若兼容旧构建（协议 `7..=24`）仍有活跃会话则调用 `retire` 替换主控进程并保留 `pty-holder` 现场。
 - `retty-daemon --ensure --restart /abs/path/daemon.sock`：强制执行同构建主控进程重启（用于桌面端「重装 Daemon」操作），同样优先走 `retire` 保持活跃终端不断线。
 
 ---
