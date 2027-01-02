@@ -1,5 +1,8 @@
 use super::*;
 use crate::manage::{KeyTarget, RouteField, ServerBrowser};
+use crate::ssh_config::{
+    ConnectionTestState, PreviewField, PreviewOrigin, SshConfigEntry, SshPreviewPart,
+};
 
 fn input(ui: &Ui, form: &MachineForm, i: usize, key: &str, label: &str, placeholder: &str) -> El {
     text_input(
@@ -43,7 +46,7 @@ fn info(ui: &Ui, form: &MachineForm) -> El {
             text(alias.clone())
                 .key("source-alias")
                 .font(label_font(12., 460.).mono())
-                .help(format!("~/.ssh/config  ·  {alias}"))
+                .help(tr!(ui, "servers.standaloneAliasHelp", alias = alias))
                 .color(ui.muted)
                 .min_w(0.)
                 .truncate_fade(),
@@ -161,7 +164,7 @@ fn simple_routes(ui: &Ui, form: &MachineForm, id: &str) -> El {
                 field(
                     RouteField::Label,
                     &route.label,
-                    tr!(ui, "servers.routeLabel"),
+                    tr!(ui, "servers.routeLabelPlaceholder"),
                     false,
                 )
                 .w(widths[0]),
@@ -348,7 +351,282 @@ fn identity(ui: &Ui, state: &AppState, m: &Machine, form: &MachineForm) -> El {
     area
 }
 
-fn footer(ui: &Ui, state: &AppState, _m: &Machine) -> El {
+fn origin_help(ui: &Ui, origin: PreviewOrigin) -> &'static str {
+    match origin {
+        PreviewOrigin::StandaloneConfig => tr!(ui, "servers.originStandalone"),
+        PreviewOrigin::ServerUser => tr!(ui, "servers.originServerUser"),
+        PreviewOrigin::ChannelUser => tr!(ui, "servers.originChannelUser"),
+        PreviewOrigin::ImplicitLocalUser => tr!(ui, "servers.originImplicitUser"),
+        PreviewOrigin::QuickAddress => tr!(ui, "servers.originQuickAddress"),
+        PreviewOrigin::ChannelHost => tr!(ui, "servers.originChannelHost"),
+        PreviewOrigin::ChannelPort => tr!(ui, "servers.originChannelPort"),
+        PreviewOrigin::ServerPort => tr!(ui, "servers.originServerPort"),
+        PreviewOrigin::ChannelKey => tr!(ui, "servers.originChannelKey"),
+        PreviewOrigin::ServerKey => tr!(ui, "servers.originServerKey"),
+        PreviewOrigin::DefaultKey => tr!(ui, "servers.originDefaultKey"),
+        PreviewOrigin::ChannelJump => tr!(ui, "servers.originChannelJump"),
+        PreviewOrigin::ChannelRelay => tr!(ui, "servers.originChannelRelay"),
+    }
+}
+
+fn part_caption(ui: &Ui, part: &SshPreviewPart) -> &'static str {
+    match part.field {
+        PreviewField::ConfigMode => tr!(ui, "servers.fieldStandalone"),
+        PreviewField::User if part.implicit => tr!(ui, "servers.fieldLocalUser"),
+        PreviewField::User => tr!(ui, "servers.fieldUser"),
+        PreviewField::Host => tr!(ui, "servers.fieldHost"),
+        PreviewField::Port => tr!(ui, "servers.fieldPort"),
+        PreviewField::Identity => tr!(ui, "servers.fieldKey"),
+        PreviewField::ProxyJump => tr!(ui, "servers.fieldJump"),
+        PreviewField::Relay => tr!(ui, "servers.fieldRelay"),
+    }
+}
+
+fn part_colors(ui: &Ui, part: &SshPreviewPart) -> (rune::Color, rune::Color, rune::Color) {
+    match part.field {
+        PreviewField::ConfigMode => (ui.warning, ui.warning.alpha(0.11), ui.warning.alpha(0.35)),
+        PreviewField::User if part.implicit => {
+            (ui.warning, ui.warning.alpha(0.10), ui.warning.alpha(0.32))
+        }
+        PreviewField::User => (ui.accent, ui.accent.alpha(0.12), ui.accent.alpha(0.35)),
+        PreviewField::Host => (ui.foreground, ui.raised, ui.border),
+        PreviewField::Port
+        | PreviewField::Identity
+        | PreviewField::ProxyJump
+        | PreviewField::Relay => (ui.body, ui.raised, ui.border),
+    }
+}
+
+fn preview_chip(ui: &Ui, part: &SshPreviewPart, index: usize) -> El {
+    let (ink, bg, border) = part_colors(ui, part);
+    let help = origin_help(ui, part.origin);
+    let caption = part_caption(ui, part);
+    let inner = col()
+        .px(7.)
+        .py(3.)
+        .gap(1.)
+        .radius(6.)
+        .fill(bg)
+        .border(1., border)
+        .child(
+            text(part.text.clone())
+                .font(label_font(12., 540.).mono())
+                .color(ink)
+                .nowrap(),
+        )
+        .child(
+            text(caption)
+                .font(label_font(10., 520.))
+                .color(if part.implicit || part.field == PreviewField::ConfigMode {
+                    ui.warning
+                } else {
+                    ui.muted
+                })
+                .nowrap(),
+        );
+    if let Some(target_key) = part.focus_key.clone() {
+        let needs_details = part.origin == PreviewOrigin::ServerPort;
+        let needs_advanced = matches!(
+            part.origin,
+            PreviewOrigin::ServerUser | PreviewOrigin::ServerPort | PreviewOrigin::ServerKey
+        );
+        button(ui, inner)
+            .key(format!("ssh-preview-part-{index}"))
+            .role("button")
+            .label(format!("{} · {help}", part.text))
+            .help(help)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if let Some(f) = s.active_machine_form_mut() {
+                    if needs_details {
+                        f.details = true;
+                    }
+                    if f.id.is_none() && needs_advanced {
+                        f.advanced = true;
+                    }
+                }
+                tx.focus_when_shown(target_key.clone(), false);
+            })
+    } else {
+        inner.key(format!("ssh-preview-part-{index}")).help(help)
+    }
+}
+
+pub(in crate::ui::forms) fn ssh_command_preview(
+    ui: &Ui,
+    state: &AppState,
+    form: &MachineForm,
+    test_state: Option<&ConnectionTestState>,
+    inline_editor: bool,
+) -> Option<El> {
+    let local_user = crate::ssh_config::local_username();
+    let preview = crate::ssh_config::preview_ssh_command(
+        form,
+        state.config.default_identity_file.as_deref(),
+        &local_user,
+        inline_editor,
+    )?;
+    let copy_payload = preview.copy_command.clone();
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(7.)
+        .child(symbol(&PROMPT, 14., ui.muted))
+        .child(
+            text(tr!(ui, "servers.commandPreview"))
+                .font(label_font(12., 600.))
+                .color(ui.muted)
+                .grow(1.)
+                .min_w(0.)
+                .truncate_fade(),
+        )
+        .child(
+            glyph_button(
+                ui,
+                "server-ssh-preview-copy",
+                tr!(ui, "servers.commandCopy"),
+                &COPY,
+                move |s, tx| {
+                    tx.copy(copy_payload.clone());
+                    s.acknowledge(tr!("servers.commandCopied"));
+                },
+            )
+            .size(25., 25.),
+        );
+
+    let mut line = row()
+        .key("server-ssh-preview-tokens")
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(6.)
+        .child(
+            text("ssh")
+                .font(label_font(12., 600.).mono())
+                .color(ui.muted)
+                .pb(12.),
+        );
+    let mut idx = 0;
+    while idx < preview.parts.len() {
+        let part = &preview.parts[idx];
+        if part.field == PreviewField::User
+            && idx + 1 < preview.parts.len()
+            && preview.parts[idx + 1].field == PreviewField::Host
+        {
+            let host = &preview.parts[idx + 1];
+            line = line.child(
+                row()
+                    .center_y()
+                    .gap(3.)
+                    .child(preview_chip(ui, part, idx))
+                    .child(
+                        text("@")
+                            .font(label_font(12., 540.).mono())
+                            .color(ui.muted)
+                            .pb(12.),
+                    )
+                    .child(preview_chip(ui, host, idx + 1)),
+            );
+            idx += 2;
+        } else {
+            line = line.child(preview_chip(ui, part, idx));
+            idx += 1;
+        }
+    }
+
+    let mut card = col()
+        .key("server-ssh-preview")
+        .w_full()
+        .px(10.)
+        .py(7.)
+        .gap(6.)
+        .radius(8.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(header)
+        .child(line);
+
+    if let Some(status) = test_state {
+        let (tint, msg) = match status {
+            ConnectionTestState::Testing { .. } => {
+                (ui.warning, tr!(ui, "servers.testing").to_owned())
+            }
+            ConnectionTestState::Passed { elapsed_ms, .. } => {
+                (ui.online, tr!(ui, "servers.testPassed", ms = *elapsed_ms))
+            }
+            ConnectionTestState::Failed { error, .. } => (
+                ui.danger,
+                format!("{} · {error}", tr!(ui, "servers.testFailed")),
+            ),
+        };
+        card = card.child(
+            row()
+                .key("server-test-status")
+                .w_full()
+                .center_y()
+                .gap(7.)
+                .pt(4.)
+                .border_sides([1., 0., 0., 0.], ui.hairline)
+                .child(dot(tint).size(7., 7.).shrink_by(0.))
+                .child(
+                    text(msg)
+                        .font(label_font(12., 520.))
+                        .color(tint)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+
+    Some(card)
+}
+
+pub(in crate::ui::forms) fn ssh_config_sync_section(
+    ui: &Ui,
+    form: &MachineForm,
+    switch_key: &'static str,
+) -> El {
+    let entry = form.sync_ssh_config.then(|| {
+        crate::ssh_config::machine_from_form(form, None)
+            .ok()
+            .and_then(|m| SshConfigEntry::from_machine(&m))
+    });
+    let desc = match (&entry, form.ssh_config_exists) {
+        (Some(Some(e)), true) => tr!(ui, "servers.syncSshConfigOverwrite", alias = &e.alias),
+        _ => tr!(ui, "servers.syncSshConfigHelp").to_owned(),
+    };
+    let mut block = col().w_full().gap(8.).child(switch(
+        ui,
+        switch_key,
+        tr!(ui, "servers.syncSshConfig"),
+        &desc,
+        form.sync_ssh_config,
+        |s, _| s.toggle_sync_ssh_config(),
+    ));
+    if let Some(Some(entry)) = entry {
+        block = block.child(
+            col()
+                .key("ssh-config-sync-preview")
+                .w_full()
+                .px(10.)
+                .py(8.)
+                .radius(7.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .child(
+                    text(entry.render_block())
+                        .font(label_font(11.5, 480.).mono())
+                        .color(ui.body)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    block
+}
+
+fn footer(ui: &Ui, state: &AppState, m: &Machine, test_state: Option<&ConnectionTestState>) -> El {
+    let testing = matches!(test_state, Some(ConnectionTestState::Testing { .. }));
     let mut actions = row()
         .w_full()
         .center_y()
@@ -361,7 +639,23 @@ fn footer(ui: &Ui, state: &AppState, _m: &Machine) -> El {
             &TRASH,
             |s, _| s.request_delete(),
         ))
+        .child(text_button(
+            ui,
+            "server-test-connection",
+            if testing {
+                tr!(ui, "servers.testing")
+            } else {
+                tr!(ui, "servers.testConnection")
+            },
+            false,
+            move |s, _| {
+                if !testing {
+                    s.test_active_server_connection();
+                }
+            },
+        ))
         .child(el().grow(1.));
+    let _ = m;
     if state.active_server_changed() {
         actions = actions
             .child(text_button(
@@ -377,7 +671,8 @@ fn footer(ui: &Ui, state: &AppState, _m: &Machine) -> El {
                 tr!(ui, "form.save"),
                 true,
                 |s, _| {
-                    if s.save_machine_form() {
+                    let synced = s.active_machine_form().is_some_and(|f| f.sync_ssh_config);
+                    if s.save_machine_form() && !synced {
                         s.acknowledge(tr!("servers.ready"));
                     }
                 },
@@ -393,18 +688,19 @@ pub(super) fn view(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {
         .grow(1.)
         .min_h(0.)
         .min_w(0.)
-        .pb(24.);
+        .pb(16.);
     let Some(form) = &servers.editor else {
         return scroll;
     };
     let Some(m) = servers.selected().and_then(|id| state.config.machine(id)) else {
         return scroll;
     };
+    let test_state = servers.active_test_state(&state.config, &m.id);
     let expanded = form.details || form.routes.iter().any(|r| r.is_relay);
     let mut body = col()
         .key(format!("server-detail-{}", m.id))
         .w_full()
-        .gap(if ui.panel.short { 16. } else { 23. })
+        .gap(if ui.panel.short { 14. } else { 18. })
         .child(info(ui, form))
         .child(divider(ui));
     if expanded {
@@ -412,7 +708,14 @@ pub(super) fn view(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {
     } else {
         body = body.child(simple_routes(ui, form, &m.id).key("server-quick-routes"));
     }
-    body = body.child(divider(ui)).child(identity(ui, state, m, form));
+    if let Some(preview) = ssh_command_preview(ui, state, form, test_state, true) {
+        body = body.child(preview);
+    }
+    body = body
+        .child(divider(ui))
+        .child(identity(ui, state, m, form))
+        .child(divider(ui))
+        .child(ssh_config_sync_section(ui, form, "server-sync-ssh-config"));
     if !form.routes.iter().any(|r| r.is_relay) {
         body = body.child(
             button(ui, row())
@@ -493,6 +796,12 @@ pub(super) fn view(ui: &Ui, state: &AppState, servers: &ServerBrowser) -> El {
     if state.machine_active(&m.id) && state.active_server_changed() {
         body = body.child(hint(ui, tr!(ui, "servers.keyNext")).key("server-next-connection"));
     }
-    scroll = scroll.child(body.child(footer(ui, state, m).key("server-editor-actions")));
-    scroll
+    scroll = scroll.child(body);
+    col().grow(1.).min_h(0.).min_w(0.).child(scroll).child(
+        footer(ui, state, m, test_state)
+            .key("server-editor-actions")
+            .pt(10.)
+            .border_sides([1., 0., 0., 0.], ui.border)
+            .shrink_by(0.),
+    )
 }

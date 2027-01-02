@@ -22,6 +22,10 @@ pub struct ServerBrowser {
     cursor_query: String,
     pub reveal: Option<String>,
     pub(crate) pending_exit: Option<ServerExit>,
+    pub test_results: HashMap<String, crate::ssh_config::ConnectionTestState>,
+    test_seq: u64,
+    test_rx: Option<std::sync::mpsc::Receiver<crate::ssh_config::ConnectionTestDone>>,
+    test_tx: Option<std::sync::mpsc::Sender<crate::ssh_config::ConnectionTestDone>>,
 }
 
 pub(crate) enum KeyTarget {
@@ -121,6 +125,51 @@ impl ServerBrowser {
             .filter(|m| !m.is_local() && m.matches_server_search(&input))
             .collect()
     }
+
+    pub fn current_test_fingerprint(&self, config: &AppConfig, machine_id: &str) -> Option<String> {
+        let default_key = config.default_identity_file.as_deref();
+        if let Some(form) = self.editor.as_deref()
+            && form.id.as_deref() == Some(machine_id)
+        {
+            return Some(crate::ssh_config::draft_test_fingerprint(form, default_key));
+        }
+        if let Some(draft) = self.drafts.get(machine_id) {
+            return Some(crate::ssh_config::draft_test_fingerprint(
+                draft,
+                default_key,
+            ));
+        }
+        config
+            .machine(machine_id)
+            .map(|m| crate::ssh_config::machine_test_fingerprint(m, default_key))
+    }
+
+    /// Returns the active connection test state only if it still matches the
+    /// server's current draft or saved connection parameters.
+    pub fn active_test_state<'a>(
+        &'a self,
+        config: &AppConfig,
+        machine_id: &str,
+    ) -> Option<&'a crate::ssh_config::ConnectionTestState> {
+        let state = self.test_results.get(machine_id)?;
+        let current = self.current_test_fingerprint(config, machine_id)?;
+        (state.fingerprint() == current).then_some(state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_test_done_for_test(
+        &mut self,
+        done: crate::ssh_config::ConnectionTestDone,
+    ) {
+        if self.test_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.test_tx = Some(tx);
+            self.test_rx = Some(rx);
+        }
+        if let Some(tx) = &self.test_tx {
+            let _ = tx.send(done);
+        }
+    }
 }
 
 impl Machine {
@@ -195,6 +244,7 @@ impl MachineForm {
             && self.route_policy == old.route_policy
             && self.remote_daemon == old.remote_daemon
             && self.share_network == old.share_network
+            && !self.sync_ssh_config
             && self.routes.len() == old.routes.len()
             && self.routes.iter().zip(&old.routes).all(|(a, b)| {
                 a.id == b.id
@@ -445,6 +495,117 @@ impl AppState {
             self.save();
         }
         true
+    }
+
+    pub fn test_active_server_connection(&mut self) {
+        let Some(id) = self.panel.machine_form().and_then(|f| f.id.clone()) else {
+            return;
+        };
+        self.test_server_connection(&id);
+    }
+
+    pub fn test_server_connection(&mut self, machine_id: &str) {
+        let default_key = self.config.default_identity_file.clone();
+        let Panel::Settings(form) = &mut self.panel else {
+            return;
+        };
+        let browser = &mut form.servers;
+        let resolved = if let Some(editor) = browser.editor.as_deref()
+            && editor.id.as_deref() == Some(machine_id)
+        {
+            crate::ssh_config::machine_from_form(editor, default_key.as_deref())
+        } else if let Some(draft) = browser.drafts.get(machine_id) {
+            crate::ssh_config::machine_from_form(draft, default_key.as_deref())
+        } else if let Some(saved) = self.config.connection_machine(machine_id) {
+            Ok(saved)
+        } else {
+            return;
+        };
+
+        browser.test_seq = browser.test_seq.wrapping_add(1).max(1);
+        let probe_id = browser.test_seq;
+        let fingerprint = browser
+            .current_test_fingerprint(&self.config, machine_id)
+            .unwrap_or_default();
+
+        let machine = match resolved {
+            Ok(m) => m,
+            Err(error) => {
+                browser.test_results.insert(
+                    machine_id.to_owned(),
+                    crate::ssh_config::ConnectionTestState::Failed { error, fingerprint },
+                );
+                return;
+            }
+        };
+
+        browser.test_results.insert(
+            machine_id.to_owned(),
+            crate::ssh_config::ConnectionTestState::Testing {
+                probe_id,
+                fingerprint: fingerprint.clone(),
+            },
+        );
+        if browser.test_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            browser.test_tx = Some(tx);
+            browser.test_rx = Some(rx);
+        }
+        let Some(tx) = browser.test_tx.clone() else {
+            return;
+        };
+        let wake = self.wake.clone();
+        let id = machine_id.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("retty-ssh-test".into())
+            .spawn(move || {
+                let result = crate::ssh_config::run_ssh_connection_test(&machine);
+                if tx
+                    .send(crate::ssh_config::ConnectionTestDone {
+                        machine_id: id,
+                        probe_id,
+                        fingerprint,
+                        result,
+                    })
+                    .is_ok()
+                {
+                    crate::terminal::wake(&wake);
+                }
+            });
+    }
+
+    pub(crate) fn poll_server_tests(&mut self) -> bool {
+        let Panel::Settings(form) = &mut self.panel else {
+            return false;
+        };
+        let browser = &mut form.servers;
+        let Some(rx) = &browser.test_rx else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(done) = rx.try_recv() {
+            let active_match = matches!(
+                browser.test_results.get(&done.machine_id),
+                Some(crate::ssh_config::ConnectionTestState::Testing { probe_id, .. })
+                    if *probe_id == done.probe_id
+            );
+            if !active_match {
+                continue;
+            }
+            let next = match done.result {
+                Ok(elapsed_ms) => crate::ssh_config::ConnectionTestState::Passed {
+                    elapsed_ms,
+                    fingerprint: done.fingerprint,
+                },
+                Err(error) => crate::ssh_config::ConnectionTestState::Failed {
+                    error,
+                    fingerprint: done.fingerprint,
+                },
+            };
+            browser.test_results.insert(done.machine_id, next);
+            changed = true;
+        }
+        changed
     }
 
     pub fn pick_key(&mut self, target: KeyTarget, tx: &mut Tx) {

@@ -283,7 +283,7 @@ fn ssh(machine: &Machine, control: &Path) -> Command {
     ssh_with_timeout(machine, control, 12)
 }
 
-fn relay_proxy_command(relay: &crate::config::RelayRoute) -> Option<String> {
+pub(crate) fn relay_proxy_command(relay: &crate::config::RelayRoute) -> Option<String> {
     if !relay.is_valid() {
         return None;
     }

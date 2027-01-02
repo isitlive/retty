@@ -357,6 +357,8 @@ pub struct AppState {
     pub(crate) opened_machines: HashSet<String>,
     pub(crate) focus_form: bool,
     pub(crate) key_picker_id: u64,
+    #[cfg(test)]
+    pub(crate) ssh_config_dir_override: Option<PathBuf>,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
     pub forward_urls: HashMap<u64, String>,
@@ -915,6 +917,8 @@ impl AppState {
             opened_machines: HashSet::new(),
             focus_form: false,
             key_picker_id: 0,
+            #[cfg(test)]
+            ssh_config_dir_override: None,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
             tab_drag: None,
@@ -2008,6 +2012,7 @@ impl AppState {
         if let Some(ControlModal::Import(form)) = &mut self.control_modal {
             changed |= form.poll(&self.config);
         }
+        changed |= self.poll_server_tests();
         changed |= self.poll_settings_live();
         #[cfg(any(target_os = "macos", test))]
         {

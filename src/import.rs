@@ -420,7 +420,8 @@ pub fn same_destination(saved: &Machine, incoming: &Machine) -> bool {
                 .zip(incoming.host.as_deref())
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
             && saved.user == incoming.user
-            && (incoming.port.is_none() || saved.port.unwrap_or(22) == incoming.port.unwrap_or(22));
+            && (incoming.port.is_none()
+                || saved.port.unwrap_or(22) == incoming.port.unwrap_or(22));
     }
     saved.destination() == incoming.destination()
         && saved.port.unwrap_or(22) == incoming.port.unwrap_or(22)
