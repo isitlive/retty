@@ -1,5 +1,5 @@
 //! Discover explicit OpenSSH aliases without executing Match/ProxyCommand or copying secrets.
-//! Use only the alias, explicit HostName and opt-in IdentityFile hints. Login policy belongs to Retty.
+//! Use the alias, HostName, Port, ProxyJump and opt-in IdentityFile hints. Login credentials belong to Retty.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,11 @@ pub(super) struct Discovery(mpsc::Receiver<Result<Source, String>>);
 pub struct Candidate {
     pub machine: Machine,
     pub selected: bool,
+    /// True when an imported bare `Host` alias had no resolved `HostName` directive.
+    pub unresolved_host: bool,
     /// Staged separately so edits never change the current search results.
     pub address: TextEdit,
+    pub port: TextEdit,
     pub provider: Option<&'static str>,
 }
 
@@ -37,7 +40,7 @@ pub struct ImportForm {
 }
 
 impl ImportForm {
-    fn add(&mut self, config: &AppConfig, machines: Vec<Machine>, skipped: usize) {
+    fn add(&mut self, config: &AppConfig, machines: Vec<Discovered>, skipped: usize) {
         self.filter = TextEdit::default();
         self.limit = PAGE_SIZE;
         self.show_filtered = false;
@@ -59,20 +62,28 @@ impl ImportForm {
         let total = machines.len();
         self.rows = machines
             .into_iter()
-            .filter(|m| {
-                if let Some(alias) = &m.ssh_alias {
+            .filter(|d| {
+                if let Some(alias) = &d.machine.ssh_alias {
                     aliases.insert(alias.to_ascii_lowercase())
                 } else {
-                    seen.insert(address(m))
+                    seen.insert(address(&d.machine))
                 }
             })
-            .map(|machine| {
+            .map(|d| {
+                let machine = d.machine;
                 let provider = provider(&machine);
+                let unresolved_host = machine
+                    .ssh_alias
+                    .as_deref()
+                    .is_some_and(|alias| !d.host_resolved && !looks_like_host_address(alias));
                 let address = TextEdit::new(machine.host.as_deref().unwrap_or_default());
+                let port = TextEdit::new(machine.port.map(|p| p.to_string()).unwrap_or_default());
                 Candidate {
                     machine,
+                    selected: provider.is_none() && !unresolved_host,
+                    unresolved_host,
                     address,
-                    selected: provider.is_none(),
+                    port,
                     provider,
                 }
             })
@@ -105,7 +116,20 @@ impl ImportForm {
                     self.summary = tr!("import.addressError", name = &row.machine.name);
                     return false;
                 }
+                let port_raw = row.port.text.trim();
+                let port = if port_raw.is_empty() {
+                    None
+                } else {
+                    match port_raw.parse::<u16>() {
+                        Ok(p) if p > 0 => (p != 22).then_some(p),
+                        _ => {
+                            self.summary = tr!("import.portError", name = &row.machine.name);
+                            return false;
+                        }
+                    }
+                };
                 row.machine.host = Some(address.to_owned());
+                row.machine.port = port;
                 row.machine.identity_file = row
                     .machine
                     .identity_file
@@ -129,7 +153,10 @@ impl ImportForm {
             let mut source = Source::default();
             let result = source
                 .read(&base, &path, 0)
-                .map(|()| source)
+                .map(|()| {
+                    source.finish();
+                    source
+                })
                 .map_err(|e| tr!("import.readError", path = path.display(), error = e));
             if tx.send(result).is_ok() {
                 wake(&waker);
@@ -142,9 +169,11 @@ impl ImportForm {
         let path = base.join("config");
         let mut source = Source::default();
         if source.read(&base, &path, 0).is_ok() {
+            source.finish();
             source
                 .hosts
                 .into_iter()
+                .map(|d| d.machine)
                 .filter(|m| provider(m).is_none())
                 .collect()
         } else {
@@ -184,7 +213,14 @@ impl ImportForm {
                     || c.machine
                         .host
                         .as_deref()
-                        .is_some_and(|h| h.to_lowercase().contains(&query)))
+                        .is_some_and(|h| h.to_lowercase().contains(&query))
+                    || c.machine
+                        .port
+                        .is_some_and(|p| p.to_string().contains(&query))
+                    || c.machine
+                        .proxy_jump
+                        .as_deref()
+                        .is_some_and(|j| j.to_lowercase().contains(&query)))
         })
     }
 
@@ -221,6 +257,7 @@ impl ImportForm {
         {
             let mut source = Source::default();
             source.parse(input, None, 0);
+            source.finish();
             self.add(config, source.hosts, source.skipped);
             return;
         }
@@ -234,7 +271,10 @@ impl ImportForm {
             .filter(|s| !s.is_empty() && !s.starts_with('#'))
         {
             match parse_address(line) {
-                Some(m) if hosts.len() < 1024 => hosts.push(m),
+                Some(machine) if hosts.len() < 1024 => hosts.push(Discovered {
+                    machine,
+                    host_resolved: true,
+                }),
                 _ => skipped += 1,
             }
         }
@@ -436,12 +476,90 @@ fn directive(line: &str) -> Option<(&str, &str)> {
     Some((key, args.trim_start().trim_start_matches('=').trim_start()))
 }
 
+fn looks_like_host_address(alias: &str) -> bool {
+    alias.eq_ignore_ascii_case("localhost") || alias.contains('.') || alias.contains(':')
+}
+
+fn is_wildcard_pattern(token: &str) -> bool {
+    token.starts_with('!') || token.contains(['*', '?'])
+}
+
+/// Iterative linear-time OpenSSH-style case-insensitive glob matching (`*` and `?`).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns `(matched, explicit_match)` for an OpenSSH `Host` pattern list against `alias`.
+/// Negated patterns (`!pat`) veto the block; `explicit_match` is true only for an exact
+/// non-wildcard pattern match so wildcard blocks like `Host *` never attach `IdentityFile` hints.
+fn host_patterns_match(patterns: &[String], alias: &str) -> (bool, bool) {
+    let mut matched = false;
+    let mut explicit = false;
+    for pattern in patterns {
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if !negated.is_empty() && glob_match(negated, alias) {
+                return (false, false);
+            }
+        } else if !pattern.contains(['*', '?']) {
+            if pattern.eq_ignore_ascii_case(alias) {
+                matched = true;
+                explicit = true;
+            }
+        } else if glob_match(pattern, alias) {
+            matched = true;
+        }
+    }
+    (matched, explicit)
+}
+
+struct Discovered {
+    machine: Machine,
+    host_resolved: bool,
+}
+
+#[derive(Default)]
+struct HostBlock {
+    patterns: Vec<String>,
+    hostname: Option<String>,
+    /// `Some(Some(p))` for non-default ports, `Some(None)` for explicit `Port 22`
+    /// so first-match-wins still blocks later wildcard `Port` rules.
+    port: Option<Option<u16>>,
+    /// `Some(Some(jump))` for a validated `ProxyJump`, `Some(None)` for explicit `ProxyJump none`.
+    proxy_jump: Option<Option<String>>,
+    identity_files: Vec<PathBuf>,
+}
+
+const MAX_HOST_BLOCKS: usize = 4096;
+
 #[derive(Default)]
 struct Source {
     visited: HashSet<PathBuf>,
-    hosts: Vec<Machine>,
+    hosts: Vec<Discovered>,
     by_alias: std::collections::HashMap<String, usize>,
-    resolved: HashSet<usize>,
+    blocks: Vec<HostBlock>,
     skipped: usize,
     bytes: usize,
 }
@@ -468,7 +586,7 @@ impl Source {
     // A pasted document is always parsed in isolation. Only explicit discovery
     // from disk follows Includes, bounded above and with cycles suppressed.
     fn parse(&mut self, contents: &str, base: Option<&Path>, depth: usize) {
-        let mut active = Vec::new();
+        let mut current_block: Option<usize> = None;
         let mut conditional = false;
         for line in contents.lines() {
             let Some((key, tail)) = directive(line) else {
@@ -476,39 +594,53 @@ impl Source {
             };
             match key.to_ascii_lowercase().as_str() {
                 "match" => {
-                    active.clear();
+                    current_block = None;
                     conditional = true;
                 }
                 "host" => {
                     conditional = false;
-                    active.clear();
-                    for alias in words(tail) {
-                        if !valid_host(&alias) || alias.contains("..") || alias.starts_with('.') {
+                    current_block = None;
+                    let tokens = words(tail);
+                    let mut patterns = Vec::with_capacity(tokens.len());
+                    for token in tokens {
+                        if is_wildcard_pattern(&token) {
+                            patterns.push(token);
+                            continue;
+                        }
+                        if !valid_host(&token) || token.contains("..") || token.starts_with('.') {
                             self.skipped += 1;
                             continue;
                         }
-                        let lower = alias.to_ascii_lowercase();
-                        let index = if let Some(index) = self.by_alias.get(&lower) {
-                            *index
-                        } else {
+                        let lower = token.to_ascii_lowercase();
+                        if !self.by_alias.contains_key(&lower) {
                             if self.hosts.len() >= 1024 {
                                 self.skipped += 1;
                                 continue;
                             }
                             let index = self.hosts.len();
-                            let mut m = Machine::ssh(&alias, &alias);
-                            m.ssh_alias = Some(alias);
-                            self.hosts.push(m);
+                            let mut m = Machine::ssh(&token, &token);
+                            m.ssh_alias = Some(token.clone());
+                            self.hosts.push(Discovered {
+                                machine: m,
+                                host_resolved: false,
+                            });
                             self.by_alias.insert(lower, index);
-                            index
-                        };
-                        if !active.contains(&index) {
-                            active.push(index);
                         }
+                        patterns.push(token);
+                    }
+                    if !patterns.is_empty() && self.blocks.len() < MAX_HOST_BLOCKS {
+                        let idx = self.blocks.len();
+                        self.blocks.push(HostBlock {
+                            patterns,
+                            ..Default::default()
+                        });
+                        current_block = Some(idx);
                     }
                 }
                 "include" if !conditional => {
                     let Some(base) = base else { continue };
+                    let resume_patterns = current_block.map(|bi| self.blocks[bi].patterns.clone());
+                    let blocks_before = self.blocks.len();
                     for token in words(tail) {
                         if token.contains("**")
                             || token.contains(['%', '$'])
@@ -526,8 +658,21 @@ impl Source {
                             }
                         }
                     }
+                    // Preserve file-order precedence if directives continue after a mid-block Include.
+                    if let Some(patterns) = resume_patterns
+                        && self.blocks.len() > blocks_before
+                        && self.blocks.len() < MAX_HOST_BLOCKS
+                    {
+                        let idx = self.blocks.len();
+                        self.blocks.push(HostBlock {
+                            patterns,
+                            ..Default::default()
+                        });
+                        current_block = Some(idx);
+                    }
                 }
-                "hostname" | "identityfile" if !active.is_empty() => {
+                "hostname" | "port" | "proxyjump" | "identityfile" if current_block.is_some() => {
+                    let Some(bi) = current_block else { continue };
                     let args = words(tail);
                     let [raw] = args.as_slice() else { continue };
                     if key.eq_ignore_ascii_case("hostname") {
@@ -538,23 +683,77 @@ impl Source {
                         if !valid_host(host) || host.contains("..") {
                             continue;
                         }
-                        for &i in &active {
-                            if self.resolved.insert(i) {
-                                self.hosts[i].host = Some(host.to_owned());
+                        if self.blocks[bi].hostname.is_none() {
+                            self.blocks[bi].hostname = Some(host.to_owned());
+                        }
+                    } else if key.eq_ignore_ascii_case("port") {
+                        if let Ok(port) = raw.parse::<u16>()
+                            && port > 0
+                            && self.blocks[bi].port.is_none()
+                        {
+                            self.blocks[bi].port = Some((port != 22).then_some(port));
+                        }
+                    } else if key.eq_ignore_ascii_case("proxyjump") {
+                        if self.blocks[bi].proxy_jump.is_none() {
+                            if raw.eq_ignore_ascii_case("none") {
+                                self.blocks[bi].proxy_jump = Some(None);
+                            } else if valid_proxy_jump(raw) {
+                                self.blocks[bi].proxy_jump = Some(Some(raw.to_owned()));
                             }
                         }
                     } else if identity_path(raw).is_some() {
                         let path = PathBuf::from(raw);
-                        for &i in &active {
-                            let hints = &mut self.hosts[i].identity_hints;
-                            if hints.len() < 6 && !hints.contains(&path) {
-                                hints.push(path.clone());
-                            }
+                        let hints = &mut self.blocks[bi].identity_files;
+                        if hints.len() < 6 && !hints.contains(&path) {
+                            hints.push(path);
                         }
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Resolves `HostName`, `Port`, `ProxyJump` (first-match-wins across concrete and wildcard
+    /// `Host` blocks in file order) and explicit-only `IdentityFile` hints for every discovered alias.
+    fn finish(&mut self) {
+        for discovered in &mut self.hosts {
+            let alias = discovered
+                .machine
+                .ssh_alias
+                .as_deref()
+                .unwrap_or(&discovered.machine.name)
+                .to_owned();
+            let mut resolved_host = false;
+            let mut resolved_port = false;
+            let mut resolved_jump = false;
+            for block in &self.blocks {
+                let (matched, explicit) = host_patterns_match(&block.patterns, &alias);
+                if !matched {
+                    continue;
+                }
+                if !resolved_host && let Some(host) = &block.hostname {
+                    discovered.machine.host = Some(host.clone());
+                    resolved_host = true;
+                }
+                if !resolved_port && let Some(port) = block.port {
+                    discovered.machine.port = port;
+                    resolved_port = true;
+                }
+                if !resolved_jump && let Some(jump) = &block.proxy_jump {
+                    discovered.machine.proxy_jump = jump.clone();
+                    resolved_jump = true;
+                }
+                if explicit {
+                    for path in &block.identity_files {
+                        let hints = &mut discovered.machine.identity_hints;
+                        if hints.len() < 6 && !hints.contains(path) {
+                            hints.push(path.clone());
+                        }
+                    }
+                }
+            }
+            discovered.host_resolved = resolved_host;
         }
     }
 }
@@ -698,6 +897,10 @@ Include ~/.ssh/more"#,
         let machine = &form.rows[0].machine;
         assert_eq!(machine.ssh_alias.as_deref(), Some("example"));
         assert_eq!(machine.destination().as_deref(), Some("192.0.2.10"));
+        assert_eq!(machine.port, Some(2200));
+        assert_eq!(machine.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(form.rows[0].port.text, "2200");
+        assert!(!form.rows[0].unresolved_host);
         assert_eq!(
             machine.identity_hints,
             [
@@ -705,19 +908,131 @@ Include ~/.ssh/more"#,
                 PathBuf::from("~/.ssh/example2")
             ]
         );
-        assert!(
-            machine.identity_file.is_none()
-                && machine.port.is_none()
-                && machine.user.is_none()
-                && machine.proxy_jump.is_none()
-        );
+        assert!(machine.identity_file.is_none() && machine.user.is_none());
         let command = machine.target().launch(Path::new("/"), &[], &[]);
         assert!(command.args.windows(2).any(|args| args == ["-F", "none"]));
-        assert!(!command.args.contains(&"-i".to_string()));
-        assert_eq!(
-            crate::latency::Endpoint::machine(machine),
-            Some(crate::latency::Endpoint::Direct("192.0.2.10".into(), 22))
+        assert!(command.args.windows(2).any(|args| args == ["-p", "2200"]));
+        assert!(
+            command
+                .args
+                .windows(2)
+                .any(|args| args == ["-J", "bastion"])
         );
+        assert!(!command.args.contains(&"-i".to_string()));
+        assert_eq!(crate::latency::Endpoint::machine(machine), None);
+        assert_eq!(
+            crate::latency::Endpoint::machine(&form.rows[5].machine),
+            Some(crate::latency::Endpoint::Direct(
+                "gitlab.internal".into(),
+                22
+            ))
+        );
+    }
+
+    #[test]
+    fn ssh_config_parses_port_proxy_jump_wildcards_and_flags_unresolved_aliases() {
+        let cfg = AppConfig::default();
+        let mut form = ImportForm {
+            input: TextEdit::new(
+                r#"Host node-a
+    HostName 198.51.100.10
+    Port 11510
+    Port 2222
+
+Host node-b
+    HostName 198.51.100.10
+    Port 11520
+    ProxyJump jump@bastion.example:2202
+    ProxyJump ignored.example
+
+Host typo-host
+    HsotName 198.51.100.20
+    Port 2200
+
+Host cluster-1
+    Port 2201
+
+Host cluster-direct
+    Port 22
+    ProxyJump none
+
+Host cluster-* !cluster-excluded
+    HostName 198.51.100.30
+    Port 2299
+    ProxyJump ops@jump.internal
+    IdentityFile ~/.ssh/wildcard-ignored
+
+Host fqdn.example.net
+    Port 2222
+"#,
+            ),
+            ..Default::default()
+        };
+        form.parse(&cfg);
+        assert_eq!(form.rows.len(), 6);
+
+        // node-a / node-b share the same HostName with distinct ports (first-match wins).
+        assert_eq!(form.rows[0].machine.host.as_deref(), Some("198.51.100.10"));
+        assert_eq!(form.rows[0].machine.port, Some(11510));
+        assert!(form.rows[0].selected && !form.rows[0].unresolved_host);
+        assert_eq!(
+            crate::latency::Endpoint::machine(&form.rows[0].machine),
+            Some(crate::latency::Endpoint::Direct(
+                "198.51.100.10".into(),
+                11510
+            ))
+        );
+
+        assert_eq!(form.rows[1].machine.host.as_deref(), Some("198.51.100.10"));
+        assert_eq!(form.rows[1].machine.port, Some(11520));
+        assert_eq!(
+            form.rows[1].machine.proxy_jump.as_deref(),
+            Some("jump@bastion.example:2202")
+        );
+        assert!(form.rows[1].selected && !form.rows[1].unresolved_host);
+
+        // Misspelled HostName (`HsotName`) leaves bare alias unresolved and unchecked by default.
+        assert_eq!(form.rows[2].machine.name, "typo-host");
+        assert_eq!(form.rows[2].machine.host.as_deref(), Some("typo-host"));
+        assert_eq!(form.rows[2].machine.port, Some(2200));
+        assert!(form.rows[2].unresolved_host);
+        assert!(!form.rows[2].selected);
+
+        // Wildcard `Host cluster-*` supplies HostName and ProxyJump without leaking IdentityFile.
+        assert_eq!(form.rows[3].machine.name, "cluster-1");
+        assert_eq!(form.rows[3].machine.host.as_deref(), Some("198.51.100.30"));
+        assert_eq!(form.rows[3].machine.port, Some(2201));
+        assert_eq!(
+            form.rows[3].machine.proxy_jump.as_deref(),
+            Some("ops@jump.internal")
+        );
+        assert!(form.rows[3].machine.identity_hints.is_empty());
+        assert!(form.rows[3].selected && !form.rows[3].unresolved_host);
+
+        // Explicit `Port 22` and `ProxyJump none` lock defaults against later wildcard rules.
+        assert_eq!(form.rows[4].machine.name, "cluster-direct");
+        assert_eq!(form.rows[4].machine.host.as_deref(), Some("198.51.100.30"));
+        assert_eq!(form.rows[4].machine.port, None);
+        assert_eq!(form.rows[4].machine.proxy_jump, None);
+        assert!(form.rows[4].selected && !form.rows[4].unresolved_host);
+
+        // An FQDN alias without explicit HostName is already a valid network host.
+        assert_eq!(form.rows[5].machine.name, "fqdn.example.net");
+        assert_eq!(form.rows[5].machine.port, Some(2222));
+        assert!(!form.rows[5].unresolved_host);
+        assert!(form.rows[5].selected);
+
+        // Port edits are validated cleanly in prepare().
+        form.rows[0].port = TextEdit::new("0");
+        assert!(!form.prepare());
+        form.rows[0].port = TextEdit::new("70000");
+        assert!(!form.prepare());
+        form.rows[0].port = TextEdit::new("22");
+        assert!(form.prepare());
+        assert_eq!(form.rows[0].machine.port, None);
+        form.rows[0].port = TextEdit::new("11511");
+        assert!(form.prepare());
+        assert_eq!(form.rows[0].machine.port, Some(11511));
     }
 
     #[test]

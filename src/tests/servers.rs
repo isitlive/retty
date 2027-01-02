@@ -244,11 +244,87 @@ fn import_preview_edit_key_choice_and_filtered_entries_are_opt_in() {
         Some(config::home_dir().join(".ssh/host-key"))
     );
     assert_eq!(machines[1].ssh_alias.as_deref(), Some("dev"));
-    assert!(machines[1].user.is_none() && machines[1].port.is_none());
+    assert!(machines[1].user.is_none());
+    assert_eq!(machines[1].port, Some(44));
     assert_eq!(machines[2].host.as_deref(), Some("ci.invalid"));
     assert!(machines[2].identity_file.is_none());
     assert_eq!(machines[2].identity_hints.len(), 1);
     assert!(rt.state.sessions.is_empty());
+}
+
+#[test]
+fn import_preview_edits_ports_and_warns_on_unresolved_bare_alias() {
+    let mut rt = directory(0);
+    rt.update(|s, _| {
+        let mut form = import::ImportForm {
+            input: TextEdit::new(
+                "Host node-a\n  HostName 198.51.100.10\n  Port 11510\nHost typo-host\n  HsotName 198.51.100.20\n  Port 11520\n",
+            ),
+            ..Default::default()
+        };
+        form.parse(&s.config);
+        s.control_modal = Some(app::ControlModal::Import(Box::new(form)));
+    });
+    rt.frame(0.3);
+    assert!(rt.find("import-port-0").is_some());
+    assert!(rt.find("import-port-1").is_some());
+    // Unresolved bare alias renders a warning caption and starts unchecked.
+    assert!(matches!(
+        &rt.state.control_modal,
+        Some(app::ControlModal::Import(f))
+            if f.rows[0].selected && !f.rows[1].selected && f.rows[1].unresolved_host
+    ));
+    assert!(
+        rt.elements().iter().any(|el| {
+            el.text
+                .as_deref()
+                .is_some_and(|t| t == tr!("import.missingHostName"))
+        }),
+        "expected unresolved HostName warning in import preview"
+    );
+    // Invalid port blocks save without partial import.
+    rt.update(|s, _| {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].port = TextEdit::new("0");
+        }
+    });
+    press_button(&mut rt, "form-save");
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.config.machines.len(),
+        1,
+        "invalid port must not import"
+    );
+    // Fixing port and editing typo-host's address clears the warning and saves both.
+    rt.update(|s, _| {
+        if let Some(app::ControlModal::Import(f)) = &mut s.control_modal {
+            f.rows[0].port = TextEdit::new("11511");
+            f.rows[1].address = TextEdit::new("198.51.100.20");
+            f.rows[1].selected = true;
+        }
+    });
+    rt.frame(0.2);
+    assert!(
+        !rt.elements().iter().any(|el| {
+            el.text
+                .as_deref()
+                .is_some_and(|t| t == tr!("import.missingHostName"))
+        }),
+        "editing address away from bare alias must clear warning"
+    );
+    press_button(&mut rt, "form-save");
+    rt.frame(0.3);
+    assert_eq!(rt.state.config.machines.len(), 3);
+    assert_eq!(
+        rt.state.config.machines[1].host.as_deref(),
+        Some("198.51.100.10")
+    );
+    assert_eq!(rt.state.config.machines[1].port, Some(11511));
+    assert_eq!(
+        rt.state.config.machines[2].host.as_deref(),
+        Some("198.51.100.20")
+    );
+    assert_eq!(rt.state.config.machines[2].port, Some(11520));
 }
 
 #[test]

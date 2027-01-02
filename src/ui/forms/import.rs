@@ -105,6 +105,11 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         check = check.fill(ui.accent).child(symbol(&CHECK, 14., ui.bg));
     }
     let name = &c.machine.name;
+    let still_unresolved = c.unresolved_host
+        && c.machine
+            .ssh_alias
+            .as_deref()
+            .is_some_and(|alias| c.address.text.trim().eq_ignore_ascii_case(alias));
     let mut name_col = col().min_w(0.).grow(1.).gap(3.).child(
         text(name.clone())
             .help(name.clone())
@@ -114,6 +119,22 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
     );
     if let Some(provider) = c.provider {
         name_col = name_col.child(text(provider).font(label_font(12., 520.)).color(ui.muted));
+    } else if still_unresolved {
+        name_col = name_col.child(
+            text(tr!(ui, "import.missingHostName"))
+                .help(tr!(ui, "import.missingHostName"))
+                .font(label_font(12., 520.))
+                .color(ui.warning)
+                .truncate_fade(),
+        );
+    } else if let Some(jump) = c.machine.proxy_jump.as_deref() {
+        name_col = name_col.child(
+            text(format!("-J {jump}"))
+                .help(format!("ProxyJump {jump}"))
+                .font(label_font(12., 500.).mono())
+                .color(ui.muted)
+                .truncate_fade(),
+        );
     }
     let checkbox = button(ui, row())
         .key(format!("import-host-{index}"))
@@ -121,7 +142,7 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         .checked(picked)
         .label(name.clone())
         .w_full()
-        .h(38.)
+        .min_h(38.)
         .center_y()
         .gap(11.)
         .radius(5.)
@@ -136,35 +157,79 @@ fn candidate_row(ui: &Ui, form: &ImportForm, index: usize, c: &Candidate) -> El 
         .child(name_col);
     let address = if c.machine.ssh_alias.is_some() {
         let label = tr!(ui, "import.address");
-        text_input(&c.address, field_font().mono())
-            .key(format!("import-address-{index}"))
-            .label(format!("{name} · {label}"))
-            .single_line()
+        let port_label = tr!(ui, "import.port");
+        let port_raw = c.port.text.trim();
+        let port_valid = port_raw.is_empty() || port_raw.parse::<u16>().is_ok_and(|p| p > 0);
+        let addr_border = if picked && !crate::import::valid_host(c.address.text.trim()) {
+            ui.danger
+        } else if still_unresolved {
+            ui.warning
+        } else {
+            ui.border
+        };
+        let port_w = if ui.panel.width < 640. { 54. } else { 64. };
+        row()
             .w_full()
-            .h(34.)
-            .px(10.)
-            .py(6.)
-            .color(ui.foreground)
-            .fill(ui.field_bg)
-            .radius(7.)
-            .border(
-                1.,
-                if picked && !crate::import::valid_host(c.address.text.trim()) {
-                    ui.danger
-                } else {
-                    ui.border
-                },
+            .gap(6.)
+            .center_y()
+            .child(
+                text_input(&c.address, field_font().mono())
+                    .key(format!("import-address-{index}"))
+                    .label(format!("{name} · {label}"))
+                    .single_line()
+                    .min_w(0.)
+                    .grow(1.)
+                    .h(34.)
+                    .px(10.)
+                    .py(6.)
+                    .color(ui.foreground)
+                    .fill(ui.field_bg)
+                    .radius(7.)
+                    .border(1., addr_border)
+                    .hover_border(ui.faint)
+                    .on_edit(move |s: &mut AppState| {
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal
+                            && let Some(row) = f.rows.get_mut(index)
+                        {
+                            &mut row.address
+                        } else {
+                            &mut s.scratch
+                        }
+                    }),
             )
-            .hover_border(ui.faint)
-            .on_edit(move |s: &mut AppState| {
-                if let Some(ControlModal::Import(f)) = &mut s.control_modal
-                    && let Some(row) = f.rows.get_mut(index)
-                {
-                    &mut row.address
-                } else {
-                    &mut s.scratch
-                }
-            })
+            .child(
+                text_input(&c.port, field_font().mono())
+                    .key(format!("import-port-{index}"))
+                    .label(format!("{name} · {port_label}"))
+                    .placeholder("22", ui.muted)
+                    .single_line()
+                    .w(port_w)
+                    .shrink_by(0.)
+                    .h(34.)
+                    .px(7.)
+                    .py(6.)
+                    .color(ui.foreground)
+                    .fill(ui.field_bg)
+                    .radius(7.)
+                    .border(
+                        1.,
+                        if picked && !port_valid {
+                            ui.danger
+                        } else {
+                            ui.border
+                        },
+                    )
+                    .hover_border(ui.faint)
+                    .on_edit(move |s: &mut AppState| {
+                        if let Some(ControlModal::Import(f)) = &mut s.control_modal
+                            && let Some(row) = f.rows.get_mut(index)
+                        {
+                            &mut row.port
+                        } else {
+                            &mut s.scratch
+                        }
+                    }),
+            )
     } else {
         let mut target = c.machine.destination().unwrap_or_default();
         if let Some(port) = c.machine.port {

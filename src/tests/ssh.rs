@@ -1676,8 +1676,8 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     let shared_key = config.with_file_name("key");
     let mut state = state_with_terminal();
     let mut form = import::ImportForm {
-        // The fixture's alias supplies only its name and endpoint. The imported
-        // login policy must not try this user, port, key or jump command.
+        // The fixture's alias supplies its endpoint and port; login credentials
+        // and ProxyCommand remain unmanaged/opt-in by Retty.
         input: TextEdit::new(
             "Host lab\n  HostName 127.0.0.1\n  Port 1\n  User wrong\n  IdentityFile /no/such/key\n  ProxyCommand false",
         ),
@@ -1691,7 +1691,8 @@ fn loopback_ssh_import_uses_standalone_endpoint_and_machine_home_has_no_pty() {
     let base = crate::deploy::test_install_dir(machine).unwrap();
     let _guard = TestServer(base.clone());
     assert_eq!(machine.ssh_alias.as_deref(), Some("lab"));
-    assert!(machine.user.is_none() && machine.port.is_none() && machine.identity_file.is_none());
+    assert_eq!(machine.port, Some(1));
+    assert!(machine.user.is_none() && machine.identity_file.is_none());
     let host = machine.id.clone();
     let page_count = state.config.pages.len();
     state.edit_server(&host);
