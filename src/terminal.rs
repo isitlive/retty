@@ -401,11 +401,16 @@ enum Event {
 /// Maximum buffered raw PTY bytes waiting for the background parser thread before
 /// applying backpressure to the PTY reader thread.
 const DIRECT_RAW_QUEUE_CAP: usize = 512 * 1024;
+/// Maximum parsed bytes buffered in `DirectBg::since_last_swap` waiting for the UI thread
+/// to swap parsers. Once reached, `retty-pty-parse` pauses popping `raw_chunks` so
+/// `DIRECT_RAW_QUEUE_CAP` applies natural PTY backpressure without OOMing.
+const DIRECT_CATCHUP_BYTE_CAP: usize = 4 * 1024 * 1024;
 
 enum CatchupOp {
     Chunk(Vec<u8>),
     Resize(NonZeroU16, NonZeroU16),
     SetScrollback(usize),
+    ScrollbackSequence(Vec<usize>),
     ClearHistory,
     SetPalette(crate::queries::Colors),
 }
@@ -440,6 +445,12 @@ fn apply_direct_op(
         }
         CatchupOp::SetScrollback(rows) => {
             parser.screen_mut().set_scrollback(*rows);
+            Vec::new()
+        }
+        CatchupOp::ScrollbackSequence(offsets) => {
+            for &offset in offsets {
+                parser.screen_mut().set_scrollback(offset);
+            }
             Vec::new()
         }
         CatchupOp::ClearHistory => {
@@ -480,6 +491,9 @@ struct DirectBg {
     /// Ops applied to `bg.parser` since the last swap, handed to `pending_catchup`
     /// when the UI swaps parsers.
     since_last_swap: VecDeque<CatchupOp>,
+    /// Total chunk bytes currently buffered in `since_last_swap` (capped by
+    /// `DIRECT_CATCHUP_BYTE_CAP` to prevent unbounded growth if UI stops polling).
+    since_last_swap_bytes: usize,
     /// Raw PTY chunks waiting for the background parser thread.
     raw_chunks: VecDeque<Vec<u8>>,
     raw_bytes: usize,
@@ -778,6 +792,7 @@ impl TerminalSession {
                 parser: Some(parser(INITIAL_ROWS, INITIAL_COLS, scrollback)),
                 pending_catchup: VecDeque::new(),
                 since_last_swap: VecDeque::new(),
+                since_last_swap_bytes: 0,
                 raw_chunks: VecDeque::new(),
                 raw_bytes: 0,
                 ready_to_swap: false,
@@ -863,6 +878,7 @@ impl TerminalSession {
                                     break Work::Catchup(op, p);
                                 }
                                 if !bg.ui_wants_swap
+                                    && bg.since_last_swap_bytes < DIRECT_CATCHUP_BYTE_CAP
                                     && let Some(chunk) = bg.raw_chunks.pop_front()
                                 {
                                     bg.raw_bytes = bg.raw_bytes.saturating_sub(chunk.len());
@@ -914,6 +930,7 @@ impl TerminalSession {
                                 let mut bg =
                                     parse_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
                                 bg.parser = Some(p);
+                                bg.since_last_swap_bytes += chunk_len;
                                 bg.since_last_swap.push_back(op);
                                 bg.ready_to_swap = true;
                                 if bg.ui_waiting {
@@ -1395,8 +1412,11 @@ impl TerminalSession {
         {
             std::mem::swap(&mut self.parser, bg_parser);
             bg.pending_catchup.append(&mut bg.since_last_swap);
+            bg.since_last_swap_bytes = 0;
             bg.ready_to_swap = false;
             bg.ui_wants_swap = false;
+            self.scroll = self.parser.screen().scrollback();
+            self.displayed_scroll = self.scroll;
         }
         let replies = apply_direct_op(&mut self.parser, &op, true);
         if bg.pending_catchup.is_empty() {
@@ -1437,6 +1457,7 @@ impl TerminalSession {
                 if let Some(bg_parser) = bg.parser.as_mut() {
                     std::mem::swap(&mut self.parser, bg_parser);
                     bg.pending_catchup.append(&mut bg.since_last_swap);
+                    bg.since_last_swap_bytes = 0;
                     bg.ready_to_swap = false;
                     bg.ui_wants_swap = false;
                     pty.shared.parse_cond.notify_one();
@@ -1725,17 +1746,34 @@ impl TerminalSession {
 
     /// Every line of history and screen, oldest first, as cells. Restores the viewport after.
     pub fn all_lines(&mut self) -> Vec<Vec<CellText>> {
-        #[cfg(unix)]
-        if !matches!(self.backend, Backend::Direct(_)) {
+        let Backend::Direct(pty) = &mut self.backend else {
             return Vec::new();
+        };
+        let mut guard = pty.lock_with_parser();
+        let bg = &mut *guard;
+        // Keep `self.parser` and `bg.parser` in strict `gen_counter`/`row_gen` lockstep:
+        // transition State 2 -> State 1 first, record every `set_scrollback` offset applied
+        // during the sweep, and replay the exact same sequence onto `bg.parser`.
+        if bg.ready_to_swap
+            && let Some(bg_parser) = bg.parser.as_mut()
+        {
+            std::mem::swap(&mut self.parser, bg_parser);
+            bg.pending_catchup.append(&mut bg.since_last_swap);
+            bg.since_last_swap_bytes = 0;
+            bg.ready_to_swap = false;
+            bg.ui_wants_swap = false;
+            self.scroll = self.parser.screen().scrollback();
+            self.displayed_scroll = self.scroll;
         }
         let rows = usize::from(self.last_size.0);
         let saved = self.scroll;
-        let history = self.history_len();
+        let history = self.parser.screen().scrollback_len();
         let mut lines = vec![Vec::new(); history + rows];
+        let mut offsets = Vec::new();
         let mut offset = history;
         loop {
             self.parser.screen_mut().set_scrollback(offset);
+            offsets.push(offset);
             let actual = self.parser.screen().scrollback();
             let screen = self.parser.screen();
             let vis_rows = screen.size().0.get();
@@ -1751,8 +1789,19 @@ impl TerminalSession {
             offset = offset.saturating_sub(rows.max(1));
         }
         self.parser.screen_mut().set_scrollback(saved);
+        offsets.push(saved);
         self.scroll = self.parser.screen().scrollback();
         self.displayed_scroll = self.scroll;
+
+        let op = CatchupOp::ScrollbackSequence(offsets);
+        if bg.pending_catchup.is_empty() {
+            if let Some(bg_parser) = bg.parser.as_mut() {
+                let _ = apply_direct_op(bg_parser, &op, false);
+            }
+        } else {
+            bg.pending_catchup.push_back(op);
+            pty.shared.parse_cond.notify_one();
+        }
         lines
     }
 
@@ -3717,6 +3766,174 @@ mod tests {
             "background parser must parse full burst off UI thread"
         );
         assert!(session.screen().scrollback_len() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_pty_since_last_swap_stays_bounded_without_ui_draining() {
+        let wake_slot: SharedWaker = Arc::new(Mutex::new(None));
+        let mut session = TerminalSession::spawn_with_scrollback(
+            703,
+            "direct-cap".into(),
+            PathBuf::from("/tmp"),
+            TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            wake_slot,
+            200,
+        )
+        .expect("spawn direct pty");
+
+        // Flood > 8 MiB of output WITHOUT ever calling drain_output() on the UI thread.
+        let cmd = concat!(
+            "python3 -c 'import sys; ",
+            "b = (b\"0123456789abcdef\" * 8 + b\"\\r\\n\") * 512; ",
+            "w = sys.stdout.buffer.write; ",
+            "[w(b) for _ in range(160)]; ",
+            "w(b\"\\r\\nCAP_\" + b\"TEST_\" + b\"DONE\\r\\n\"); ",
+            "sys.stdout.buffer.flush()'\r"
+        );
+        session.send(cmd.as_bytes().to_vec());
+
+        // Let the flood saturate backpressure for 300ms while UI does not drain.
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (catchup_bytes, raw_bytes) = if let Backend::Direct(pty) = &session.backend {
+                let bg = pty.shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                (bg.since_last_swap_bytes, bg.raw_bytes)
+            } else {
+                unreachable!()
+            };
+            assert!(
+                catchup_bytes <= DIRECT_CATCHUP_BYTE_CAP + 16 * 1024,
+                "since_last_swap_bytes exceeded cap: {catchup_bytes} > {DIRECT_CATCHUP_BYTE_CAP}"
+            );
+            assert!(
+                raw_bytes <= DIRECT_RAW_QUEUE_CAP + 16 * 1024,
+                "raw_bytes exceeded cap: {raw_bytes} > {DIRECT_RAW_QUEUE_CAP}"
+            );
+        }
+
+        // Once UI resumes draining, backpressure releases and the full stream finishes cleanly.
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(10), |s| {
+                s.contents().contains("CAP_TEST_DONE")
+            }),
+            "stream must drain cleanly once UI resumes polling"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_pty_all_lines_keeps_render_grid_cache_in_lockstep() {
+        let wake_slot: SharedWaker = Arc::new(Mutex::new(None));
+        let mut session = TerminalSession::spawn_with_scrollback(
+            704,
+            "direct-lockstep".into(),
+            PathBuf::from("/tmp"),
+            TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            wake_slot,
+            500,
+        )
+        .expect("spawn direct pty");
+
+        session.send(
+            b"i=1; while [ $i -le 60 ]; do printf 'ROW_%02d\\r\\n' $i; i=$((i+1)); done; printf 'PHASE1_OK\\r\\n'\r"
+                .to_vec(),
+        );
+        assert!(wait_until(
+            &mut session,
+            std::time::Duration::from_secs(5),
+            |s| s.contents().contains("PHASE1_OK") && s.screen().scrollback_len() > 0
+        ));
+
+        let palette = Palette::default();
+        let font = rune::TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = crate::render::GridRenderCache::default();
+        let before = crate::render::render_grid(
+            session.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        let before_text: String = before
+            .rows
+            .iter()
+            .map(|r| r.reading().0)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(before_text.contains("PHASE1_OK"));
+
+        // Sweep scrollback via `all_lines()` (as Ctrl+F does), bumping `gen_counter`/`row_gen`.
+        let lines = session.all_lines();
+        assert!(lines.len() >= 60);
+        let _ = crate::render::render_grid(
+            session.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+
+        // Emit fresh output after `all_lines()` and verify `render_grid` reflects it with zero
+        // stale Level 1 / Level 2 cache hits AND both parsers stay in exact `viewport_generation` lockstep.
+        session.send(b"printf '\\033[2J\\033[HAFTER_ALL_LINES_FRESH\\r\\n'\r".to_vec());
+        assert!(wait_until(
+            &mut session,
+            std::time::Duration::from_secs(5),
+            |s| s.contents().contains("AFTER_ALL_LINES_FRESH")
+        ));
+        let after = crate::render::render_grid(
+            session.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        let after_text: String = after
+            .rows
+            .iter()
+            .map(|r| r.reading().0)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            after_text.contains("AFTER_ALL_LINES_FRESH"),
+            "render_grid must not serve stale rows after all_lines(): {after_text:?}"
+        );
+        assert!(
+            !after_text.contains("PHASE1_OK"),
+            "cleared screen must not retain stale PHASE1_OK rows: {after_text:?}"
+        );
+
+        // Wait for background catchup to finish and assert exact `viewport_generation()` parity.
+        let ui_gen = session.screen().viewport_generation();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut bg_gen = 0;
+        while std::time::Instant::now() < deadline {
+            if let Backend::Direct(pty) = &session.backend {
+                let bg = pty.shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                if bg.pending_catchup.is_empty()
+                    && bg.raw_chunks.is_empty()
+                    && !bg.ready_to_swap
+                    && let Some(p) = bg.parser.as_ref()
+                {
+                    bg_gen = p.screen().viewport_generation();
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            ui_gen, bg_gen,
+            "UI and background parsers must maintain exact viewport_generation() lockstep after all_lines()"
+        );
     }
 
     #[cfg(unix)]
