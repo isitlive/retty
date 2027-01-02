@@ -21,8 +21,11 @@ pub(super) struct Recovery {
     scroll: HashMap<usize, usize>,
     local: Option<(usize, mpsc::Receiver<Restored>)>,
     dirty: bool,
-    next_due_ms: Option<u64>,
-    last_clock_ms: u64,
+    /// Next `clock` deadline for `RecoveryCore::Tick`: finite when a `wake::RECOVERY`
+    /// timer is pending, `Some(f64::INFINITY)` when idle until an event/state change,
+    /// and `None` when a tick must run immediately.
+    next_due_clock: Option<f64>,
+    last_clock: f64,
     last_window_focused: Option<bool>,
     last_sessions_sig: Option<u64>,
     #[cfg(test)]
@@ -37,18 +40,14 @@ impl Default for Recovery {
             scroll: HashMap::new(),
             local: None,
             dirty: true,
-            next_due_ms: None,
-            last_clock_ms: 0,
+            next_due_clock: None,
+            last_clock: 0.0,
             last_window_focused: None,
             last_sessions_sig: None,
             #[cfg(test)]
             tick_count: 0,
         }
     }
-}
-
-fn clock_to_ms(clock: f64) -> Option<u64> {
-    (clock.is_finite() && clock >= 0.0).then(|| (clock * 1000.0).floor() as u64)
 }
 
 impl Recovery {
@@ -269,7 +268,7 @@ impl AppState {
                     || (s.daemon_id().is_some() && matches!(s.status(), SessionStatus::Lost(_)))
             });
         if !needs_tick {
-            self.recovery.next_due_ms = None;
+            self.recovery.next_due_clock = None;
             self.recovery.last_sessions_sig = None;
             self.recovery.dirty = false;
             tx.cancel_wake(super::wake::RECOVERY);
@@ -277,14 +276,19 @@ impl AppState {
         }
 
         let sessions_sig = self.recovery_sessions_fingerprint();
-        let now_clock_ms = clock_to_ms(clock);
         if !self.recovery.dirty
             && self.recovery.last_window_focused == Some(self.window_focused)
             && self.recovery.last_sessions_sig == Some(sessions_sig)
-            && let (Some(now_ms), Some(due_ms)) = (now_clock_ms, self.recovery.next_due_ms)
-            && now_ms >= self.recovery.last_clock_ms
-            && now_ms < due_ms
+            && clock.is_finite()
+            && clock >= self.recovery.last_clock
+            && let Some(due_clock) = self.recovery.next_due_clock
+            && clock < due_clock
         {
+            if due_clock.is_finite() {
+                // Re-arm idempotently so an early one-shot wakeup (e.g. 1ms jitter)
+                // can never drop wake::RECOVERY while idle.
+                tx.wake_at_key(super::wake::RECOVERY, due_clock);
+            }
             return changed;
         }
 
@@ -349,21 +353,22 @@ impl AppState {
             }
         }
         if let Some(delay) = min_wake {
-            tx.wake_after_key(super::wake::RECOVERY, delay);
-            if let Some(now_ms) = now_clock_ms {
-                self.recovery.last_clock_ms = now_ms;
-                let delay_ms = delay.as_millis().min(u64::MAX as u128) as u64;
-                self.recovery.next_due_ms = Some(now_ms.saturating_add(delay_ms));
+            if clock.is_finite() {
+                let due_clock = clock + delay.as_secs_f64();
+                tx.wake_at_key(super::wake::RECOVERY, due_clock);
+                self.recovery.last_clock = clock;
+                self.recovery.next_due_clock = Some(due_clock);
             } else {
-                self.recovery.next_due_ms = None;
+                tx.wake_after_key(super::wake::RECOVERY, delay);
+                self.recovery.next_due_clock = None;
             }
         } else {
             tx.cancel_wake(super::wake::RECOVERY);
-            if let Some(now_ms) = now_clock_ms {
-                self.recovery.last_clock_ms = now_ms;
-                self.recovery.next_due_ms = Some(u64::MAX);
+            if clock.is_finite() {
+                self.recovery.last_clock = clock;
+                self.recovery.next_due_clock = Some(f64::INFINITY);
             } else {
-                self.recovery.next_due_ms = None;
+                self.recovery.next_due_clock = None;
             }
         }
 
@@ -538,7 +543,7 @@ mod state_tests {
     }
 
     #[test]
-    fn steady_state_poll_skips_recovery_snapshots_until_next_due_ms_or_event() {
+    fn steady_state_poll_skips_recovery_snapshots_until_next_due_and_rearms_early_wake() {
         let (mut state, _host, ids) = remote_state(1);
         let due = state
             .recovery
@@ -549,29 +554,43 @@ mod state_tests {
         let mut tx = Tx::default();
         state.poll_recovery(1.0, &mut tx);
         assert_eq!(state.recovery.tick_count, 1);
-        assert!(state.recovery.next_due_ms.is_some());
+        let due_clock = state
+            .recovery
+            .next_due_clock
+            .expect("expected finite next_due_clock");
+        assert!(due_clock.is_finite() && due_clock > 1.0);
+        assert!(tx.has_arming_wakes());
 
-        // Steady-state polls before next_due_ms must skip core.step(Tick) and snapshot allocation.
+        // Steady-state polls before due_clock skip core.step(Tick) and snapshot allocation,
+        // and an early wakeup (e.g. 1ms before due_clock) re-arms wake::RECOVERY so it is never lost.
         for step in 1..20 {
-            state.poll_recovery(1.0 + step as f64 * 0.5, &mut tx);
+            let mut step_tx = Tx::default();
+            state.poll_recovery(1.0 + step as f64 * 0.5, &mut step_tx);
+            assert!(step_tx.has_arming_wakes());
         }
+        let mut early_tx = Tx::default();
+        state.poll_recovery(due_clock - 0.001, &mut early_tx);
         assert_eq!(state.recovery.tick_count, 1);
+        assert!(
+            early_tx.has_arming_wakes(),
+            "early wakeup at due - 1ms must keep wake::RECOVERY armed"
+        );
 
-        // Once clock reaches next_due_ms (30s health interval), Tick runs again.
-        let due_secs = state.recovery.next_due_ms.unwrap() as f64 / 1000.0;
-        state.poll_recovery(due_secs, &mut tx);
+        // Once clock reaches due_clock (30s health interval), Tick runs again.
+        let mut due_tx = Tx::default();
+        state.poll_recovery(due_clock, &mut due_tx);
         assert_eq!(state.recovery.tick_count, 2);
 
-        // Explicit recovery event or session status transition wakes immediately before next_due_ms.
+        // Explicit recovery event or session status transition wakes immediately before due_clock.
         state.network_changed();
-        state.poll_recovery(due_secs + 0.1, &mut tx);
+        state.poll_recovery(due_clock + 0.1, &mut tx);
         assert_eq!(state.recovery.tick_count, 3);
 
         state
             .session_mut(ids[0])
             .unwrap()
             .disconnect(SessionStatus::Lost("reset".into()));
-        state.poll_recovery(due_secs + 0.2, &mut tx);
+        state.poll_recovery(due_clock + 0.2, &mut tx);
         assert_eq!(state.recovery.tick_count, 4);
     }
 }
