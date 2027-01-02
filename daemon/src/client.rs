@@ -626,11 +626,20 @@ impl Client {
             .stream
             .set_write_timeout(Some(Duration::from_secs(60)))?;
         client.ack(&Request::MeshSend { node, name, bytes })?;
-        if io::copy(&mut file.take(bytes), &mut client.stream)? != bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "source changed while sending",
-            ));
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "source changed while sending",
+                ));
+            }
+            use std::io::Write;
+            client.stream.write_all(&buf[..n])?;
+            remaining -= n as u64;
         }
         match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
             Response::MeshSent(result) => Ok(result),
@@ -859,11 +868,20 @@ impl Client {
             .stream
             .set_write_timeout(Some(Duration::from_secs(60)))?;
         client.ack(&Request::Offer { name, bytes })?;
-        if io::copy(&mut file.take(bytes), &mut client.stream)? != bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "source changed while sending",
-            ));
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "source changed while sending",
+                ));
+            }
+            use std::io::Write;
+            client.stream.write_all(&buf[..n])?;
+            remaining -= n as u64;
         }
         match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
             Response::Queued(item) => {
@@ -983,7 +1001,7 @@ impl Client {
             inbox,
         })?;
         let mut hash = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut remaining = bytes;
         while remaining > 0 {
             if cancel.load(Ordering::Acquire) {

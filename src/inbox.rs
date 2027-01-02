@@ -1,5 +1,6 @@
 //! Receive files over the existing machine tunnel, independently of terminal
-//! input and the current work page. A host streams at most one file at a time.
+//! input and the current work page. Small files transfer concurrently in a
+//! bounded per-host worker pool while large transfers stay serialized.
 mod changes;
 mod disk;
 mod launch;
@@ -11,17 +12,19 @@ use changes::{Change, Changes};
 use crate::terminal::{SharedWaker, wake};
 use retty_daemon::{Client, ShutdownHandle, Transfer, TransferId};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub const AUTO_BYTES: u64 = 128 * 1024 * 1024;
 pub const PAGE_SIZE: usize = 40;
 const AUTO_TOTAL: u64 = 1024 * 1024 * 1024;
 pub(super) const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_SMALL_DOWNLOADS: usize = 8;
+const SENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct StagingPull {
@@ -215,19 +218,218 @@ struct Download {
     speed: Speed,
 }
 
+struct DownloadJob {
+    record: Record,
+    stop: Arc<Stop>,
+    sender: Sender,
+}
+
+struct DownloadPoolState {
+    queue: VecDeque<DownloadJob>,
+    idle: usize,
+    workers: usize,
+    closed: bool,
+}
+
+struct DownloadPool {
+    socket: PathBuf,
+    root: PathBuf,
+    source_stop: Arc<Stop>,
+    state: Mutex<DownloadPoolState>,
+    wake: Condvar,
+}
+
+impl DownloadPool {
+    fn new(socket: PathBuf, root: PathBuf, source_stop: Arc<Stop>) -> Arc<Self> {
+        Arc::new(Self {
+            socket,
+            root,
+            source_stop,
+            state: Mutex::new(DownloadPoolState {
+                queue: VecDeque::new(),
+                idle: 0,
+                workers: 0,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn submit(self: &Arc<Self>, job: DownloadJob) {
+        let spawn_worker = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            state.queue.push_back(job);
+            let need = state.idle == 0 && state.workers < MAX_CONCURRENT_SMALL_DOWNLOADS;
+            if need {
+                state.workers += 1;
+            }
+            need
+        };
+        if spawn_worker {
+            let pool = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("retty-inbox-dl".into())
+                .spawn(move || pool.worker_loop());
+            if spawned.is_err() {
+                let mut state = self.state.lock().unwrap();
+                state.workers = state.workers.saturating_sub(1);
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.queue.clear();
+        self.wake.notify_all();
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        let mut confirm_client: Option<Client> = None;
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    if state.closed || !self.source_stop.active() {
+                        state.workers = state.workers.saturating_sub(1);
+                        return;
+                    }
+                    if let Some(job) = state.queue.pop_front() {
+                        break job;
+                    }
+                    // Release idle confirmation socket once the current burst drains.
+                    confirm_client = None;
+                    state.idle += 1;
+                    state = self.wake.wait(state).unwrap();
+                    state.idle = state.idle.saturating_sub(1);
+                }
+            };
+            let id = job.record.file.id;
+            let mut last = Instant::now();
+            let mut initial = true;
+            let latest = LatestProgress::default();
+            let result = disk::receive(
+                &job.stop,
+                &self.socket,
+                &self.root,
+                job.record.clone(),
+                |bytes| {
+                    job.stop.check()?;
+                    let resumed = bytes > 0 && std::mem::take(&mut initial);
+                    if resumed
+                        || bytes == job.record.file.bytes
+                        || last.elapsed() >= Duration::from_millis(100)
+                    {
+                        last = Instant::now();
+                        job.sender.progress(id, &latest, bytes);
+                    }
+                    Ok(())
+                },
+            );
+            if !job.stop.active() && result.is_err() {
+                // The on-screen byte count can trail the partial by one progress interval.
+                job.sender
+                    .progress(id, &latest, disk::partial_size(&self.root, &job.record));
+            }
+            let received = result.is_ok();
+            job.sender.emit(Event::Complete(id, result));
+            if received {
+                job.sender.confirm_with_client(
+                    &mut confirm_client,
+                    &self.socket,
+                    &self.root,
+                    &job.record,
+                    true,
+                );
+            }
+        }
+    }
+}
+
 struct Source {
     socket: PathBuf,
     machine: String,
     stop: Arc<Stop>,
     active: Option<Download>,
+    parallel_active: Vec<Download>,
+    large_active: HashSet<TransferId>,
+    pool: Option<Arc<DownloadPool>>,
     listed: HashSet<TransferId>,
     confirming: HashSet<TransferId>,
+}
+
+impl Source {
+    fn active_count(&self) -> usize {
+        usize::from(self.active.is_some()) + self.parallel_active.len()
+    }
+
+    fn has_active(&self, id: TransferId) -> bool {
+        self.active.as_ref().is_some_and(|d| d.id == id)
+            || self.parallel_active.iter().any(|d| d.id == id)
+    }
+
+    fn find_active(&self, id: TransferId) -> Option<&Download> {
+        self.active
+            .as_ref()
+            .filter(|d| d.id == id)
+            .or_else(|| self.parallel_active.iter().find(|d| d.id == id))
+    }
+
+    fn find_active_mut(&mut self, id: TransferId) -> Option<&mut Download> {
+        if self.active.as_ref().is_some_and(|d| d.id == id) {
+            return self.active.as_mut();
+        }
+        self.parallel_active.iter_mut().find(|d| d.id == id)
+    }
+
+    fn insert_active(&mut self, download: Download, is_large: bool) {
+        if is_large {
+            self.large_active.insert(download.id);
+        }
+        if self.active.is_none() {
+            self.active = Some(download);
+        } else {
+            self.parallel_active.push(download);
+        }
+    }
+
+    fn remove_active(&mut self, id: TransferId) {
+        self.large_active.remove(&id);
+        if self.active.as_ref().is_some_and(|d| d.id == id) {
+            self.active = self.parallel_active.pop();
+        } else {
+            self.parallel_active.retain(|d| d.id != id);
+        }
+    }
+
+    fn cancel_unlisted(&self) {
+        if let Some(download) = &self.active
+            && !self.listed.contains(&download.id)
+        {
+            download.stop.cancel();
+        }
+        for download in &self.parallel_active {
+            if !self.listed.contains(&download.id) {
+                download.stop.cancel();
+            }
+        }
+    }
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
         self.stop.cancel();
+        if let Some(pool) = &self.pool {
+            pool.close();
+        }
         if let Some(download) = &self.active {
+            download.stop.cancel();
+        }
+        for download in &self.parallel_active {
             download.stop.cancel();
         }
     }
@@ -286,7 +488,23 @@ impl Sender {
     // A lost reply is safe to retry: Received is idempotent. Recheck the
     // receipt before every delayed attempt because the desktop copy may
     // have been edited or moved since the original verified write.
+    #[cfg(test)]
     fn confirm(&self, socket: &Path, root: &Path, record: &Record, fresh: bool) {
+        let mut client = None;
+        self.confirm_with_client(&mut client, socket, root, record, fresh);
+    }
+
+    /// Reuses an existing persistent `Client` across multiple `Request::Received`
+    /// acknowledgements (supported by daemon's persistent request loop), falling
+    /// back to a fresh connection on transport error.
+    fn confirm_with_client(
+        &self,
+        client: &mut Option<Client>,
+        socket: &Path,
+        root: &Path,
+        record: &Record,
+        fresh: bool,
+    ) {
         let mut delays = [0, 250, 750].into_iter();
         while let Some(delay) = delays.next() {
             if delay > 0 {
@@ -309,13 +527,46 @@ impl Sender {
                 }
                 return;
             }
-            match Client::connect(socket).and_then(|mut c| c.received(&record.file)) {
+            let reused = client.is_some();
+            let attempt = match client.as_mut() {
+                Some(conn) => conn.received(&record.file),
+                None => Client::connect(socket).and_then(|mut conn| {
+                    let res = conn.received(&record.file);
+                    if res.is_ok() {
+                        *client = Some(conn);
+                    }
+                    res
+                }),
+            };
+            match attempt {
                 Ok(()) => return,
-                Err(e) if delays.len() == 0 || e.kind() == io::ErrorKind::InvalidData => {
-                    self.emit(Event::Unconfirmed(record.file.id, e.to_string()));
-                    return;
+                Err(e) if reused && e.kind() != io::ErrorKind::InvalidData => {
+                    // Persistent socket may have gone stale; retry once immediately on a fresh socket.
+                    *client = None;
+                    match Client::connect(socket).and_then(|mut conn| {
+                        let res = conn.received(&record.file);
+                        if res.is_ok() {
+                            *client = Some(conn);
+                        }
+                        res
+                    }) {
+                        Ok(()) => return,
+                        Err(err)
+                            if delays.len() == 0 || err.kind() == io::ErrorKind::InvalidData =>
+                        {
+                            self.emit(Event::Unconfirmed(record.file.id, err.to_string()));
+                            return;
+                        }
+                        Err(_) => {}
+                    }
                 }
-                Err(_) => {}
+                Err(e) => {
+                    *client = None;
+                    if delays.len() == 0 || e.kind() == io::ErrorKind::InvalidData {
+                        self.emit(Event::Unconfirmed(record.file.id, e.to_string()));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -435,6 +686,8 @@ pub struct Inbox {
     sources: HashMap<String, Source>,
     schedule: bool,
     auto: bool,
+    sent_dirty: bool,
+    sent_dirty_since: Option<Instant>,
     pending_chime: Option<crate::core::notify::AlertKind>,
     newly_offered: Vec<TransferId>,
     tx: mpsc::Sender<(String, Arc<Stop>, Event)>,
@@ -471,6 +724,8 @@ impl Inbox {
             sources: HashMap::new(),
             schedule: false,
             auto: false,
+            sent_dirty: false,
+            sent_dirty_since: None,
             pending_chime: None,
             newly_offered: Vec::new(),
             confirm_remove: None,
@@ -926,9 +1181,7 @@ impl Inbox {
     pub fn speed(&self, file: &Record) -> Option<u64> {
         self.sources
             .get(&file.host)?
-            .active
-            .as_ref()
-            .filter(|d| d.id == file.file.id)?
+            .find_active(file.file.id)?
             .speed
             .bytes_per_second
     }
@@ -956,6 +1209,9 @@ impl Inbox {
                         bytes_per_second: Some(bytes_per_second),
                     },
                 }),
+                parallel_active: Vec::new(),
+                large_active: HashSet::new(),
+                pool: None,
                 listed: HashSet::from([id]),
                 confirming: HashSet::new(),
             },
@@ -975,6 +1231,8 @@ impl Inbox {
         self.disconnect(host);
         let stop = Arc::new(Stop::default());
         let sender = self.sender(host, stop.clone());
+        let pool = (!socket.as_os_str().is_empty())
+            .then(|| DownloadPool::new(socket.clone(), self.root.clone(), stop.clone()));
         self.sources.insert(
             host.into(),
             Source {
@@ -982,6 +1240,9 @@ impl Inbox {
                 machine: machine.into(),
                 stop: stop.clone(),
                 active: None,
+                parallel_active: Vec::new(),
+                large_active: HashSet::new(),
+                pool,
                 listed: HashSet::new(),
                 confirming: HashSet::new(),
             },
@@ -1056,20 +1317,13 @@ impl Inbox {
         let source = self.sources.get_mut(host).unwrap();
         source.listed = items.iter().map(|item| item.id).collect();
         source.confirming.retain(|id| source.listed.contains(id));
-        if let Some(download) = &source.active
-            && !source.listed.contains(&download.id)
-        {
-            download.stop.cancel();
-        }
+        source.cancel_unlisted();
         let mut stale = Vec::new();
         self.entries.retain(|e| {
             let keep = e.record.host != host
                 || e.phase == Phase::Received
                 || source.listed.contains(&e.record.file.id)
-                || source
-                    .active
-                    .as_ref()
-                    .is_some_and(|d| d.id == e.record.file.id);
+                || source.has_active(e.record.file.id);
             if !keep {
                 if self.confirm_remove == Some(e.record.file.id) {
                     self.confirm_remove = None;
@@ -1134,11 +1388,12 @@ impl Inbox {
             let root = self.root.clone();
             let sender = self.sender(host, stop);
             std::thread::spawn(move || {
+                let mut client = None;
                 for record in delivered {
                     if !sender.stop.active() {
                         break;
                     }
-                    sender.confirm(&socket, &root, &record, false);
+                    sender.confirm_with_client(&mut client, &socket, &root, &record, false);
                 }
             });
         }
@@ -1155,8 +1410,7 @@ impl Inbox {
         let Some(download) = self
             .sources
             .get(&entry.record.host)
-            .and_then(|s| s.active.as_ref())
-            .filter(|d| d.id == id)
+            .and_then(|s| s.find_active(id))
         else {
             return;
         };
@@ -1183,7 +1437,12 @@ impl Inbox {
         }
     }
 
+    #[cfg(test)]
     fn next_index(&self, host: &str, auto: bool) -> Option<usize> {
+        self.next_index_with_limit(host, auto, false)
+    }
+
+    fn next_index_with_limit(&self, host: &str, auto: bool, small_only: bool) -> Option<usize> {
         // The list displays newest first. Give explicit accepts priority, and
         // let small files jump ahead of multi-gigabyte transfers so reports never
         // stall behind a bulk download.
@@ -1194,11 +1453,15 @@ impl Inbox {
                 && e.record.file.bytes <= SMALL_FILE_BYTES
         });
         let queued = small_queued.or_else(|| {
-            self.entries.iter().rposition(|e| {
-                e.record.host == host
-                    && e.phase == Phase::Queued
-                    && !self.removing(e.record.file.id)
-            })
+            (!small_only)
+                .then(|| {
+                    self.entries.iter().rposition(|e| {
+                        e.record.host == host
+                            && e.phase == Phase::Queued
+                            && !self.removing(e.record.file.id)
+                    })
+                })
+                .flatten()
         });
         if queued.is_some() || !auto {
             return queued;
@@ -1217,63 +1480,73 @@ impl Inbox {
                 && used + e.record.file.bytes <= AUTO_TOTAL
         });
         small_waiting.or_else(|| {
-            self.entries.iter().rposition(|e| {
-                e.record.host == host
-                    && e.phase == Phase::Waiting
-                    && !self.removing(e.record.file.id)
-                    && e.record.file.bytes <= AUTO_BYTES
-                    && used + e.record.file.bytes <= AUTO_TOTAL
-            })
+            (!small_only)
+                .then(|| {
+                    self.entries.iter().rposition(|e| {
+                        e.record.host == host
+                            && e.phase == Phase::Waiting
+                            && !self.removing(e.record.file.id)
+                            && e.record.file.bytes <= AUTO_BYTES
+                            && used + e.record.file.bytes <= AUTO_TOTAL
+                    })
+                })
+                .flatten()
         })
     }
 
     fn start(&mut self, host: &str, auto: bool) -> bool {
-        let source = &self.sources[host];
-        if source.active.is_some() || source.socket.as_os_str().is_empty() {
-            return false;
-        }
-        let next = self.next_index(host, auto);
-        let Some(index) = next else { return false };
-        let entry = &mut self.entries[index];
-        entry.phase = Phase::Receiving(0);
-        let record = entry.record.clone();
-        let id = record.file.id;
-        let sender = self.sender(host, source.stop.clone());
-        let socket = source.socket.clone();
-        let root = self.root.clone();
-        let stop = Arc::new(Stop::default());
-        self.sources.get_mut(host).unwrap().active = Some(Download {
-            id,
-            speed: Speed::default(),
-            stop: stop.clone(),
-        });
-        std::thread::spawn(move || {
-            let mut last = Instant::now();
-            let mut initial = true;
-            let latest = LatestProgress::default();
-            let result = disk::receive(&stop, &socket, &root, record.clone(), |bytes| {
-                stop.check()?;
-                let resumed = bytes > 0 && std::mem::take(&mut initial);
-                if resumed
-                    || bytes == record.file.bytes
-                    || last.elapsed() >= Duration::from_millis(100)
-                {
-                    last = Instant::now();
-                    sender.progress(id, &latest, bytes);
-                }
-                Ok(())
+        let mut started_any = false;
+        loop {
+            let (active_count, has_large, socket_empty) = {
+                let source = &self.sources[host];
+                (
+                    source.active_count(),
+                    !source.large_active.is_empty(),
+                    source.socket.as_os_str().is_empty(),
+                )
+            };
+            if socket_empty || active_count >= MAX_CONCURRENT_SMALL_DOWNLOADS {
+                break;
+            }
+            let Some(index) = self.next_index_with_limit(host, auto, has_large) else {
+                break;
+            };
+            let entry = &mut self.entries[index];
+            entry.phase = Phase::Receiving(0);
+            let record = entry.record.clone();
+            let id = record.file.id;
+            let is_large = record.file.bytes > SMALL_FILE_BYTES;
+            let sender = self.sender(host, self.sources[host].stop.clone());
+            let stop = Arc::new(Stop::default());
+            let pool = {
+                let source = self.sources.get_mut(host).unwrap();
+                source.insert_active(
+                    Download {
+                        id,
+                        speed: Speed::default(),
+                        stop: stop.clone(),
+                    },
+                    is_large,
+                );
+                source
+                    .pool
+                    .get_or_insert_with(|| {
+                        DownloadPool::new(
+                            source.socket.clone(),
+                            self.root.clone(),
+                            source.stop.clone(),
+                        )
+                    })
+                    .clone()
+            };
+            pool.submit(DownloadJob {
+                record,
+                stop,
+                sender,
             });
-            if !stop.active() && result.is_err() {
-                // The on-screen byte count can trail the partial by one progress interval.
-                sender.progress(id, &latest, disk::partial_size(&root, &record));
-            }
-            let received = result.is_ok();
-            sender.emit(Event::Complete(id, result));
-            if received {
-                sender.confirm(&socket, &root, &record, true);
-            }
-        });
-        true
+            started_any = true;
+        }
+        started_any
     }
 
     pub fn poll_window(
@@ -1301,7 +1574,7 @@ impl Inbox {
             self.loading = None;
             changed = true;
         }
-        let mut sent_changed = false;
+        let mut sent_flush_now = false;
         while let Ok((host, stop, event)) = self.rx.try_recv() {
             if let Event::SendProgress(id, sent, speed) = event {
                 if let Some(record) = self.sent.iter_mut().find(|r| r.id == id)
@@ -1317,7 +1590,8 @@ impl Inbox {
             }
             if let Event::Sent(id, result) = event {
                 self.complete_dispatch(id, result);
-                sent_changed = true;
+                self.sent_dirty = true;
+                self.sent_dirty_since.get_or_insert_with(Instant::now);
                 changed = true;
                 continue;
             }
@@ -1376,6 +1650,7 @@ impl Inbox {
                 } else {
                     *notice = Some(plural!("upload.failed", failed));
                 }
+                sent_flush_now = true;
                 changed = true;
                 continue;
             }
@@ -1455,9 +1730,10 @@ impl Inbox {
                     let Some(bytes) = latest.lock().unwrap().take() else {
                         continue;
                     };
-                    if let Some(download) =
-                        self.sources.get_mut(&host).and_then(|s| s.active.as_mut())
-                        && download.id == id
+                    if let Some(download) = self
+                        .sources
+                        .get_mut(&host)
+                        .and_then(|s| s.find_active_mut(id))
                     {
                         download.speed.record(Instant::now(), bytes);
                     }
@@ -1501,7 +1777,7 @@ impl Inbox {
                     self.schedule = true;
                     if current {
                         let source = self.sources.get_mut(&host).unwrap();
-                        source.active = None;
+                        source.remove_active(id);
                         if result.is_ok() && source.listed.contains(&id) {
                             source.confirming.insert(id);
                         }
@@ -1582,8 +1858,19 @@ impl Inbox {
                 | Event::RemovedMany { .. } => unreachable!(),
             }
         }
-        if sent_changed {
-            self.save_dispatches();
+        if self.sent_dirty {
+            let any_sending = self
+                .sent
+                .iter()
+                .any(|d| matches!(d.status, Delivery::Sending { .. }));
+            let debounced = self
+                .sent_dirty_since
+                .is_some_and(|since| since.elapsed() >= SENT_SAVE_DEBOUNCE);
+            if sent_flush_now || !any_sending || debounced {
+                self.sent_dirty = false;
+                self.sent_dirty_since = None;
+                self.save_dispatches();
+            }
         }
         if std::mem::take(&mut self.schedule) || auto != self.auto {
             self.auto = auto;
@@ -2051,5 +2338,138 @@ fn local_list_dir(path: Option<PathBuf>) -> io::Result<retty_daemon::DirListing>
     })
 }
 
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        if self.sent_dirty {
+            self.sent_dirty = false;
+            self.sent_dirty_since = None;
+            self.save_dispatches();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::thread;
+
+    fn until(mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for inbox");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn concurrent_small_file_batch_downloads_and_confirms_all_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("inbox");
+        let socket = temp.path().join("daemon.sock");
+        let srv_sock = socket.clone();
+        let server = thread::spawn(move || retty_daemon::run_blocking(&srv_sock));
+        until(|| Client::connect(&socket).is_ok());
+
+        let count = 32usize;
+        let payload = vec![0x5a_u8; 10 * 1024];
+        let src = temp.path().join("small.bin");
+        fs::write(&src, &payload).unwrap();
+        for i in 0..count {
+            Client::send_file(
+                &socket,
+                format!("batch-{i:03}.bin"),
+                &mut File::open(&src).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut inbox = Inbox::new(root.clone(), Default::default());
+        until(|| {
+            inbox.poll_window(false, &mut None, &mut rune::Tx::default());
+            !inbox.loading()
+        });
+        inbox.watch("host", "srv", socket.clone(), false);
+
+        let mut max_concurrent = 0usize;
+        until(|| {
+            inbox.poll_window(true, &mut None, &mut rune::Tx::default());
+            if let Some(s) = inbox.sources.get("host") {
+                max_concurrent = max_concurrent.max(s.active_count());
+            }
+            inbox.entries.len() == count
+                && inbox.entries.iter().all(|e| e.phase == Phase::Received)
+                && Client::connect(&socket)
+                    .unwrap()
+                    .outbox()
+                    .unwrap()
+                    .is_empty()
+        });
+
+        assert!(
+            max_concurrent > 1,
+            "expected concurrent downloads > 1, observed max_concurrent={max_concurrent}"
+        );
+        for entry in &inbox.entries {
+            assert_eq!(fs::read(entry.record.path(&root)).unwrap(), payload);
+        }
+
+        drop(inbox);
+        if let Ok(mut c) = Client::connect(&socket) {
+            let _ = c.shutdown(true);
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn coalesced_sent_history_flushes_once_on_batch_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("inbox");
+        let mut inbox = Inbox::new(root.clone(), Default::default());
+        until(|| {
+            inbox.poll_window(false, &mut None, &mut rune::Tx::default());
+            !inbox.loading()
+        });
+
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let id = TransferId::new_v4();
+            ids.push(id);
+            inbox.sent.push(Dispatch {
+                id,
+                name: format!("f{i}.txt"),
+                machine: "srv".into(),
+                status: Delivery::Sending { sent: 0, total: 10 },
+                time: 1,
+                host: "srv".into(),
+                bytes: 10,
+                source: None,
+                cancel: None,
+                speed: None,
+            });
+        }
+        let sender = inbox.sender("", Arc::default());
+        // Complete first 5 while 5 are still Sending -> sent_dirty stays buffered within debounce.
+        for (i, id) in ids.iter().take(5).enumerate() {
+            sender.emit(Event::Sent(*id, Ok(format!("/remote/f{i}.txt"))));
+        }
+        inbox.poll_window(false, &mut None, &mut rune::Tx::default());
+        assert!(inbox.sent_dirty, "mid-batch sent updates should coalesce");
+
+        // Complete remaining 5 and emit SentBatch -> flushes immediately.
+        for (i, id) in ids.iter().enumerate().skip(5) {
+            sender.emit(Event::Sent(*id, Ok(format!("/remote/f{i}.txt"))));
+        }
+        sender.emit(Event::SentBatch { failed: 0 });
+        inbox.poll_window(false, &mut None, &mut rune::Tx::default());
+        assert!(!inbox.sent_dirty, "SentBatch must flush sent history");
+        drop(inbox);
+
+        let (reloaded, blocked) = outgoing::load(&root);
+        assert!(!blocked);
+        assert_eq!(reloaded.len(), 10);
+    }
+}

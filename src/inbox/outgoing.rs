@@ -422,29 +422,57 @@ impl Inbox {
         std::thread::Builder::new()
             .name("retty-delivery".into())
             .spawn(move || {
-                let mut failed = 0;
-                for (id, name, source, total, cancel) in jobs {
-                    let mut speed = Speed::default();
-                    let result = match &target {
-                        Some(target) => target
-                            .send_file_with_progress(&source, true, &cancel, |sent| {
-                                speed.record(Instant::now(), sent);
-                                sender.emit(Event::SendProgress(id, sent, speed.bytes_per_second));
-                            })
-                            .map(|(path, _)| path),
-                        None => (|| {
-                            cancel.check()?;
-                            let file = disk::open_regular(&source).map_err(|e| e.to_string())?;
-                            let path = retty_daemon::cache::deliver(&name, file)
-                                .map_err(|e| e.to_string())?;
-                            sender.emit(Event::SendProgress(id, total, None));
-                            Ok(path.to_string_lossy().into_owned())
-                        })(),
-                    };
-                    failed += usize::from(result.is_err());
-                    sender.emit(Event::Sent(id, result));
-                }
-                sender.emit(Event::SentBatch { failed });
+                const MAX_CONCURRENT_UPLOADS: usize = 6;
+                let workers = jobs.len().clamp(1, MAX_CONCURRENT_UPLOADS);
+                let queue = Mutex::new(std::collections::VecDeque::from(jobs));
+                let large_lock = Mutex::new(());
+                let failed = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let queue = &queue;
+                        let large_lock = &large_lock;
+                        let failed = &failed;
+                        let target = &target;
+                        let sender = sender.clone();
+                        scope.spawn(move || {
+                            while let Some((id, name, source, total, cancel)) =
+                                queue.lock().unwrap().pop_front()
+                            {
+                                let _large_guard =
+                                    (total > SMALL_FILE_BYTES).then(|| large_lock.lock().unwrap());
+                                let mut speed = Speed::default();
+                                let result = match target {
+                                    Some(target) => target
+                                        .send_file_with_progress(&source, true, &cancel, |sent| {
+                                            speed.record(Instant::now(), sent);
+                                            sender.emit(Event::SendProgress(
+                                                id,
+                                                sent,
+                                                speed.bytes_per_second,
+                                            ));
+                                        })
+                                        .map(|(path, _)| path),
+                                    None => (|| {
+                                        cancel.check()?;
+                                        let file = disk::open_regular(&source)
+                                            .map_err(|e| e.to_string())?;
+                                        let path = retty_daemon::cache::deliver(&name, file)
+                                            .map_err(|e| e.to_string())?;
+                                        sender.emit(Event::SendProgress(id, total, None));
+                                        Ok(path.to_string_lossy().into_owned())
+                                    })(),
+                                };
+                                if result.is_err() {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                sender.emit(Event::Sent(id, result));
+                            }
+                        });
+                    }
+                });
+                sender.emit(Event::SentBatch {
+                    failed: failed.load(Ordering::Relaxed),
+                });
             })
             .map_err(|e| e.to_string())?;
         self.sent.splice(0..0, pending);

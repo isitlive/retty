@@ -266,11 +266,13 @@ pub(crate) fn ensure(socket: &Path) -> io::Result<Pool> {
         } else {
             peer.shutdown(false)?;
             let deadline = Instant::now() + Duration::from_secs(3);
+            let mut backoff_ms = 1u64;
             while private.exists() {
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("waiting for idle holder to exit"));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = next_backoff_ms(backoff_ms);
             }
             free.get_or_insert(slot);
         }
@@ -304,6 +306,7 @@ fn start(socket: &Path, slot: usize) -> io::Result<Holder> {
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(4);
+    let mut backoff_ms = 1u64;
     loop {
         if let Some(status) = child.try_wait()? {
             let detail = crate::diag::startup_failure_context(socket);
@@ -333,8 +336,13 @@ fn start(socket: &Path, slot: usize) -> io::Result<Holder> {
             );
             return Err(io::Error::other("PTY holder startup timed out"));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        backoff_ms = next_backoff_ms(backoff_ms);
     }
+}
+
+fn next_backoff_ms(current_ms: u64) -> u64 {
+    current_ms.saturating_mul(2).min(16)
 }
 
 pub(crate) fn terminal(request: &Request) -> bool {
@@ -368,4 +376,20 @@ pub(crate) async fn request(stream: &mut UnixStream, request: &Request) -> io::R
     let mut body = vec![0; protocol::length(header, RESPONSE_LIMIT)?];
     stream.read_exact(&mut body).await?;
     protocol::decode(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_backoff_ms;
+
+    #[test]
+    fn holder_startup_backoff_caps_at_16ms() {
+        let mut ms = 1;
+        let mut seq = Vec::new();
+        for _ in 0..6 {
+            seq.push(ms);
+            ms = next_backoff_ms(ms);
+        }
+        assert_eq!(seq, vec![1, 2, 4, 8, 16, 16]);
+    }
 }

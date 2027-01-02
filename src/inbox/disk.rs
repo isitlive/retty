@@ -5,10 +5,27 @@ use super::{Record, Stop};
 use retty_daemon::{Client, Transfer, TransferId};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, BufWriter, Read, Seek, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const IO_BUF: usize = 256 * 1024;
+
+fn copy_buffered(src: &mut impl Read, dst: &mut impl Write) -> io::Result<u64> {
+    let mut buf = vec![0u8; IO_BUF];
+    let mut total = 0u64;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        dst.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -91,6 +108,17 @@ pub fn list(root: &Path) -> Vec<Record> {
     records
 }
 
+/// Atomic pre-download metadata write (no `fsync`). Before a download commits,
+/// the daemon still retains the immutable outbox copy and never receives an ACK.
+fn save_uncommitted(root: &Path, record: &Record) -> io::Result<()> {
+    let dir = record.dir(root);
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(&mut tmp, record)?;
+    tmp.persist(dir.join("receipt.json")).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Durable committed receipt write (`tmp -> fsync -> atomic rename -> dir fsync`).
 fn save(root: &Path, record: &Record) -> io::Result<()> {
     let dir = record.dir(root);
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -116,7 +144,7 @@ pub fn verify(root: &Path, record: &Record) -> io::Result<()> {
     let mut data = open_receipt(root, record)?;
     let mut digest = Sha256::new();
     if data.metadata()?.len() != record.file.bytes
-        || io::copy(&mut data, &mut digest)? != record.file.bytes
+        || copy_buffered(&mut data, &mut digest)? != record.file.bytes
         || format!("{:x}", digest.finalize()) != record.file.sha256
     {
         return Err(io::Error::other(tr!("inbox.copyChanged")));
@@ -263,15 +291,14 @@ pub(super) fn receive(
                 return Ok(old);
             }
             record.received_at = None;
-            save(root, &record)?;
+            save_uncommitted(root, &record)?;
             let _ = fs::remove_file(dir.join("read"));
         } else if old.host != record.host || old.machine != record.machine {
-            save(root, &record)?;
+            save_uncommitted(root, &record)?;
         }
     } else {
         record.received_at = None;
-        save(root, &record)?;
-        File::open(root)?.sync_all()?;
+        save_uncommitted(root, &record)?;
     }
     let mut offset = part.metadata()?.len();
     if offset > file.bytes {
@@ -289,7 +316,7 @@ pub(super) fn receive(
     progress(offset)?;
     if offset > 0 {
         part.rewind()?;
-        let mut buf = vec![0; 128 * 1024];
+        let mut buf = vec![0; IO_BUF.min(offset as usize).max(1)];
         loop {
             stop.check()?;
             let n = part.read(&mut buf)?;
@@ -302,13 +329,19 @@ pub(super) fn receive(
     stop.check()?;
     let client = Client::connect(socket)?;
     stop.register(client.shutdown_handle()?)?;
-    client.download(file, offset, |chunk| {
-        stop.check()?;
-        part.write_all(chunk)?;
-        hash.update(chunk);
-        offset += chunk.len() as u64;
-        progress(offset)
-    })?;
+    {
+        let mut writer = BufWriter::with_capacity(IO_BUF, part);
+        let download_res = client.download(file, offset, |chunk| {
+            stop.check()?;
+            writer.write_all(chunk)?;
+            hash.update(chunk);
+            offset += chunk.len() as u64;
+            progress(offset)
+        });
+        let flush_res = writer.flush();
+        download_res?;
+        flush_res?;
+    }
     if offset != file.bytes || format!("{:x}", hash.finalize()) != file.sha256 {
         part.set_len(0)?;
         return Err(io::Error::other(tr!("inbox.verifyError")));
@@ -317,7 +350,6 @@ pub(super) fn receive(
     stop.check()?;
     // A crash may land between publishing the file and recording receipt.
     if target.try_exists()? {
-        use std::os::unix::fs::MetadataExt;
         let previous = target.symlink_metadata()?;
         let new = part.metadata()?;
         if !previous.is_file() || previous.ino() != new.ino() || previous.dev() != new.dev() {
@@ -326,7 +358,6 @@ pub(super) fn receive(
     } else {
         fs::hard_link(&tmp, &target)?;
     }
-    File::open(&data)?.sync_all()?;
     record.received_at = Some(now());
     save(root, &record)?;
     // A failed cleanup must not turn an already committed delivery into a
@@ -359,36 +390,53 @@ pub fn export(source: &Path, target: &Path) -> io::Result<()> {
             .parent()
             .ok_or_else(|| io::Error::other(tr!("inbox.invalidDestination")))?,
     )?;
-    io::copy(&mut file, &mut dst)?;
+    copy_buffered(&mut file, &mut dst)?;
     dst.as_file().sync_all()?;
     dst.persist(target).map(|_| ()).map_err(|e| e.error)
 }
 
-/// Copies a verified receipt into `dir` using a collision-free filename so existing
-/// user files are never silently overwritten.
+fn collision_free_name(file_name: &str, stem: &str, ext: Option<&str>, attempt: u32) -> String {
+    if attempt == 0 {
+        file_name.to_owned()
+    } else if let Some(ext) = ext {
+        format!("{stem} ({attempt}).{ext}")
+    } else {
+        format!("{stem} ({attempt})")
+    }
+}
+
+/// Exports a verified immutable receipt into `dir` using a collision-free filename
+/// so existing user files are never silently overwritten. Attempts a same-device
+/// `hard_link` fast path first (preserving `0o600` permissions and zero-copy speed)
+/// before falling back to a 256 KiB buffered copy.
 pub fn export_to_dir(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
     Transfer::check_name(file_name)?;
-    if !dir.metadata()?.is_dir() {
+    let dir_meta = dir.metadata()?;
+    if !dir_meta.is_dir() {
         return Err(io::Error::other(tr!("inbox.invalidDestination")));
     }
     let mut file = open_regular(source)?;
-    let mut dst = tempfile::NamedTempFile::new_in(dir)?;
-    io::copy(&mut file, &mut dst)?;
-    dst.as_file().sync_all()?;
+    let src_meta = file.metadata()?;
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
         _ => (file_name, None),
     };
+    if src_meta.dev() == dir_meta.dev() {
+        for attempt in 0u32..1000 {
+            let target = dir.join(collision_free_name(file_name, stem, ext, attempt));
+            match fs::hard_link(source, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    let mut dst = tempfile::NamedTempFile::new_in(dir)?;
+    copy_buffered(&mut file, &mut dst)?;
+    dst.as_file().sync_all()?;
     let mut temp = Some(dst);
     for attempt in 0u32..1000 {
-        let candidate_name = if attempt == 0 {
-            file_name.to_owned()
-        } else if let Some(ext) = ext {
-            format!("{stem} ({attempt}).{ext}")
-        } else {
-            format!("{stem} ({attempt})")
-        };
-        let target = dir.join(candidate_name);
+        let target = dir.join(collision_free_name(file_name, stem, ext, attempt));
         let current = temp.take().unwrap();
         match current.persist_noclobber(&target) {
             Ok(_) => return Ok(target),
@@ -480,5 +528,72 @@ mod tests {
         });
         let _lock = PartialLock::acquire(&next, &Stop::default()).unwrap();
         release.join().unwrap();
+    }
+
+    #[test]
+    fn export_to_dir_uses_hard_link_fast_path_on_same_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.bin");
+        let out = dir.path().join("exports");
+        fs::create_dir_all(&out).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&src)
+            .unwrap()
+            .write_all(b"immutable payload")
+            .unwrap();
+        let src_ino = src.metadata().unwrap().ino();
+
+        let p1 = export_to_dir(&src, &out, "report.bin").unwrap();
+        let p2 = export_to_dir(&src, &out, "report.bin").unwrap();
+        assert_eq!(p1, out.join("report.bin"));
+        assert_eq!(p2, out.join("report (1).bin"));
+        assert_eq!(p1.metadata().unwrap().ino(), src_ino);
+        assert_eq!(p2.metadata().unwrap().ino(), src_ino);
+        assert_eq!(p1.metadata().unwrap().mode() & 0o777, 0o600);
+
+        // Removing the original inbox copy keeps exported hard links intact.
+        fs::remove_file(&src).unwrap();
+        assert_eq!(fs::read(&p1).unwrap(), b"immutable payload");
+        assert_eq!(fs::read(&p2).unwrap(), b"immutable payload");
+    }
+
+    #[test]
+    fn corrupt_receipt_json_is_refused_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("inbox");
+        let record = Record {
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: "corrupt.bin".into(),
+                bytes: 5,
+                sha256: "a".repeat(64),
+                created_at: 1,
+            },
+            host: "host".into(),
+            machine: "srv".into(),
+            received_at: None,
+        };
+        let entry_dir = record.dir(&root);
+        fs::create_dir_all(entry_dir.join("files")).unwrap();
+        let corrupt = b"{ intentionally broken receipt json";
+        let meta = entry_dir.join("receipt.json");
+        fs::write(&meta, corrupt).unwrap();
+
+        let err = receive(
+            &Stop::default(),
+            &dir.path().join("unused.sock"),
+            &root,
+            record,
+            |_| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read(&meta).unwrap(),
+            corrupt,
+            "corrupt receipt.json must remain untouched on disk"
+        );
     }
 }

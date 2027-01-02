@@ -51,6 +51,32 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
+struct StartupBackoff {
+    next_ms: u64,
+    max_ms: u64,
+}
+
+#[cfg(unix)]
+impl StartupBackoff {
+    fn new() -> Self {
+        Self {
+            next_ms: 1,
+            max_ms: 16,
+        }
+    }
+
+    fn next_delay(&mut self) -> std::time::Duration {
+        let delay = std::time::Duration::from_millis(self.next_ms);
+        self.next_ms = self.next_ms.saturating_mul(2).min(self.max_ms);
+        delay
+    }
+
+    fn sleep(&mut self) {
+        std::thread::sleep(self.next_delay());
+    }
+}
+
+#[cfg(unix)]
 fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result<()> {
     use retty_daemon::{Client, PROTOCOL_VERSION, build_id};
     use std::io::{Error, ErrorKind};
@@ -58,7 +84,6 @@ fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(6);
-    let pause = || std::thread::sleep(Duration::from_millis(40));
     match Client::connect(socket) {
         Ok(mut client) => {
             // Protocol 1 predates hello but still understands list/shutdown.
@@ -100,8 +125,9 @@ fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result
                     "daemon {build} has active sessions or cannot stop: {e}"
                 )));
             }
+            let mut stop_backoff = StartupBackoff::new();
             while socket.exists() && Instant::now() < deadline {
-                pause();
+                stop_backoff.sleep();
             }
             if socket.exists() {
                 return Err(Error::other("waiting for previous daemon to stop"));
@@ -118,6 +144,7 @@ fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
+    let mut start_backoff = StartupBackoff::new();
     loop {
         if let Ok(mut client) = Client::connect(socket) {
             let hello = client.hello()?;
@@ -151,7 +178,31 @@ fn ensure_with(socket: &std::path::Path, force_restart: bool) -> std::io::Result
                 None => "daemon startup timed out".into(),
             }));
         }
-        pause();
+        start_backoff.sleep();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::StartupBackoff;
+    use std::time::Duration;
+
+    #[test]
+    fn ensure_startup_backoff_ramps_1_2_4_8_16_ms() {
+        let mut backoff = StartupBackoff::new();
+        let seq: Vec<Duration> = (0..7).map(|_| backoff.next_delay()).collect();
+        assert_eq!(
+            seq,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(16),
+                Duration::from_millis(16),
+            ]
+        );
     }
 }
 

@@ -10,11 +10,15 @@ use retty_daemon::{DaemonInfo, PROTOCOL_VERSION};
 use retty_net::share::{NetworkShare, shell_quote};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
+
+const UPLOAD_BUF: usize = 256 * 1024;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -32,22 +36,62 @@ pub(crate) struct RemoteComponentsProbe {
     pub relay: Option<retty_daemon::RelayStatus>,
 }
 
-/// A payload either stays on disk or is streamed from bytes linked into the
-/// desktop. Anonymous temporary files keep the SSH upload path identical.
+/// A payload either stays on disk or is streamed directly from static bytes
+/// linked into the desktop, without copying through a local temporary file.
 enum DaemonPayload {
     File(PathBuf),
     Embedded(&'static [u8]),
 }
 
 impl DaemonPayload {
-    fn open(&self) -> io::Result<File> {
+    fn sha256(&self) -> io::Result<String> {
         match self {
-            Self::File(path) => File::open(path),
-            Self::Embedded(bytes) => {
-                let mut file = tempfile::tempfile()?;
-                file.write_all(bytes)?;
-                file.rewind()?;
-                Ok(file)
+            Self::Embedded(bytes) => Ok(format!("{:x}", Sha256::digest(bytes))),
+            Self::File(path) => {
+                let mut file = File::open(path)?;
+                let mut sha = Sha256::new();
+                let mut buf = vec![0u8; UPLOAD_BUF];
+                loop {
+                    let n = match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    sha.update(&buf[..n]);
+                }
+                Ok(format!("{:x}", sha.finalize()))
+            }
+        }
+    }
+
+    fn write_to(&self, mut writer: impl Write, compress: bool) -> io::Result<()> {
+        match (self, compress) {
+            (Self::Embedded(bytes), true) => retty_daemon::cache::stream_gzip(*bytes, writer),
+            (Self::Embedded(bytes), false) => {
+                for chunk in bytes.chunks(UPLOAD_BUF) {
+                    writer.write_all(chunk)?;
+                }
+                writer.flush()
+            }
+            (Self::File(path), true) => {
+                let file = File::open(path)?;
+                retty_daemon::cache::stream_gzip(file, writer)
+            }
+            (Self::File(path), false) => {
+                let mut file = File::open(path)?;
+                let mut out = BufWriter::with_capacity(UPLOAD_BUF, writer);
+                let mut buf = vec![0u8; UPLOAD_BUF];
+                loop {
+                    let n = match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    out.write_all(&buf[..n])?;
+                }
+                out.flush()
             }
         }
     }
@@ -411,12 +455,22 @@ pub(crate) fn plain_forward(control: &Path, share: NetworkShare, enable: bool) -
     run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
 }
 
-fn parse_master_probe(text: &str) -> Option<(&str, &str, &str, bool, bool)> {
+fn parse_master_probe(text: &str) -> Option<(&str, &str, &str, bool, bool, bool)> {
     let (_, tail) = text.split_once("\nRETTY\t")?;
     let (line, _) = tail.split_once('\n')?;
     match line.split('\t').collect::<Vec<_>>().as_slice() {
-        [os, arch, home, risk, bin_ok] => Some((os, arch, home, *risk == "logout", *bin_ok == "1")),
-        [os, arch, home, risk] => Some((os, arch, home, *risk == "logout", false)),
+        [os, arch, home, risk, bin_ok, gz] => Some((
+            os,
+            arch,
+            home,
+            *risk == "logout",
+            *bin_ok == "1",
+            *gz == "1",
+        )),
+        [os, arch, home, risk, bin_ok] => {
+            Some((os, arch, home, *risk == "logout", *bin_ok == "1", false))
+        }
+        [os, arch, home, risk] => Some((os, arch, home, *risk == "logout", false, false)),
         _ => None,
     }
 }
@@ -426,8 +480,9 @@ struct Master {
     dir: tempfile::TempDir,
     machine: Machine,
     destination: String,
-    logout_risk: bool,
+    logout_risk: Arc<AtomicBool>,
     remote_bin_ready: bool,
+    remote_has_gzip: bool,
 }
 
 impl Drop for Master {
@@ -448,6 +503,102 @@ impl Master {
 
     fn start(machine: &Machine) -> Result<(Self, Platform, PathBuf)> {
         Self::start_with_timeout(machine, 12, TIMEOUT)
+    }
+
+    /// Lightweight secondary SSH master used solely for reverse/forward network
+    /// channels (`-O forward`, `-W`). Skips platform/busctl probing completely.
+    fn start_network(machine: &Machine) -> Result<Self> {
+        #[cfg(test)]
+        if std::env::var_os("RETTY_TEST_SSH_CONFIG").is_none() {
+            return Err(tr!("deploy.testDisabled").into());
+        }
+        if !machine.host.as_deref().is_some_and(valid_host)
+            || machine.user.as_deref().is_some_and(|u| !valid_user(u))
+        {
+            return Err(tr!("deploy.invalidHost").into());
+        }
+        let destination = machine.destination().ok_or(tr!("deploy.destination"))?;
+        let dir = tempfile::Builder::new()
+            .prefix("retty-")
+            .tempdir_in("/tmp")
+            .map_err(err)?;
+        let mut errors = tempfile::tempfile().map_err(err)?;
+        let mut cmd = ssh_with_timeout(machine, &dir.path().join("cm"), 12);
+        let script = "printf '\\nRETTY_NET\\n'; exec >/dev/null; exec cat >/dev/null";
+        let mut child = cmd
+            .args(["-M", "-oClearAllForwardings=yes", "--", &destination])
+            .arg(format!("sh -c {}", shell_quote(script)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(errors.try_clone().map_err(err)?)
+            .spawn()
+            .map_err(|e| tr!("deploy.spawn", error = e))?;
+        let stdout = child.stdout.take().ok_or(tr!("deploy.probeTimeout"))?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("retty-ssh-net-probe".into())
+            .spawn(move || {
+                let mut reader = stdout;
+                let mut buf = Vec::with_capacity(64);
+                let mut chunk = [0u8; 64];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let take = n.min(4096usize.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&chunk[..take]);
+                            if String::from_utf8_lossy(&buf).contains("\nRETTY_NET\n") {
+                                let _ = ready_tx.send(true);
+                                return;
+                            }
+                            if buf.len() >= 4096 {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = ready_tx.send(false);
+            })
+            .map_err(err)?;
+        let mut master = Self {
+            child,
+            dir,
+            destination,
+            logout_risk: Arc::new(AtomicBool::new(false)),
+            remote_bin_ready: false,
+            remote_has_gzip: false,
+            machine: machine.clone(),
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if master.child.try_wait().map_err(err)?.is_some() {
+                if ready_rx.try_recv().ok() == Some(true) {
+                    return Ok(master);
+                }
+                return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if wait.is_zero() {
+                return Err(tr!("deploy.probeTimeout").into());
+            }
+            match ready_rx.recv_timeout(wait) {
+                Ok(true) => return Ok(master),
+                Ok(false) => {
+                    if master.child.try_wait().map_err(err)?.is_some() {
+                        return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
+                    }
+                    return Err(tr!("deploy.probeTimeout").into());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
+                }
+            }
+        }
     }
 
     fn start_with_timeout(
@@ -471,20 +622,23 @@ impl Master {
             .map_err(err)?;
         let mut errors = tempfile::tempfile().map_err(err)?;
         let mut cmd = ssh_with_timeout(machine, &dir.path().join("cm"), connect_timeout_secs);
-        // This is an SSH session scope, not a systemd user service. Linger
-        // alone cannot protect it from logind killing the session on logout.
-        // Missing D-Bus, a different init system or a timeout stays unknown.
-        let script = r#"risk=unknown
-if test -r /proc/self/cgroup && grep -q '/session-[^/]*[.]scope' /proc/self/cgroup &&
-    command -v busctl >/dev/null 2>&1 &&
-    test "$(busctl --timeout=1s get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)" = 'b true'; then
-    risk=logout
-fi
-bin_ok=0
+        // Emit the RETTY probe line immediately without blocking on D-Bus/logind.
+        // The optional KillUserProcesses check runs after the probe line and reports
+        // asynchronously before stdout closes, so slow or missing D-Bus never stalls connect.
+        let script = r#"bin_ok=0
 if test -x "$HOME/.retty/remote/daemon" && test ! -L "$HOME/.retty/remote/bin" && test -L "$HOME/.retty/remote/bin/retty"; then
     bin_ok=1
 fi
-printf '\nRETTY\t%s\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk" "$bin_ok"
+gz=0
+if command -v gzip >/dev/null 2>&1; then
+    gz=1
+fi
+printf '\nRETTY\t%s\t%s\t%s\tunknown\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$bin_ok" "$gz"
+if test -r /proc/self/cgroup && grep -q '/session-[^/]*[.]scope' /proc/self/cgroup &&
+    command -v busctl >/dev/null 2>&1 &&
+    test "$(busctl --timeout=1s get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)" = 'b true'; then
+    printf 'RETTY_RISK\tlogout\n'
+fi
 exec >/dev/null
 exec cat >/dev/null"#;
         let mut child = cmd
@@ -496,6 +650,8 @@ exec cat >/dev/null"#;
             .spawn()
             .map_err(|e| tr!("deploy.spawn", error = e))?;
         let stdout = child.stdout.take().ok_or(tr!("deploy.probeTimeout"))?;
+        let logout_risk = Arc::new(AtomicBool::new(false));
+        let risk_flag = Arc::clone(&logout_risk);
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("retty-ssh-probe".into())
@@ -503,6 +659,7 @@ exec cat >/dev/null"#;
                 let mut reader = stdout;
                 let mut buf = Vec::with_capacity(512);
                 let mut chunk = [0u8; 512];
+                let mut sent_probe = false;
                 loop {
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
@@ -510,13 +667,22 @@ exec cat >/dev/null"#;
                             let take = n.min(65536usize.saturating_sub(buf.len()));
                             buf.extend_from_slice(&chunk[..take]);
                             let text = String::from_utf8_lossy(&buf);
-                            if let Some((_, tail)) = text.split_once("\nRETTY\t")
+                            if !sent_probe
+                                && let Some((_, tail)) = text.split_once("\nRETTY\t")
                                 && tail.contains('\n')
                             {
-                                let _ = probe_tx.send(text.into_owned());
-                                return;
+                                let _ = probe_tx.send(text.as_ref().to_owned());
+                                sent_probe = true;
                             }
-                            if buf.len() >= 65536 {
+                            if sent_probe {
+                                if text.contains("RETTY_RISK\tlogout") {
+                                    risk_flag.store(true, Ordering::Release);
+                                    return;
+                                }
+                                if buf.len() >= 65536 {
+                                    return;
+                                }
+                            } else if buf.len() >= 65536 {
                                 break;
                             }
                         }
@@ -524,24 +690,30 @@ exec cat >/dev/null"#;
                         Err(_) => break,
                     }
                 }
-                let _ = probe_tx.send(String::from_utf8_lossy(&buf).into_owned());
+                if !sent_probe {
+                    let _ = probe_tx.send(String::from_utf8_lossy(&buf).into_owned());
+                }
             })
             .map_err(err)?;
         let mut master = Self {
             child,
             dir,
             destination,
-            logout_risk: false,
+            logout_risk,
             remote_bin_ready: false,
+            remote_has_gzip: false,
             machine: machine.clone(),
         };
         let deadline = Instant::now() + probe_timeout;
         loop {
             if master.child.try_wait().map_err(err)?.is_some() {
                 let text = probe_rx.try_recv().unwrap_or_default();
-                if let Some((os, arch, home, risk, bin_ok)) = parse_master_probe(&text) {
-                    master.logout_risk = risk;
+                if let Some((os, arch, home, risk, bin_ok, has_gzip)) = parse_master_probe(&text) {
+                    if risk {
+                        master.logout_risk.store(true, Ordering::Release);
+                    }
                     master.remote_bin_ready = bin_ok;
+                    master.remote_has_gzip = has_gzip;
                     let platform = Platform::parse(os, arch)?;
                     let base = PathBuf::from(home).join(".retty/remote");
                     return Ok((master, platform, base));
@@ -556,9 +728,14 @@ exec cat >/dev/null"#;
             }
             match probe_rx.recv_timeout(wait) {
                 Ok(text) => {
-                    if let Some((os, arch, home, risk, bin_ok)) = parse_master_probe(&text) {
-                        master.logout_risk = risk;
+                    if let Some((os, arch, home, risk, bin_ok, has_gzip)) =
+                        parse_master_probe(&text)
+                    {
+                        if risk {
+                            master.logout_risk.store(true, Ordering::Release);
+                        }
                         master.remote_bin_ready = bin_ok;
+                        master.remote_has_gzip = has_gzip;
                         let platform = Platform::parse(os, arch)?;
                         let base = PathBuf::from(home).join(".retty/remote");
                         return Ok((master, platform, base));
@@ -590,6 +767,66 @@ exec cat >/dev/null"#;
             upload.map(Stdio::from).unwrap_or_else(Stdio::null),
             timeout,
         )
+    }
+
+    /// Streams `payload` directly into SSH stdin (optionally gzip-compressed),
+    /// eliminating local temporary file copies for embedded daemon binaries.
+    fn script_upload(
+        &self,
+        script: &str,
+        payload: &DaemonPayload,
+        compress: bool,
+    ) -> Result<String> {
+        let mut cmd = self.command();
+        cmd.args(["-oClearAllForwardings=yes", "--", &self.destination])
+            .arg(format!("sh -c {}", shell_quote(script)));
+        let mut output = tempfile::tempfile().map_err(err)?;
+        let mut errors = tempfile::tempfile().map_err(err)?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(output.try_clone().map_err(err)?)
+            .stderr(errors.try_clone().map_err(err)?)
+            .spawn()
+            .map_err(err)?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "missing ssh stdin".to_owned())?;
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || payload.write_to(stdin, compress));
+            let wait = child.wait_timeout(Duration::from_secs(180)).map_err(err);
+            let status = match wait {
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(tr!("deploy.timeout").into())
+                }
+                Ok(Some(status)) => Ok(status),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(error)
+                }
+            };
+            let write_res = writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("upload thread panicked")));
+            match status {
+                Err(e) => Err(e),
+                Ok(s) if !s.success() => {
+                    let detail = log_text(&mut errors);
+                    if detail.is_empty() {
+                        Err(format!("SSH {s}"))
+                    } else {
+                        Err(format!("SSH {s} · {detail}"))
+                    }
+                }
+                Ok(_) => {
+                    write_res.map_err(err)?;
+                    Ok(log_text(&mut output))
+                }
+            }
+        })
     }
 
     fn open_forwarded_socket(&self, base: &Path) -> Result<PathBuf> {
@@ -648,11 +885,7 @@ digest() {{
             if state == DaemonState::Upgrade {
                 progress(tr!("deploy.upgrade"));
             }
-            let mut file = payload.open().map_err(err)?;
-            let mut sha = Sha256::new();
-            io::copy(&mut file, &mut sha).map_err(err)?;
-            file.rewind().map_err(err)?;
-            let digest = format!("{:x}", sha.finalize());
+            let digest = payload.sha256().map_err(err)?;
             let matches_digest = if force_upload {
                 false
             } else {
@@ -664,11 +897,17 @@ digest() {{
             };
             if !matches_digest {
                 progress(tr!("deploy.upload"));
+                let compress = self.remote_has_gzip;
+                let receive_cmd = if compress {
+                    r#"gzip -dc >"$tmp""#
+                } else {
+                    r#"cat >"$tmp""#
+                };
                 let install = format!(
                     r#"{setup}
 tmp=$(mktemp ./upload.XXXXXXXX)
 trap 'rm -f "$tmp"' EXIT
-cat >"$tmp"
+{receive_cmd}
 hash=$(digest "$tmp")
 test "${{hash%% *}}" = {digest} || {{ echo 'SHA-256 mismatch' >&2; exit 1; }}
 chmod 700 "$tmp"
@@ -677,7 +916,7 @@ mv -f "$tmp" ./daemon
 "#,
                     shell_quote(retty_daemon::build_id())
                 );
-                self.script(&install, Some(file))
+                self.script_upload(&install, &payload, compress)
                     .map_err(|e| tr!("deploy.install", error = e))?;
             }
         } else if state == DaemonState::Install {
@@ -876,6 +1115,19 @@ impl Connection {
         progress: &impl Fn(&str),
     ) -> Result<Self> {
         let routed = machine.with_route(route);
+        let net_share = routed.network_share();
+        // Start the secondary SSH network master in parallel with the primary
+        // master when share_network is enabled, collapsing 2x serial SSH RTTs to 1x.
+        let net_master_handle = net_share
+            .is_some()
+            .then(|| {
+                let routed_net = routed.clone();
+                std::thread::Builder::new()
+                    .name("retty-ssh-net-master".into())
+                    .spawn(move || Master::start_network(&routed_net))
+                    .ok()
+            })
+            .flatten();
         progress(tr!("deploy.probe"));
         let (master, platform, base) = Master::start(&routed)?;
         let home = base
@@ -914,7 +1166,12 @@ impl Connection {
             DaemonLink::connect(local.clone())?
         };
         let mut connection = Self::from_parts(master, link, home, base, local, &platform, route)?;
-        if let Err(error) = connection.share_with_proxy(routed.network_share(), shared_proxy) {
+        if let Some(handle) = net_master_handle
+            && let Ok(Ok(net_master)) = handle.join()
+        {
+            connection.network = Some(net_master);
+        }
+        if let Err(error) = connection.share_with_proxy(net_share, shared_proxy) {
             connection.last_share_error = Some(error);
         }
         Ok(connection)
@@ -1026,7 +1283,7 @@ impl Connection {
     }
 
     pub fn logout_risk(&self) -> bool {
-        self.master.logout_risk
+        self.master.logout_risk.load(Ordering::Acquire)
     }
 
     /// OpenSSH compression dictionaries span channels. Do not mix web
@@ -1035,7 +1292,7 @@ impl Connection {
     fn network(&mut self) -> Result<&Master> {
         self.check_network();
         if self.network.is_none() {
-            let (network, _, _) = Master::start(&self.master.machine)?;
+            let network = Master::start_network(&self.master.machine)?;
             self.network = Some(network);
         }
         Ok(self.network.as_ref().unwrap())
@@ -1439,6 +1696,41 @@ mod tests {
         };
         assert_eq!(daemon_state(Some(&legacy)), DaemonState::Install);
         assert_eq!(daemon_state(None), DaemonState::Install);
+    }
+
+    #[test]
+    fn parse_master_probe_supports_gzip_capability_and_legacy_formats() {
+        assert_eq!(
+            parse_master_probe("banner\nRETTY\tLinux\tx86_64\t/home/u\tunknown\t1\t1\n"),
+            Some(("Linux", "x86_64", "/home/u", false, true, true))
+        );
+        assert_eq!(
+            parse_master_probe("\nRETTY\tDarwin\tarm64\t/Users/u\tlogout\t1\n"),
+            Some(("Darwin", "arm64", "/Users/u", true, true, false))
+        );
+        assert_eq!(
+            parse_master_probe("\nRETTY\tLinux\taarch64\t/root\tunknown\n"),
+            Some(("Linux", "aarch64", "/root", false, false, false))
+        );
+    }
+
+    #[test]
+    fn embedded_payload_hashes_and_streams_without_tempfile() {
+        let payload = DaemonPayload::Embedded(b"retty-embedded-daemon-payload-test-bytes");
+        let digest = payload.sha256().unwrap();
+        assert_eq!(
+            digest,
+            format!(
+                "{:x}",
+                Sha256::digest(b"retty-embedded-daemon-payload-test-bytes")
+            )
+        );
+        let mut raw = Vec::new();
+        payload.write_to(&mut raw, false).unwrap();
+        assert_eq!(raw, b"retty-embedded-daemon-payload-test-bytes");
+        let mut gz = Vec::new();
+        payload.write_to(&mut gz, true).unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b], "expected gzip magic header");
     }
 }
 

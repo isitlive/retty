@@ -320,7 +320,7 @@ impl Outbox {
         write_message(stream, &Response::Ack, RESPONSE_LIMIT)?;
         let mut hasher = Sha256::new();
         let mut remaining = bytes;
-        let mut buf = vec![0; 128 * 1024];
+        let mut buf = vec![0; 256 * 1024];
         while remaining > 0 {
             let n = remaining.min(buf.len() as u64) as usize;
             stream.read_exact(&mut buf[..n])?;

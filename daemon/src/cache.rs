@@ -3,14 +3,97 @@
 use crate::{MAX_FILE_SIZE, Transfer, TransferId};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_LIMIT: u64 = 2 * MAX_FILE_SIZE;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const IO_BUF: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+struct DirState {
+    last_sweep: Instant,
+    used_bytes: u64,
+}
+
+fn dir_tracker() -> &'static Mutex<HashMap<PathBuf, DirState>> {
+    static TRACKER: OnceLock<Mutex<HashMap<PathBuf, DirState>>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn needs_sweep(dir: &Path, now: Instant) -> bool {
+    let tracker = dir_tracker().lock().unwrap();
+    tracker
+        .get(dir)
+        .is_none_or(|state| now.saturating_duration_since(state.last_sweep) >= SWEEP_INTERVAL)
+}
+
+fn check_cache_quota(
+    dir: &Path,
+    bytes: u64,
+    now_instant: Instant,
+    now_sys: SystemTime,
+) -> io::Result<u64> {
+    let cached = {
+        let tracker = dir_tracker().lock().unwrap();
+        tracker.get(dir).copied()
+    };
+    if let Some(state) = cached
+        && now_instant.saturating_duration_since(state.last_sweep) < SWEEP_INTERVAL
+        && state.used_bytes.saturating_add(bytes) <= CACHE_LIMIT
+    {
+        return Ok(state.used_bytes);
+    }
+    let used = scan(dir, true, now_sys)?
+        .iter()
+        .fold(0u64, |n, f| n.saturating_add(f.bytes));
+    dir_tracker().lock().unwrap().insert(
+        dir.to_path_buf(),
+        DirState {
+            last_sweep: now_instant,
+            used_bytes: used,
+        },
+    );
+    if used.saturating_add(bytes) > CACHE_LIMIT {
+        return Err(invalid("Retty cache is full"));
+    }
+    Ok(used)
+}
+
+fn record_cache_added(dir: &Path, base_used: u64, added: u64, now: Instant) {
+    let mut tracker = dir_tracker().lock().unwrap();
+    let entry = tracker.entry(dir.to_path_buf()).or_insert(DirState {
+        last_sweep: now,
+        used_bytes: base_used,
+    });
+    entry.used_bytes = base_used.saturating_add(added);
+}
+
+/// Streams `reader` gzip-compressed (`Compression::fast`) into `writer` with 256 KiB buffering.
+pub fn stream_gzip(mut reader: impl Read, writer: impl Write) -> io::Result<()> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        BufWriter::with_capacity(IO_BUF, writer),
+        flate2::Compression::fast(),
+    );
+    let mut buf = vec![0u8; IO_BUF];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        encoder.write_all(&buf[..n])?;
+    }
+    let mut inner = encoder.finish()?;
+    inner.flush()
+}
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -96,9 +179,21 @@ pub(crate) fn stage() -> io::Result<PathBuf> {
 fn stage_in(base: &Path) -> io::Result<PathBuf> {
     let dir = base.join("staging");
     crate::ensure_private_dir(&dir)?;
-    let lock = File::open(&dir)?;
-    lock.lock()?;
-    scan(&dir, true, SystemTime::now())?;
+    let now = Instant::now();
+    if needs_sweep(&dir, now) {
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        if needs_sweep(&dir, Instant::now()) {
+            scan(&dir, true, SystemTime::now())?;
+            dir_tracker().lock().unwrap().insert(
+                dir.clone(),
+                DirState {
+                    last_sweep: Instant::now(),
+                    used_bytes: 0,
+                },
+            );
+        }
+    }
     let dest = dir.join(TransferId::new_v4().to_string());
     fs::DirBuilder::new().mode(0o700).create(&dest)?;
     Ok(dest.join("upload"))
@@ -142,6 +237,41 @@ pub(crate) fn receive(
     store(&root()?, name, inbox, io::stdin().lock(), from, sha256)
 }
 
+fn publish_staged(
+    base: &Path,
+    path: &Path,
+    name: &str,
+    bytes: u64,
+    inbox: bool,
+) -> io::Result<PathBuf> {
+    let dir = base.join(if inbox { "inbox" } else { "cache" });
+    crate::ensure_private_dir(&dir)?;
+    let _lock = if !inbox {
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        Some(lock)
+    } else {
+        None
+    };
+    let now = Instant::now();
+    let base_used = if !inbox {
+        Some(check_cache_quota(&dir, bytes, now, SystemTime::now())?)
+    } else {
+        None
+    };
+    let dest = dir.join(TransferId::new_v4().to_string());
+    fs::DirBuilder::new().mode(0o700).create(&dest)?;
+    let target = dest.join(name);
+    if let Err(e) = fs::rename(path, &target) {
+        let _ = fs::remove_dir(dest);
+        return Err(e);
+    }
+    if let Some(used) = base_used {
+        record_cache_added(&dir, used, bytes, now);
+    }
+    Ok(target)
+}
+
 /// Streams a file directly over `daemon.sock` into `~/.retty/{cache|inbox}/<uuid>/<name>`.
 /// After `Response::Ack`, reads exact `bytes` followed by a 32-byte raw SHA-256 digest.
 pub(crate) fn serve_put(
@@ -151,8 +281,6 @@ pub(crate) fn serve_put(
     inbox: bool,
 ) -> io::Result<()> {
     use crate::protocol::{RESPONSE_LIMIT, Response, write_message};
-    use std::io::Write;
-    use std::time::Duration;
 
     stream.set_nonblocking(false)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -179,25 +307,30 @@ pub(crate) fn serve_put(
 
     let result = (|| -> io::Result<PathBuf> {
         write_message(&mut stream, &Response::Ack, RESPONSE_LIMIT)?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
+        let mut writer = BufWriter::with_capacity(IO_BUF, file);
         let mut hash = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; IO_BUF.min(bytes as usize).max(1)];
         let mut remaining = bytes;
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            let n = stream.read(&mut buf[..want])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated cache upload stream",
-                ));
-            }
-            file.write_all(&buf[..n])?;
+            let n = match stream.read(&mut buf[..want]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated cache upload stream",
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            writer.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
             remaining -= n as u64;
         }
@@ -207,28 +340,10 @@ pub(crate) fn serve_put(
         if actual_digest.as_slice() != expected_digest {
             return Err(invalid("upload SHA-256 mismatch"));
         }
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
-        let dir = base.join(if inbox { "inbox" } else { "cache" });
-        crate::ensure_private_dir(&dir)?;
-        let lock = File::open(&dir)?;
-        lock.lock()?;
-        if !inbox {
-            let used = scan(&dir, true, SystemTime::now())?
-                .iter()
-                .fold(0u64, |n, f| n.saturating_add(f.bytes));
-            if used.saturating_add(bytes) > CACHE_LIMIT {
-                return Err(invalid("Retty cache is full"));
-            }
-        }
-        let dest = dir.join(TransferId::new_v4().to_string());
-        fs::DirBuilder::new().mode(0o700).create(&dest)?;
-        let target = dest.join(&name);
-        if let Err(e) = fs::rename(&path, &target) {
-            let _ = fs::remove_dir(dest);
-            return Err(e);
-        }
-        Ok(target)
+        publish_staged(&base, &path, &name, bytes, inbox)
     })();
 
     if result.is_err() {
@@ -273,50 +388,54 @@ fn store(
             file
         } else {
             use std::io::Seek;
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)?;
-            let n = io::copy(&mut (&mut input).take(MAX_FILE_SIZE + 1), &mut file)?;
-            if n > MAX_FILE_SIZE {
-                return Err(invalid("file exceeds 4 GiB"));
+            let mut writer = BufWriter::with_capacity(IO_BUF, file);
+            let mut buf = vec![0u8; IO_BUF];
+            let mut written = 0u64;
+            loop {
+                let n = match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                written = written.saturating_add(n as u64);
+                if written > MAX_FILE_SIZE {
+                    return Err(invalid("file exceeds 4 GiB"));
+                }
+                writer.write_all(&buf[..n])?;
             }
+            let mut file = writer.into_inner().map_err(|e| e.into_error())?;
             file.rewind()?;
             file
         };
         let bytes = Transfer::input_size(&file)?;
         if let Some(expected) = sha256 {
             let mut hash = Sha256::new();
-            if io::copy(&mut file, &mut hash)? != bytes
-                || format!("{:x}", hash.finalize()) != expected
-            {
+            let mut buf = vec![0u8; IO_BUF.min(bytes as usize).max(1)];
+            let mut hashed = 0u64;
+            loop {
+                let n = match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                hash.update(&buf[..n]);
+                hashed += n as u64;
+            }
+            if hashed != bytes || format!("{:x}", hash.finalize()) != expected {
                 return Err(invalid("upload SHA-256 mismatch"));
             }
         }
         file.sync_all()?;
-        let dir = base.join(if inbox { "inbox" } else { "cache" });
-        crate::ensure_private_dir(&dir)?;
-        // Count and publish under one lock, without blocking other uploads on network I/O.
-        let lock = File::open(&dir)?;
-        lock.lock()?;
-        if !inbox {
-            let used = scan(&dir, true, SystemTime::now())?
-                .iter()
-                .fold(0u64, |n, f| n.saturating_add(f.bytes));
-            if used.saturating_add(bytes) > CACHE_LIMIT {
-                return Err(invalid("Retty cache is full"));
-            }
-        }
-        let dest = dir.join(TransferId::new_v4().to_string());
-        fs::DirBuilder::new().mode(0o700).create(&dest)?;
-        let target = dest.join(name);
-        if let Err(e) = fs::rename(&path, &target) {
-            let _ = fs::remove_dir(dest);
-            return Err(e);
-        }
-        Ok(target)
+        drop(file);
+        publish_staged(base, &path, name, bytes, inbox)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&path);
@@ -364,5 +483,71 @@ mod tests {
         assert!(!tmp.path().join("inbox").exists());
         std::os::unix::fs::symlink(tmp.path(), tmp.path().join("cache")).unwrap();
         assert!(store(tmp.path(), "x", false, io::empty(), None, None).is_err());
+    }
+
+    #[test]
+    fn cache_tracks_used_bytes_incrementally_and_throttles_sweeps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let payload_a = vec![b'a'; 4096];
+        let payload_b = vec![b'b'; 8192];
+
+        let p1 = store(tmp.path(), "a.bin", false, payload_a.as_slice(), None, None).unwrap();
+        assert_eq!(fs::read(&p1).unwrap().len(), 4096);
+        let tracked_after_first = dir_tracker()
+            .lock()
+            .unwrap()
+            .get(&cache_dir)
+            .copied()
+            .expect("cache dir should be tracked after first upload");
+        assert_eq!(tracked_after_first.used_bytes, 4096);
+        let first_sweep = tracked_after_first.last_sweep;
+
+        // Second upload within SWEEP_INTERVAL updates used_bytes incrementally without rescanning.
+        let p2 = store(tmp.path(), "b.bin", false, payload_b.as_slice(), None, None).unwrap();
+        assert_eq!(fs::read(&p2).unwrap().len(), 8192);
+        let tracked_after_second = dir_tracker()
+            .lock()
+            .unwrap()
+            .get(&cache_dir)
+            .copied()
+            .unwrap();
+        assert_eq!(tracked_after_second.used_bytes, 4096 + 8192);
+        assert_eq!(
+            tracked_after_second.last_sweep, first_sweep,
+            "cache sweep should be throttled within 60s"
+        );
+
+        // If tracked bytes approach CACHE_LIMIT, quota check forces a fresh rescan.
+        dir_tracker().lock().unwrap().insert(
+            cache_dir.clone(),
+            DirState {
+                last_sweep: first_sweep,
+                used_bytes: CACHE_LIMIT,
+            },
+        );
+        let p3 = store(tmp.path(), "c.bin", false, &b"ok"[..], None, None).unwrap();
+        assert_eq!(fs::read(&p3).unwrap(), b"ok");
+        let tracked_after_rescan = dir_tracker()
+            .lock()
+            .unwrap()
+            .get(&cache_dir)
+            .copied()
+            .unwrap();
+        assert_eq!(tracked_after_rescan.used_bytes, 4096 + 8192 + 2);
+    }
+
+    #[test]
+    fn stream_gzip_round_trips_payload() {
+        use flate2::read::GzDecoder;
+        let original: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+        let mut compressed = Vec::new();
+        stream_gzip(original.as_slice(), &mut compressed).unwrap();
+        assert!(compressed.len() < original.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, original);
     }
 }
