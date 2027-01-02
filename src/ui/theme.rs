@@ -6,7 +6,7 @@ use rune::Color;
 use super::{PanelLayout, c};
 use crate::app::AppState;
 use crate::appearance::Appearance;
-use crate::core::notify::AlertKind;
+use crate::core::notify::{AlertKind, BoardAlertReason, NotifyAlertKind};
 use crate::render::Palette;
 
 #[derive(Clone)]
@@ -85,6 +85,25 @@ impl UiTheme {
             AlertKind::Error => (&ALERT, self.danger, tr!(self, "program.error")),
             AlertKind::Done => (&CHECK_CIRCLE, self.online, tr!(self, "program.done")),
             AlertKind::Bell => (&BELL, self.accent, tr!(self, "notify.bell")),
+        }
+    }
+
+    pub(crate) fn notify_alert_visual(
+        &self,
+        kind: NotifyAlertKind,
+        board_reason: Option<BoardAlertReason>,
+    ) -> (&'static rune::Icon, Color, &'static str) {
+        use super::icons::MESSAGE_SQUARE;
+        if let Some(session_kind) = kind.as_session_kind() {
+            return self.alert_visual(session_kind);
+        }
+        match board_reason {
+            Some(BoardAlertReason::Unpicked) => {
+                (&MESSAGE_SQUARE, self.warning, tr!(self, "board.tabTitle"))
+            }
+            Some(BoardAlertReason::Mention) | None => {
+                (&MESSAGE_SQUARE, self.accent, tr!(self, "board.tabTitle"))
+            }
         }
     }
 

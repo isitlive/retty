@@ -789,37 +789,7 @@ impl AppState {
                         self.refocus_overview_graph();
                         return;
                     }
-                    if matches!(inspector, Some(OverviewInspector::Page(_)))
-                        && self.board_ui.tab == crate::board::WorkspaceInspectorTab::Blackboard
-                    {
-                        #[cfg(unix)]
-                        if self.board_ui.viewing_archive.is_some() {
-                            self.board_close_archive();
-                            return;
-                        }
-                        #[cfg(unix)]
-                        if matches!(
-                            self.board_ui.section,
-                            crate::board::BoardSection::Setup | crate::board::BoardSection::Manage
-                        ) || (self.board_ui.section == crate::board::BoardSection::Task
-                            && self.board_ui.task_draft.is_none())
-                        {
-                            self.board_select_section(crate::board::BoardSection::Discussion);
-                            return;
-                        }
-                        if self.board_ui.compose_extras_open {
-                            self.board_ui.compose_extras_open = false;
-                            return;
-                        }
-                    }
                     if inspector.take().is_some() {
-                        self.board_ui.expanded_panel = false;
-                        self.board_ui.compose_extras_open = false;
-                        #[cfg(unix)]
-                        {
-                            self.board_ui.composer_drag = None;
-                            self.board_ui.composer_at_limit = false;
-                        }
                         self.net_ui.close_controls();
                         self.refocus_overview_graph();
                         return;
@@ -994,7 +964,6 @@ impl AppState {
             *inspector = Some(OverviewInspector::Page(Box::new(form)));
         }
         self.set_overview_focus_hint(crate::app::OverviewFocusHint::Page(page_id.to_owned()));
-        self.reset_board_inspector(&page.id, &page.machine_id);
         self.focus_form = true;
         self.net_ui.close_controls();
     }
@@ -1162,13 +1131,6 @@ impl AppState {
         self.overview_detail_drag = None;
         self.overview_detail_at_limit = false;
         self.overview_drag = None;
-        self.board_ui.expanded_panel = false;
-        self.board_ui.compose_extras_open = false;
-        #[cfg(unix)]
-        {
-            self.board_ui.composer_drag = None;
-            self.board_ui.composer_at_limit = false;
-        }
         self.net_ui.close_controls();
         self.refocus_overview_graph();
     }

@@ -3155,11 +3155,12 @@ fn overview_workspace_drag_reorders_without_inspector_arrow_buttons() {
             .is_none()
     );
     assert!(rt.find("workspace-blackboard-toggle").is_some());
-    // Opting in enables the Overview quick-entry pill and the Blackboard inspector tab.
+    // Opting in enables the Overview quick-entry pill and the compact "Open Board Tab" jump
+    // without embedding the full Blackboard UI inside Control Mode.
     press_button(&mut rt, "workspace-blackboard-toggle");
     rt.frame(0.2);
-    assert!(rt.find("workspace-tab-settings").is_some());
-    assert!(rt.find("workspace-tab-board").is_some());
+    assert!(rt.find("workspace-tab-board").is_none());
+    assert!(rt.find("workspace-open-board-tab").is_some());
     assert!(
         rt.find(&format!("overview-page-board-{alpha_id}"))
             .is_some()
@@ -3249,19 +3250,25 @@ fn workspace_blackboard_tab_loads_expands_renders_markdown_posts_and_clears() {
     rt.update(|s, _| s.inspect_page_in_overview(&page_id));
     rt.frame(0.2);
 
-    // Defaults to Settings with Blackboard opted out and zero unsolicited background fetch.
-    assert_eq!(
-        rt.state.board_ui.tab,
-        crate::board::WorkspaceInspectorTab::Settings
-    );
+    // Control Mode only shows Settings + Board Mode toggle (never the full Blackboard UI)
+    // and performs zero unsolicited per-board fetch while disabled.
+    assert!(!rt.state.workspace_blackboard_enabled(&page_id));
+    assert!(rt.find("workspace-tab-board").is_none());
+    assert!(rt.find("workspace-board-tab").is_none());
     assert!(rt.state.board_ui.snapshot.is_none());
 
-    // Enable Blackboard via the opt-in toggle, then switch to Blackboard and wait for snapshot.
+    // Enable Board Mode via the opt-in toggle in Control Mode, then jump straight to the
+    // Work Mode pinned Board Tab and wait for the live snapshot.
     press_button(&mut rt, "workspace-blackboard-toggle");
     rt.frame(0.1);
-    press_button(&mut rt, "workspace-tab-board");
+    assert!(rt.state.workspace_blackboard_enabled(&page_id));
+    assert!(rt.find("workspace-tab-board").is_none());
+    press_button(&mut rt, "workspace-open-board-tab");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
+    assert!(rt.state.viewing_board());
+    assert!(!rt.state.in_control_mode());
+    assert!(rt.find("pinned-board-tab").is_some());
     assert!(rt.find("board-lifecycle-badge").is_some());
     assert!(rt.find("board-nav-rail").is_some());
     press_button(&mut rt, "board-section-task");
@@ -3412,7 +3419,7 @@ fn workspace_blackboard_archive_preview_export_and_delete() {
 
     press_button(&mut rt, "workspace-blackboard-toggle");
     rt.frame(0.1);
-    press_button(&mut rt, "workspace-tab-board");
+    press_button(&mut rt, "workspace-open-board-tab");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
 
@@ -3567,7 +3574,7 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
 
     press_button(&mut rt, "workspace-blackboard-toggle");
     rt.frame(0.1);
-    press_button(&mut rt, "workspace-tab-board");
+    press_button(&mut rt, "workspace-open-board-tab");
     assert!(wait(&mut rt, |s| s.board_ui.snapshot.is_some()));
     rt.frame(0.2);
 
@@ -3657,24 +3664,16 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
     assert!(rt.find("board-roster-member-nebula").is_some());
     press_button(&mut rt, "board-refresh");
     assert!(wait(&mut rt, |s| s.board_ui.watching()));
-    press_button(&mut rt, "workspace-tab-settings");
+    // Switching back to a Terminal Tab keeps the active workspace's board watch alive so
+    // terminal tab `@handle` & linkage status dots update in real time without polling.
+    let term_id = rt.state.current_view().unwrap().tabs[0];
+    rt.update(|s, _| s.activate_terminal(term_id));
     rt.frame(0.2);
-    assert!(!rt.state.board_ui.watching());
+    assert!(!rt.state.viewing_board());
+    assert!(rt.state.board_ui.watching());
     reporter
         .board_status(page_id.clone(), otter_id, None)
         .unwrap();
-    rt.frame(0.2);
-    assert!(
-        rt.state
-            .board_ui
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .members
-            .iter()
-            .any(|m| m.status.is_some())
-    );
-    press_button(&mut rt, "workspace-tab-board");
     assert!(wait(&mut rt, |s| s.board_ui.watching()
         && s.board_ui
             .snapshot
@@ -3683,7 +3682,8 @@ fn workspace_blackboard_live_roster_and_recipient_chips() {
             .members
             .iter()
             .all(|m| m.status.is_none())));
-    rt.update(|s, _| s.close_panel());
+    // Turning Board Mode OFF cancels the per-board watch cleanly.
+    rt.update(|s, _| s.set_workspace_blackboard_enabled(&page_id, false));
     rt.frame(0.2);
     assert!(!rt.state.board_ui.watching());
 

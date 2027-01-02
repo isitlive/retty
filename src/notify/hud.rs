@@ -14,7 +14,9 @@ use rune::{
 
 use crate::app::AppState;
 use crate::config::AppConfig;
-use crate::core::notify::{AlertItem, AlertKind, MAX_VISIBLE_ALERTS};
+use crate::core::notify::{
+    AlertKind, AlertTarget, BoardAlertReason, MAX_VISIBLE_ALERTS, NotifyAlert, NotifyAlertKind,
+};
 use crate::ui::icons::{CLOSE, GRID, symbol};
 use crate::ui::{UiTheme, label_font};
 
@@ -72,7 +74,10 @@ fn initial_top_margin() -> f32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HudCard {
     id: u64,
-    kind: AlertKind,
+    kind: NotifyAlertKind,
+    board_reason: Option<BoardAlertReason>,
+    human_unread: usize,
+    unpicked_count: usize,
     terminal: String,
     machine: String,
     page: String,
@@ -81,6 +86,29 @@ struct HudCard {
 
 impl HudCard {
     fn new(id: u64, kind: AlertKind, machine: &str, page: &str, terminal: &str) -> Self {
+        Self::new_unified(
+            id,
+            NotifyAlertKind::from(kind),
+            None,
+            0,
+            0,
+            machine,
+            page,
+            terminal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_unified(
+        id: u64,
+        kind: NotifyAlertKind,
+        board_reason: Option<BoardAlertReason>,
+        human_unread: usize,
+        unpicked_count: usize,
+        machine: &str,
+        page: &str,
+        terminal: &str,
+    ) -> Self {
         // No terminal output in the HUD. Even a user-supplied multi-line name
         // must not add a third line or move the dismiss target.
         fn line(label: &str) -> String {
@@ -94,6 +122,9 @@ impl HudCard {
         Self {
             id,
             kind,
+            board_reason,
+            human_unread,
+            unpicked_count,
             terminal: line(terminal),
             machine,
             page,
@@ -176,9 +207,9 @@ impl NotificationHud {
         }
     }
 
-    pub fn sync(
+    pub fn sync_unified(
         &mut self,
-        alerts: &[AlertItem],
+        alerts: &[NotifyAlert],
         extra_unread: usize,
         config: &AppConfig,
         theme: UiTheme,
@@ -198,16 +229,23 @@ impl NotificationHud {
         let cards = alerts
             .iter()
             .map(|item| {
-                let page = config
-                    .page(&item.page_id)
-                    .map(|p| p.display_name(theme.messages))
-                    .unwrap_or_default();
-                HudCard::new(
+                let page = match &item.target {
+                    AlertTarget::Session(_) => config
+                        .page(&item.page_id)
+                        .map(|p| p.display_name(theme.messages))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    AlertTarget::Board { .. } => tr!(theme, "board.pinnedTabLabel").to_owned(),
+                };
+                HudCard::new_unified(
                     item.id,
                     item.kind,
+                    item.board_reason,
+                    item.human_unread,
+                    item.unpicked_count,
                     &item.machine_name,
-                    page,
-                    &item.tab_title,
+                    &page,
+                    &item.title,
                 )
             })
             .collect();
@@ -365,8 +403,24 @@ fn overflow_pill(state: &HudState, label: String) -> El {
 
 fn card_el(state: &HudState, card: &HudCard) -> El {
     let p = &state.theme;
-    let (icon, tone, status) = p.alert_visual(card.kind);
-    let important = matches!(card.kind, AlertKind::Blocked | AlertKind::Error);
+    let (icon, tone, default_status) = p.notify_alert_visual(card.kind, card.board_reason);
+    let status: String = if card.kind == NotifyAlertKind::BoardMention {
+        match card.board_reason {
+            Some(BoardAlertReason::Unpicked) if card.unpicked_count > 0 => {
+                tr!(p, "notify.boardUnpicked", count = card.unpicked_count)
+            }
+            _ if card.human_unread > 0 => {
+                tr!(p, "notify.boardMention", count = card.human_unread)
+            }
+            _ => default_status.to_owned(),
+        }
+    } else {
+        default_status.to_owned()
+    };
+    let important = matches!(
+        card.kind,
+        NotifyAlertKind::Blocked | NotifyAlertKind::Error | NotifyAlertKind::BoardMention
+    );
     let id = card.id;
     let preview = card.preview;
     let terminal = if card.terminal.is_empty() {

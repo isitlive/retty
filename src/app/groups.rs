@@ -88,26 +88,35 @@ impl AppState {
     }
 
     pub fn activate_terminal(&mut self, id: usize) {
-        let (activate, had_previous) = {
+        let (activate, had_previous, was_viewing_board) = {
             let Some(view) = self.pages.get(&self.config.active_page_id) else {
                 return;
             };
             if !view.tabs.contains(&id) {
                 return;
             }
-            (view.active != Some(id), view.active.is_some())
+            (
+                view.active != Some(id),
+                view.active.is_some(),
+                view.viewing_board,
+            )
         };
-        if activate {
+        if activate || was_viewing_board {
             self.cancel_ime();
             self.mouse_report = None;
             self.wheel_accum = 0.;
             if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
-                view.focus(id);
+                view.viewing_board = false;
+                if activate {
+                    view.focus(id);
+                }
             }
-            if had_previous {
+            if activate && had_previous {
                 self.trigger_switch_flash(id);
             }
-            self.save();
+            if activate {
+                self.save();
+            }
         }
         self.focus_requested = true;
     }
@@ -121,10 +130,33 @@ impl AppState {
     }
 
     pub fn cycle_terminal(&mut self, step: isize) {
+        let board_enabled = self.workspace_blackboard_enabled(&self.config.active_page_id);
+        let viewing_board = self.viewing_board();
         let Some(view) = self.current_view() else {
+            if board_enabled {
+                self.open_board_tab();
+            }
             return;
         };
         let units = view.units();
+        if board_enabled {
+            let total = units.len() + 1;
+            let cur = if viewing_board {
+                0
+            } else {
+                units
+                    .iter()
+                    .position(|&tab| Some(tab) == view.active)
+                    .map_or(0, |i| i + 1)
+            };
+            let next = (cur as isize + step).rem_euclid(total as isize) as usize;
+            if next == 0 {
+                self.open_board_tab();
+            } else {
+                self.activate_terminal(units[next - 1]);
+            }
+            return;
+        }
         let Some(i) = units.iter().position(|&tab| Some(tab) == view.active) else {
             return;
         };
@@ -134,6 +166,19 @@ impl AppState {
     }
 
     pub fn activate_index(&mut self, index: usize) {
+        if self.workspace_blackboard_enabled(&self.config.active_page_id) {
+            if index == 0 {
+                self.open_board_tab();
+                return;
+            }
+            if let Some(id) = self
+                .current_view()
+                .and_then(|v| v.units().get(index - 1).copied())
+            {
+                self.activate_terminal(id);
+            }
+            return;
+        }
         if let Some(id) = self
             .current_view()
             .and_then(|v| v.units().get(index).copied())
@@ -186,6 +231,9 @@ impl AppState {
     fn split_direct(&mut self, down: bool) {
         if !matches!(self.panel, Panel::None) {
             self.close_panel();
+        }
+        if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
+            view.viewing_board = false;
         }
         let Some(focused) = self.current_view().and_then(|v| v.active) else {
             self.add_terminal();
@@ -385,6 +433,9 @@ impl AppState {
     pub(crate) fn active_split_drop_target(
         &self,
     ) -> Option<(usize, crate::app::SplitDropTarget, [f32; 4])> {
+        if self.viewing_board() {
+            return None;
+        }
         let view = self.current_view()?;
         let (source_id, wx, wy, from_pane) = if let Some(p) = self.pane_drag.filter(|p| p.active) {
             if !view.tabs.contains(&p.source_id) {
@@ -710,11 +761,11 @@ impl AppState {
     }
 
     pub fn apply_split_preset(&mut self, preset: SplitPreset) {
-        let Some(group) = self
-            .pages
-            .get_mut(&self.config.active_page_id)
-            .and_then(PageView::group_mut)
-        else {
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return;
+        };
+        view.viewing_board = false;
+        let Some(group) = view.group_mut() else {
             return;
         };
         group.apply_preset(preset);
@@ -791,6 +842,7 @@ impl AppState {
             }
         };
         if let Some(view) = self.pages.get_mut(&page) {
+            view.viewing_board = false;
             view.groups.push(Group::from_preset(
                 vec![pair.0, pair.1],
                 pair.0,
@@ -810,6 +862,7 @@ impl AppState {
         if !view.tabs.contains(&id) {
             return;
         }
+        view.viewing_board = false;
         let active = view.active;
         let active_group_idx =
             active.and_then(|cur| view.groups.iter().position(|g| g.members.contains(&cur)));

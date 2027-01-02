@@ -991,11 +991,10 @@ mod workspace {
         desktop(s, i18n::Language::Chinese);
         let id = s.active_page_id();
         if let Some(page) = s.config.page_mut(&id) {
-            page.blackboard_enabled = true;
+            page.board_enabled = true;
         }
-        s.inspect_page_in_overview(&id);
-        s.board_ui.tab = crate::board::WorkspaceInspectorTab::Blackboard;
-        s.board_ui.expanded_panel = true;
+        s.close_panel();
+        s.pages.entry(id.clone()).or_default().viewing_board = true;
         // A sample has no attached daemon. Do not start a live subscription.
         s.board_ui.page_id.clear();
         let messages: Vec<_> = [

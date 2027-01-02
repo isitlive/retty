@@ -218,6 +218,7 @@ impl AppState {
                 view.tab_meta.entry(id).or_default().handle = Some(handle);
                 view.tabs.push(id);
                 view.active = Some(id);
+                view.viewing_board = false;
                 self.focus_requested = true;
                 self.inform(tr!("ssh.loginTab"));
             }
@@ -264,6 +265,7 @@ impl AppState {
                 let view = self.pages.entry(page_id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
+                view.viewing_board = false;
                 self.focus_requested = true;
                 self.notice = None;
                 self.save();
@@ -345,6 +347,7 @@ impl AppState {
                 // The copy starts unpinned and automatic; pinned order is stable.
                 view.tabs.push(new_id);
                 view.active = Some(new_id);
+                view.viewing_board = false;
                 self.focus_requested = true;
                 self.notice = None;
                 self.save();
@@ -807,6 +810,9 @@ impl AppState {
     }
 
     pub fn close_focused(&mut self) {
+        if self.viewing_board() {
+            return;
+        }
         if let Some(id) = self.focused_id() {
             self.request_close(id);
         }
@@ -978,6 +984,7 @@ impl AppState {
         for id in ids {
             self.close_terminal(id);
         }
+        self.notify_board_removed(page_id);
         self.pages.remove(page_id);
         self.config.remove_page(page_id);
         let active = self.active_page_id();
@@ -993,6 +1000,7 @@ impl AppState {
         for id in ids {
             self.close_terminal(id);
         }
+        self.notify_board_removed(page_id);
         self.pages.remove(page_id);
         self.config.remove_page(page_id);
         self.save();
@@ -1178,8 +1186,9 @@ impl AppState {
 
     /// Sizes visible terminals to their panes and slows hidden ones.
     pub(crate) fn fit_visible(&mut self) {
+        let viewing_board = self.viewing_board();
         let visible = match self.pages.get(&self.config.active_page_id) {
-            Some(view) if self.machine_home.is_none() => {
+            Some(view) if self.machine_home.is_none() && !viewing_board => {
                 view.visible_ids(self.main_width, self.main_height)
             }
             _ => &[],

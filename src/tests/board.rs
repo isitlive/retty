@@ -673,7 +673,7 @@ fn latest_post_and_composer_fit_short_desktop_and_narrow_viewports() {
 }
 
 #[test]
-fn blackboard_opens_full_two_column_toggles_split_and_drags_composer_height() {
+fn blackboard_opens_full_two_column_standalone_in_work_mode_and_drags_composer_height() {
     let mut state = AppState::with_config(local_config());
     SCENES
         .iter()
@@ -685,8 +685,11 @@ fn blackboard_opens_full_two_column_toggles_split_and_drags_composer_height() {
     rt.frame(0.4);
     rt.frame(0.4);
 
-    // Blackboard opens full-width with Retty's unified left navigation rail + centered timeline.
-    assert!(rt.state.board_ui.expanded_panel);
+    // Blackboard opens full-width as a standalone Work Mode tab with left navigation rail + timeline.
+    assert!(rt.state.viewing_board());
+    assert!(!rt.state.in_control_mode());
+    assert!(rt.find("pinned-board-tab").is_some());
+    assert!(rt.find("board-standalone-card").is_some());
     assert!(rt.find("overview-graph-card").is_none());
     assert!(rt.find("board-nav-rail").is_some());
     assert!(rt.find("board-to-chips").is_some());
@@ -708,29 +711,12 @@ fn blackboard_opens_full_two_column_toggles_split_and_drags_composer_height() {
     rt.frame(0.1);
     assert!(rt.find("board-composer-body").is_some());
 
-    let full_detail = rt.presented("overview-machine-detail").unwrap().0;
+    let full_card = rt.presented("board-standalone-card").unwrap().0;
     assert!(
-        full_detail[2] > 1200.,
-        "expected full-width default blackboard, got width {}",
-        full_detail[2]
+        full_card[2] > 1200.,
+        "expected full-width standalone blackboard card, got width {}",
+        full_card[2]
     );
-
-    // Clicking toggle restores wide split view beside Overview; clicking again re-expands.
-    press_button(&mut rt, "board-expand-toggle");
-    rt.frame(0.5);
-    rt.frame(0.5);
-    assert!(!rt.state.board_ui.expanded_panel);
-    assert!(rt.find("overview-graph-card").is_some());
-    let split_detail = rt.presented("overview-machine-detail").unwrap().0;
-    assert!(
-        split_detail[2] > 680. && split_detail[2] < 1000.,
-        "expected wide split blackboard panel, got width {}",
-        split_detail[2]
-    );
-    press_button(&mut rt, "board-expand-toggle");
-    rt.frame(0.5);
-    rt.frame(0.5);
-    assert!(rt.state.board_ui.expanded_panel);
 
     // Dragging the composer resize handle upward expands the input box height live.
     let before_h = rt.presented("board-body-scroll").unwrap().0[3];
@@ -746,12 +732,16 @@ fn blackboard_opens_full_two_column_toggles_split_and_drags_composer_height() {
         "dragging resize handle up should enlarge composer: before={before_h} after={after_h}"
     );
 
-    // Top-left "Back to Overview" button on the full-window Blackboard card returns to Overview.
-    assert!(rt.find("detail-panel-back").is_some());
-    press_button(&mut rt, "detail-panel-back");
-    rt.frame(0.3);
-    assert!(rt.find("overview-graph-card").is_some());
-    assert!(rt.find("overview-machine-detail").is_none());
+    // Clicking a terminal tab switches cleanly back to the terminal canvas; clicking Board returns.
+    let first_tab = rt.state.current_view().unwrap().tabs[0];
+    press_button(&mut rt, &format!("terminal-tab-{first_tab}"));
+    rt.frame(0.2);
+    assert!(!rt.state.viewing_board());
+    assert!(rt.find("board-standalone-card").is_none());
+    press_button(&mut rt, "pinned-board-tab");
+    rt.frame(0.2);
+    assert!(rt.state.viewing_board());
+    assert!(rt.find("board-standalone-card").is_some());
 }
 
 #[test]
@@ -869,7 +859,7 @@ fn hosted_handle_rename_does_not_commit_on_rejection_or_require_an_open_inspecto
         })
         .unwrap();
     rt.update(|s, _| {
-        s.set_workspace_inspector_tab(crate::board::WorkspaceInspectorTab::Settings);
+        s.activate_terminal(id);
         s.notice = None;
         s.tab_renaming_handle = true;
         s.tab_renaming = Some((id, rune::TextEdit::new("Other 01")));
@@ -1087,4 +1077,478 @@ fn agent_wait_delivery_updates_desktop_read_receipt_without_explicit_ack() {
     press_button(&mut rt, &format!("board-msg-toggle-{quiet_seq}"));
     rt.frame(0.2);
     assert!(rt.find(&format!("board-sent-status-{quiet_seq}")).is_none());
+}
+
+#[test]
+fn board_enabled_config_backwards_compat_and_pinned_tab_standalone_invariants() {
+    // 1. Config JSON backwards compatibility: legacy `blackboard_enabled`, new `board_enabled`, and omitted.
+    let base = local_config();
+    let mut val = serde_json::to_value(&base).unwrap();
+    val["pages"][0]["blackboard_enabled"] = serde_json::json!(true);
+    let legacy: crate::config::AppConfig = serde_json::from_value(val).unwrap();
+    assert!(legacy.pages[0].board_enabled);
+
+    let mut val2 = serde_json::to_value(&base).unwrap();
+    val2["pages"][0]["board_enabled"] = serde_json::json!(true);
+    let modern: crate::config::AppConfig = serde_json::from_value(val2).unwrap();
+    assert!(modern.pages[0].board_enabled);
+
+    let mut val3 = serde_json::to_value(&base).unwrap();
+    val3["pages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("board_enabled");
+    let default_off: crate::config::AppConfig = serde_json::from_value(val3).unwrap();
+    assert!(!default_off.pages[0].board_enabled);
+
+    // 2. Pinned Board Tab standalone behavior in Work Mode (horizontal & vertical layouts).
+    let mut state = state_with_terminal();
+    let page_id = state.active_page_id();
+    let t1 = state.focused_id().unwrap();
+    state.split_right();
+    let t2 = state.focused_id().unwrap();
+    assert!(state.active_group().is_some());
+    assert_eq!(state.active_group().unwrap().members, vec![t1, t2]);
+
+    let mut rt = runtime(state);
+    rt.set_viewport((1280., 800.), 1.);
+    rt.frame(0.2);
+    // Disabled by default -> no pinned Board Tab.
+    assert!(rt.find("pinned-board-tab").is_none());
+    assert!(!rt.state.viewing_board());
+
+    // Control Mode only has the Board Mode toggle, never the full Blackboard view.
+    rt.update(|s, _| s.inspect_page_in_overview(&page_id));
+    rt.frame(0.2);
+    assert!(rt.find("workspace-blackboard-toggle").is_some());
+    assert!(rt.find("workspace-tab-board").is_none());
+    assert!(rt.find("workspace-board-tab").is_none());
+
+    // Enabling toggle in Control Mode shows the compact Open Board Tab jump.
+    press_button(&mut rt, "workspace-blackboard-toggle");
+    rt.frame(0.2);
+    assert!(rt.state.workspace_blackboard_enabled(&page_id));
+    assert!(rt.find("workspace-tab-board").is_none());
+    assert!(rt.find("workspace-open-board-tab").is_some());
+
+    // Return to Work Mode: pinned Board Tab sits strictly left of terminal tabs (index 0).
+    rt.update(|s, _| s.close_control_plane());
+    rt.frame(0.2);
+    let board_rect = rt.presented("pinned-board-tab").unwrap().0;
+    let term_rect = rt.presented(&format!("terminal-tab-{t2}")).unwrap().0;
+    assert!(
+        board_rect[0] + board_rect[2] < term_rect[0],
+        "pinned board tab {board_rect:?} must sit left of terminal tab {term_rect:?}"
+    );
+
+    // Clicking pinned Board Tab switches to standalone Board view without touching split layout.
+    press_button(&mut rt, "pinned-board-tab");
+    rt.frame(0.2);
+    assert!(rt.state.viewing_board());
+    assert!(!rt.state.terminal_active());
+    assert!(rt.find("board-standalone-card").is_some());
+    assert!(rt.state.active_split_drop_target().is_none());
+
+    // Pinned Board Tab cannot be closed via close_focused or CloseTerminal shortcut, and never
+    // closes a hidden terminal behind it.
+    let session_count_before = rt.state.sessions.len();
+    rt.update(|s, _| s.close_focused());
+    rt.frame(0.1);
+    assert!(rt.state.viewing_board());
+    assert_eq!(rt.state.sessions.len(), session_count_before);
+
+    // Vertical tab layout also pins Board Tab strictly at index 0 (topmost).
+    rt.update(|s, _| s.config.tab_bar_layout = crate::config::TabBarLayout::Vertical);
+    rt.frame(0.2);
+    let v_board_rect = rt.presented("pinned-board-tab").unwrap().0;
+    let v_term_rect = rt.presented(&format!("terminal-tab-{t2}")).unwrap().0;
+    assert!(
+        v_board_rect[1] + v_board_rect[3] < v_term_rect[1],
+        "vertical pinned board tab {v_board_rect:?} must sit above terminal tab {v_term_rect:?}"
+    );
+    rt.update(|s, _| s.config.tab_bar_layout = crate::config::TabBarLayout::Horizontal);
+    rt.frame(0.2);
+
+    // Clicking the terminal tab switches back with the user's 2-pane BSP split untouched.
+    press_button(&mut rt, &format!("terminal-tab-{t2}"));
+    rt.frame(0.2);
+    assert!(!rt.state.viewing_board());
+    assert!(rt.find("board-standalone-card").is_none());
+    assert_eq!(
+        rt.state.active_group().map(|g| g.members.clone()),
+        Some(vec![t1, t2])
+    );
+
+    // Disabling Board Mode while viewing Board falls back cleanly to the active terminal tab.
+    press_button(&mut rt, "pinned-board-tab");
+    rt.frame(0.1);
+    assert!(rt.state.viewing_board());
+    rt.update(|s, _| s.set_workspace_blackboard_enabled(&page_id, false));
+    rt.frame(0.2);
+    assert!(!rt.state.viewing_board());
+    assert!(rt.find("pinned-board-tab").is_none());
+    assert!(rt.find("board-standalone-card").is_none());
+}
+
+#[test]
+fn board_mode_terminal_tabs_show_handle_and_linkage_status_while_normal_mode_stays_unchanged() {
+    use crate::core::notify::{AlertKind, SessionActivity};
+    use crate::ui::tabs::{BoardLinkageStatus, derive_board_linkage_status};
+    use retty_daemon::{BoardActivity, BoardMember, BoardMemberStatus};
+
+    // 1. Pure linkage status derivation across all 4 states.
+    let mk_member = |waiting: bool, state: Option<BoardActivity>| BoardMember {
+        handle: "worker01".into(),
+        session_id: Some("sid-1".into()),
+        waiting,
+        online: true,
+        cwd: Some("/tmp/repo".into()),
+        scope: Some("src/board.rs".into()),
+        branch: Some("main".into()),
+        status: state.map(|s| BoardMemberStatus {
+            agent: "codex".into(),
+            task: "implement".into(),
+            state: s,
+        }),
+    };
+    assert_eq!(
+        derive_board_linkage_status(
+            Some(&mk_member(true, Some(BoardActivity::Working))),
+            None,
+            SessionActivity::Idle,
+            true
+        ),
+        BoardLinkageStatus::Listening
+    );
+    assert_eq!(
+        derive_board_linkage_status(
+            Some(&mk_member(false, Some(BoardActivity::Working))),
+            None,
+            SessionActivity::Idle,
+            true
+        ),
+        BoardLinkageStatus::Working
+    );
+    assert_eq!(
+        derive_board_linkage_status(
+            Some(&mk_member(false, Some(BoardActivity::Blocked))),
+            None,
+            SessionActivity::Idle,
+            true
+        ),
+        BoardLinkageStatus::Attention
+    );
+    assert_eq!(
+        derive_board_linkage_status(
+            Some(&mk_member(false, Some(BoardActivity::Idle))),
+            Some(AlertKind::Blocked),
+            SessionActivity::Idle,
+            true
+        ),
+        BoardLinkageStatus::Attention
+    );
+    assert_eq!(
+        derive_board_linkage_status(None, None, SessionActivity::Idle, true),
+        BoardLinkageStatus::Offline
+    );
+    assert_eq!(
+        derive_board_linkage_status(
+            Some(&mk_member(true, Some(BoardActivity::Working))),
+            None,
+            SessionActivity::Working,
+            false
+        ),
+        BoardLinkageStatus::Offline
+    );
+
+    // 2. Live UI tab title & linkage dot behavior: off -> normal title; on -> @handle + status dot.
+    let mut state = state_with_terminal();
+    let page_id = state.active_page_id();
+    let t1 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    if let Some(view) = state.pages.get_mut(&page_id) {
+        view.tab_meta.entry(t1).or_default().handle = Some("planner01".into());
+        view.tab_meta.entry(t2).or_default().handle = Some("coder01".into());
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.2);
+
+    // Board Mode OFF: normal titles (not `@handle`) and zero board linkage dots.
+    let normal_titles = crate::ui::tabs::page_titles(&rt.state, &page_id);
+    assert_ne!(
+        normal_titles.get(&t1).map(String::as_str),
+        Some("@planner01")
+    );
+    assert_ne!(normal_titles.get(&t2).map(String::as_str), Some("@coder01"));
+    assert!(rt.find(&format!("tab-board-status-{t1}")).is_none());
+    assert!(rt.find(&format!("tab-board-status-{t2}")).is_none());
+
+    // Board Mode ON: titles become `@<handle>` and linkage status dots render on each terminal tab.
+    rt.update(|s, _| s.set_workspace_blackboard_enabled(&page_id, true));
+    rt.frame(0.2);
+    let board_titles = crate::ui::tabs::page_titles(&rt.state, &page_id);
+    assert_eq!(
+        board_titles.get(&t1).map(String::as_str),
+        Some("@planner01")
+    );
+    assert_eq!(board_titles.get(&t2).map(String::as_str), Some("@coder01"));
+    assert!(rt.find(&format!("tab-board-status-{t1}")).is_some());
+    assert!(rt.find(&format!("tab-board-status-{t2}")).is_some());
+
+    // Board Mode OFF again: reverts immediately back to normal titles & removes linkage dots.
+    rt.update(|s, _| s.set_workspace_blackboard_enabled(&page_id, false));
+    rt.frame(0.2);
+    let reverted_titles = crate::ui::tabs::page_titles(&rt.state, &page_id);
+    assert_ne!(
+        reverted_titles.get(&t1).map(String::as_str),
+        Some("@planner01")
+    );
+    assert!(rt.find(&format!("tab-board-status-{t1}")).is_none());
+}
+
+#[test]
+fn board_summary_notifies_unified_core_survives_zombie_prune_and_focuses_pinned_board_tab() {
+    use crate::core::notify::AlertTarget;
+
+    let board = Workspace::new();
+    let mut c = board.client();
+    // Seed 1 historical `@human` post BEFORE Desktop connects: must NOT fire a HUD card on seed.
+    board.post(&mut c, "human", &[]);
+
+    let socket = board.socket.clone();
+    let state = AppState::open(board.dir.path().to_path_buf(), || {
+        remote::DaemonLink::connect(socket.clone()).map(Some)
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    // Wait for initial host-level BoardWatchSummary seed to populate `board_unread` silently.
+    assert!(wait(&mut rt, |s| s.notify_core.board_unread(&board.page) == 1));
+    assert!(
+        rt.state.notify_core.active_board_alerts().is_empty(),
+        "initial BoardSeeded must not emit spurious HUD alerts"
+    );
+
+    // Now post a live `@human` mention while the user is on a Terminal Tab (NOT viewing Board).
+    board.post(&mut c, "human", &[]);
+    assert!(wait(&mut rt, |s| {
+        s.notify_core.board_unread(&board.page) == 2
+            && !s.notify_core.active_board_alerts().is_empty()
+    }));
+    rt.frame(0.2);
+
+    // Top-bar Board unread badge must appear via ControlAttention.board_unread.
+    let attn = rt
+        .state
+        .control_switch_attention()
+        .expect("board attention expected");
+    assert_eq!(attn.board_unread, 2);
+    assert!(rt.find("work-board-badge").is_some());
+
+    // Board alert must exist in NotificationCenter and NEVER be dropped by prune_zombie_notifications!
+    let alert_id = rt.state.notify_core.active_board_alerts()[0].id;
+    assert!(rt.state.notify_center.records().iter().any(|r| {
+        r.id == alert_id
+            && r.target
+                == AlertTarget::Board {
+                    page_id: board.page.clone(),
+                }
+    }));
+    rt.update(|s, _| s.prune_zombie_notifications());
+    assert!(
+        rt.state.notify_center.find(alert_id).is_some(),
+        "AlertTarget::Board must survive prune_zombie_notifications"
+    );
+
+    // Activating the Board alert dispatches NotifyAction::FocusBoard -> jumps straight to Work Mode
+    // pinned Board Tab (Inbox section) and updates NotifyCore::viewing_board_page.
+    rt.update(|s, _| s.activate_notification(alert_id));
+    rt.frame(0.2);
+    assert!(rt.state.viewing_board());
+    assert!(!rt.state.in_control_mode());
+    assert_eq!(rt.state.board_ui.section, BoardSection::Inbox);
+    assert_eq!(
+        rt.state.notify_core.viewing_board_page(),
+        Some(board.page.as_str())
+    );
+    assert!(rt.state.notify_core.active_board_alerts().is_empty());
+}
+
+#[test]
+fn streaming_delta_application_handles_append_task_lifecycle_delete_and_refresh() {
+    use retty_daemon::{
+        BoardLifecycle, BoardMessageView, BoardSnapshot, BoardStreamEvent, BoardTask,
+        BoardWatchEvent,
+    };
+
+    let mut panel = crate::board::BoardPanelState::default();
+    panel.install_snapshot_for_test(BoardSnapshot {
+        board_id: "page-1".into(),
+        live_revision: 10,
+        human_unread: Some(0),
+        epoch: 1,
+        archive: None,
+        lifecycle: BoardLifecycle::Active,
+        latest_seq: 0,
+        total_messages: 0,
+        task: None,
+        messages: Vec::new(),
+        archives: Vec::new(),
+        members: Vec::new(),
+    });
+
+    // 1. MessageAppended increments seq, total_messages, and human_unread.
+    let msg = BoardMessageView {
+        seq: 1,
+        ts: 1000,
+        from: "agent01".into(),
+        session_id: None,
+        to: vec!["human".into()],
+        recipient_sessions: Default::default(),
+        reply_to: None,
+        refs: Vec::new(),
+        summary: "Ready for review".into(),
+        body_bytes: 16,
+        body: Some("Ready for review".into()),
+        read_by: Vec::new(),
+    };
+    assert!(panel.apply_stream_event(BoardWatchEvent {
+        revision: 11,
+        event: BoardStreamEvent::MessageAppended(msg),
+    }));
+    {
+        let snap = panel.snapshot.as_ref().unwrap();
+        assert_eq!(snap.live_revision, 11);
+        assert_eq!(snap.latest_seq, 1);
+        assert_eq!(snap.total_messages, 1);
+        assert_eq!(snap.messages.len(), 1);
+        assert_eq!(snap.human_unread, Some(1));
+    }
+
+    // 2. TaskUpdated sets the pinned task in place.
+    let task = BoardTask {
+        body: "Ship Wave 3B".into(),
+        rev: 1,
+        updated_at: 2000,
+        updated_by: "human".into(),
+        session_id: None,
+        locked: true,
+    };
+    assert!(panel.apply_stream_event(BoardWatchEvent {
+        revision: 12,
+        event: BoardStreamEvent::TaskUpdated {
+            task: Some(task.clone()),
+            latest_seq: 1,
+        },
+    }));
+    assert_eq!(panel.snapshot.as_ref().unwrap().task, Some(task));
+    assert_eq!(panel.snapshot.as_ref().unwrap().live_revision, 12);
+
+    // 3. LifecycleChanged updates lifecycle in place.
+    assert!(panel.apply_stream_event(BoardWatchEvent {
+        revision: 13,
+        event: BoardStreamEvent::LifecycleChanged(BoardLifecycle::Paused),
+    }));
+    assert_eq!(
+        panel.snapshot.as_ref().unwrap().lifecycle,
+        BoardLifecycle::Paused
+    );
+
+    // 4. MessageDeleted removes the post, decrements total_messages & human_unread, and clears reply_to.
+    panel.reply_to = Some(1);
+    assert!(panel.apply_stream_event(BoardWatchEvent {
+        revision: 14,
+        event: BoardStreamEvent::MessageDeleted(1),
+    }));
+    {
+        let snap = panel.snapshot.as_ref().unwrap();
+        assert!(snap.messages.is_empty());
+        assert_eq!(snap.total_messages, 0);
+        assert_eq!(snap.human_unread, Some(0));
+        assert!(panel.reply_to.is_none());
+    }
+
+    // 5. Revision gap or Refresh signals a full snapshot resync (`false`).
+    assert!(!panel.apply_stream_event(BoardWatchEvent {
+        revision: 99,
+        event: BoardStreamEvent::LifecycleChanged(BoardLifecycle::Done),
+    }));
+    assert!(!panel.apply_stream_event(BoardWatchEvent {
+        revision: 15,
+        event: BoardStreamEvent::Refresh,
+    }));
+}
+
+#[test]
+fn not_waiting_notice_set_handle_actor_and_member_pills_with_focus_terminal_button() {
+    use retty_daemon::{BoardActivity, BoardMemberStatus};
+
+    // 1. P0-2 recipient_notice formatting (unknown + not_waiting).
+    assert_eq!(crate::board::recipient_notice(vec![], vec![]), None);
+    let only_not_waiting = crate::board::recipient_notice(vec![], vec!["codex01".into()]).unwrap();
+    assert!(
+        only_not_waiting.contains("@codex01"),
+        "expected @codex01 in {only_not_waiting:?}"
+    );
+    let combined =
+        crate::board::recipient_notice(vec!["ghost".into()], vec!["codex01".into()]).unwrap();
+    assert!(combined.contains("@ghost") && combined.contains("@codex01"));
+
+    // 2. P1-2 SetHandle control op uses actor="human" and session_id: None.
+    let op = crate::board::set_handle_control_op("sess-42".into(), "reviewer01".into());
+    assert_eq!(op.actor, "human");
+    assert_eq!(op.session_id, None);
+    assert_eq!(
+        op.action,
+        BoardControlAction::SetHandle {
+            target_session_id: "sess-42".into(),
+            handle: "reviewer01".into(),
+        }
+    );
+
+    // 3. P2-1 scope/cwd/branch pills & P0-2 Tier 1 1-click Focus terminal button in Members UI.
+    let board = Workspace::new();
+    let mut c = board.client();
+    let mut rt = board.open();
+    let tab_id = rt.state.focused_id().unwrap();
+    let daemon_sid = rt.state.session(tab_id).unwrap().daemon_id().unwrap();
+    let input_ver_before = rt.state.session(tab_id).unwrap().input_version();
+
+    c.board_status_with_context(
+        board.page.clone(),
+        daemon_sid,
+        Some(BoardMemberStatus {
+            agent: "Worker".into(),
+            task: "Implementing Board UI".into(),
+            state: BoardActivity::Working,
+        }),
+        Some("src/ui/board.rs".into()),
+        Some("feat/board-tab".into()),
+    )
+    .unwrap();
+
+    assert!(wait(&mut rt, |s| s.board_ui.snapshot.as_ref().is_some_and(
+        |snap| snap.members.iter().any(|m| {
+            m.handle == "worker01"
+                && m.scope.as_deref() == Some("src/ui/board.rs")
+                && m.branch.as_deref() == Some("feat/board-tab")
+        })
+    )));
+
+    press_button(&mut rt, "board-section-members");
+    rt.frame(0.2);
+    assert!(rt.find("board-scope-worker01").is_some());
+    assert!(rt.find("board-branch-worker01").is_some());
+    assert!(rt.find("board-cwd-worker01").is_some());
+    assert!(rt.find("board-focus-member-worker01").is_some());
+
+    // Clicking "Focus terminal" switches cleanly out of Board Tab to that terminal with 0 PTY writes.
+    press_button(&mut rt, "board-focus-member-worker01");
+    rt.frame(0.2);
+    assert!(!rt.state.viewing_board());
+    assert_eq!(rt.state.focused_id(), Some(tab_id));
+    assert_eq!(
+        rt.state.session(tab_id).unwrap().input_version(),
+        input_ver_before
+    );
 }

@@ -5,6 +5,7 @@ use rune::ClipboardContent;
 impl AppState {
     pub(crate) fn can_paste(&self, id: usize) -> bool {
         !self.has_blocking_overlay()
+            && !self.viewing_board()
             && self.focused_id() == Some(id)
             && self.session(id).is_some_and(|s| s.alive())
     }
@@ -844,6 +845,60 @@ impl AppState {
         if self.machine_home.is_some() && event.key == Key::Escape {
             self.leave_machine_home();
             return true;
+        }
+        if self.viewing_board() {
+            if event.key == Key::Escape {
+                #[cfg(unix)]
+                if self.board_ui.viewing_archive.is_some() {
+                    self.board_close_archive();
+                    return true;
+                }
+                #[cfg(unix)]
+                if matches!(
+                    self.board_ui.section,
+                    crate::board::BoardSection::Setup | crate::board::BoardSection::Manage
+                ) || (self.board_ui.section == crate::board::BoardSection::Task
+                    && self.board_ui.task_draft.is_none())
+                {
+                    self.board_select_section(crate::board::BoardSection::Discussion);
+                    return true;
+                }
+                if self.board_ui.compose_extras_open {
+                    self.board_ui.compose_extras_open = false;
+                    return true;
+                }
+                return false;
+            }
+            use crate::shortcuts::ShortcutAction;
+            if let Some(action) = crate::shortcuts::match_action(
+                &self.config.shortcuts,
+                event,
+                &[
+                    ShortcutAction::AddTerminal,
+                    ShortcutAction::NewPage,
+                    ShortcutAction::QuickSwitch,
+                    ShortcutAction::ConnectMachine,
+                    ShortcutAction::OpenSettings,
+                    ShortcutAction::NextAttention,
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox,
+                    ShortcutAction::NextTerminal,
+                    ShortcutAction::PrevTerminal,
+                    ShortcutAction::CloseTerminal,
+                ],
+            ) {
+                if action == ShortcutAction::CloseTerminal {
+                    // Pinned Board Tab is non-closable and never closes a hidden terminal behind it.
+                    return true;
+                }
+                return self.dispatch_shortcut(action, tx);
+            }
+            if let rune::Key::Command(digit @ '1'..='9') = event.key {
+                self.activate_index(digit as usize - '1' as usize);
+                return true;
+            }
+            // Leave Cmd/Ctrl+C/V/A and typing to focused Board text inputs.
+            return false;
         }
         if self.search.is_some() {
             use crate::shortcuts::ShortcutAction;

@@ -47,6 +47,8 @@ pub struct PageView {
     pub active: Option<usize>,
     pub groups: Vec<crate::split::Group<usize>>,
     pub tab_meta: HashMap<usize, TabMetadata>,
+    /// True when this workspace's pinned standalone Board Tab is active in Work Mode.
+    pub viewing_board: bool,
 }
 
 use crate::storage::Storage;
@@ -341,11 +343,8 @@ pub struct AppState {
     pub(crate) vertical_tab_at_limit: bool,
     /// Active drag state when reordering machines, workspaces, or terminals in Overview Graph.
     pub(crate) overview_drag: Option<OverviewDrag>,
-    /// On-demand Workspace Blackboard inspector state (never polled in the background).
+    /// On-demand Workspace Blackboard standalone tab & host summary stream state.
     pub(crate) board_ui: crate::board::BoardPanelState,
-    /// Workspaces where the user explicitly turned off Blackboard in this session, preventing
-    /// live agent activity from auto-re-enabling it until turned back on manually.
-    pub(crate) blackboard_suppressed: HashSet<String>,
     /// Direction of the last top-level Control Mode tab switch (`-1` = left, `1` = right, `0` = fresh).
     pub(crate) control_tab_dir: i8,
     /// Optional semantic target to highlight on the next Overview render (e.g. after spawning a node
@@ -380,6 +379,7 @@ pub struct AppState {
     pub(crate) last_aux_chime_at: Option<f64>,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
     pub(super) last_notify_focus: Option<(bool, Option<usize>)>,
+    pub(super) last_notify_board_focus: Option<String>,
     attention_stack: notify::AttentionStack,
     pub(crate) return_hovered: bool,
     pub(crate) last_clock: f64,
@@ -909,7 +909,6 @@ impl AppState {
             vertical_tab_at_limit: false,
             overview_drag: None,
             board_ui: crate::board::BoardPanelState::default(),
-            blackboard_suppressed: HashSet::new(),
             control_tab_dir: 0,
             overview_select_hint: None,
             overview_flow: std::cell::RefCell::new(OverviewFlowRuntime::default()),
@@ -940,6 +939,7 @@ impl AppState {
             last_aux_chime_at: None,
             notify_push: Default::default(),
             last_notify_focus: None,
+            last_notify_board_focus: None,
             attention_stack: Default::default(),
             return_hovered: false,
             last_clock: 0.0,
@@ -1287,13 +1287,21 @@ impl AppState {
                     self.inbox.watch(
                         &generation.host,
                         &generation.machine_name,
+                        generation.identity.socket.clone(),
+                        force_restart,
+                    );
+                    self.board_ui.watch_host_summaries(
+                        &generation.host,
+                        &generation.machine_name,
                         generation.identity.socket,
                         force_restart,
+                        Arc::clone(&self.wake),
                     );
                 }
                 crate::core::host_lifecycle::HostEffect::Detach { host }
                 | crate::core::host_lifecycle::HostEffect::Kill { host, .. } => {
                     self.inbox.disconnect(&host);
+                    self.board_ui.disconnect_host_summaries(&host);
                 }
             }
         }
@@ -1745,9 +1753,12 @@ impl AppState {
         });
     }
 
-    /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
+    /// Whether the focused pane, rather than a form, board tab, or unfocused window, owns the caret.
     pub(crate) fn terminal_active(&self) -> bool {
-        self.window_focused && self.machine_home.is_none() && self.pane_unobscured()
+        self.window_focused
+            && self.machine_home.is_none()
+            && !self.viewing_board()
+            && self.pane_unobscured()
     }
 
     pub(crate) fn has_modal_overlay(&self) -> bool {

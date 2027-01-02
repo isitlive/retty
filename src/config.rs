@@ -571,8 +571,12 @@ pub struct WorkPage {
     pub init: Vec<String>,
     /// Opt-in Workspace Blackboard collaboration surface. Normal workspaces keep this false
     /// so they stay pure terminal workspaces with zero extra Blackboard UI.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub blackboard_enabled: bool,
+    #[serde(
+        default,
+        alias = "blackboard_enabled",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub board_enabled: bool,
 }
 
 impl WorkPage {
@@ -617,7 +621,7 @@ impl WorkPage {
             cwd: machine.default_cwd(),
             env: BTreeMap::new(),
             init: Vec::new(),
-            blackboard_enabled: false,
+            board_enabled: false,
         }
     }
 

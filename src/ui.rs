@@ -17,7 +17,7 @@ mod inbox;
 mod markdown;
 mod panes;
 mod switcher;
-mod tabs;
+pub(crate) mod tabs;
 mod theme;
 mod tools;
 mod tools_network;
@@ -766,6 +766,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let inner_w = (bar_width - CARD_PAD_X * 2. - rail_w - DOCK_GAP).max(0.);
         let inner_h = (ui.panel.height - top_pad - CARD_PAD_BOTTOM).max(0.);
         let panes = panes::workspace(ui, state, inner_w, inner_h);
+        let viewing_board = state.viewing_board();
         let main_content = col()
             .key("main")
             .grow(1.)
@@ -774,8 +775,16 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .w_full()
             .motion(Spring::NONE)
             .child(panes)
-            .children(link_preview(ui, state, inner_h))
-            .children(search_bar(ui, state, inner_w));
+            .children(
+                (!viewing_board)
+                    .then(|| link_preview(ui, state, inner_h))
+                    .flatten(),
+            )
+            .children(
+                (!viewing_board)
+                    .then(|| search_bar(ui, state, inner_w))
+                    .flatten(),
+            );
         let main_content = if ui.reduce_motion {
             main_content
         } else {
@@ -814,6 +823,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         let inner_w = (bar_width - CARD_PAD_X * 2.).max(0.);
         let inner_h = (ui.panel.height - TITLEBAR_HEIGHT - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.);
         let panes = panes::workspace(ui, state, inner_w, inner_h);
+        let viewing_board = state.viewing_board();
         let main_content = col()
             .key("main")
             .grow(1.)
@@ -822,8 +832,16 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .w_full()
             .motion(Spring::NONE)
             .child(panes)
-            .children(link_preview(ui, state, inner_h))
-            .children(search_bar(ui, state, inner_w));
+            .children(
+                (!viewing_board)
+                    .then(|| link_preview(ui, state, inner_h))
+                    .flatten(),
+            )
+            .children(
+                (!viewing_board)
+                    .then(|| search_bar(ui, state, inner_w))
+                    .flatten(),
+            );
         // Returning restores contrast in place. Never translate, resize or snapshot a live VT.
         let main_content = if ui.reduce_motion {
             main_content

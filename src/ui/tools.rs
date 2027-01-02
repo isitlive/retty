@@ -1697,7 +1697,7 @@ fn page_inspector_content(
     state: &AppState,
     form: &crate::manage::PageForm,
     full_width: bool,
-    can_expand: bool,
+    _can_expand: bool,
     width: f32,
 ) -> El {
     let page = state.config.page(&form.page_id);
@@ -1710,73 +1710,8 @@ fn page_inspector_content(
         .map(|m| m.display_name(ui.messages).to_owned())
         .unwrap_or_default();
     let can_delete = state.config.pages.len() > 1;
-    let active_tab = state.board_ui.tab;
     let board_enabled = state.workspace_blackboard_enabled(&form.page_id);
-    let inline_tabs = width >= 540.;
 
-    let tab_btn = |key: &'static str,
-                   label: &'static str,
-                   icon: &'static rune::Icon,
-                   tab: crate::board::WorkspaceInspectorTab| {
-        let selected = active_tab == tab;
-        button(ui, row())
-            .key(key)
-            .role("tab")
-            .checked(selected)
-            .label(label)
-            .h(26.)
-            .px(10.)
-            .gap(6.)
-            .center()
-            .radius(6.)
-            .shrink_by(0.)
-            .fill(if selected {
-                ui.raised
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(ui.foreground.alpha(0.06))
-            .on_press(move |s: &mut AppState| s.set_workspace_inspector_tab(tab))
-            .child(symbol(
-                icon,
-                13.5,
-                if selected { ui.foreground } else { ui.muted },
-            ))
-            .child(
-                text(label)
-                    .font(label_font(12.5, if selected { 620. } else { 520. }))
-                    .color(if selected { ui.foreground } else { ui.muted })
-                    .nowrap(),
-            )
-    };
-
-    let tabs_group = board_enabled.then(|| {
-        row()
-            .key("workspace-inspector-tabs")
-            .h(30.)
-            .px(2.)
-            .center_y()
-            .gap(2.)
-            .radius(8.)
-            .fill(ui.field_bg)
-            .border(1., ui.hairline)
-            .shrink_by(0.)
-            .child(tab_btn(
-                "workspace-tab-settings",
-                tr!(ui, "workspace.tabSettings"),
-                &SLIDERS,
-                crate::board::WorkspaceInspectorTab::Settings,
-            ))
-            .child(tab_btn(
-                "workspace-tab-board",
-                tr!(ui, "board.tabTitle"),
-                &MESSAGE_SQUARE,
-                crate::board::WorkspaceInspectorTab::Blackboard,
-            ))
-    });
-
-    let expanded_board = active_tab == crate::board::WorkspaceInspectorTab::Blackboard
-        && state.board_ui.expanded_panel;
     let mut header = row()
         .key("detail-panel-header")
         .w_full()
@@ -1787,39 +1722,13 @@ fn page_inspector_content(
         .shrink_by(0.)
         .border_sides([0., 0., 1., 0.], ui.hairline);
     if full_width {
-        if expanded_board && width >= 600. {
-            header = header.child(
-                button(ui, row())
-                    .key("detail-panel-back")
-                    .role("button")
-                    .label(tr!(ui, "control.backToGraph"))
-                    .help(tr!(ui, "control.backToGraph"))
-                    .h(28.)
-                    .px(9.)
-                    .gap(5.)
-                    .center_y()
-                    .radius(6.)
-                    .shrink_by(0.)
-                    .fill(ui.foreground.alpha(0.05))
-                    .hover(ui.foreground.alpha(0.10))
-                    .on_press(|s: &mut AppState| s.clear_inspected_machine())
-                    .child(symbol(&BACK, 14., ui.foreground).shrink_by(0.))
-                    .child(
-                        text(tr!(ui, "control.backToGraph"))
-                            .font(label_font(12.5, 580.))
-                            .color(ui.foreground)
-                            .nowrap(),
-                    ),
-            );
-        } else {
-            header = header.child(glyph_button(
-                ui,
-                "detail-panel-back",
-                tr!(ui, "control.backToGraph"),
-                &BACK,
-                |s, _| s.clear_inspected_machine(),
-            ));
-        }
+        header = header.child(glyph_button(
+            ui,
+            "detail-panel-back",
+            tr!(ui, "control.backToGraph"),
+            &BACK,
+            |s, _| s.clear_inspected_machine(),
+        ));
     }
     header = header
         .child(symbol(&FOLDER_OPEN, 18., ui.accent).shrink_by(0.))
@@ -1844,61 +1753,14 @@ fn page_inspector_content(
                         .min_w(0.)
                         .truncate_fade(),
                 ),
-        );
-    let tab_bar = if let Some(tabs) = tabs_group {
-        if inline_tabs {
-            header = header.child(tabs);
-            None
-        } else {
-            Some(
-                row()
-                    .key("workspace-inspector-tab-bar")
-                    .w_full()
-                    .h(38.)
-                    .px(14.)
-                    .center_y()
-                    .shrink_by(0.)
-                    .border_sides([0., 0., 1., 0.], ui.hairline)
-                    .child(tabs),
-            )
-        }
-    } else {
-        None
-    };
-    if active_tab == crate::board::WorkspaceInspectorTab::Blackboard && can_expand {
-        header = header.child(glyph_button(
+        )
+        .child(glyph_button(
             ui,
-            "board-expand-toggle",
-            if expanded_board {
-                tr!(ui, "board.restore")
-            } else {
-                tr!(ui, "board.expand")
-            },
-            if expanded_board { &SHRINK } else { &EXPAND },
-            |s, _| s.board_toggle_expanded(),
+            "detail-panel-close",
+            tr!(ui, "control.closeDetails"),
+            &CLOSE,
+            |s, _| s.clear_inspected_machine(),
         ));
-    }
-    header = header.child(glyph_button(
-        ui,
-        "detail-panel-close",
-        tr!(ui, "control.closeDetails"),
-        &CLOSE,
-        |s, _| s.clear_inspected_machine(),
-    ));
-
-    if active_tab == crate::board::WorkspaceInspectorTab::Blackboard {
-        let mut inner = col()
-            .key(format!("inspector-page-{}", form.page_id))
-            .w_full()
-            .min_h(0.)
-            .grow(1.)
-            .child(header);
-        if let Some(bar) = tab_bar {
-            inner = inner.child(bar);
-        }
-        inner = inner.child(super::board::workspace_board_view(ui, state, width));
-        return reveal_content(ui, inner, 0., 4.);
-    }
 
     let cwd_input =
         inspector_field_input(ui, tr!(ui, "workspace.cwd"), 1, &form.fields[1], false, "~");
@@ -2005,7 +1867,59 @@ fn page_inspector_content(
                     s.set_workspace_blackboard_enabled(&toggle_page_id, !board_enabled);
                 },
             )
-        });
+        })
+        .children(board_enabled.then(|| {
+            let jump_page_id = form.page_id.clone();
+            #[cfg(unix)]
+            let unread = state.board_unread_for_page(&form.page_id);
+            #[cfg(not(unix))]
+            let unread = 0usize;
+            row()
+                .key("workspace-board-status-row")
+                .w_full()
+                .px(11.)
+                .py(9.)
+                .gap(8.)
+                .center_y()
+                .radius(8.)
+                .fill(ui.field_bg)
+                .border(1., ui.hairline)
+                .child(symbol(&MESSAGE_SQUARE, 14., ui.accent).shrink_by(0.))
+                .child(
+                    text(tr!(ui, "board.modeEnabledHint"))
+                        .font(label_font(12., 480.))
+                        .color(ui.muted)
+                        .min_w(0.)
+                        .grow(1.)
+                        .wrap_anywhere(),
+                )
+                .children((unread > 0).then(|| {
+                    row()
+                        .h(20.)
+                        .px(6.)
+                        .center()
+                        .radius(10.)
+                        .shrink_by(0.)
+                        .fill(ui.accent.alpha(if ui.dark { 0.18 } else { 0.13 }))
+                        .child(
+                            text(super::chrome::badge_count_text(unread))
+                                .font(label_font(11., 650.).mono())
+                                .color(ui.accent)
+                                .nowrap(),
+                        )
+                }))
+                .child(
+                    text_button(
+                        ui,
+                        "workspace-open-board-tab",
+                        tr!(ui, "board.openBoardTab"),
+                        false,
+                        move |s, _| s.open_workspace_board_tab(&jump_page_id, false),
+                    )
+                    .h(28.)
+                    .px(10.),
+                )
+        }));
 
     if let Some(err) = &form.error {
         scroll = scroll.child(super::error_strip::inline(
@@ -2046,16 +1960,12 @@ fn page_inspector_content(
         .px(14.),
     );
 
-    let mut inner = col()
+    let inner = col()
         .key(format!("inspector-page-{}", form.page_id))
         .w_full()
         .min_h(0.)
         .grow(1.)
-        .child(header);
-    if let Some(bar) = tab_bar {
-        inner = inner.child(bar);
-    }
-    let inner = inner
+        .child(header)
         .child(
             col()
                 .key("workspace-inspector-body")

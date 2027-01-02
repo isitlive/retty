@@ -34,10 +34,46 @@ const CHAT_MAX_WIDTH: f32 = 780.;
 #[cfg(unix)]
 struct RosterEntry {
     handle: String,
+    session_id: Option<String>,
     online: bool,
     waiting: bool,
+    cwd: Option<String>,
+    scope: Option<String>,
+    branch: Option<String>,
     status: Option<BoardMemberStatus>,
     recent: Option<String>,
+}
+
+#[cfg(unix)]
+fn short_member_cwd(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let home = crate::config::home_dir();
+    if let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(&home) {
+        let rel_str = rel.to_string_lossy();
+        if rel_str.is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{rel_str}");
+    }
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return match rest.split_once('/') {
+                Some((user, tail)) if !user.is_empty() && !tail.is_empty() => format!("~/{tail}"),
+                Some((user, _)) if !user.is_empty() => "~".to_owned(),
+                None if !rest.is_empty() => "~".to_owned(),
+                _ => trimmed.to_owned(),
+            };
+        }
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        trimmed.to_owned()
+    } else {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
 }
 
 #[cfg(unix)]
@@ -59,8 +95,12 @@ fn collect_board_roster(state: &AppState, snap: &BoardSnapshot) -> Vec<RosterEnt
         });
         out.push(RosterEntry {
             handle: member.handle.clone(),
+            session_id: member.session_id.clone(),
             online: member.online,
             waiting: member.waiting,
+            cwd: member.cwd.clone(),
+            scope: member.scope.clone(),
+            branch: member.branch.clone(),
             status: member.status.clone(),
             recent,
         });
@@ -69,8 +109,12 @@ fn collect_board_roster(state: &AppState, snap: &BoardSnapshot) -> Vec<RosterEnt
         if seen.insert(handle.to_ascii_lowercase()) {
             out.push(RosterEntry {
                 handle,
+                session_id: None,
                 online: false,
                 waiting: false,
+                cwd: None,
+                scope: None,
+                branch: None,
                 status: None,
                 recent: None,
             });
@@ -364,11 +408,31 @@ fn roster_card(ui: &Ui, state: &AppState, roster: &[RosterEntry]) -> El {
                 text(presence)
                     .key(format!("board-listening-{handle}"))
                     .font(label_font(11.8, 480.))
-                    .color(ui.muted)
+                    .color(ui.online)
                     .nowrap(),
             );
         }
-        header_row = header_row.child(el().grow(1.)).child(
+        header_row = header_row.child(el().grow(1.));
+        if member.online {
+            let focus_sid = member.session_id.clone();
+            let focus_handle = handle.clone();
+            let focus_help = tr!(ui, "board.focusTerminalHelp", name = &handle);
+            header_row = header_row.child(
+                small_action_button(
+                    ui,
+                    format!("board-focus-member-{handle}"),
+                    tr!(ui, "board.focusTerminal"),
+                    &PROMPT,
+                    false,
+                    move |s, _| {
+                        s.board_focus_member_terminal(focus_sid.as_deref(), &focus_handle);
+                    },
+                )
+                .help(focus_help.clone())
+                .label(focus_help),
+            );
+        }
+        header_row = header_row.child(
             small_action_button(
                 ui,
                 format!("board-filter-{handle}"),
@@ -398,6 +462,111 @@ fn roster_card(ui: &Ui, state: &AppState, roster: &[RosterEntry]) -> El {
             );
         }
 
+        let context_pills = {
+            let mut pills = row().w_full().flex_wrap().center_y().gap(6.);
+            let mut has_any = false;
+            if let Some(scope) = member
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                has_any = true;
+                pills = pills.child(
+                    row()
+                        .key(format!("board-scope-{}", member.handle))
+                        .h(20.)
+                        .px(6.)
+                        .center_y()
+                        .radius(5.)
+                        .fill(ui.accent.alpha(if ui.dark { 0.14 } else { 0.10 }))
+                        .border(1., ui.accent.alpha(if ui.dark { 0.28 } else { 0.22 }))
+                        .help(scope.to_owned())
+                        .child(
+                            text(scope.to_owned())
+                                .font(label_font(11.2, 540.).mono())
+                                .color(ui.foreground)
+                                .max_w(240.)
+                                .truncate_middle(),
+                        ),
+                );
+            }
+            if let Some(branch) = member
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                has_any = true;
+                pills = pills.child(
+                    row()
+                        .key(format!("board-branch-{}", member.handle))
+                        .h(20.)
+                        .px(6.)
+                        .gap(4.)
+                        .center_y()
+                        .radius(5.)
+                        .fill(ui.foreground.alpha(0.055))
+                        .border(1., ui.hairline)
+                        .help(branch.to_owned())
+                        .child(symbol(&CHANNELS, 11., ui.muted).shrink_by(0.))
+                        .child(
+                            text(branch.to_owned())
+                                .font(label_font(11.2, 520.).mono())
+                                .color(ui.body)
+                                .max_w(160.)
+                                .truncate_fade(),
+                        ),
+                );
+            }
+            if let Some(cwd) = member
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                has_any = true;
+                let short = short_member_cwd(cwd);
+                pills = pills.child(
+                    row()
+                        .key(format!("board-cwd-{}", member.handle))
+                        .h(20.)
+                        .px(6.)
+                        .gap(4.)
+                        .center_y()
+                        .radius(5.)
+                        .fill(ui.foreground.alpha(0.04))
+                        .border(1., ui.hairline)
+                        .help(cwd.to_owned())
+                        .child(symbol(&FOLDER_OPEN, 11., ui.muted).shrink_by(0.))
+                        .child(
+                            text(short)
+                                .font(label_font(11.2, 500.).mono())
+                                .color(ui.muted)
+                                .max_w(220.)
+                                .truncate_middle(),
+                        ),
+                );
+            }
+            has_any.then_some(pills)
+        };
+
+        let mut member_body = col().min_w(0.).grow(1.).gap(4.).child(header_row).child(
+            text(task.clone())
+                .key(format!("board-task-{}", member.handle))
+                .font(label_font(13., 460.))
+                .color(if member.status.is_some() {
+                    ui.body
+                } else {
+                    ui.muted
+                })
+                .w_full()
+                .wrap_anywhere(),
+        );
+        if let Some(pills) = context_pills {
+            member_body = member_body.child(pills);
+        }
+
         list = list.child(
             row()
                 .key(format!("board-roster-card-{}", member.handle))
@@ -410,20 +579,7 @@ fn roster_card(ui: &Ui, state: &AppState, roster: &[RosterEntry]) -> El {
                 .border(1., if targeted { ui.border } else { ui.hairline })
                 .label(format!("{title} · {presence} · {activity} · {task}"))
                 .child(super::avatar::pixel_avatar(ui, &member.handle, 30., 8.))
-                .child(
-                    col().min_w(0.).grow(1.).gap(4.).child(header_row).child(
-                        text(task)
-                            .key(format!("board-task-{}", member.handle))
-                            .font(label_font(13., 460.))
-                            .color(if member.status.is_some() {
-                                ui.body
-                            } else {
-                                ui.muted
-                            })
-                            .w_full()
-                            .wrap_anywhere(),
-                    ),
-                ),
+                .child(member_body),
         );
     }
     list.child(hint(ui, tr!(ui, "board.reportHint"))).child(

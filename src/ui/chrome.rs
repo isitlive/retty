@@ -68,12 +68,70 @@ pub(super) fn file_badge(ui: &Ui) -> Option<(usize, rune::Color)> {
     (total > 0).then(|| (total, file_mark(ui).unwrap_or(ui.accent)))
 }
 
+#[cfg(unix)]
+pub(super) fn board_badge(ui: &Ui) -> Option<(usize, rune::Color)> {
+    let counts = ui.attention?;
+    let total = counts.board_badge_count();
+    let tone = if counts.board_unread > 0 {
+        ui.accent
+    } else {
+        ui.warning
+    };
+    (total > 0).then_some((total, tone))
+}
+
 pub(super) fn badge_count_text(count: usize) -> String {
     if count > 99 {
         "99+".to_owned()
     } else {
         count.to_string()
     }
+}
+
+#[cfg(unix)]
+fn work_board_badge(ui: &Ui) -> Option<El> {
+    let (count, tone) = board_badge(ui)?;
+    let title = tr!(ui, "board.tabTitle");
+    let counts = ui.attention?;
+    let mut lines = Vec::new();
+    if counts.board_unread > 0 {
+        lines.push(tr!(
+            ui,
+            "control.attnBoardUnread",
+            count = counts.board_unread
+        ));
+    }
+    if counts.board_unpicked > 0 {
+        lines.push(tr!(
+            ui,
+            "control.attnBoardUnpicked",
+            count = counts.board_unpicked
+        ));
+    }
+    let summary = lines.join("\n");
+    Some(
+        button(ui, row())
+            .key("work-board-badge")
+            .role("button")
+            .label(tooltip::lines([title, summary.as_str()]))
+            .help(tooltip::lines([title, summary.as_str()]))
+            .shrink_by(0.)
+            .h(28.)
+            .px(7.)
+            .gap(4.)
+            .center_y()
+            .radius(7.)
+            .fill(tone.alpha(if ui.dark { 0.14 } else { 0.10 }))
+            .hover(tone.alpha(if ui.dark { 0.22 } else { 0.17 }))
+            .on_press(|s: &mut AppState| s.open_board_notifications())
+            .child(symbol(&MESSAGE_SQUARE, 14., tone).shrink_by(0.))
+            .child(
+                text(badge_count_text(count))
+                    .font(label_font(11.5, 650.).mono())
+                    .color(tone)
+                    .nowrap(),
+            ),
+    )
 }
 
 #[cfg(unix)]
@@ -365,8 +423,13 @@ pub(super) fn vertical_context_controls(ui: &Ui, state: &AppState, avail_w: f32)
     let files = work_inbox_badge(ui, state);
     #[cfg(not(unix))]
     let files: Option<El> = None;
+    #[cfg(unix)]
+    let board = work_board_badge(ui);
+    #[cfg(not(unix))]
+    let board: Option<El> = None;
     // Allow for the widest count (99+) before adding the secondary machine name.
-    let avail_w = avail_w - if files.is_some() { 60. } else { 0. };
+    let avail_w =
+        avail_w - if files.is_some() { 60. } else { 0. } - if board.is_some() { 60. } else { 0. };
     let show_machine_tag =
         !is_local && state.machine_home.is_none() && machine != page && avail_w >= 200.;
     let mut btn = button(ui, row())
@@ -418,6 +481,7 @@ pub(super) fn vertical_context_controls(ui: &Ui, state: &AppState, avail_w: f32)
         .center_y()
         .gap(5.)
         .child(btn)
+        .children(board)
         .children(files)
 }
 
@@ -443,7 +507,9 @@ pub(super) fn title_bar(ui: &Ui, state: &AppState, bar: Bar) -> El {
         .child(context_button(ui, state, bar));
     #[cfg(unix)]
     let title = if bar == Bar::Work {
-        title.children(work_inbox_badge(ui, state))
+        title
+            .children(work_board_badge(ui))
+            .children(work_inbox_badge(ui, state))
     } else {
         title
     };

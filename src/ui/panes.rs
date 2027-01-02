@@ -1425,6 +1425,21 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, main_width: f32, main_height:
             main_height,
         ));
     }
+    if state.viewing_board() {
+        let board_card = col()
+            .key("board-standalone-card")
+            .grow(1.)
+            .min_w(0.)
+            .min_h(0.)
+            .w_full()
+            .h_full()
+            .radius(CARD_RADIUS)
+            .clip_rounded(CARD_RADIUS)
+            .fill(ui.panel_bg)
+            .border(1., card_border_color(ui))
+            .child(super::board::workspace_board_view(ui, state, main_width));
+        return panes.child(board_card);
+    }
     let visible = state.visible_ids_for(main_width, main_height);
     panes = if let Some(tree) = state
         .active_group()

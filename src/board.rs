@@ -1,18 +1,23 @@
-//! Desktop Shell adapter for the Workspace Blackboard inspector tab.
+//! Desktop Shell adapter for the Workspace Blackboard standalone tab & host summary stream.
 //!
 //! All daemon I/O runs off the UI thread with monotonic generation guards so stale
-//! responses from previously inspected workspaces are silently discarded.
+//! responses from previously active workspaces are silently discarded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use retty_daemon::{
-    BoardChange, BoardControlAction, BoardControlOp, BoardMember, BoardPostRequest, BoardSnapshot,
-    BoardTaskOp, Client, render_board_markdown,
+    BoardChange, BoardControlAction, BoardControlOp, BoardLifecycle, BoardMember, BoardPostRequest,
+    BoardSnapshot, BoardStreamEvent, BoardSummaryEntry, BoardTaskOp, BoardWatchEvent, Client,
+    render_board_markdown,
 };
 use rune::{TextEdit, Tx};
 
@@ -20,16 +25,8 @@ use crate::app::AppState;
 
 #[cfg(unix)]
 pub(crate) const BOARD_PAGE_SIZE: usize = 100;
-pub(crate) const DEFAULT_BOARD_PANEL_RATIO: f32 = 0.58;
 #[cfg(unix)]
 pub(crate) const DEFAULT_COMPOSER_HEIGHT: f32 = 120.0;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WorkspaceInspectorTab {
-    #[default]
-    Settings,
-    Blackboard,
-}
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,8 +40,8 @@ pub(crate) enum BoardSection {
     Manage,
 }
 
-/// Only the visible inspector owns the watch. The worker holds a weak reference
-/// until it registers its socket, so leaving during connect cancels the wait too.
+/// Only the active Board-enabled workspace owns the stream watch. The worker holds a
+/// weak reference until it registers its socket, so leaving during connect cancels it too.
 #[cfg(unix)]
 #[derive(Default)]
 struct BoardWatch(Mutex<Option<retty_daemon::ShutdownHandle>>);
@@ -56,6 +53,69 @@ impl Drop for BoardWatch {
             let _ = handle.shutdown();
         }
     }
+}
+
+/// Cancellation guard for a host-level `BoardWatchSummary` streaming connection.
+#[cfg(unix)]
+#[derive(Default)]
+struct SummaryStop {
+    cancelled: AtomicBool,
+    stream: Mutex<Option<retty_daemon::ShutdownHandle>>,
+}
+
+#[cfg(unix)]
+impl SummaryStop {
+    fn active(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register(&self, handle: retty_daemon::ShutdownHandle) -> std::io::Result<()> {
+        let mut slot = self.stream.lock().unwrap();
+        if !self.active() {
+            let _ = handle.shutdown();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        *slot = Some(handle);
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.stream.lock().unwrap().take() {
+            let _ = handle.shutdown();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SummarySource {
+    socket: PathBuf,
+    machine_name: String,
+    stop: Arc<SummaryStop>,
+}
+
+#[cfg(unix)]
+impl Drop for SummarySource {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+#[cfg(unix)]
+enum SummaryUpdate {
+    Seeded {
+        host: String,
+        machine_name: String,
+        entries: Vec<BoardSummaryEntry>,
+    },
+    Observed {
+        host: String,
+        machine_name: String,
+        entries: Vec<BoardSummaryEntry>,
+    },
 }
 
 #[cfg(unix)]
@@ -146,8 +206,31 @@ impl SubmittedDraft {
 }
 
 #[cfg(unix)]
-fn recipient_notice(unknown: Vec<String>) -> Option<String> {
-    (!unknown.is_empty()).then(|| tr!("board.unknownRecipients", names = unknown.join(", @")))
+pub(crate) fn recipient_notice(unknown: Vec<String>, not_waiting: Vec<String>) -> Option<String> {
+    let mut parts = Vec::new();
+    if !unknown.is_empty() {
+        parts.push(tr!("board.unknownRecipients", names = unknown.join(", @")));
+    }
+    if !not_waiting.is_empty() {
+        parts.push(tr!(
+            "board.notWaitingRecipients",
+            names = not_waiting.join(", @")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+#[cfg(unix)]
+pub(crate) fn set_handle_control_op(target_session_id: String, handle: String) -> BoardControlOp {
+    BoardControlOp {
+        action: BoardControlAction::SetHandle {
+            target_session_id,
+            handle,
+        },
+        actor: "human".to_owned(),
+        session_id: None,
+        reason: None,
+    }
 }
 
 #[cfg(unix)]
@@ -164,10 +247,12 @@ enum BoardUpdateKind {
         submitted: Option<Box<SubmittedDraft>>,
         notice: Option<String>,
     },
+    StreamEvent(BoardWatchEvent),
     Live {
         revision: u64,
         change: BoardChange,
     },
+    WatchClosed,
     Acked {
         seqs: Vec<u64>,
         result: Result<(), String>,
@@ -188,7 +273,6 @@ struct BoardUpdate {
 }
 
 pub(crate) struct BoardPanelState {
-    pub tab: WorkspaceInspectorTab,
     pub page_id: String,
     pub machine_id: String,
     pub generation: u64,
@@ -199,7 +283,20 @@ pub(crate) struct BoardPanelState {
     pub snapshot: Option<BoardSnapshot>,
     #[cfg(unix)]
     watch: Option<Arc<BoardWatch>>,
-    /// One outstanding rename per physical PTY, independent of the inspected workspace.
+    /// Host-level `BoardWatchSummary` streaming connections (1 per connected host).
+    #[cfg(unix)]
+    summary_sources: HashMap<String, SummarySource>,
+    /// Latest pushed summary entry per workspace `page_id` across all connected hosts.
+    #[cfg(unix)]
+    summary_entries: HashMap<String, BoardSummaryEntry>,
+    /// Set of `board_id`s last reported by each host (for clean removal/zeroing on disconnect).
+    #[cfg(unix)]
+    host_boards: HashMap<String, HashSet<String>>,
+    #[cfg(unix)]
+    summary_tx: mpsc::Sender<SummaryUpdate>,
+    #[cfg(unix)]
+    summary_rx: mpsc::Receiver<SummaryUpdate>,
+    /// One outstanding rename per physical PTY, independent of the active workspace.
     #[cfg(unix)]
     pending_renames: HashSet<retty_daemon::SessionId>,
     #[cfg(unix)]
@@ -233,8 +330,6 @@ pub(crate) struct BoardPanelState {
     /// Sequences whose expand/collapse state was explicitly toggled by the user
     /// away from [`board_message_default_expanded`].
     pub toggled_messages: HashSet<u64>,
-    pub expanded_panel: bool,
-    pub panel_ratio: f32,
     #[cfg(unix)]
     pub composer_height: f32,
     #[cfg(unix)]
@@ -280,8 +375,9 @@ impl Default for BoardPanelState {
     fn default() -> Self {
         #[cfg(unix)]
         let (tx, rx) = mpsc::channel();
+        #[cfg(unix)]
+        let (summary_tx, summary_rx) = mpsc::channel();
         Self {
-            tab: WorkspaceInspectorTab::Settings,
             page_id: String::new(),
             machine_id: String::new(),
             generation: 0,
@@ -292,6 +388,16 @@ impl Default for BoardPanelState {
             snapshot: None,
             #[cfg(unix)]
             watch: None,
+            #[cfg(unix)]
+            summary_sources: HashMap::new(),
+            #[cfg(unix)]
+            summary_entries: HashMap::new(),
+            #[cfg(unix)]
+            host_boards: HashMap::new(),
+            #[cfg(unix)]
+            summary_tx,
+            #[cfg(unix)]
+            summary_rx,
             #[cfg(unix)]
             pending_renames: HashSet::new(),
             #[cfg(unix)]
@@ -318,8 +424,6 @@ impl Default for BoardPanelState {
             #[cfg(unix)]
             archive_origin: None,
             toggled_messages: HashSet::new(),
-            expanded_panel: false,
-            panel_ratio: DEFAULT_BOARD_PANEL_RATIO,
             #[cfg(unix)]
             composer_height: DEFAULT_COMPOSER_HEIGHT,
             #[cfg(unix)]
@@ -546,6 +650,219 @@ impl BoardPanelState {
         snapshot.live_revision = revision.wrapping_add(1);
     }
 
+    /// Applies an incremental Protocol 24 `BoardWatchEvent` delta to the live snapshot.
+    /// Returns `false` when a full snapshot refresh is required (`Refresh`, revision gap,
+    /// or off-page deletion that could shift `human_unread`).
+    #[cfg(unix)]
+    pub(crate) fn apply_stream_event(&mut self, watch_event: BoardWatchEvent) -> bool {
+        let expected = match self.snapshot.as_ref() {
+            Some(snap) if snap.archive.is_none() => snap.live_revision.wrapping_add(1),
+            _ => return false,
+        };
+        if watch_event.revision != expected {
+            return false;
+        }
+        match watch_event.event {
+            BoardStreamEvent::Refresh => false,
+            BoardStreamEvent::Members(members) => {
+                self.follow_renames(&members);
+                if let Some(snap) = self.snapshot.as_mut() {
+                    snap.members = members;
+                    snap.live_revision = watch_event.revision;
+                }
+                true
+            }
+            BoardStreamEvent::Receipts(receipts) => {
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return false;
+                };
+                for (seq, reader, count) in receipts {
+                    let is_human = reader.eq_ignore_ascii_case("human");
+                    let mut newly_read_for_human = is_human;
+                    if let Ok(index) = snap.messages.binary_search_by_key(&seq, |m| m.seq) {
+                        let msg = &mut snap.messages[index];
+                        let already_read =
+                            msg.read_by.iter().any(|r| r.eq_ignore_ascii_case(&reader));
+                        if is_human {
+                            newly_read_for_human = !already_read && msg.in_inbox("human");
+                        }
+                        if !already_read && msg.read_by.len() < count {
+                            msg.read_by.push(reader);
+                        }
+                    }
+                    if newly_read_for_human && let Some(unread) = &mut snap.human_unread {
+                        *unread = unread.saturating_sub(1);
+                    }
+                }
+                Self::reconcile_human_unread(snap);
+                snap.live_revision = watch_event.revision;
+                true
+            }
+            BoardStreamEvent::MessageAppended(msg) => {
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return false;
+                };
+                if let Err(pos) = snap.messages.binary_search_by_key(&msg.seq, |m| m.seq) {
+                    let unread_human = msg.unread_for("human");
+                    snap.latest_seq = snap.latest_seq.max(msg.seq);
+                    snap.total_messages = snap.total_messages.saturating_add(1);
+                    snap.messages.insert(pos, msg);
+                    if unread_human && let Some(unread) = &mut snap.human_unread {
+                        *unread = unread.saturating_add(1);
+                    }
+                    Self::reconcile_human_unread(snap);
+                }
+                snap.live_revision = watch_event.revision;
+                true
+            }
+            BoardStreamEvent::TaskUpdated { task, latest_seq } => {
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return false;
+                };
+                snap.task = task;
+                snap.latest_seq = snap.latest_seq.max(latest_seq);
+                snap.live_revision = watch_event.revision;
+                true
+            }
+            BoardStreamEvent::LifecycleChanged(lifecycle) => {
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return false;
+                };
+                snap.lifecycle = lifecycle;
+                snap.live_revision = watch_event.revision;
+                true
+            }
+            BoardStreamEvent::MessageDeleted(seq) => {
+                let Some(snap) = self.snapshot.as_mut() else {
+                    return false;
+                };
+                if let Ok(index) = snap.messages.binary_search_by_key(&seq, |m| m.seq) {
+                    let removed = snap.messages.remove(index);
+                    snap.total_messages = snap.total_messages.saturating_sub(1);
+                    if removed.unread_for("human")
+                        && let Some(unread) = &mut snap.human_unread
+                    {
+                        *unread = unread.saturating_sub(1);
+                    }
+                } else {
+                    if snap.messages.len() < snap.total_messages {
+                        return false;
+                    }
+                    snap.total_messages = snap.total_messages.saturating_sub(1);
+                }
+                self.toggled_messages.remove(&seq);
+                self.inbox_session_acked.remove(&seq);
+                self.pending_acks.remove(&seq);
+                if self.reply_to == Some(seq) {
+                    self.reply_to = None;
+                }
+                Self::reconcile_human_unread(snap);
+                snap.live_revision = watch_event.revision;
+                true
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn watch_host_summaries(
+        &mut self,
+        host: &str,
+        machine_name: &str,
+        socket: PathBuf,
+        force_restart: bool,
+        wake: crate::terminal::SharedWaker,
+    ) {
+        if socket.as_os_str().is_empty()
+            || (!force_restart
+                && self
+                    .summary_sources
+                    .get(host)
+                    .is_some_and(|s| s.socket == socket && s.machine_name == machine_name))
+        {
+            return;
+        }
+        self.disconnect_host_summaries(host);
+        let stop = Arc::new(SummaryStop::default());
+        let host_id = host.to_owned();
+        let machine = machine_name.to_owned();
+        let tx = self.summary_tx.clone();
+        self.summary_sources.insert(
+            host_id.clone(),
+            SummarySource {
+                socket: socket.clone(),
+                machine_name: machine.clone(),
+                stop: Arc::clone(&stop),
+            },
+        );
+        std::thread::Builder::new()
+            .name(format!("retty-board-summary-{host}"))
+            .spawn(move || {
+                let mut failures = 0u64;
+                while stop.active() {
+                    let start = Instant::now();
+                    let result = (|| -> std::io::Result<()> {
+                        let mut sub = Client::board_watch_summary(&socket)?;
+                        stop.register(sub.shutdown_handle()?)?;
+                        let initial = sub.recv()?;
+                        let _ = tx.send(SummaryUpdate::Seeded {
+                            host: host_id.clone(),
+                            machine_name: machine.clone(),
+                            entries: initial,
+                        });
+                        crate::terminal::wake(&wake);
+                        while stop.active() {
+                            let entries = sub.recv()?;
+                            let _ = tx.send(SummaryUpdate::Observed {
+                                host: host_id.clone(),
+                                machine_name: machine.clone(),
+                                entries,
+                            });
+                            crate::terminal::wake(&wake);
+                        }
+                        Ok(())
+                    })();
+                    stop.stream.lock().unwrap().take();
+                    let Err(err) = result else { break };
+                    if !stop.active() {
+                        break;
+                    }
+                    // Older daemons (< protocol 24) do not support BoardWatchSummary; exit cleanly.
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::Unsupported
+                    ) {
+                        break;
+                    }
+                    if start.elapsed() > Duration::from_secs(30) {
+                        failures = 0;
+                    }
+                    failures += 1;
+                    if failures >= 3 || !socket.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250 * failures));
+                }
+            })
+            .ok();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn disconnect_host_summaries(&mut self, host: &str) {
+        self.summary_sources.remove(host);
+        if let Some(boards) = self.host_boards.remove(host) {
+            for board_id in boards {
+                self.summary_entries.remove(&board_id);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn summary_for_page(&self, page_id: &str) -> Option<&BoardSummaryEntry> {
+        self.summary_entries.get(page_id)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn watching(&self) -> bool {
         self.watch.is_some()
@@ -629,17 +946,22 @@ fn derive_ui_summary(body: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn connect_board_client(socket: &std::path::Path) -> Result<Client, String> {
+fn connect_board_client_with_protocol(socket: &std::path::Path) -> Result<(Client, u32), String> {
     let mut client = Client::connect(socket).map_err(|e| e.to_string())?;
     let info = client.hello().map_err(|e| e.to_string())?;
-    if info.protocol != retty_daemon::PROTOCOL_VERSION {
+    if info.protocol < 23 || info.protocol > retty_daemon::PROTOCOL_VERSION {
         return Err(tr!(
             "board.protocolOld",
             protocol = info.protocol,
             required = retty_daemon::PROTOCOL_VERSION
         ));
     }
-    Ok(client)
+    Ok((client, info.protocol))
+}
+
+#[cfg(unix)]
+fn connect_board_client(socket: &std::path::Path) -> Result<Client, String> {
+    connect_board_client_with_protocol(socket).map(|(client, _)| client)
 }
 
 #[cfg(unix)]
@@ -658,8 +980,7 @@ fn inspector_snapshot(
 }
 
 impl AppState {
-    /// Resets the Workspace Blackboard inspector state whenever a different workspace is opened.
-    /// Defaults to `Settings` and performs zero background polling until the user opens `Blackboard`.
+    /// Resets the Workspace Blackboard state whenever a different workspace becomes active.
     pub(crate) fn reset_board_inspector(&mut self, page_id: &str, machine_id: &str) {
         let same_page = self.board_ui.page_id == page_id && self.board_ui.machine_id == machine_id;
         #[cfg(unix)]
@@ -674,7 +995,6 @@ impl AppState {
         self.board_ui.confirm_clear = false;
         self.board_ui.confirm_archive = false;
         if !same_page {
-            self.board_ui.tab = WorkspaceInspectorTab::Settings;
             #[cfg(unix)]
             {
                 self.board_ui.task_draft = None;
@@ -695,7 +1015,6 @@ impl AppState {
             }
             self.board_ui.viewing_archive = None;
             self.board_ui.toggled_messages.clear();
-            self.board_ui.expanded_panel = false;
             self.board_ui.compose_extras_open = false;
             self.board_ui.reply_to = None;
             self.board_ui.composer_to = edit("");
@@ -706,70 +1025,227 @@ impl AppState {
         }
     }
 
-    pub(crate) fn workspace_has_active_agent(&self, page_id: &str) -> bool {
-        self.pages.get(page_id).is_some_and(|page| {
-            page.tabs.iter().any(|sid| {
-                self.session(*sid)
-                    .is_some_and(crate::terminal::TerminalSession::agent_active)
-            })
-        })
+    /// True when Board Mode is explicitly enabled for `page_id`.
+    pub(crate) fn workspace_blackboard_enabled(&self, page_id: &str) -> bool {
+        self.config.page(page_id).is_some_and(|p| p.board_enabled)
     }
 
-    /// True when Workspace Blackboard is enabled for `page_id` (opted in via Workspace Settings,
-    /// or surfaced automatically when a live agent connects unless the user explicitly turned it off).
-    pub(crate) fn workspace_blackboard_enabled(&self, page_id: &str) -> bool {
-        if self
-            .config
-            .page(page_id)
-            .is_some_and(|p| p.blackboard_enabled)
-        {
-            return true;
-        }
-        !self.blackboard_suppressed.contains(page_id) && self.workspace_has_active_agent(page_id)
+    /// True when Work Mode is currently displaying the standalone pinned Board Tab.
+    pub(crate) fn viewing_board(&self) -> bool {
+        let page_id = &self.config.active_page_id;
+        self.machine_home.is_none()
+            && self.workspace_blackboard_enabled(page_id)
+            && self.pages.get(page_id).is_some_and(|v| v.viewing_board)
     }
 
     pub(crate) fn set_workspace_blackboard_enabled(&mut self, page_id: &str, enabled: bool) {
-        if let Some(page) = self.config.page_mut(page_id) {
-            page.blackboard_enabled = enabled;
-        } else {
+        let Some(machine_id) = self.config.page_mut(page_id).map(|page| {
+            page.board_enabled = enabled;
+            page.machine_id.clone()
+        }) else {
             return;
-        }
+        };
         if enabled {
-            self.blackboard_suppressed.remove(page_id);
+            if self.config.active_page_id == page_id && self.machine_home.is_none() {
+                self.ensure_active_board_loaded(page_id, &machine_id);
+            }
         } else {
-            self.blackboard_suppressed.insert(page_id.to_owned());
-            if self.board_ui.page_id == page_id
-                && self.board_ui.tab == WorkspaceInspectorTab::Blackboard
-            {
-                self.set_workspace_inspector_tab(WorkspaceInspectorTab::Settings);
+            let was_viewing = self
+                .pages
+                .get_mut(page_id)
+                .is_some_and(|view| std::mem::replace(&mut view.viewing_board, false));
+            if self.board_ui.page_id == page_id {
+                #[cfg(unix)]
+                self.board_ui.cancel_watch();
+                self.board_ui.error = None;
+                self.board_ui.compose_extras_open = false;
+                #[cfg(unix)]
+                {
+                    self.board_ui.composer_preview = false;
+                    self.board_ui.task_preview = false;
+                    self.board_ui.composer_drag = None;
+                    self.board_ui.composer_at_limit = false;
+                }
+            }
+            if was_viewing && self.config.active_page_id == page_id {
+                self.focus_requested = true;
             }
         }
         self.save();
     }
 
-    pub(crate) fn open_workspace_blackboard(&mut self, page_id: &str) {
-        if let Some(page) = self.config.page_mut(page_id)
-            && !page.blackboard_enabled
-        {
-            page.blackboard_enabled = true;
-            self.blackboard_suppressed.remove(page_id);
+    /// Switches the active Work Mode workspace to its standalone pinned Board Tab.
+    pub(crate) fn open_board_tab(&mut self) {
+        let page_id = self.active_page_id();
+        let Some(machine_id) = self.config.page(&page_id).map(|p| p.machine_id.clone()) else {
+            return;
+        };
+        if !self.workspace_blackboard_enabled(&page_id) {
+            if let Some(page) = self.config.page_mut(&page_id) {
+                page.board_enabled = true;
+            }
             self.save();
         }
-        self.inspect_page_in_overview(page_id);
-        self.set_workspace_inspector_tab(WorkspaceInspectorTab::Blackboard);
+        self.close_panel();
+        self.close_search();
+        self.machine_home = None;
+        self.renaming = None;
+        self.tab_renaming = None;
+        self.tab_renaming_handle = false;
+        self.cancel_ime();
+        self.mouse_report = None;
+        self.selection_scroll = None;
+        self.wheel_accum = 0.0;
+        self.link_hover = None;
+        self.focus_requested = false;
+        self.pages.entry(page_id.clone()).or_default().viewing_board = true;
+        self.ensure_active_board_loaded(&page_id, &machine_id);
+    }
+
+    /// Jumps straight to `page_id`'s Work Mode pinned Board Tab (optionally selecting Inbox).
+    pub(crate) fn open_workspace_board_tab(&mut self, page_id: &str, open_inbox: bool) {
+        if self.config.page(page_id).is_none() {
+            return;
+        }
+        if let Some(page) = self.config.page_mut(page_id)
+            && !page.board_enabled
+        {
+            page.board_enabled = true;
+            self.save();
+        }
+        self.show_page(page_id);
+        #[cfg(unix)]
+        self.resume_page();
+        self.open_board_tab();
+        #[cfg(unix)]
+        if open_inbox {
+            self.board_select_section(BoardSection::Inbox);
+        }
+        #[cfg(not(unix))]
+        let _ = open_inbox;
+    }
+
+    pub(crate) fn open_workspace_blackboard(&mut self, page_id: &str) {
+        self.open_workspace_board_tab(page_id, false);
+    }
+
+    fn ensure_active_board_loaded(&mut self, page_id: &str, machine_id: &str) {
+        let same_page = self.board_ui.page_id == page_id && self.board_ui.machine_id == machine_id;
+        if !same_page {
+            self.reset_board_inspector(page_id, machine_id);
+            self.refresh_workspace_board();
+        } else {
+            #[cfg(unix)]
+            if self.board_ui.snapshot.is_none() && !self.board_ui.loading && !self.board_ui.busy {
+                self.refresh_workspace_board();
+            }
+        }
     }
 
     #[cfg(unix)]
     pub(crate) fn board_unread_for_page(&self, page_id: &str) -> usize {
-        if self.board_ui.page_id == page_id {
-            self.board_ui
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.human_unread)
-                .unwrap_or(0)
-        } else {
-            0
+        if self.board_ui.page_id == page_id
+            && self.board_ui.viewing_archive.is_none()
+            && let Some(unread) = self.board_ui.snapshot.as_ref().and_then(|s| s.human_unread)
+        {
+            return unread;
         }
+        let from_core = self.notify_core.board_unread(page_id);
+        let from_summary = self
+            .board_ui
+            .summary_for_page(page_id)
+            .map_or(0, |s| s.human_unread);
+        from_core.max(from_summary)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_unpicked_for_page(&self, page_id: &str) -> usize {
+        let from_core = self.notify_core.board_unpicked(page_id);
+        let from_summary = self
+            .board_ui
+            .summary_for_page(page_id)
+            .map_or(0, |s| s.unpicked_count);
+        from_core.max(from_summary)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_lifecycle_for_page(&self, page_id: &str) -> BoardLifecycle {
+        if self.board_ui.page_id == page_id
+            && self.board_ui.viewing_archive.is_none()
+            && let Some(snap) = &self.board_ui.snapshot
+        {
+            return snap.lifecycle;
+        }
+        self.board_ui
+            .summary_for_page(page_id)
+            .map_or(BoardLifecycle::Active, |s| s.lifecycle)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_member_for_session(
+        &self,
+        page_id: &str,
+        session: &crate::terminal::TerminalSession,
+    ) -> Option<&BoardMember> {
+        if self.board_ui.page_id != page_id || self.board_ui.viewing_archive.is_some() {
+            return None;
+        }
+        let snap = self.board_ui.snapshot.as_ref()?;
+        if let Some(daemon_id) = session.daemon_id() {
+            let sid = daemon_id.to_string();
+            if let Some(member) = snap
+                .members
+                .iter()
+                .find(|m| m.session_id.as_deref() == Some(sid.as_str()))
+            {
+                return Some(member);
+            }
+        }
+        let handle = session
+            .daemon_handle()
+            .or_else(|| self.terminal_handle(session.id))?;
+        snap.members
+            .iter()
+            .find(|m| m.handle.eq_ignore_ascii_case(handle))
+    }
+
+    /// Explicit human 1-click jump from a Board Member row to that member's terminal tab/pane.
+    /// Pure UI navigation — never writes bytes into any PTY.
+    #[cfg(unix)]
+    pub(crate) fn board_focus_member_terminal(
+        &mut self,
+        daemon_session_id: Option<&str>,
+        handle: &str,
+    ) -> bool {
+        let page_id = self.board_ui.page_id.clone();
+        if page_id.is_empty() {
+            return false;
+        }
+        let target_tab = self.pages.get(&page_id).and_then(|view| {
+            if let Some(sid) = daemon_session_id
+                && let Some(&tab_id) = view.tabs.iter().find(|&&tid| {
+                    self.session(tid)
+                        .and_then(|s| s.daemon_id())
+                        .is_some_and(|id| id.to_string() == sid)
+                })
+            {
+                return Some(tab_id);
+            }
+            view.tabs.iter().copied().find(|&tid| {
+                self.session(tid)
+                    .and_then(|s| s.daemon_handle())
+                    .or_else(|| view.tab_meta.get(&tid).and_then(|m| m.handle.as_deref()))
+                    .is_some_and(|h| h.eq_ignore_ascii_case(handle))
+            })
+        });
+        let Some(tab_id) = target_tab else {
+            return false;
+        };
+        if self.config.active_page_id != page_id {
+            self.show_page(&page_id);
+        }
+        self.activate_terminal(tab_id);
+        true
     }
 
     #[cfg(unix)]
@@ -780,40 +1256,6 @@ impl AppState {
     #[cfg(unix)]
     pub(crate) fn board_toggle_task_preview(&mut self, preview: bool) {
         self.board_ui.task_preview = preview;
-    }
-
-    pub(crate) fn set_workspace_inspector_tab(&mut self, tab: WorkspaceInspectorTab) {
-        if self.board_ui.tab == tab {
-            return;
-        }
-        self.board_ui.tab = tab;
-        #[cfg(unix)]
-        self.board_ui.cancel_watch();
-        self.board_ui.error = None;
-        self.board_ui.confirm_clear = false;
-        self.board_ui.confirm_archive = false;
-        if tab == WorkspaceInspectorTab::Blackboard {
-            if let Some(page) = self.config.page_mut(&self.board_ui.page_id) {
-                page.blackboard_enabled = true;
-            }
-            self.blackboard_suppressed.remove(&self.board_ui.page_id);
-            self.board_ui.expanded_panel = true;
-            self.refresh_workspace_board();
-        } else {
-            self.board_ui.expanded_panel = false;
-            self.board_ui.compose_extras_open = false;
-            #[cfg(unix)]
-            {
-                self.board_ui.composer_preview = false;
-                self.board_ui.task_preview = false;
-                self.board_ui.composer_drag = None;
-                self.board_ui.composer_at_limit = false;
-            }
-        }
-    }
-
-    pub(crate) fn board_toggle_expanded(&mut self) {
-        self.board_ui.expanded_panel = !self.board_ui.expanded_panel;
     }
 
     #[cfg(unix)]
@@ -863,7 +1305,9 @@ impl AppState {
             Err(msg) => {
                 self.board_ui.loading = false;
                 self.board_ui.busy = false;
-                self.board_ui.error = Some(msg);
+                if self.viewing_board() {
+                    self.board_ui.error = Some(msg);
+                }
                 return;
             }
         };
@@ -880,25 +1324,148 @@ impl AppState {
         let tx = self.board_ui.tx.clone();
         let wake = Arc::clone(&self.wake);
         std::thread::spawn(move || {
-            let result = connect_board_client(&socket).and_then(|mut c| {
-                if let Some((revision, weak)) = watch {
+            if let Some((revision, weak)) = watch {
+                // A restarted daemon can reuse a live cursor. Always obtain a fresh
+                // baseline snapshot on reconnect before opening a new stream.
+                if reconnect {
+                    let result = connect_board_client(&socket).and_then(|mut c| {
+                        inspector_snapshot(&mut c, page_id.clone(), None, full_history)
+                    });
+                    let _ = tx.send(BoardUpdate {
+                        generation,
+                        page_id,
+                        kind: BoardUpdateKind::Snapshot {
+                            viewing_archive: None,
+                            result,
+                            submitted: None,
+                            notice: None,
+                        },
+                    });
+                    crate::terminal::wake(&wake);
+                    return;
+                }
+                let protocol = match connect_board_client_with_protocol(&socket) {
+                    Ok((_, proto)) => proto,
+                    Err(_) => {
+                        let _ = tx.send(BoardUpdate {
+                            generation,
+                            page_id,
+                            kind: BoardUpdateKind::WatchClosed,
+                        });
+                        crate::terminal::wake(&wake);
+                        return;
+                    }
+                };
+                if protocol >= 24 {
+                    match Client::board_watch_stream(&socket, page_id.clone(), revision) {
+                        Ok(mut sub) => {
+                            let Some(guard) = weak.upgrade() else {
+                                return;
+                            };
+                            match sub.shutdown_handle() {
+                                Ok(handle) => {
+                                    *guard.0.lock().unwrap() = Some(handle);
+                                }
+                                Err(_) => {
+                                    drop(guard);
+                                    let _ = tx.send(BoardUpdate {
+                                        generation,
+                                        page_id,
+                                        kind: BoardUpdateKind::WatchClosed,
+                                    });
+                                    crate::terminal::wake(&wake);
+                                    return;
+                                }
+                            }
+                            drop(guard);
+                            while weak.upgrade().is_some() {
+                                match sub.recv() {
+                                    Ok(event) => {
+                                        let is_refresh =
+                                            matches!(event.event, BoardStreamEvent::Refresh);
+                                        if tx
+                                            .send(BoardUpdate {
+                                                generation,
+                                                page_id: page_id.clone(),
+                                                kind: BoardUpdateKind::StreamEvent(event),
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        crate::terminal::wake(&wake);
+                                        if is_refresh {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if weak.upgrade().is_some() {
+                                            let _ = tx.send(BoardUpdate {
+                                                generation,
+                                                page_id,
+                                                kind: BoardUpdateKind::WatchClosed,
+                                            });
+                                            crate::terminal::wake(&wake);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        Err(err)
+                            if !matches!(
+                                err.kind(),
+                                std::io::ErrorKind::InvalidInput
+                                    | std::io::ErrorKind::InvalidData
+                                    | std::io::ErrorKind::Unsupported
+                            ) =>
+                        {
+                            let _ = tx.send(BoardUpdate {
+                                generation,
+                                page_id,
+                                kind: BoardUpdateKind::WatchClosed,
+                            });
+                            crate::terminal::wake(&wake);
+                            return;
+                        }
+                        Err(_) => {
+                            // Fall through to legacy Protocol 23 `board_watch`.
+                        }
+                    }
+                }
+                // Graceful fallback for Protocol 23 daemons.
+                let result = connect_board_client(&socket).and_then(|mut c| {
                     let Some(guard) = weak.upgrade() else {
                         return Err(String::new());
                     };
                     *guard.0.lock().unwrap() =
                         Some(c.shutdown_handle().map_err(|e| e.to_string())?);
                     drop(guard);
-                    // A restarted daemon can reuse a live cursor. Always obtain
-                    // a fresh baseline on reconnect before parking again.
-                    if !reconnect {
-                        let change = c
-                            .board_watch(page_id.clone(), revision)
-                            .map_err(|e| e.to_string())?;
-                        if !matches!(change, BoardChange::Refresh) {
-                            return Ok(BoardUpdateKind::Live { revision, change });
-                        }
+                    let change = c
+                        .board_watch(page_id.clone(), revision)
+                        .map_err(|e| e.to_string())?;
+                    if !matches!(change, BoardChange::Refresh) {
+                        return Ok(BoardUpdateKind::Live { revision, change });
                     }
-                }
+                    inspector_snapshot(&mut c, page_id.clone(), None, full_history).map(
+                        |snapshot| BoardUpdateKind::Snapshot {
+                            viewing_archive: None,
+                            result: Ok(snapshot),
+                            submitted: None,
+                            notice: None,
+                        },
+                    )
+                });
+                let _ = tx.send(BoardUpdate {
+                    generation,
+                    page_id,
+                    kind: result.unwrap_or(BoardUpdateKind::WatchClosed),
+                });
+                crate::terminal::wake(&wake);
+                return;
+            }
+            let result = connect_board_client(&socket).and_then(|mut c| {
                 inspector_snapshot(
                     &mut c,
                     page_id.clone(),
@@ -981,6 +1548,109 @@ impl AppState {
         });
     }
 
+    #[cfg(unix)]
+    fn apply_board_summary_update(
+        &mut self,
+        clock: f64,
+        tx: &mut Tx,
+        seeded: bool,
+        host: String,
+        machine_name: String,
+        entries: Vec<BoardSummaryEntry>,
+    ) -> bool {
+        use crate::core::notify::{BoardSignalSnapshot, NotifyEvent};
+
+        let mut changed = false;
+        let lang = self.config.appearance.language.messages();
+        let next_ids: HashSet<String> = entries.iter().map(|e| e.board_id.clone()).collect();
+        let prev_ids = self.board_ui.host_boards.remove(&host).unwrap_or_default();
+
+        // Any board that disappeared from this host's summary list gets cleared cleanly.
+        for vanished in prev_ids.difference(&next_ids) {
+            self.board_ui.summary_entries.remove(vanished);
+            if self.config.page(vanished).is_some() {
+                if self.notify_core.needs_board_observe(vanished, 0, 0, 0, 0) {
+                    let workspace_label = self
+                        .config
+                        .page(vanished)
+                        .map(|p| p.display_name(lang).to_owned())
+                        .unwrap_or_else(|| vanished.clone());
+                    let actions = self.notify_core.step_unified(
+                        NotifyEvent::BoardObserved(BoardSignalSnapshot {
+                            page_id: vanished.clone(),
+                            workspace_label,
+                            machine_name: machine_name.clone(),
+                            human_unread: 0,
+                            latest_human_seq: 0,
+                            unpicked_count: 0,
+                            epoch: 0,
+                        }),
+                        clock,
+                    );
+                    changed |= self.apply_notify_actions(actions, Some(tx));
+                }
+            } else {
+                let actions = self
+                    .notify_core
+                    .step_unified(NotifyEvent::BoardRemoved(vanished.clone()), clock);
+                changed |= self.apply_notify_actions(actions, Some(tx));
+            }
+        }
+
+        let mut actions = Vec::new();
+        for entry in entries {
+            let board_id = entry.board_id.clone();
+            let prev_entry = self
+                .board_ui
+                .summary_entries
+                .insert(board_id.clone(), entry.clone());
+            if prev_entry.as_ref() != Some(&entry) {
+                changed = true;
+            }
+            let Some(page) = self.config.page(&board_id) else {
+                continue;
+            };
+            let workspace_label = page.display_name(lang).to_owned();
+            let resolved_machine = self
+                .config
+                .machine(&page.machine_id)
+                .map(|m| m.display_name(lang).to_owned())
+                .unwrap_or_else(|| machine_name.clone());
+            let snap = BoardSignalSnapshot {
+                page_id: board_id.clone(),
+                workspace_label,
+                machine_name: resolved_machine,
+                human_unread: entry.human_unread,
+                latest_human_seq: entry.latest_human_seq,
+                unpicked_count: entry.unpicked_count,
+                epoch: entry.epoch,
+            };
+            if seeded {
+                actions.extend(
+                    self.notify_core
+                        .step_unified(NotifyEvent::BoardSeeded(snap), clock),
+                );
+            } else if self.notify_core.needs_board_observe(
+                &board_id,
+                entry.epoch,
+                entry.latest_human_seq,
+                entry.human_unread,
+                entry.unpicked_count,
+            ) {
+                actions.extend(
+                    self.notify_core
+                        .step_unified(NotifyEvent::BoardObserved(snap), clock),
+                );
+            }
+        }
+        self.board_ui.host_boards.insert(host, next_ids);
+        if !actions.is_empty() {
+            let _ = self.apply_notify_actions(actions, Some(tx));
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn poll_board(&mut self, clock: f64, tx: &mut Tx) -> bool {
         #[cfg(not(unix))]
         {
@@ -990,11 +1660,82 @@ impl AppState {
         #[cfg(unix)]
         {
             let mut changed = false;
-            let visible = self.board_ui.tab == WorkspaceInspectorTab::Blackboard
-                && self.inspected_page() == Some(self.board_ui.page_id.as_str());
-            if !visible {
+
+            // 1. Drain host-level BoardWatchSummary updates into NotifyCore.
+            let mut summary_updates = Vec::new();
+            while let Ok(update) = self.board_ui.summary_rx.try_recv() {
+                summary_updates.push(update);
+            }
+            for update in summary_updates {
+                match update {
+                    SummaryUpdate::Seeded {
+                        host,
+                        machine_name,
+                        entries,
+                    } => {
+                        changed |= self.apply_board_summary_update(
+                            clock,
+                            tx,
+                            true,
+                            host,
+                            machine_name,
+                            entries,
+                        );
+                    }
+                    SummaryUpdate::Observed {
+                        host,
+                        machine_name,
+                        entries,
+                    } => {
+                        changed |= self.apply_board_summary_update(
+                            clock,
+                            tx,
+                            false,
+                            host,
+                            machine_name,
+                            entries,
+                        );
+                    }
+                }
+            }
+
+            // 2. Keep the active workspace's live board stream alive whenever Board Mode is
+            //    enabled (even while viewing a Terminal Tab) so terminal `@handle` & linkage
+            //    dots stay live with zero polling.
+            let active_target = if self.machine_home.is_none()
+                && self.workspace_blackboard_enabled(&self.config.active_page_id)
+            {
+                self.config
+                    .page(&self.config.active_page_id)
+                    .map(|p| (p.id.clone(), p.machine_id.clone()))
+            } else {
+                None
+            };
+            let keep_live = active_target.is_some();
+            if let Some((ref target_page, ref target_machine)) = active_target {
+                if self.board_ui.page_id != *target_page
+                    || self.board_ui.machine_id != *target_machine
+                {
+                    // Preserve synthetic fixture snapshots that explicitly clear `page_id`.
+                    if !self.board_ui.page_id.is_empty() || self.board_ui.snapshot.is_none() {
+                        self.reset_board_inspector(target_page, target_machine);
+                        self.fetch_board_snapshot(None, None);
+                        changed = true;
+                    }
+                } else if self.board_ui.snapshot.is_none()
+                    && !self.board_ui.loading
+                    && !self.board_ui.busy
+                    && self.board_ui.error.is_none()
+                    && self.board_ui.retry_at.is_none_or(|at| clock >= at)
+                {
+                    self.fetch_board_snapshot(None, None);
+                }
+            } else {
                 self.board_ui.cancel_watch();
             }
+
+            // 3. Drain active-board stream & mutation updates.
+            let mut needs_refresh = false;
             while let Ok(update) = self.board_ui.rx.try_recv() {
                 match update.kind {
                     BoardUpdateKind::Renamed {
@@ -1003,7 +1744,7 @@ impl AppState {
                         handle,
                         result,
                     } => {
-                        // A user can switch the inspector or rebuild a terminal before
+                        // A user can switch workspaces or rebuild a terminal before
                         // its reply. Only the original physical PTY can commit the edit.
                         if !self.board_ui.pending_renames.remove(&session_id)
                             || !self.session(tab_id).is_some_and(|s| {
@@ -1060,19 +1801,47 @@ impl AppState {
                                 } else {
                                     self.board_ui.full_history = false;
                                     self.board_ui.through = None;
-                                    self.board_ui.error = Some(err);
+                                    if self.viewing_board() {
+                                        self.board_ui.error = Some(err);
+                                    } else {
+                                        self.board_ui.back_off(clock);
+                                    }
                                 }
+                            }
+                        }
+                    }
+                    BoardUpdateKind::StreamEvent(event) => {
+                        if update.page_id == self.board_ui.page_id
+                            && update.generation == self.board_ui.generation
+                            && keep_live
+                        {
+                            self.board_ui.retry_count = 0;
+                            if self.board_ui.apply_stream_event(event) {
+                                changed = true;
+                            } else {
+                                self.board_ui.watch = None;
+                                needs_refresh = true;
                             }
                         }
                     }
                     BoardUpdateKind::Live { revision, change } => {
                         if update.page_id == self.board_ui.page_id
                             && update.generation == self.board_ui.generation
-                            && visible
+                            && keep_live
                         {
                             self.board_ui.watch = None;
                             self.board_ui.retry_count = 0;
                             self.board_ui.apply_live_change(revision, change);
+                            changed = true;
+                        }
+                    }
+                    BoardUpdateKind::WatchClosed => {
+                        if update.page_id == self.board_ui.page_id
+                            && update.generation == self.board_ui.generation
+                            && keep_live
+                        {
+                            self.board_ui.watch = None;
+                            self.board_ui.back_off(clock);
                             changed = true;
                         }
                     }
@@ -1147,7 +1916,11 @@ impl AppState {
                     }
                 }
             }
-            if visible
+            if needs_refresh && !self.board_ui.busy && self.board_ui.viewing_archive.is_none() {
+                self.fetch_board_snapshot(None, None);
+            }
+            if keep_live
+                && !self.board_ui.page_id.is_empty()
                 && self.board_ui.watch.is_none()
                 && self.board_ui.retry_at.is_none_or(|at| clock >= at)
                 && !self.board_ui.busy
@@ -1552,15 +2325,7 @@ impl AppState {
                     client
                         .board_control(
                             page_id.clone(),
-                            BoardControlOp {
-                                action: BoardControlAction::SetHandle {
-                                    target_session_id: session_id.to_string(),
-                                    handle: handle.clone(),
-                                },
-                                actor: "human".to_owned(),
-                                session_id: Some(session_id.to_string()),
-                                reason: None,
-                            },
+                            set_handle_control_op(session_id.to_string(), handle.clone()),
                         )
                         .map(|_| ())
                         .map_err(|e| e.to_string())
@@ -1711,16 +2476,20 @@ impl AppState {
             let result = client
                 .board_task_at(board_id, Some(draft_epoch), task)
                 .map_err(|e| e.to_string())?;
-            Ok(recipient_notice(result.unknown_recipients).or_else(|| {
-                Some(
-                    if result.posted_seq.is_some() {
-                        tr!("board.taskSent")
-                    } else {
-                        tr!("board.taskSaved")
-                    }
-                    .to_owned(),
-                )
-            }))
+            Ok(
+                recipient_notice(result.unknown_recipients, result.not_waiting_recipients).or_else(
+                    || {
+                        Some(
+                            if result.posted_seq.is_some() {
+                                tr!("board.taskSent")
+                            } else {
+                                tr!("board.taskSaved")
+                            }
+                            .to_owned(),
+                        )
+                    },
+                ),
+            )
         });
     }
 
@@ -1802,7 +2571,7 @@ impl AppState {
                         body,
                     },
                 )
-                .map(|sent| recipient_notice(sent.unknown_recipients))
+                .map(|sent| recipient_notice(sent.unknown_recipients, sent.not_waiting_recipients))
                 .map_err(|e| e.to_string())
         });
     }

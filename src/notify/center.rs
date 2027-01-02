@@ -6,18 +6,26 @@
 
 use std::time::Instant;
 
-use crate::core::notify::{AlertItem, AlertKind};
+#[cfg(any(test, feature = "tooling"))]
+use crate::core::notify::AlertItem;
+use crate::core::notify::{AlertKind, AlertTarget, BoardAlertReason, NotifyAlert, NotifyAlertKind};
 
 pub const MAX_NOTIFICATION_HISTORY: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRecord {
     pub id: u64,
+    pub target: AlertTarget,
+    /// Backing terminal session ID for `AlertTarget::Session` records (0 for board records).
     pub session_id: usize,
     pub page_id: String,
     pub machine_name: String,
     pub tab_title: String,
     pub kind: AlertKind,
+    pub unified_kind: NotifyAlertKind,
+    pub board_reason: Option<BoardAlertReason>,
+    pub human_unread: usize,
+    pub unpicked_count: usize,
     pub received_at: Instant,
     pub unread: bool,
 }
@@ -39,6 +47,7 @@ impl NotificationCenter {
     }
 
     /// Unread archived notifications not currently visible in the HUD.
+    #[cfg(test)]
     pub fn hidden_unread<'a>(
         &'a self,
         visible_alerts: &'a [AlertItem],
@@ -48,17 +57,54 @@ impl NotificationCenter {
             .filter(move |r| r.unread && !visible_alerts.iter().any(|a| a.id == r.id))
     }
 
+    #[cfg(test)]
     pub fn hidden_unread_count(&self, visible_alerts: &[AlertItem]) -> usize {
         self.hidden_unread(visible_alerts).count()
+    }
+
+    /// Unread archived notifications not currently visible in the unified HUD.
+    pub fn hidden_unread_unified<'a>(
+        &'a self,
+        visible_alerts: &'a [NotifyAlert],
+    ) -> impl Iterator<Item = &'a NotificationRecord> {
+        self.records
+            .iter()
+            .filter(move |r| r.unread && !visible_alerts.iter().any(|a| a.id == r.id))
+    }
+
+    pub fn hidden_unread_unified_count(&self, visible_alerts: &[NotifyAlert]) -> usize {
+        self.hidden_unread_unified(visible_alerts).count()
     }
 
     pub fn find(&self, id: u64) -> Option<&NotificationRecord> {
         self.records.iter().find(|r| r.id == id)
     }
 
-    /// Ingests newly emitted alerts (monotonic IDs) in chronological order, newest first.
+    /// Ingests newly emitted session alerts (monotonic IDs) in chronological order, newest first.
+    #[cfg(any(test, feature = "tooling"))]
     pub fn record_alerts(&mut self, alerts: &[AlertItem], now: Instant) -> bool {
-        let mut fresh: Vec<&AlertItem> = alerts
+        let unified: Vec<NotifyAlert> = alerts
+            .iter()
+            .map(|item| NotifyAlert {
+                id: item.id,
+                target: item.target(),
+                page_id: item.page_id.clone(),
+                machine_name: item.machine_name.clone(),
+                title: item.tab_title.clone(),
+                kind: NotifyAlertKind::from(item.kind),
+                board_reason: None,
+                human_unread: 0,
+                unpicked_count: 0,
+                created_at: item.created_at,
+                expires_at: item.expires_at,
+            })
+            .collect();
+        self.record_unified_alerts(&unified, now)
+    }
+
+    /// Ingests newly emitted unified session + board alerts in chronological order, newest first.
+    pub fn record_unified_alerts(&mut self, alerts: &[NotifyAlert], now: Instant) -> bool {
+        let mut fresh: Vec<&NotifyAlert> = alerts
             .iter()
             .filter(|item| item.id > self.last_recorded_id)
             .collect();
@@ -69,30 +115,39 @@ impl NotificationCenter {
         for item in fresh {
             self.last_recorded_id = self.last_recorded_id.max(item.id);
             let single_line_title = item
-                .tab_title
+                .title
                 .lines()
                 .next()
                 .unwrap_or_default()
                 .trim()
                 .to_owned();
-            // Keep one live unread entry per session so repeated status flips stay tidy
+            // Keep one live unread entry per target+kind so repeated status flips stay tidy
             // while preserving distinct older history once read.
             if let Some(pos) = self
                 .records
                 .iter()
-                .position(|r| r.unread && r.session_id == item.session_id && r.kind == item.kind)
+                .position(|r| r.unread && r.target == item.target && r.unified_kind == item.kind)
             {
                 self.records.remove(pos);
             }
+            let session_id = match item.target {
+                AlertTarget::Session(sid) => sid,
+                AlertTarget::Board { .. } => 0,
+            };
             self.records.insert(
                 0,
                 NotificationRecord {
                     id: item.id,
-                    session_id: item.session_id,
+                    target: item.target.clone(),
+                    session_id,
                     page_id: item.page_id.clone(),
                     machine_name: item.machine_name.clone(),
                     tab_title: single_line_title,
-                    kind: item.kind,
+                    kind: item.kind.chime_kind(),
+                    unified_kind: item.kind,
+                    board_reason: item.board_reason,
+                    human_unread: item.human_unread,
+                    unpicked_count: item.unpicked_count,
                     received_at: now,
                     unread: true,
                 },
@@ -118,7 +173,20 @@ impl NotificationCenter {
     pub fn mark_session_read(&mut self, session_id: usize) -> bool {
         let mut changed = false;
         for record in &mut self.records {
-            if record.session_id == session_id && record.unread {
+            if record.target == AlertTarget::Session(session_id) && record.unread {
+                record.unread = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn mark_board_read(&mut self, page_id: &str) -> bool {
+        let mut changed = false;
+        for record in &mut self.records {
+            if matches!(&record.target, AlertTarget::Board { page_id: pid } if pid == page_id)
+                && record.unread
+            {
                 record.unread = false;
                 changed = true;
             }
@@ -141,13 +209,36 @@ impl NotificationCenter {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn remove_session(&mut self, session_id: usize) -> bool {
         let before = self.records.len();
-        self.records.retain(|r| r.session_id != session_id);
+        self.records
+            .retain(|r| r.target != AlertTarget::Session(session_id));
         self.records.len() != before
     }
 
+    pub fn remove_board(&mut self, page_id: &str) -> bool {
+        let before = self.records.len();
+        self.records.retain(
+            |r| !matches!(&r.target, AlertTarget::Board { page_id: pid } if pid == page_id),
+        );
+        self.records.len() != before
+    }
+
+    /// Retains only live terminal session records; never drops `AlertTarget::Board` records.
     pub fn retain_sessions(&mut self, alive: impl Fn(usize) -> bool) -> bool {
         let before = self.records.len();
-        self.records.retain(|r| alive(r.session_id));
+        self.records.retain(|r| match r.target {
+            AlertTarget::Session(sid) => alive(sid),
+            AlertTarget::Board { .. } => true,
+        });
+        self.records.len() != before
+    }
+
+    /// Retains only board records whose workspace page still exists.
+    pub fn retain_boards(&mut self, exists: impl Fn(&str) -> bool) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| match &r.target {
+            AlertTarget::Board { page_id } => exists(page_id),
+            AlertTarget::Session(_) => true,
+        });
         self.records.len() != before
     }
 

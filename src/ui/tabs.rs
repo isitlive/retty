@@ -61,11 +61,149 @@ pub(super) fn dedup_remote_program<'a>(
     Some(raw)
 }
 
-pub(super) fn page_titles(
+/// At-a-glance Board Mode linkage status shown on each Terminal Tab when Board Mode is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoardLinkageStatus {
+    /// Actively parked on `retty board wait` (`member.waiting == true`).
+    Listening,
+    /// Actively working on a task (`activity == Working | Review` or terminal working signal).
+    Working,
+    /// Blocked or needing attention (`activity == Blocked` or terminal blocked/error while not waiting).
+    Attention,
+    /// Offline or not listening on the workspace board.
+    Offline,
+}
+
+#[cfg(unix)]
+pub(crate) fn derive_board_linkage_status(
+    member: Option<&retty_daemon::BoardMember>,
+    terminal_alert: Option<crate::core::notify::AlertKind>,
+    session_activity: crate::core::notify::SessionActivity,
+    session_alive: bool,
+) -> BoardLinkageStatus {
+    use crate::core::notify::{AlertKind, SessionActivity};
+    use retty_daemon::BoardActivity;
+
+    if !session_alive {
+        return BoardLinkageStatus::Offline;
+    }
+    if member.is_some_and(|m| m.waiting) {
+        return BoardLinkageStatus::Listening;
+    }
+    let board_activity = member.and_then(|m| m.status.as_ref()).map(|s| s.state);
+    if board_activity == Some(BoardActivity::Blocked)
+        || matches!(terminal_alert, Some(AlertKind::Blocked | AlertKind::Error))
+    {
+        return BoardLinkageStatus::Attention;
+    }
+    if matches!(
+        board_activity,
+        Some(BoardActivity::Working | BoardActivity::Review)
+    ) || session_activity == SessionActivity::Working
+    {
+        return BoardLinkageStatus::Working;
+    }
+    BoardLinkageStatus::Offline
+}
+
+#[cfg(unix)]
+fn session_board_linkage(state: &AppState, page_id: &str, members: &[usize]) -> BoardLinkageStatus {
+    let mut best = BoardLinkageStatus::Offline;
+    let rank = |s: BoardLinkageStatus| match s {
+        BoardLinkageStatus::Attention => 3,
+        BoardLinkageStatus::Listening => 2,
+        BoardLinkageStatus::Working => 1,
+        BoardLinkageStatus::Offline => 0,
+    };
+    for &sid in members {
+        let Some(session) = state.session(sid) else {
+            continue;
+        };
+        let member = state.board_member_for_session(page_id, session);
+        let status = derive_board_linkage_status(
+            member,
+            state.terminal_alert(session),
+            state.session_activity(sid),
+            session.alive(),
+        );
+        if rank(status) > rank(best) {
+            best = status;
+        }
+    }
+    best
+}
+
+fn board_linkage_visuals(ui: &Ui, status: BoardLinkageStatus) -> (rune::Color, &'static str) {
+    match status {
+        BoardLinkageStatus::Listening => (ui.online, tr!(ui, "board.linkageListening")),
+        BoardLinkageStatus::Working => (working_color(ui), tr!(ui, "board.linkageWorking")),
+        BoardLinkageStatus::Attention => (ui.warning, tr!(ui, "board.linkageAttention")),
+        BoardLinkageStatus::Offline => (ui.faint.alpha(0.65), tr!(ui, "board.linkageOffline")),
+    }
+}
+
+fn board_linkage_dot(ui: &Ui, status: BoardLinkageStatus, key: String) -> El {
+    let (color, label) = board_linkage_visuals(ui, status);
+    let diameter = match status {
+        BoardLinkageStatus::Offline => 7.0,
+        _ => 8.0,
+    };
+    let mut circle = el()
+        .size(diameter, diameter)
+        .radius(diameter * 0.5)
+        .fill(color);
+    if matches!(
+        status,
+        BoardLinkageStatus::Listening | BoardLinkageStatus::Attention
+    ) {
+        circle = circle.box_shadow(rune::Shadow {
+            blur: 5.,
+            color: color.alpha(0.45),
+            ..Default::default()
+        });
+    }
+    row()
+        .key(key)
+        .size(icon_size::INLINE, icon_size::INLINE)
+        .center()
+        .label(label)
+        .help(label)
+        .child(circle)
+}
+
+pub(crate) fn resolved_board_handle<'a>(
+    state: &'a AppState,
+    page_id: &str,
+    session: &'a crate::terminal::TerminalSession,
+) -> Option<&'a str> {
+    #[cfg(unix)]
+    if let Some(member) = state.board_member_for_session(page_id, session)
+        && !member.handle.trim().is_empty()
+    {
+        return Some(member.handle.as_str());
+    }
+    if let Some(handle) = session
+        .daemon_handle()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        return Some(handle);
+    }
+    state
+        .pages
+        .get(page_id)
+        .and_then(|v| v.tab_meta.get(&session.id))
+        .and_then(|m| m.handle.as_deref())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+}
+
+pub(crate) fn page_titles(
     state: &AppState,
     page_id: &str,
 ) -> std::collections::HashMap<usize, String> {
     use std::hash::{Hash as _, Hasher as _};
+    let board_enabled = state.workspace_blackboard_enabled(page_id);
     let remote_machine = state
         .config
         .page(page_id)
@@ -73,6 +211,7 @@ pub(super) fn page_titles(
         .filter(|m| !m.is_local());
     let machine_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        board_enabled.hash(&mut h);
         if let Some(m) = remote_machine {
             m.name.hash(&mut h);
             m.host.hash(&mut h);
@@ -81,29 +220,38 @@ pub(super) fn page_titles(
         h.finish()
     };
     let tab_meta = state.pages.get(page_id).map(|view| &view.tab_meta);
-    fn effective_title<'a>(
-        tab_meta: Option<&'a std::collections::HashMap<usize, crate::config::TabMetadata>>,
-        session: &'a crate::terminal::TerminalSession,
-    ) -> Option<&'a str> {
+    let effective_title = |session: &crate::terminal::TerminalSession| -> Option<String> {
         let meta = tab_meta.and_then(|m| m.get(&session.id));
+        if board_enabled {
+            // In Board Mode, show the terminal's `@handle` instead of shared workspace `cwd`,
+            // falling back to custom tab title or automatic short title only if handle is unknown.
+            if let Some(handle) = resolved_board_handle(state, page_id, session) {
+                return Some(format!("@{handle}"));
+            }
+            if let Some(custom) = meta.and_then(|m| m.title.as_deref()) {
+                return Some(custom.to_owned());
+            }
+            return None;
+        }
         // Priority 1: explicit user custom tab title always wins.
         if let Some(custom) = meta.and_then(|m| m.title.as_deref()) {
-            return Some(custom);
+            return Some(custom.to_owned());
         }
         // Priority 2: active self-reported Agent uses its numbered handle directly as tab title.
         if session.agent_active() {
             return meta
                 .and_then(|m| m.handle.as_deref())
-                .or_else(|| session.daemon_handle());
+                .or_else(|| session.daemon_handle())
+                .map(str::to_owned);
         }
         // Priority 3: ordinary non-Agent terminal falls back to automatic `tab_title` rules.
         None
-    }
+    };
     let hash_custom = |session: &crate::terminal::TerminalSession| -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         machine_hash.hash(&mut h);
         session.agent_active().hash(&mut h);
-        effective_title(tab_meta, session).hash(&mut h);
+        effective_title(session).hash(&mut h);
         h.finish()
     };
     {
@@ -132,7 +280,7 @@ pub(super) fn page_titles(
     let mut key = Vec::new();
     let mut entries = Vec::new();
     for session in state.sessions.iter().filter(|s| s.page_id == *page_id) {
-        let custom = effective_title(tab_meta, session);
+        let custom = effective_title(session);
         let program = if custom.is_some() {
             session.program_title()
         } else {
@@ -151,7 +299,7 @@ pub(super) fn page_titles(
                 cwd: session.display_cwd(),
                 home: &home,
             },
-            custom,
+            custom.as_deref(),
         ));
     }
     let built = crate::tab_title::titles(&entries);
@@ -303,13 +451,93 @@ pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
     }
 }
 
+fn tab_tooltip_for_members(
+    ui: &Ui,
+    state: &AppState,
+    page_id: &str,
+    members: &[usize],
+    signal: Option<(SignalBadge, usize)>,
+    board_mode: bool,
+) -> String {
+    let home = crate::config::home_dir();
+    members
+        .iter()
+        .filter_map(|id| {
+            let session = state.session(*id)?;
+            let title = ui.titles.get(id)?;
+            let full = crate::tab_title::full_title(crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &home,
+            });
+            if board_mode {
+                let mut lines = Vec::new();
+                #[cfg(unix)]
+                let member = state.board_member_for_session(page_id, session);
+                #[cfg(unix)]
+                let linkage = derive_board_linkage_status(
+                    member,
+                    state.terminal_alert(session),
+                    state.session_activity(*id),
+                    session.alive(),
+                );
+                #[cfg(not(unix))]
+                let linkage = BoardLinkageStatus::Offline;
+                let (_, linkage_label) = board_linkage_visuals(ui, linkage);
+                lines.push(format!("{title} · {linkage_label}"));
+                #[cfg(unix)]
+                if let Some(m) = member {
+                    let mut meta_parts = Vec::new();
+                    if let Some(scope) = m.scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        meta_parts.push(scope.to_owned());
+                    }
+                    if let Some(branch) =
+                        m.branch.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        meta_parts.push(branch.to_owned());
+                    }
+                    if !meta_parts.is_empty() {
+                        lines.push(meta_parts.join(" · "));
+                    }
+                    if let Some(cwd) = m.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        lines.push(cwd.to_owned());
+                    } else {
+                        lines.push(full);
+                    }
+                } else {
+                    lines.push(full);
+                }
+                #[cfg(not(unix))]
+                lines.push(full);
+                return Some(lines.join("\n"));
+            }
+            let handle_suffix = state
+                .terminal_handle(*id)
+                .map(|h| format!(" (@{h})"))
+                .unwrap_or_default();
+            let name = match signal.filter(|(_, target)| target == id) {
+                Some((badge, _)) => {
+                    format!("{title}{handle_suffix} · {}", signal_visuals(ui, badge).2)
+                }
+                None => format!("{title}{handle_suffix}"),
+            };
+            Some(format!("{name}\n{full}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
+    let page_id = state.config.active_page_id.as_str();
+    let board_mode = state.workspace_blackboard_enabled(page_id);
     let group = view.group_of(id);
     let members = group.map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
     let grouped = group.is_some();
-    let active = state.focused_id() == Some(id);
+    let active = !state.viewing_board() && state.focused_id() == Some(id);
     let signal = signal_target(state, members.iter().copied());
     // A running sibling must not steal the last focused pane. An actual
     // notification targets the same member named on the tab and in its help.
@@ -334,31 +562,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     } else {
         first_name.clone()
     };
-    let help = members
-        .iter()
-        .filter_map(|id| {
-            let session = state.session(*id)?;
-            let title = ui.titles.get(id)?;
-            let full = crate::tab_title::full_title(crate::tab_title::TitleInput {
-                shell: &session.shell_name,
-                program: session.program_title(),
-                cwd: session.display_cwd(),
-                home: &crate::config::home_dir(),
-            });
-            let handle_suffix = state
-                .terminal_handle(*id)
-                .map(|h| format!(" (@{h})"))
-                .unwrap_or_default();
-            let name = match signal.filter(|(_, target)| target == id) {
-                Some((badge, _)) => {
-                    format!("{title}{handle_suffix} · {}", signal_visuals(ui, badge).2)
-                }
-                None => format!("{title}{handle_suffix}"),
-            };
-            Some(format!("{name}\n{full}"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let help = tab_tooltip_for_members(ui, state, page_id, members, signal, board_mode);
     let menu_only = grouped || state.tab_group_pinned(id);
     let program_icon = program_icon(&label, grouped);
     let ended = matches!(
@@ -367,7 +571,16 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             | crate::terminal::SessionStatus::Exited(_)
             | crate::terminal::SessionStatus::Missing
     );
-    let indicator = if let Some((status, _)) = signal {
+    #[cfg(unix)]
+    let board_indicator = board_mode.then(|| {
+        let linkage = session_board_linkage(state, page_id, members);
+        board_linkage_dot(ui, linkage, format!("tab-board-status-{id}"))
+    });
+    #[cfg(not(unix))]
+    let board_indicator: Option<El> = None;
+    let indicator = if let Some(board_dot) = board_indicator {
+        Some(board_dot)
+    } else if let Some((status, _)) = signal {
         let prefix = if status == SignalBadge::Bell {
             "tab-bell"
         } else {
@@ -2003,6 +2216,44 @@ fn vertical_tab_copy(
     .and_then(|n| n.to_str())
     .unwrap_or(&session.shell_name);
 
+    let page_id = state.config.active_page_id.as_str();
+    if state.workspace_blackboard_enabled(page_id) {
+        #[cfg(unix)]
+        if let Some(member) = state.board_member_for_session(page_id, session) {
+            let linkage = derive_board_linkage_status(
+                Some(member),
+                state.terminal_alert(session),
+                state.session_activity(id),
+                session.alive(),
+            );
+            let (_, linkage_label) = board_linkage_visuals(ui, linkage);
+            let detail = member
+                .status
+                .as_ref()
+                .map(|s| s.task.as_str())
+                .or(member.scope.as_deref())
+                .or(member.branch.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let subtitle = match detail {
+                Some(text) => format!("{linkage_label} · {text}"),
+                None => linkage_label.to_owned(),
+            };
+            return (first_name.to_owned(), subtitle);
+        }
+        #[cfg(unix)]
+        {
+            let linkage = derive_board_linkage_status(
+                None,
+                state.terminal_alert(session),
+                state.session_activity(id),
+                session.alive(),
+            );
+            let (_, linkage_label) = board_linkage_visuals(ui, linkage);
+            return (first_name.to_owned(), linkage_label.to_owned());
+        }
+    }
+
     if state.custom_tab_title(id).is_some()
         || (session.agent_active()
             && (state.terminal_handle(id).is_some() || session.daemon_handle().is_some()))
@@ -2053,10 +2304,12 @@ fn vertical_tab_copy(
 fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
+    let page_id = state.config.active_page_id.as_str();
+    let board_mode = state.workspace_blackboard_enabled(page_id);
     let group = view.group_of(id);
     let members = group.map_or(std::slice::from_ref(&id), |g| g.members.as_slice());
     let grouped = group.is_some();
-    let active = state.focused_id() == Some(id);
+    let active = !state.viewing_board() && state.focused_id() == Some(id);
     let signal = signal_target(state, members.iter().copied());
     let activate_id = signal
         .filter(|(badge, _)| *badge != SignalBadge::Working)
@@ -2077,31 +2330,7 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     } else {
         first_name.clone()
     };
-    let help = members
-        .iter()
-        .filter_map(|id| {
-            let session = state.session(*id)?;
-            let title = ui.titles.get(id)?;
-            let full = crate::tab_title::full_title(crate::tab_title::TitleInput {
-                shell: &session.shell_name,
-                program: session.program_title(),
-                cwd: session.display_cwd(),
-                home: &crate::config::home_dir(),
-            });
-            let handle_suffix = state
-                .terminal_handle(*id)
-                .map(|h| format!(" (@{h})"))
-                .unwrap_or_default();
-            let name = match signal.filter(|(_, target)| target == id) {
-                Some((badge, _)) => {
-                    format!("{title}{handle_suffix} · {}", signal_visuals(ui, badge).2)
-                }
-                None => format!("{title}{handle_suffix}"),
-            };
-            Some(format!("{name}\n{full}"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let help = tab_tooltip_for_members(ui, state, page_id, members, signal, board_mode);
     let menu_only = grouped || state.tab_group_pinned(id);
     let ended = matches!(
         session.status(),
@@ -2109,7 +2338,16 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             | crate::terminal::SessionStatus::Exited(_)
             | crate::terminal::SessionStatus::Missing
     );
-    let indicator = if let Some((status, _)) = signal {
+    #[cfg(unix)]
+    let board_indicator = board_mode.then(|| {
+        let linkage = session_board_linkage(state, page_id, members);
+        board_linkage_dot(ui, linkage, format!("tab-board-status-{id}"))
+    });
+    #[cfg(not(unix))]
+    let board_indicator: Option<El> = None;
+    let indicator = if let Some(board_dot) = board_indicator {
+        Some(board_dot)
+    } else if let Some((status, _)) = signal {
         let prefix = if status == SignalBadge::Bell {
             "tab-bell"
         } else {
@@ -2545,6 +2783,376 @@ fn vertical_tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     Some(row_el)
 }
 
+fn pinned_board_tab(ui: &Ui, state: &AppState) -> Option<El> {
+    if state.machine_home.is_some() {
+        return None;
+    }
+    let page_id = state.config.active_page_id.as_str();
+    if !state.workspace_blackboard_enabled(page_id) {
+        return None;
+    }
+    let active = state.viewing_board();
+    #[cfg(unix)]
+    let (unread, unpicked, lifecycle) = (
+        state.board_unread_for_page(page_id),
+        state.board_unpicked_for_page(page_id),
+        state.board_lifecycle_for_page(page_id),
+    );
+    #[cfg(not(unix))]
+    let (unread, unpicked) = (0usize, 0usize);
+
+    let title = tr!(ui, "board.pinnedTabLabel");
+    let mut help_lines = vec![tr!(ui, "board.pinnedTabHelp").to_owned()];
+    #[cfg(unix)]
+    match lifecycle {
+        retty_daemon::BoardLifecycle::Paused => {
+            help_lines.push(tr!(ui, "board.statusPaused").to_owned());
+        }
+        retty_daemon::BoardLifecycle::Done => {
+            help_lines.push(tr!(ui, "board.statusDone").to_owned());
+        }
+        retty_daemon::BoardLifecycle::Active => {}
+    }
+    if unread > 0 {
+        help_lines.push(tr!(ui, "control.attnBoardUnread", count = unread));
+    }
+    if unpicked > 0 {
+        help_lines.push(tr!(ui, "board.unpickedHint", count = unpicked));
+    }
+    let help = help_lines.join("\n");
+
+    let mut tab = row()
+        .key("pinned-board-tab")
+        .role("tab")
+        .checked(active)
+        .label(help.clone())
+        .help(help)
+        .h(30.)
+        .px(10.)
+        .gap(6.)
+        .center_y()
+        .shrink_by(0.)
+        .radius(8.)
+        .cursor(rune::Cursor::Pointer)
+        .hover(if active {
+            ui.accent.alpha(0.06)
+        } else {
+            ui.foreground.alpha(0.07)
+        })
+        .fill(if active {
+            rune::Color::TRANSPARENT
+        } else {
+            ui.foreground.alpha(0.032)
+        })
+        .on_press(|s: &mut AppState| s.open_board_tab());
+
+    if active {
+        let mut active_bg = col()
+            .key("pinned-board-active-bg")
+            .inert()
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .radius(8.)
+            .fill(ui.accent.alpha(0.16))
+            .border(1.25, ui.accent.alpha(0.62))
+            .box_shadow(rune::Shadow {
+                y: 1.5,
+                blur: 8.,
+                color: ui.accent.alpha(0.18),
+                ..Default::default()
+            })
+            .child(
+                el().key("pinned-board-active-bar")
+                    .inert()
+                    .absolute(3., 8.)
+                    .size(2.5, 14.)
+                    .radius(1.25)
+                    .fill(ui.accent),
+            );
+        if !ui.reduce_motion {
+            active_bg = active_bg
+                .matched("active-tab-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.04));
+        }
+        tab = tab.child(active_bg);
+    } else {
+        tab = tab.border(1., ui.foreground.alpha(0.075));
+    }
+
+    tab = tab
+        .child(
+            symbol(
+                &MESSAGE_SQUARE,
+                icon_size::INLINE,
+                if active || unread > 0 {
+                    ui.accent
+                } else {
+                    ui.muted
+                },
+            )
+            .shrink_by(0.),
+        )
+        .child(
+            text(title)
+                .font(label_font(13., if active { 620. } else { 570. }))
+                .color(if active { ui.foreground } else { ui.muted })
+                .nowrap(),
+        );
+
+    #[cfg(unix)]
+    match lifecycle {
+        retty_daemon::BoardLifecycle::Paused => {
+            tab = tab.child(
+                row()
+                    .key("pinned-board-lifecycle")
+                    .h(17.)
+                    .px(5.)
+                    .center()
+                    .radius(4.5)
+                    .shrink_by(0.)
+                    .fill(ui.warning.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                    .child(
+                        text(tr!(ui, "board.statusPaused"))
+                            .font(label_font(10.5, 600.))
+                            .color(ui.warning)
+                            .nowrap(),
+                    ),
+            );
+        }
+        retty_daemon::BoardLifecycle::Done => {
+            tab = tab.child(
+                row()
+                    .key("pinned-board-lifecycle")
+                    .h(17.)
+                    .px(5.)
+                    .center()
+                    .radius(4.5)
+                    .shrink_by(0.)
+                    .fill(ui.foreground.alpha(0.07))
+                    .child(
+                        text(tr!(ui, "board.statusDone"))
+                            .font(label_font(10.5, 580.))
+                            .color(ui.muted)
+                            .nowrap(),
+                    ),
+            );
+        }
+        retty_daemon::BoardLifecycle::Active => {}
+    }
+
+    if unread > 0 {
+        tab = tab.child(
+            row()
+                .key("pinned-board-unread")
+                .h(18.)
+                .min_w(18.)
+                .px(5.)
+                .center()
+                .radius(9.)
+                .shrink_by(0.)
+                .fill(ui.accent)
+                .child(
+                    text(chrome::badge_count_text(unread))
+                        .font(label_font(10.8, 680.).mono())
+                        .color(ui.accent_text)
+                        .nowrap(),
+                ),
+        );
+    }
+    if unpicked > 0 {
+        tab = tab.child(
+            el().key("pinned-board-unpicked")
+                .size(7., 7.)
+                .radius(3.5)
+                .shrink_by(0.)
+                .fill(ui.warning)
+                .help(tr!(ui, "board.unpickedHint", count = unpicked)),
+        );
+    }
+    Some(tab)
+}
+
+fn vertical_pinned_board_tab(ui: &Ui, state: &AppState) -> Option<El> {
+    if state.machine_home.is_some() {
+        return None;
+    }
+    let page_id = state.config.active_page_id.as_str();
+    if !state.workspace_blackboard_enabled(page_id) {
+        return None;
+    }
+    let active = state.viewing_board();
+    #[cfg(unix)]
+    let (unread, unpicked, lifecycle) = (
+        state.board_unread_for_page(page_id),
+        state.board_unpicked_for_page(page_id),
+        state.board_lifecycle_for_page(page_id),
+    );
+    #[cfg(not(unix))]
+    let (unread, unpicked) = (0usize, 0usize);
+
+    let title = tr!(ui, "board.pinnedTabLabel");
+    let help = tr!(ui, "board.pinnedTabHelp");
+
+    let mut row_el = row()
+        .key("pinned-board-tab")
+        .role("tab")
+        .checked(active)
+        .label(help)
+        .help(help)
+        .w_full()
+        .h(40.)
+        .pl(9.)
+        .pr(9.)
+        .gap(8.)
+        .center_y()
+        .shrink_by(0.)
+        .radius(9.)
+        .cursor(rune::Cursor::Pointer)
+        .hover(if active {
+            ui.accent.alpha(if ui.dark { 0.06 } else { 0.045 })
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.07 } else { 0.058 })
+        })
+        .fill(if active {
+            rune::Color::TRANSPARENT
+        } else {
+            ui.foreground.alpha(if ui.dark { 0.032 } else { 0.028 })
+        })
+        .on_press(|s: &mut AppState| s.open_board_tab());
+
+    if active {
+        let mut active_bg = col()
+            .key("pinned-board-active-bg")
+            .inert()
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .radius(9.)
+            .fill(ui.accent.alpha(if ui.dark { 0.16 } else { 0.11 }))
+            .border(1.25, ui.accent.alpha(if ui.dark { 0.64 } else { 0.56 }))
+            .box_shadow(rune::Shadow {
+                y: 2.,
+                blur: 10.,
+                color: ui.accent.alpha(if ui.dark { 0.20 } else { 0.13 }),
+                ..Default::default()
+            })
+            .child(
+                el().key("pinned-board-active-bar")
+                    .inert()
+                    .absolute(2.5, 9.)
+                    .size(2.5, 22.)
+                    .radius(1.5)
+                    .fill(ui.accent),
+            );
+        if !ui.reduce_motion {
+            active_bg = active_bg
+                .matched("active-tab-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.04));
+        }
+        row_el = row_el.child(active_bg);
+    } else {
+        row_el = row_el.border(1., ui.foreground.alpha(if ui.dark { 0.075 } else { 0.085 }));
+    }
+
+    row_el = row_el
+        .child(row().size(20., 22.).shrink_by(0.).center().child(symbol(
+            &MESSAGE_SQUARE,
+            15.,
+            if active || unread > 0 {
+                ui.accent
+            } else {
+                ui.muted
+            },
+        )))
+        .child(
+            text(title)
+                .font(label_font(13., if active { 640. } else { 540. }))
+                .color(if active {
+                    ui.foreground
+                } else {
+                    ui.body.alpha(0.88)
+                })
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade(),
+        );
+
+    #[cfg(unix)]
+    match lifecycle {
+        retty_daemon::BoardLifecycle::Paused => {
+            row_el = row_el.child(
+                row()
+                    .key("pinned-board-lifecycle")
+                    .h(17.)
+                    .px(5.)
+                    .center()
+                    .radius(4.5)
+                    .shrink_by(0.)
+                    .fill(ui.warning.alpha(if ui.dark { 0.16 } else { 0.12 }))
+                    .child(
+                        text(tr!(ui, "board.statusPaused"))
+                            .font(label_font(10.5, 600.))
+                            .color(ui.warning)
+                            .nowrap(),
+                    ),
+            );
+        }
+        retty_daemon::BoardLifecycle::Done => {
+            row_el = row_el.child(
+                row()
+                    .key("pinned-board-lifecycle")
+                    .h(17.)
+                    .px(5.)
+                    .center()
+                    .radius(4.5)
+                    .shrink_by(0.)
+                    .fill(ui.foreground.alpha(0.07))
+                    .child(
+                        text(tr!(ui, "board.statusDone"))
+                            .font(label_font(10.5, 580.))
+                            .color(ui.muted)
+                            .nowrap(),
+                    ),
+            );
+        }
+        retty_daemon::BoardLifecycle::Active => {}
+    }
+
+    if unread > 0 {
+        row_el = row_el.child(
+            row()
+                .key("pinned-board-unread")
+                .h(18.)
+                .min_w(18.)
+                .px(5.)
+                .center()
+                .radius(9.)
+                .shrink_by(0.)
+                .fill(ui.accent)
+                .child(
+                    text(chrome::badge_count_text(unread))
+                        .font(label_font(10.8, 680.).mono())
+                        .color(ui.accent_text)
+                        .nowrap(),
+                ),
+        );
+    }
+    if unpicked > 0 {
+        row_el = row_el.child(
+            el().key("pinned-board-unpicked")
+                .size(7., 7.)
+                .radius(3.5)
+                .shrink_by(0.)
+                .fill(ui.warning)
+                .help(tr!(ui, "board.unpickedHint", count = unpicked)),
+        );
+    }
+    Some(row_el)
+}
+
 /// Left sidebar card for Vertical Tabs mode (forming a two-card shell with the terminal card).
 pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
     let chrome = ui.panel.chrome;
@@ -2691,7 +3299,7 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
         card = card.child(home_row);
     }
 
-    // Section 3: Vertical scrollable two-line terminal cards.
+    // Section 3: Vertical scrollable two-line terminal cards (pinned Board Tab at index 0 when enabled).
     let mut strip = col()
         .key("tab-strip")
         .scroll(rune::ScrollSpec::default())
@@ -2702,6 +3310,11 @@ pub(super) fn vertical_tab_rail(ui: &Ui, state: &AppState, rail_w: f32) -> El {
         .px(8.)
         .py(8.)
         .gap(6.);
+    if let Some(board_tab) = vertical_pinned_board_tab(ui, state) {
+        strip = strip
+            .child(board_tab)
+            .child(el().w_full().h(1.).fill(ui.foreground.alpha(0.06)));
+    }
     if let Some(view) = state.current_view() {
         for id in view.units() {
             if let Some(item) = vertical_tab(ui, state, id) {
@@ -3042,6 +3655,16 @@ pub(super) fn tab_bar(ui: &Ui, state: &AppState) -> El {
         .gap(5.)
         .center_y();
     let tab_max_w = (avail_w - 220.).clamp(96., 224.);
+    if let Some(board_tab) = pinned_board_tab(ui, state) {
+        strip = strip.child(board_tab).child(
+            el().inert()
+                .shrink_by(0.)
+                .w(1.)
+                .h(14.)
+                .mx(2.)
+                .fill(ui.border),
+        );
+    }
     if let Some(view) = state.current_view() {
         for id in view.units() {
             if let Some(item) = tab(ui, state, id, tab_max_w) {

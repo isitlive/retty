@@ -7,8 +7,11 @@ use rune::Tx;
 
 use super::{AppState, OverviewTab, Panel};
 use crate::core::notify::{
-    AlertKind, NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
+    AlertKind, AlertTarget, NotifyAction, NotifyEvent, NotifyPolicy, SessionActivity,
+    SessionSignalSnapshot,
 };
+#[cfg(test)]
+use crate::core::notify::{NotifyAlert, NotifyAlertKind, NotifyEffect};
 use crate::terminal::TerminalSession;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +21,23 @@ pub(crate) struct ControlAttention {
     pub unread_files: usize,
     pub pending_files: usize,
     pub failed_files: usize,
+    pub board_unread: usize,
+    pub board_unpicked: usize,
 }
 
 impl ControlAttention {
     #[cfg(unix)]
     pub(crate) fn file_badge_count(self) -> usize {
         self.unread_files + self.pending_files + self.failed_files
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn board_badge_count(self) -> usize {
+        if self.board_unread > 0 {
+            self.board_unread
+        } else {
+            self.board_unpicked
+        }
     }
 }
 
@@ -81,10 +95,10 @@ impl AppState {
             settle_delay_secs: self.config.notify_delay_secs,
             scope: self.config.notify_scope,
         };
-        let effects = self
+        let actions = self
             .notify_core
-            .step(NotifyEvent::PolicyUpdated(policy), self.last_clock);
-        let _ = self.apply_notify_effects(effects, None);
+            .step_unified(NotifyEvent::PolicyUpdated(policy), self.last_clock);
+        let _ = self.apply_notify_actions(actions, None);
         if !self.config.notify_hud && self.notify_hud.preview_until().is_some() {
             self.refresh_notify_hud();
         }
@@ -101,10 +115,22 @@ impl AppState {
         self.prune_attention_stack();
         self.notify_center.remove_session(id);
         self.notify_push.remove_session(id);
-        let effects = self
+        let actions = self
             .notify_core
-            .step(NotifyEvent::SessionRemoved(id), self.last_clock);
-        let _ = self.apply_notify_effects(effects, None);
+            .step_unified(NotifyEvent::SessionRemoved(id), self.last_clock);
+        let _ = self.apply_notify_actions(actions, None);
+    }
+
+    pub(crate) fn notify_board_removed(&mut self, page_id: &str) {
+        if self.last_notify_board_focus.as_deref() == Some(page_id) {
+            self.last_notify_board_focus = None;
+        }
+        self.notify_center.remove_board(page_id);
+        let actions = self.notify_core.step_unified(
+            NotifyEvent::BoardRemoved(page_id.to_owned()),
+            self.last_clock,
+        );
+        let _ = self.apply_notify_actions(actions, None);
     }
 
     pub fn test_notify_push(&mut self) {
@@ -135,10 +161,10 @@ impl AppState {
 
     pub fn dismiss_notification(&mut self, alert_id: u64) {
         self.notify_center.mark_read(alert_id);
-        let effects = self
+        let actions = self
             .notify_core
-            .step(NotifyEvent::Dismiss(alert_id), self.last_clock);
-        let _ = self.apply_notify_effects(effects, None);
+            .step_unified(NotifyEvent::Dismiss(alert_id), self.last_clock);
+        let _ = self.apply_notify_actions(actions, None);
     }
 
     fn attention_target(&self, id: usize) -> Option<&TerminalSession> {
@@ -200,13 +226,13 @@ impl AppState {
         }
         if let AttentionAction::Activate(alert_id) = action {
             self.notify_center.mark_read(alert_id);
-            let effects = self
+            let actions = self
                 .notify_core
-                .step(NotifyEvent::Activate(alert_id), self.last_clock);
-            let focused_by_core = effects
+                .step_unified(NotifyEvent::Activate(alert_id), self.last_clock);
+            let focused_by_core = actions
                 .iter()
-                .any(|e| matches!(e, NotifyEffect::FocusSession { .. }));
-            self.apply_notify_effects(effects, None);
+                .any(|e| matches!(e, NotifyAction::FocusSession { .. }));
+            self.apply_notify_actions(actions, None);
             if focused_by_core {
                 return true;
             }
@@ -219,22 +245,47 @@ impl AppState {
         let target = self
             .notify_center
             .find(alert_id)
-            .map(|r| (r.session_id, r.page_id.clone()))
+            .map(|r| (r.target.clone(), r.page_id.clone()))
             .or_else(|| {
                 self.notify_core
-                    .active_alerts()
-                    .iter()
+                    .active_unified_alerts()
+                    .into_iter()
                     .find(|a| a.id == alert_id)
-                    .map(|a| (a.session_id, a.page_id.clone()))
+                    .map(|a| (a.target, a.page_id))
             });
-        let Some((session_id, page_id)) = target else {
+        let Some((target, page_id)) = target else {
             return;
         };
-        self.request_attention(AttentionRequest {
-            page_id,
-            session_id,
-            action: AttentionAction::Activate(alert_id),
-        });
+        match target {
+            AlertTarget::Board {
+                page_id: board_page_id,
+            } => {
+                if self.confirming_removal() || self.control_modal.is_some() {
+                    return;
+                }
+                if matches!(self.panel, Panel::Settings(_)) && !self.apply_settings_now() {
+                    return;
+                }
+                self.notify_center.mark_read(alert_id);
+                let actions = self
+                    .notify_core
+                    .step_unified(NotifyEvent::Activate(alert_id), self.last_clock);
+                let focused_by_core = actions
+                    .iter()
+                    .any(|a| matches!(a, NotifyAction::FocusBoard { .. }));
+                let _ = self.apply_notify_actions(actions, None);
+                if !focused_by_core {
+                    self.focus_board_notification_target(&board_page_id);
+                }
+            }
+            AlertTarget::Session(session_id) => {
+                self.request_attention(AttentionRequest {
+                    page_id,
+                    session_id,
+                    action: AttentionAction::Activate(alert_id),
+                });
+            }
+        }
     }
 
     /// Preview and Back must agree even if an interrupted shell just exited.
@@ -276,18 +327,28 @@ impl AppState {
         }
     }
 
-    fn prune_zombie_notifications(&mut self) {
+    pub(crate) fn prune_zombie_notifications(&mut self) {
         self.prune_attention_stack();
-        if self
-            .notify_center
-            .records()
-            .iter()
-            .any(|r| !self.sessions.iter().any(|s| s.id == r.session_id))
-        {
+        let has_zombie_session = self.notify_center.records().iter().any(|r| {
+            matches!(r.target, AlertTarget::Session(sid) if !self.sessions.iter().any(|s| s.id == sid))
+        });
+        let has_zombie_board = self.notify_center.records().iter().any(|r| {
+            matches!(&r.target, AlertTarget::Board { page_id } if self.config.page(page_id).is_none())
+        });
+        let mut changed = false;
+        if has_zombie_session {
             let live: std::collections::HashSet<usize> =
                 self.sessions.iter().map(|s| s.id).collect();
-            self.notify_center
+            changed |= self
+                .notify_center
                 .retain_sessions(|sid| live.contains(&sid));
+        }
+        if has_zombie_board {
+            let pages: std::collections::HashSet<String> =
+                self.config.pages.iter().map(|p| p.id.clone()).collect();
+            changed |= self.notify_center.retain_boards(|pid| pages.contains(pid));
+        }
+        if changed {
             self.refresh_notify_hud();
         }
     }
@@ -318,6 +379,44 @@ impl AppState {
         }
     }
 
+    fn focus_board_notification_target(&mut self, page_id: &str) {
+        self.notify_center.mark_board_read(page_id);
+        if self.config.page(page_id).is_some() {
+            self.open_workspace_board_tab(page_id, true);
+        }
+    }
+
+    /// Opens the first workspace with unread `@human` mentions (or unpicked posts) straight
+    /// into its Work Mode pinned Board Tab (Inbox section).
+    #[cfg(unix)]
+    pub fn open_board_notifications(&mut self) {
+        if self.confirming_removal() || self.control_modal.is_some() {
+            return;
+        }
+        if matches!(self.panel, Panel::Settings(_)) && !self.apply_settings_now() {
+            return;
+        }
+        let active_id = self.active_page_id();
+        let target = if self.board_unread_for_page(&active_id) > 0 {
+            Some(active_id)
+        } else {
+            self.config
+                .pages
+                .iter()
+                .find(|p| self.board_unread_for_page(&p.id) > 0)
+                .or_else(|| {
+                    self.config
+                        .pages
+                        .iter()
+                        .find(|p| self.board_unpicked_for_page(&p.id) > 0)
+                })
+                .map(|p| p.id.clone())
+        };
+        if let Some(page_id) = target {
+            self.focus_board_notification_target(&page_id);
+        }
+    }
+
     /// Opens Control Mode Overview to inspect terminals needing attention (used by HUD overflow).
     pub fn open_attention_in_overview(&mut self) {
         self.prune_zombie_notifications();
@@ -329,11 +428,11 @@ impl AppState {
         // “More” should reveal a terminal outside the three visible cards.
         // Preserve the usual priority order and don't consume its unread state.
         let candidates = self.attention_candidates();
-        let visible = self.notify_core.active_alerts();
+        let visible = self.notify_core.active_unified_alerts();
         let hidden = candidates.iter().find(|(_, _, id)| {
             self.notify_center
-                .hidden_unread(visible)
-                .any(|r| r.session_id == *id)
+                .hidden_unread_unified(&visible)
+                .any(|r| r.target == AlertTarget::Session(*id))
         });
         if let Some((_, _, id)) = hidden.or_else(|| candidates.first()) {
             self.set_overview_focus_hint(super::OverviewFocusHint::Session(*id));
@@ -341,10 +440,21 @@ impl AppState {
         }
     }
 
-    /// A selected terminal behind a full-window page has not been viewed.
+    /// A selected terminal behind a full-window page or the standalone Board tab has not been viewed.
     pub(super) fn visible_terminal_id(&self) -> Option<usize> {
-        if self.machine_home.is_none() && matches!(self.panel, Panel::None) {
+        if self.machine_home.is_none() && matches!(self.panel, Panel::None) && !self.viewing_board()
+        {
             self.focused_id()
+        } else {
+            None
+        }
+    }
+
+    /// The workspace whose standalone Board Tab is currently visible in Work Mode.
+    pub(crate) fn visible_board_page(&self) -> Option<String> {
+        if self.machine_home.is_none() && matches!(self.panel, Panel::None) && self.viewing_board()
+        {
+            Some(self.config.active_page_id.clone())
         } else {
             None
         }
@@ -383,7 +493,7 @@ impl AppState {
                 self.notify_center
                     .records()
                     .iter()
-                    .find(|r| r.session_id == id)
+                    .find(|r| r.target == AlertTarget::Session(id))
                     .filter(|r| r.unread)
                     .map(|r| r.kind)
             });
@@ -561,13 +671,25 @@ impl AppState {
         #[cfg(not(unix))]
         let (unread_files, pending_files, failed_files) = (0usize, 0usize, 0usize);
 
-        if error > 0 || blocked > 0 || unread_files > 0 || pending_files > 0 || failed_files > 0 {
+        let board_unread = self.notify_core.total_board_unread();
+        let board_unpicked = self.notify_core.total_board_unpicked();
+
+        if error > 0
+            || blocked > 0
+            || unread_files > 0
+            || pending_files > 0
+            || failed_files > 0
+            || board_unread > 0
+            || board_unpicked > 0
+        {
             Some(ControlAttention {
                 blocked,
                 error,
                 unread_files,
                 pending_files,
                 failed_files,
+                board_unread,
+                board_unpicked,
             })
         } else {
             None
@@ -576,9 +698,10 @@ impl AppState {
 
     pub(crate) fn refresh_notify_hud(&mut self) {
         let theme = crate::ui::UiTheme::for_state(self);
-        let alerts = self.notify_core.active_alerts();
-        let extra = self.notify_center.hidden_unread_count(alerts);
-        self.notify_hud.sync(alerts, extra, &self.config, theme);
+        let alerts = self.notify_core.active_unified_alerts();
+        let extra = self.notify_center.hidden_unread_unified_count(&alerts);
+        self.notify_hud
+            .sync_unified(&alerts, extra, &self.config, theme);
     }
 
     /// Triggers an immediate sample notification respecting the current delivery mode
@@ -656,14 +779,17 @@ impl AppState {
         );
         let visible = self.visible_terminal_id();
         let focus_state = (self.window_focused, visible);
-        let mut effects = if self.last_notify_focus != Some(focus_state) {
+        let mut actions = if self.last_notify_focus != Some(focus_state) {
             self.last_notify_focus = Some(focus_state);
-            if self.window_focused
-                && let Some(sid) = visible
-            {
-                self.notify_center.mark_session_read(sid);
+            if self.window_focused {
+                if let Some(sid) = visible {
+                    self.notify_center.mark_session_read(sid);
+                }
+                if let Some(page_id) = self.visible_board_page() {
+                    self.notify_center.mark_board_read(&page_id);
+                }
             }
-            self.notify_core.step(
+            self.notify_core.step_unified(
                 NotifyEvent::FocusChanged {
                     window_focused: self.window_focused,
                     focused_session: visible,
@@ -673,6 +799,22 @@ impl AppState {
         } else {
             Vec::new()
         };
+
+        let visible_board = self.visible_board_page();
+        if self.last_notify_board_focus != visible_board {
+            self.last_notify_board_focus = visible_board.clone();
+            if self.window_focused
+                && let Some(page_id) = visible_board.as_deref()
+            {
+                self.notify_center.mark_board_read(page_id);
+            }
+            actions.extend(self.notify_core.step_unified(
+                NotifyEvent::BoardFocusChanged {
+                    viewing_board_page: visible_board,
+                },
+                clock,
+            ));
+        }
 
         let lang = self.config.appearance.language.messages();
         let mut home: Option<std::path::PathBuf> = None;
@@ -704,16 +846,16 @@ impl AppState {
                 activity,
                 bell_count,
             };
-            effects.extend(
+            actions.extend(
                 self.notify_core
-                    .step(NotifyEvent::SessionObserved(snap), clock),
+                    .step_unified(NotifyEvent::SessionObserved(snap), clock),
             );
         }
 
-        if !self.notify_core.active_alerts().is_empty() || self.notify_core.has_pending() {
-            effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
+        if self.notify_core.has_active_alerts() || self.notify_core.has_pending() {
+            actions.extend(self.notify_core.step_unified(NotifyEvent::Tick, clock));
         }
-        let changed = self.apply_notify_effects(effects, Some(tx));
+        let changed = self.apply_notify_actions(actions, Some(tx));
         self.poll_notify_push(clock, tx);
         changed
     }
@@ -812,17 +954,58 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn apply_notify_effects_for_test(&mut self, effects: Vec<NotifyEffect>) {
-        let _ = self.apply_notify_effects(effects, None);
+        let actions = effects
+            .into_iter()
+            .map(|effect| match effect {
+                NotifyEffect::SyncHud(alerts) => NotifyAction::SyncHud(
+                    alerts
+                        .into_iter()
+                        .map(|item| NotifyAlert {
+                            id: item.id,
+                            target: item.target(),
+                            page_id: item.page_id,
+                            machine_name: item.machine_name,
+                            title: item.tab_title,
+                            kind: NotifyAlertKind::from(item.kind),
+                            board_reason: None,
+                            human_unread: 0,
+                            unpicked_count: 0,
+                            created_at: item.created_at,
+                            expires_at: item.expires_at,
+                        })
+                        .collect(),
+                ),
+                NotifyEffect::PlayChime(kind) => {
+                    NotifyAction::PlayChime(NotifyAlertKind::from(kind))
+                }
+                NotifyEffect::FlashBell {
+                    session_id,
+                    bell_count,
+                } => NotifyAction::FlashBell {
+                    session_id,
+                    bell_count,
+                },
+                NotifyEffect::FocusSession {
+                    session_id,
+                    page_id,
+                } => NotifyAction::FocusSession {
+                    session_id,
+                    page_id,
+                },
+                NotifyEffect::WakeAfter(d) => NotifyAction::WakeAfter(d),
+            })
+            .collect();
+        let _ = self.apply_notify_actions(actions, None);
     }
 
-    pub(super) fn apply_notify_effects(
+    pub(crate) fn apply_notify_actions(
         &mut self,
-        effects: Vec<NotifyEffect>,
+        actions: Vec<NotifyAction>,
         tx: Option<&mut Tx>,
     ) -> bool {
-        if effects.is_empty() {
+        if actions.is_empty() {
             if let Some(tx) = tx
-                && self.notify_core.active_alerts().is_empty()
+                && !self.notify_core.has_active_alerts()
                 && !self.notify_core.has_pending()
             {
                 tx.cancel_wake(super::wake::NOTIFY_CORE);
@@ -832,20 +1015,22 @@ impl AppState {
         let mut now: Option<Instant> = None;
         let mut min_wake: Option<std::time::Duration> = None;
         let mut changed = false;
-        for effect in effects {
-            match effect {
-                NotifyEffect::SyncHud(alerts) => {
+        for action in actions {
+            match action {
+                NotifyAction::SyncHud(alerts) => {
                     let now = *now.get_or_insert_with(Instant::now);
-                    self.notify_center.record_alerts(&alerts, now);
-                    let extra = self.notify_center.hidden_unread_count(&alerts);
+                    self.notify_center.record_unified_alerts(&alerts, now);
+                    let extra = self.notify_center.hidden_unread_unified_count(&alerts);
                     let theme = crate::ui::UiTheme::for_state(self);
-                    self.notify_hud.sync(&alerts, extra, &self.config, theme);
+                    self.notify_hud
+                        .sync_unified(&alerts, extra, &self.config, theme);
+                    changed = true;
                 }
-                NotifyEffect::PlayChime(kind) => {
+                NotifyAction::PlayChime(kind) => {
                     self.last_aux_chime_at = Some(self.last_clock);
-                    self.chime_player.play(kind);
+                    self.chime_player.play(kind.chime_kind());
                 }
-                NotifyEffect::FlashBell {
+                NotifyAction::FlashBell {
                     session_id,
                     bell_count,
                 } => {
@@ -853,13 +1038,21 @@ impl AppState {
                         .insert(session_id, (bell_count, self.last_clock + 0.48));
                     changed = true;
                 }
-                NotifyEffect::FocusSession {
+                NotifyAction::FocusSession {
                     session_id,
                     page_id,
                 } => {
                     self.focus_notification_target(session_id, &page_id);
+                    changed = true;
                 }
-                NotifyEffect::WakeAfter(duration) => {
+                NotifyAction::FocusBoard { page_id } => {
+                    self.focus_board_notification_target(&page_id);
+                    changed = true;
+                }
+                NotifyAction::BoardBadgeChanged { .. } => {
+                    changed = true;
+                }
+                NotifyAction::WakeAfter(duration) => {
                     min_wake = Some(min_wake.map_or(duration, |cur| cur.min(duration)));
                 }
             }
