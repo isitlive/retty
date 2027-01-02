@@ -556,10 +556,23 @@ impl Client {
         session_id: SessionId,
         status: Option<crate::BoardMemberStatus>,
     ) -> io::Result<crate::BoardMember> {
+        self.board_status_with_context(board, session_id, status, None, None)
+    }
+
+    pub fn board_status_with_context(
+        &mut self,
+        board: String,
+        session_id: SessionId,
+        status: Option<crate::BoardMemberStatus>,
+        scope: Option<String>,
+        branch: Option<String>,
+    ) -> io::Result<crate::BoardMember> {
         match self.call(&Request::BoardStatus {
             board,
             session_id,
             status,
+            scope,
+            branch,
         })? {
             Response::BoardMember(member) => Ok(member),
             other => Err(unexpected(other)),
@@ -824,7 +837,61 @@ impl FileSubscription {
     }
 }
 
+/// A persistent connection streaming incremental [`crate::BoardWatchEvent`] deltas for one board.
+pub struct BoardSubscription(UnixStream);
+
+impl BoardSubscription {
+    pub fn recv(&mut self) -> io::Result<crate::BoardWatchEvent> {
+        match check(read_message(&mut self.0, RESPONSE_LIMIT)?)? {
+            Response::BoardWatchEvent(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
+    }
+}
+
+/// A persistent connection streaming host-wide [`crate::BoardSummaryEntry`] updates.
+pub struct BoardSummarySubscription(UnixStream);
+
+impl BoardSummarySubscription {
+    pub fn recv(&mut self) -> io::Result<Vec<crate::BoardSummaryEntry>> {
+        match check(read_message(&mut self.0, RESPONSE_LIMIT)?)? {
+            Response::BoardSummary(entries) => Ok(entries),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
+    }
+}
+
 impl Client {
+    pub fn board_watch_stream(
+        path: &Path,
+        board: String,
+        revision: u64,
+    ) -> io::Result<BoardSubscription> {
+        let mut client = Self::connect(path)?;
+        client.ack(&Request::BoardWatchStream { board, revision })?;
+        client.stream.set_read_timeout(None)?;
+        Ok(BoardSubscription(client.stream))
+    }
+
+    pub fn board_watch_summary(path: &Path) -> io::Result<BoardSummarySubscription> {
+        let mut client = Self::connect(path)?;
+        write_message(
+            &mut client.stream,
+            &Request::BoardWatchSummary,
+            REQUEST_LIMIT,
+        )?;
+        client.stream.set_read_timeout(None)?;
+        Ok(BoardSummarySubscription(client.stream))
+    }
+
     pub fn subscribe_files(path: &Path) -> io::Result<FileSubscription> {
         let mut client = Self::connect(path)?;
         write_message(

@@ -9,7 +9,7 @@
 //! original bytes.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,8 +33,10 @@ pub const MAX_BOARDS: usize = 128;
 pub const DEFAULT_SHOW_TAIL: usize = 10;
 pub const DEFAULT_READ_LIMIT: usize = 20;
 pub const MAX_QUERY_LIMIT: usize = 100;
-pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 60;
-pub const MAX_WAIT_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
+pub const MAX_WAIT_TIMEOUT_SECS: u64 = 1800;
+pub const DEFAULT_UNPICKED_ESCALATION_SECS: u64 = 60;
+const MAX_LIVE_EVENT_BUFFER: usize = 64;
 
 const BOARD_SCHEMA_VERSION: u32 = 2;
 const WAL_SCHEMA_VERSION: u32 = 1;
@@ -405,8 +407,30 @@ pub struct BoardMember {
     /// True when the backing PTY session is running on this daemon.
     #[serde(default)]
     pub online: bool,
+    /// Current working directory of the backing PTY session (from `SessionInfo.cwd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional self-reported working scope (from `retty board status --scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional git branch detected cheaply from `.git/HEAD` on `retty board status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<BoardMemberStatus>,
+}
+
+pub(crate) fn validate_member_context(scope: Option<&str>, branch: Option<&str>) -> io::Result<()> {
+    for (label, value, limit) in [("scope", scope, 256), ("branch", branch, 128)] {
+        if let Some(text) = value
+            && (text.trim().is_empty() || text.len() > limit || text.chars().any(char::is_control))
+        {
+            return Err(invalid_input(format!(
+                "{label} must be a nonempty single line of at most {limit} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,7 +683,11 @@ pub struct BoardTaskResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_waiting_recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_members: Vec<String>,
     pub board_rev: u64,
 }
 
@@ -687,7 +715,11 @@ pub struct BoardPostedResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown_recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_waiting_recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_members: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -921,6 +953,58 @@ pub enum BoardChange {
     Receipts(Vec<(u64, String, usize)>),
 }
 
+/// Incremental delta pushed over a persistent Protocol 24 `BoardWatchStream`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardStreamEvent {
+    Refresh,
+    Members(Vec<BoardMember>),
+    Receipts(Vec<(u64, String, usize)>),
+    MessageAppended(BoardMessageView),
+    TaskUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<BoardTask>,
+        latest_seq: u64,
+    },
+    LifecycleChanged(BoardLifecycle),
+    MessageDeleted(u64),
+}
+
+/// Revision-stamped frame pushed over a persistent Protocol 24 `BoardWatchStream`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardWatchEvent {
+    pub revision: u64,
+    pub event: BoardStreamEvent,
+}
+
+/// Host-wide summary entry pushed over a persistent Protocol 24 `BoardWatchSummary` stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSummaryEntry {
+    pub board_id: String,
+    pub human_unread: usize,
+    pub latest_human_seq: u64,
+    pub unpicked_count: usize,
+    pub epoch: u64,
+    pub lifecycle: BoardLifecycle,
+    pub active_members: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BoardSummaryDigest {
+    human_unread: usize,
+    latest_human_seq: u64,
+    unpicked_count: usize,
+    epoch: u64,
+    lifecycle: BoardLifecycle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemberReport {
+    status: BoardMemberStatus,
+    scope: Option<String>,
+    branch: Option<String>,
+}
+
 type LiveSender = watch::Sender<(u64, BoardChange)>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,9 +1097,13 @@ struct BoardSlot {
     pending_receipts: Vec<WalReceipt>,
     reserved_receipts: HashMap<u64, usize>,
     changed: watch::Sender<u64>,
+    wildcard_changed: watch::Sender<u64>,
     // Presence never enters the persisted board, audit log or archived snapshots.
-    reports: HashMap<crate::SessionId, BoardMemberStatus>,
+    reports: HashMap<crate::SessionId, MemberReport>,
     live: LiveSender,
+    live_events: VecDeque<(u64, BoardStreamEvent)>,
+    unpicked_targets: HashMap<u64, Vec<String>>,
+    last_summary_digest: BoardSummaryDigest,
 }
 
 impl BoardSlot {
@@ -1062,6 +1150,86 @@ impl BoardSlot {
                 })
         });
     }
+
+    fn push_live_event(&mut self, event: BoardStreamEvent) {
+        let legacy = to_legacy_change(&event);
+        let mut new_rev = 0u64;
+        self.live.send_modify(|(revision, last)| {
+            *revision = revision.wrapping_add(1);
+            new_rev = *revision;
+            *last = legacy;
+        });
+        if self.live_events.len() >= MAX_LIVE_EVENT_BUFFER {
+            self.live_events.pop_front();
+        }
+        self.live_events.push_back((new_rev, event));
+    }
+
+    fn notify_members(&mut self) {
+        self.push_live_event(BoardStreamEvent::Members(Vec::new()));
+    }
+
+    fn wake_all_waiters(&self, rev: u64) {
+        let _ = self.changed.send(rev);
+        let _ = self.wildcard_changed.send(rev);
+    }
+
+    fn wake_wildcard_waiters(&self, rev: u64) {
+        let _ = self.wildcard_changed.send(rev);
+    }
+
+    fn summary_digest(&self) -> BoardSummaryDigest {
+        let mut human_unread = 0usize;
+        let mut latest_human_seq = 0u64;
+        for msg in &self.data.messages {
+            if msg.in_inbox("human") {
+                latest_human_seq = latest_human_seq.max(msg.seq);
+                if !msg.read_by.iter().any(|r| r.eq_ignore_ascii_case("human")) {
+                    human_unread += 1;
+                }
+            }
+        }
+        BoardSummaryDigest {
+            human_unread,
+            latest_human_seq,
+            unpicked_count: self.unpicked_targets.len(),
+            epoch: self.data.epoch,
+            lifecycle: self.data.lifecycle,
+        }
+    }
+
+    fn sync_summary_digest(&mut self) -> bool {
+        let next = self.summary_digest();
+        if next != self.last_summary_digest {
+            self.last_summary_digest = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_unpicked_for_seqs(&mut self, seqs: &[u64]) {
+        if self.unpicked_targets.is_empty() {
+            return;
+        }
+        for &seq in seqs {
+            let Some(targets) = self.unpicked_targets.get_mut(&seq) else {
+                continue;
+            };
+            let Some(msg) = self.data.messages.iter().find(|m| m.seq == seq) else {
+                self.unpicked_targets.remove(&seq);
+                continue;
+            };
+            targets.retain(|target| {
+                !msg.read_by
+                    .iter()
+                    .any(|reader| reader.eq_ignore_ascii_case(target))
+            });
+            if targets.is_empty() {
+                self.unpicked_targets.remove(&seq);
+            }
+        }
+    }
 }
 
 struct BoardEntry {
@@ -1088,8 +1256,12 @@ impl BoardEntry {
                 pending_receipts: Vec::new(),
                 reserved_receipts: HashMap::new(),
                 changed: watch::channel(0).0,
+                wildcard_changed: watch::channel(0).0,
                 reports: HashMap::new(),
                 live: watch::channel((0, BoardChange::Refresh)).0,
+                live_events: VecDeque::new(),
+                unpicked_targets: HashMap::new(),
+                last_summary_digest: BoardSummaryDigest::default(),
             }),
         }
     }
@@ -1100,16 +1272,16 @@ fn live_member_of(session: &crate::SessionInfo, board_id: &str) -> bool {
         && session.workspace_id.as_deref().unwrap_or("default") == board_id
 }
 
-fn notify_live(live: &LiveSender, change: BoardChange) {
-    live.send_modify(|(revision, last)| {
-        *revision = revision.wrapping_add(1);
-        *last = change;
-    });
-}
-
-fn notify_members(live: &LiveSender) {
-    // The server populates the roster from the current PTYs when delivering.
-    notify_live(live, BoardChange::Members(Vec::new()));
+fn to_legacy_change(event: &BoardStreamEvent) -> BoardChange {
+    match event {
+        BoardStreamEvent::Refresh => BoardChange::Refresh,
+        BoardStreamEvent::Members(members) => BoardChange::Members(members.clone()),
+        BoardStreamEvent::Receipts(receipts) => BoardChange::Receipts(receipts.clone()),
+        BoardStreamEvent::MessageAppended(_)
+        | BoardStreamEvent::TaskUpdated { .. }
+        | BoardStreamEvent::LifecycleChanged(_)
+        | BoardStreamEvent::MessageDeleted(_) => BoardChange::Refresh,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1144,7 +1316,15 @@ struct BoardStoreInner {
     root: Option<PathBuf>,
     boards: Mutex<HashMap<String, Arc<BoardEntry>>>,
     waiters: WaiterCounts,
+    summary_changed: watch::Sender<u64>,
+    unpicked_delay: Duration,
     flusher_state: Arc<(Mutex<FlusherState>, Condvar)>,
+}
+
+impl BoardStoreInner {
+    fn notify_summary_changed(&self) {
+        self.summary_changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
 }
 
 pub(crate) struct BoardStore {
@@ -1186,20 +1366,33 @@ type WaiterCounts = std::sync::Arc<Mutex<HashMap<(String, WaitTarget), Subscript
 pub(crate) struct WaiterGuard {
     waiters: WaiterCounts,
     key: (String, WaitTarget),
-    live: Option<LiveSender>,
+    entry: Option<Arc<BoardEntry>>,
+    notify_summary: Option<watch::Sender<u64>>,
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        let mut map = self.waiters.lock().unwrap();
-        if let Some(sub) = map.get_mut(&self.key) {
-            if sub.count <= 1 {
-                map.remove(&self.key);
-                if let Some(live) = &self.live {
-                    notify_members(live);
+        let removed_last = {
+            let mut map = self.waiters.lock().unwrap();
+            if let Some(sub) = map.get_mut(&self.key) {
+                if sub.count <= 1 {
+                    map.remove(&self.key);
+                    true
+                } else {
+                    sub.count -= 1;
+                    false
                 }
             } else {
-                sub.count -= 1;
+                false
+            }
+        };
+        if removed_last {
+            if let Some(entry) = &self.entry {
+                let mut slot = entry.state.lock().unwrap();
+                slot.notify_members();
+            }
+            if let Some(summary) = &self.notify_summary {
+                summary.send_modify(|v| *v = v.wrapping_add(1));
             }
         }
     }
@@ -1832,7 +2025,7 @@ fn make_snippet(text: &str, terms: &[String]) -> String {
 
 fn message_matches_waiter(msg: &BoardMessage, recipient: Reader<'_>) -> bool {
     if recipient.name == WILDCARD_RECIPIENT {
-        return !msg.to.is_empty();
+        return true;
     }
     msg.addressed_as(recipient).is_some()
 }
@@ -2018,8 +2211,10 @@ impl BoardStoreInner {
                     Ok(slot) => {
                         !slot.reports.is_empty()
                             || slot.changed.receiver_count() > 0
+                            || slot.wildcard_changed.receiver_count() > 0
                             || slot.live.receiver_count() > 0
                             || !slot.pending_receipts.is_empty()
+                            || !slot.unpicked_targets.is_empty()
                     }
                     Err(_) => true,
                 }
@@ -2101,8 +2296,10 @@ impl BoardStoreInner {
                 io.wal_has_superseded = wal_meta.has_superseded;
                 if !slot.loaded {
                     slot.changed = watch::channel(rev).0;
+                    slot.wildcard_changed = watch::channel(rev).0;
                     slot.live = watch::channel((rev, BoardChange::Refresh)).0;
                 }
+                slot.last_summary_digest = slot.summary_digest();
                 slot.loaded = true;
             }
             LoadedDiskBoard::Missing => {
@@ -2115,6 +2312,7 @@ impl BoardStoreInner {
                 io.wal_records = 0;
                 io.wal_has_torn_tail = false;
                 io.wal_has_superseded = false;
+                slot.last_summary_digest = slot.summary_digest();
                 slot.loaded = true;
             }
             LoadedDiskBoard::Corrupt => {
@@ -2230,6 +2428,20 @@ impl BoardStoreInner {
     }
 }
 
+struct DeliveryRoster {
+    unknown_recipients: Vec<String>,
+    not_waiting_recipients: Vec<String>,
+    active_members: Vec<String>,
+    waiting_members: Vec<String>,
+}
+
+pub(crate) struct BoardStatusReport {
+    pub cwd: Option<String>,
+    pub status: Option<BoardMemberStatus>,
+    pub scope: Option<String>,
+    pub branch: Option<String>,
+}
+
 impl BoardStore {
     pub(crate) fn disabled() -> Self {
         Self::new(None)
@@ -2240,11 +2452,19 @@ impl BoardStore {
     }
 
     fn new(root: Option<PathBuf>) -> Self {
+        let unpicked_delay = std::env::var("RETTY_BOARD_UNPICKED_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_UNPICKED_ESCALATION_SECS));
         Self {
             inner: Arc::new(BoardStoreInner {
                 root,
                 boards: Mutex::new(HashMap::new()),
                 waiters: Arc::new(Mutex::new(HashMap::new())),
+                summary_changed: watch::channel(0).0,
+                unpicked_delay,
                 flusher_state: Arc::new((
                     Mutex::new(FlusherState {
                         dirty: HashMap::new(),
@@ -2257,6 +2477,140 @@ impl BoardStore {
             flusher_started: AtomicBool::new(false),
             flusher_thread: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn unpicked_delay(&self) -> Duration {
+        self.inner.unpicked_delay
+    }
+
+    pub(crate) fn subscribe_summary(&self) -> watch::Receiver<u64> {
+        self.inner.summary_changed.subscribe()
+    }
+
+    pub(crate) fn board_epoch(&self, board_id: &str) -> u64 {
+        let entry = self.inner.boards.lock().unwrap().get(board_id).cloned();
+        entry.map_or(0, |e| e.state.lock().unwrap().data.epoch)
+    }
+
+    pub(crate) fn check_unpicked_escalation(
+        &self,
+        board_id: &str,
+        epoch: u64,
+        seq: u64,
+        targets: &[String],
+    ) -> bool {
+        let entry = self.inner.boards.lock().unwrap().get(board_id).cloned();
+        let Some(entry) = entry else {
+            return false;
+        };
+        let dirty = {
+            let mut slot = entry.state.lock().unwrap();
+            if !slot.loaded
+                || slot.corrupt_blocked
+                || slot.data.epoch != epoch
+                || slot.data.lifecycle != BoardLifecycle::Active
+            {
+                return false;
+            }
+            let Some(msg) = slot.data.messages.iter().find(|m| m.seq == seq) else {
+                return false;
+            };
+            let still_unread: Vec<String> = targets
+                .iter()
+                .filter(|target| {
+                    !msg.read_by
+                        .iter()
+                        .any(|reader| reader.eq_ignore_ascii_case(target))
+                })
+                .cloned()
+                .collect();
+            if still_unread.is_empty() {
+                return false;
+            }
+            slot.unpicked_targets.insert(seq, still_unread);
+            slot.sync_summary_digest()
+        };
+        if dirty {
+            self.inner.notify_summary_changed();
+        }
+        true
+    }
+
+    pub(crate) fn collect_summaries(
+        &self,
+        sessions: &[crate::protocol::SessionInfo],
+    ) -> Vec<BoardSummaryEntry> {
+        if let Ok(root) = self.inner.require_root()
+            && let Ok(entries) = fs::read_dir(root)
+        {
+            for dir_entry in entries.flatten() {
+                if !dir_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let Ok(board_id) = dir_entry.file_name().into_string() else {
+                    continue;
+                };
+                if check_board_id(&board_id).is_err() {
+                    continue;
+                }
+                if dir_entry
+                    .path()
+                    .join("board.json")
+                    .symlink_metadata()
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Ok(entry) = self.inner.get_or_create_entry(&board_id) {
+                    let _ = self.inner.ensure_loaded(&entry, &board_id, false);
+                }
+            }
+        }
+        let mut board_ids: BTreeSet<String> = {
+            let map = self.inner.boards.lock().unwrap();
+            map.keys().cloned().collect()
+        };
+        for info in sessions {
+            if info.status == crate::Status::Running {
+                let ws = info.workspace_id.as_deref().unwrap_or("default");
+                if check_board_id(ws).is_ok() {
+                    board_ids.insert(ws.to_owned());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for board_id in board_ids {
+            let entry = self.inner.boards.lock().unwrap().get(&board_id).cloned();
+            let digest = if let Some(entry) = entry {
+                let slot = entry.state.lock().unwrap();
+                if slot.corrupt_blocked {
+                    continue;
+                }
+                slot.summary_digest()
+            } else {
+                BoardSummaryDigest::default()
+            };
+            let active_members = self.collect_members(&board_id, sessions).len();
+            if digest.human_unread == 0
+                && digest.latest_human_seq == 0
+                && digest.unpicked_count == 0
+                && digest.epoch == 0
+                && digest.lifecycle == BoardLifecycle::Active
+                && active_members == 0
+            {
+                continue;
+            }
+            out.push(BoardSummaryEntry {
+                board_id,
+                human_unread: digest.human_unread,
+                latest_human_seq: digest.latest_human_seq,
+                unpicked_count: digest.unpicked_count,
+                epoch: digest.epoch,
+                lifecycle: digest.lifecycle,
+                active_members,
+            });
+        }
+        out
     }
 
     fn schedule_receipt_flush(&self, board_id: &str, pending_len: usize) {
@@ -2359,26 +2713,32 @@ impl BoardStore {
                 _ => WaitTarget::Address(name),
             },
         );
-        let live = if reserved {
+        let entry = if reserved {
             None
         } else {
-            let entry = self.inner.boards.lock().unwrap().get(board_id).cloned();
-            entry.map(|e| e.state.lock().unwrap().live.clone())
+            self.inner.boards.lock().unwrap().get(board_id).cloned()
         };
-        {
+        let is_external = !reserved && session_id.is_none();
+        let became_active = {
             let mut map = self.inner.waiters.lock().unwrap();
             let sub = map.entry(key.clone()).or_default();
             sub.count += 1;
-            if sub.count == 1
-                && let Some(live) = &live
-            {
-                notify_members(live);
+            sub.count == 1
+        };
+        if became_active {
+            if let Some(entry) = &entry {
+                let mut slot = entry.state.lock().unwrap();
+                slot.notify_members();
+            }
+            if is_external {
+                self.inner.notify_summary_changed();
             }
         }
         WaiterGuard {
             waiters: Arc::clone(&self.inner.waiters),
             key,
-            live,
+            entry,
+            notify_summary: is_external.then(|| self.inner.summary_changed.clone()),
         }
     }
 
@@ -2393,14 +2753,58 @@ impl BoardStore {
         Ok(slot.live.subscribe())
     }
 
+    pub(crate) fn drain_live_events(
+        &self,
+        board_id: &str,
+        after_revision: u64,
+    ) -> io::Result<Vec<BoardWatchEvent>> {
+        let entry = self.inner.get_or_create_entry(board_id)?;
+        self.inner.ensure_loaded(&entry, board_id, false)?;
+        let slot = entry.state.lock().unwrap();
+        Self::reject_if_corrupt(board_id, &slot)?;
+        let current_rev = slot.live.borrow().0;
+        if current_rev == after_revision {
+            return Ok(Vec::new());
+        }
+        let expected_first = after_revision.wrapping_add(1);
+        if let Some(start_idx) = slot
+            .live_events
+            .iter()
+            .position(|(rev, _)| *rev == expected_first)
+        {
+            let mut out = Vec::with_capacity(slot.live_events.len() - start_idx);
+            let mut expect = expected_first;
+            let mut contiguous = true;
+            for (rev, ev) in slot.live_events.iter().skip(start_idx) {
+                if *rev != expect {
+                    contiguous = false;
+                    break;
+                }
+                out.push(BoardWatchEvent {
+                    revision: *rev,
+                    event: ev.clone(),
+                });
+                expect = expect.wrapping_add(1);
+            }
+            if contiguous && out.last().is_some_and(|e| e.revision == current_rev) {
+                return Ok(out);
+            }
+        }
+        Ok(vec![BoardWatchEvent {
+            revision: current_rev,
+            event: BoardStreamEvent::Refresh,
+        }])
+    }
+
     /// The holder owns the membership list. Only look up a closing PTY's
     /// workspace when a board has been opened on this core.
     pub(crate) fn has_open_boards(&self) -> bool {
-        !self
-            .inner
-            .boards
-            .try_lock()
-            .is_ok_and(|boards| boards.is_empty())
+        self.inner.summary_changed.receiver_count() > 0
+            || !self
+                .inner
+                .boards
+                .try_lock()
+                .is_ok_and(|boards| boards.is_empty())
     }
 
     pub(crate) fn terminal_changed(
@@ -2419,9 +2823,10 @@ impl BoardStore {
             let mut slot = entry.state.lock().unwrap();
             let had_report = closed.is_some_and(|id| slot.reports.remove(&id).is_some());
             if had_report || workspace == Some(board.as_str()) {
-                notify_members(&slot.live);
+                slot.notify_members();
             }
         }
+        self.inner.notify_summary_changed();
     }
 
     /// Validate without publishing any changes. The caller serializes this
@@ -2484,8 +2889,8 @@ impl BoardStore {
         self.redirect_waiters(board_id, id, name);
         let entry = self.inner.boards.lock().unwrap().get(board_id).cloned();
         if let Some(entry) = entry {
-            let slot = entry.state.lock().unwrap();
-            notify_members(&slot.live);
+            let mut slot = entry.state.lock().unwrap();
+            slot.notify_members();
         }
     }
 
@@ -2495,8 +2900,22 @@ impl BoardStore {
         session_id: crate::SessionId,
         handle: String,
         renamed: bool,
-        status: Option<BoardMemberStatus>,
+        report: BoardStatusReport,
     ) -> io::Result<BoardMember> {
+        let scope = report
+            .scope
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let branch = report
+            .branch
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        validate_member_context(scope.as_deref(), branch.as_deref())?;
+        let new_report = report.status.as_ref().map(|st| MemberReport {
+            status: st.clone(),
+            scope: scope.clone(),
+            branch: branch.clone(),
+        });
         let entry = self.inner.get_or_create_entry(board_id)?;
         self.inner.ensure_loaded(&entry, board_id, false)?;
         {
@@ -2505,8 +2924,8 @@ impl BoardStore {
             if renamed {
                 self.redirect_waiters(board_id, session_id, &handle);
             }
-            if renamed || slot.reports.get(&session_id) != status.as_ref() {
-                match &status {
+            if renamed || slot.reports.get(&session_id) != new_report.as_ref() {
+                match &new_report {
                     Some(report) => {
                         slot.reports.insert(session_id, report.clone());
                     }
@@ -2514,7 +2933,7 @@ impl BoardStore {
                         slot.reports.remove(&session_id);
                     }
                 }
-                notify_members(&slot.live);
+                slot.notify_members();
             }
         }
         let waiting = {
@@ -2522,12 +2941,19 @@ impl BoardStore {
             waiters.contains_key(&(board_id.to_owned(), WaitTarget::Session(session_id)))
                 || waiters.contains_key(&(board_id.to_owned(), WaitTarget::Address(handle.clone())))
         };
+        let (rep_scope, rep_branch, rep_status) = match new_report {
+            Some(rep) => (rep.scope, rep.branch, Some(rep.status)),
+            None => (None, None, None),
+        };
         Ok(BoardMember {
             handle,
             session_id: Some(session_id.to_string()),
             online: true,
             waiting,
-            status,
+            cwd: report.cwd,
+            scope: rep_scope,
+            branch: rep_branch,
+            status: rep_status,
         })
     }
 
@@ -2563,6 +2989,12 @@ impl BoardStore {
                 let key = handle.to_ascii_lowercase();
                 let waiting = waiting_set.contains(&WaitTarget::Session(info.id))
                     || waiting_set.contains(&WaitTarget::Address(key.clone()));
+                let report = reports.as_ref().and_then(|r| r.get(&info.id));
+                let cwd = info
+                    .cwd
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
                 by_handle.insert(
                     key,
                     BoardMember {
@@ -2570,7 +3002,10 @@ impl BoardStore {
                         session_id: Some(info.id.to_string()),
                         waiting,
                         online: true,
-                        status: reports.as_ref().and_then(|r| r.get(&info.id)).cloned(),
+                        cwd,
+                        scope: report.and_then(|r| r.scope.clone()),
+                        branch: report.and_then(|r| r.branch.clone()),
+                        status: report.map(|r| r.status.clone()),
                     },
                 );
             }
@@ -2600,6 +3035,9 @@ impl BoardStore {
                     session_id: None,
                     waiting: true,
                     online: false,
+                    cwd: None,
+                    scope: None,
+                    branch: None,
                     status: None,
                 });
             }
@@ -2620,8 +3058,11 @@ impl BoardStore {
         result: &mut BoardPostedResult,
         sessions: &[crate::protocol::SessionInfo],
     ) {
-        (result.unknown_recipients, result.active_members) =
-            self.delivery_roster(board_id, &result.message, sessions);
+        let roster = self.delivery_roster(board_id, &result.message, sessions);
+        result.unknown_recipients = roster.unknown_recipients;
+        result.not_waiting_recipients = roster.not_waiting_recipients;
+        result.active_members = roster.active_members;
+        result.waiting_members = roster.waiting_members;
     }
 
     fn delivery_roster(
@@ -2629,23 +3070,57 @@ impl BoardStore {
         board_id: &str,
         message: &BoardMessage,
         sessions: &[crate::SessionInfo],
-    ) -> (Vec<String>, Vec<String>) {
-        let active: Vec<_> = self
-            .collect_members(board_id, sessions)
-            .into_iter()
-            .map(|m| m.handle)
-            .collect();
-        let unknown = message
-            .to
+    ) -> DeliveryRoster {
+        let members = self.collect_members(board_id, sessions);
+        let active_members: Vec<String> = members.iter().map(|m| m.handle.clone()).collect();
+        let waiting_members: Vec<String> = members
             .iter()
-            .filter(|target| {
-                !matches!(target.as_str(), BROADCAST_RECIPIENT | "human")
-                    && !target.eq_ignore_ascii_case(&message.from)
-                    && !active.iter().any(|name| name.eq_ignore_ascii_case(target))
-            })
-            .cloned()
+            .filter(|m| m.waiting)
+            .map(|m| m.handle.clone())
             .collect();
-        (unknown, active)
+        let mut unknown_recipients = Vec::new();
+        let mut not_waiting_recipients = Vec::new();
+        let mut seen_not_waiting = HashSet::new();
+        for target in &message.to {
+            if is_human(target) || target.eq_ignore_ascii_case(&message.from) {
+                continue;
+            }
+            if target.eq_ignore_ascii_case(BROADCAST_RECIPIENT) {
+                let any_other_waiting = members
+                    .iter()
+                    .any(|m| m.waiting && !m.handle.eq_ignore_ascii_case(&message.from));
+                if !any_other_waiting {
+                    for m in &members {
+                        if m.online
+                            && !m.handle.eq_ignore_ascii_case(&message.from)
+                            && seen_not_waiting.insert(m.handle.to_ascii_lowercase())
+                        {
+                            not_waiting_recipients.push(m.handle.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(member) = members
+                .iter()
+                .find(|m| m.handle.eq_ignore_ascii_case(target))
+            {
+                if member.online
+                    && !member.waiting
+                    && seen_not_waiting.insert(member.handle.to_ascii_lowercase())
+                {
+                    not_waiting_recipients.push(member.handle.clone());
+                }
+            } else {
+                unknown_recipients.push(target.clone());
+            }
+        }
+        DeliveryRoster {
+            unknown_recipients,
+            not_waiting_recipients,
+            active_members,
+            waiting_members,
+        }
     }
 
     #[cfg(test)]
@@ -2763,16 +3238,17 @@ impl BoardStore {
     }
 
     /// Updates in-memory receipts immediately and queues them for coalesced WAL flush.
-    /// Returns the new pending queue length if a flush should be scheduled after unlocking.
+    /// Returns `(pending_len, summary_dirty)` for post-unlock scheduling and summary notification.
     fn record_passive_receipts_in_memory(
         slot: &mut BoardSlot,
         indices: &[usize],
         reader: Reader<'_>,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, bool) {
         if indices.is_empty() || !is_agent_reader(reader.name) {
-            return None;
+            return (None, false);
         }
         let mut live_receipts = Vec::new();
+        let mut touched_seqs = Vec::new();
         for &idx in indices {
             let seq = slot.data.messages[idx].seq;
             let reserved = slot.reserved_receipt_count(seq);
@@ -2780,6 +3256,7 @@ impl BoardStore {
             if let Some(address) = msg.record_read_passive_bounded(reader, reserved) {
                 let count = msg.read_by.len();
                 live_receipts.push((seq, address.clone(), count));
+                touched_seqs.push(seq);
                 slot.pending_receipts.push(WalReceipt {
                     seq,
                     address,
@@ -2788,10 +3265,12 @@ impl BoardStore {
             }
         }
         if live_receipts.is_empty() {
-            return None;
+            return (None, false);
         }
-        notify_live(&slot.live, BoardChange::Receipts(live_receipts));
-        Some(slot.pending_receipts.len())
+        slot.prune_unpicked_for_seqs(&touched_seqs);
+        let summary_dirty = slot.sync_summary_digest();
+        slot.push_live_event(BoardStreamEvent::Receipts(live_receipts));
+        (Some(slot.pending_receipts.len()), summary_dirty)
     }
 
     #[cfg(test)]
@@ -2886,11 +3365,12 @@ impl BoardStore {
                 let delivered: Vec<usize> = window.into_iter().skip(skip).take(limit).collect();
                 (total_messages, has_more, delivered)
             };
-            let pending_flush = if include_body && let Some(slot) = slot_guard.as_deref_mut() {
-                Self::record_passive_receipts_in_memory(slot, &delivered_indices, identity)
-            } else {
-                None
-            };
+            let (pending_flush, summary_dirty) =
+                if include_body && let Some(slot) = slot_guard.as_deref_mut() {
+                    Self::record_passive_receipts_in_memory(slot, &delivered_indices, identity)
+                } else {
+                    (None, false)
+                };
             let result = {
                 let board = match slot_guard.as_deref() {
                     Some(slot) => &slot.data,
@@ -2914,6 +3394,9 @@ impl BoardStore {
                 }
             };
             drop(slot_guard);
+            if summary_dirty {
+                self.inner.notify_summary_changed();
+            }
             if let Some(pending_len) = pending_flush {
                 self.schedule_receipt_flush(board_id, pending_len);
             }
@@ -3011,7 +3494,7 @@ impl BoardStore {
             }
         };
 
-        let pending_flush = if include_body
+        let (pending_flush, summary_dirty) = if include_body
             && let Some(slot) = slot_guard.as_deref_mut()
             && let Some((name, session)) = reader
         {
@@ -3021,7 +3504,7 @@ impl BoardStore {
                 Reader { name, session },
             )
         } else {
-            None
+            (None, false)
         };
 
         let result = {
@@ -3045,6 +3528,9 @@ impl BoardStore {
             }
         };
         drop(slot_guard);
+        if summary_dirty {
+            self.inner.notify_summary_changed();
+        }
         if let Some(pending_len) = pending_flush {
             self.schedule_receipt_flush(board_id, pending_len);
         }
@@ -3293,6 +3779,12 @@ impl BoardStore {
         op.actor = crate::handles::normalize_handle_token(&op.actor).map_err(invalid_input)?;
         check_reader(&op.actor)?;
         check_session_id(&op.session_id)?;
+        if op.session_id.is_some() && op.force {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "agent terminals cannot use --force on the task; ask the human",
+            ));
+        }
         if let Some(body) = &op.body {
             check_body(body)?;
             if body.trim().is_empty() {
@@ -3347,15 +3839,23 @@ impl BoardStore {
                     || op.body.as_ref().is_some_and(|body| body != &task.body)
                     || op.lock.is_some_and(|locked| locked != task.locked)
             });
-            if changed
-                && current.is_some_and(|task| task.locked)
-                && !op.force
-                && op.lock != Some(false)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("task is locked (rev {revision}); pass --unlock or --force to modify"),
-                ));
+            if changed && current.is_some_and(|task| task.locked) {
+                if op.session_id.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "task is locked (rev {revision}); agent terminals cannot unlock, remove, or modify a locked task"
+                        ),
+                    ));
+                }
+                if !op.force && op.lock != Some(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "task is locked (rev {revision}); pass --unlock or --force to modify"
+                        ),
+                    ));
+                }
             }
             if !changed && op.to.is_empty() {
                 return Ok(BoardTaskResult {
@@ -3365,7 +3865,9 @@ impl BoardStore {
                     posted_seq: None,
                     board_rev: slot.data.board_rev,
                     unknown_recipients: Vec::new(),
+                    not_waiting_recipients: Vec::new(),
                     active_members: Vec::new(),
+                    waiting_members: Vec::new(),
                 });
             }
 
@@ -3547,7 +4049,7 @@ impl BoardStore {
             plan,
         ) = prepared;
         let write_res = execute_write_plan(&board_path, &wal_path, &mut io, plan);
-        let result = {
+        let (result, summary_dirty) = {
             let mut slot = entry.state.lock().unwrap();
             let compacted_len = match write_res {
                 Ok(len) => len,
@@ -3557,6 +4059,7 @@ impl BoardStore {
                 }
             };
             let old_task_seq = slot.data.task_seq;
+            let task_mutated = !matches!(task_change, WalTaskChange::Unchanged);
             match task_change {
                 WalTaskChange::Unchanged => {}
                 WalTaskChange::Set { task } => slot.data.task = Some(task),
@@ -3579,24 +4082,48 @@ impl BoardStore {
             let wake_waiters =
                 new_task_seq != old_task_seq || dispatch.as_ref().is_some_and(|m| !m.to.is_empty());
             if wake_waiters {
-                let _ = slot.changed.send(slot.data.board_rev);
+                slot.wake_all_waiters(slot.data.board_rev);
             }
-            notify_live(&slot.live, BoardChange::Refresh);
-            BoardTaskResult {
-                board_id: slot.data.id.clone(),
-                removed: op.remove,
-                task: slot.data.task.clone(),
-                posted_seq: dispatch.as_ref().map(|post| post.seq),
-                board_rev: slot.data.board_rev,
-                unknown_recipients: Vec::new(),
-                active_members: Vec::new(),
+            if task_mutated {
+                let latest_seq = slot.data.latest_seq();
+                let task_snap = slot.data.task.clone();
+                slot.push_live_event(BoardStreamEvent::TaskUpdated {
+                    task: task_snap,
+                    latest_seq,
+                });
             }
+            if let Some(msg) = &dispatch {
+                slot.push_live_event(BoardStreamEvent::MessageAppended(
+                    BoardMessageView::from_message(msg, true),
+                ));
+            }
+            let summary_dirty = slot.sync_summary_digest();
+            (
+                BoardTaskResult {
+                    board_id: slot.data.id.clone(),
+                    removed: op.remove,
+                    task: slot.data.task.clone(),
+                    posted_seq: dispatch.as_ref().map(|post| post.seq),
+                    board_rev: slot.data.board_rev,
+                    unknown_recipients: Vec::new(),
+                    not_waiting_recipients: Vec::new(),
+                    active_members: Vec::new(),
+                    waiting_members: Vec::new(),
+                },
+                summary_dirty,
+            )
         };
         drop(io);
+        if summary_dirty {
+            self.inner.notify_summary_changed();
+        }
         let mut result = result;
         if let Some(post) = dispatch {
-            (result.unknown_recipients, result.active_members) =
-                self.delivery_roster(board_id, &post, sessions);
+            let roster = self.delivery_roster(board_id, &post, sessions);
+            result.unknown_recipients = roster.unknown_recipients;
+            result.not_waiting_recipients = roster.not_waiting_recipients;
+            result.active_members = roster.active_members;
+            result.waiting_members = roster.waiting_members;
         }
         Ok(result)
     }
@@ -3721,44 +4248,70 @@ impl BoardStore {
         };
 
         let write_res = execute_write_plan(&board_path, &wal_path, &mut io, plan);
-        let mut slot = entry.state.lock().unwrap();
-        if let Some(rcpt) = &reply_receipt {
-            slot.release_receipt(rcpt.seq);
-        }
-        let compacted_len = match write_res {
-            Ok(len) => len,
-            Err(err) => {
-                slot.restore_pending_receipts(taken_pending);
-                return Err(err);
+        let (result, summary_dirty) = {
+            let mut slot = entry.state.lock().unwrap();
+            if let Some(rcpt) = &reply_receipt {
+                slot.release_receipt(rcpt.seq);
             }
+            let compacted_len = match write_res {
+                Ok(len) => len,
+                Err(err) => {
+                    slot.restore_pending_receipts(taken_pending);
+                    return Err(err);
+                }
+            };
+            let mut reply_live_receipt = None;
+            if let Some(rcpt) = &reply_receipt {
+                if let Some(target) = slot.data.messages.iter_mut().find(|m| m.seq == rcpt.seq)
+                    && target.apply_wal_receipt(rcpt).unwrap_or(false)
+                {
+                    reply_live_receipt =
+                        Some((rcpt.seq, rcpt.address.clone(), target.read_by.len()));
+                }
+                slot.prune_pending_receipt(rcpt);
+                slot.prune_unpicked_for_seqs(&[rcpt.seq]);
+            }
+            slot.data.next_seq = slot.data.next_seq.saturating_add(1);
+            slot.data.board_rev = post_rev;
+            slot.data.updated_at = now;
+            slot.data.messages.push(msg.clone());
+            slot.persisted_on_disk = true;
+            if let Some(len) = compacted_len {
+                slot.approx_serialized_bytes = len;
+            } else {
+                slot.approx_serialized_bytes =
+                    slot.approx_serialized_bytes.saturating_add(delta_bytes);
+            }
+            if !msg.to.is_empty() {
+                slot.wake_all_waiters(slot.data.board_rev);
+            } else {
+                slot.wake_wildcard_waiters(slot.data.board_rev);
+            }
+            if let Some(rcpt_delta) = reply_live_receipt {
+                slot.push_live_event(BoardStreamEvent::Receipts(vec![rcpt_delta]));
+            }
+            slot.push_live_event(BoardStreamEvent::MessageAppended(
+                BoardMessageView::from_message(&msg, true),
+            ));
+            let summary_dirty = slot.sync_summary_digest();
+            (
+                BoardPostedResult {
+                    board_id: slot.data.id.clone(),
+                    message: msg,
+                    lifecycle: slot.data.lifecycle,
+                    unknown_recipients: Vec::new(),
+                    not_waiting_recipients: Vec::new(),
+                    active_members: Vec::new(),
+                    waiting_members: Vec::new(),
+                },
+                summary_dirty,
+            )
         };
-        if let Some(rcpt) = &reply_receipt {
-            if let Some(target) = slot.data.messages.iter_mut().find(|m| m.seq == rcpt.seq) {
-                let _ = target.apply_wal_receipt(rcpt);
-            }
-            slot.prune_pending_receipt(rcpt);
+        drop(io);
+        if summary_dirty {
+            self.inner.notify_summary_changed();
         }
-        slot.data.next_seq = slot.data.next_seq.saturating_add(1);
-        slot.data.board_rev = post_rev;
-        slot.data.updated_at = now;
-        slot.data.messages.push(msg.clone());
-        slot.persisted_on_disk = true;
-        if let Some(len) = compacted_len {
-            slot.approx_serialized_bytes = len;
-        } else {
-            slot.approx_serialized_bytes = slot.approx_serialized_bytes.saturating_add(delta_bytes);
-        }
-        if !msg.to.is_empty() {
-            let _ = slot.changed.send(slot.data.board_rev);
-        }
-        notify_live(&slot.live, BoardChange::Refresh);
-        Ok(BoardPostedResult {
-            board_id: slot.data.id.clone(),
-            message: msg,
-            lifecycle: slot.data.lifecycle,
-            unknown_recipients: Vec::new(),
-            active_members: Vec::new(),
-        })
+        Ok(result)
     }
 
     /// A receipt updates only the addressed posts, never the wait cursor or handoff count.
@@ -3874,35 +4427,46 @@ impl BoardStore {
         };
 
         let write_res = execute_write_plan(&board_path, &wal_path, &mut io, plan);
-        let mut slot = entry.state.lock().unwrap();
-        for rcpt in &ack_receipts {
-            slot.release_receipt(rcpt.seq);
-        }
-        let compacted_len = match write_res {
-            Ok(len) => len,
-            Err(err) => {
-                slot.restore_pending_receipts(taken_pending);
-                return Err(err);
+        let summary_dirty = {
+            let mut slot = entry.state.lock().unwrap();
+            for rcpt in &ack_receipts {
+                slot.release_receipt(rcpt.seq);
             }
+            let compacted_len = match write_res {
+                Ok(len) => len,
+                Err(err) => {
+                    slot.restore_pending_receipts(taken_pending);
+                    return Err(err);
+                }
+            };
+            let mut live_receipts = Vec::with_capacity(ack_receipts.len());
+            let mut touched_seqs = Vec::with_capacity(ack_receipts.len());
+            for rcpt in &ack_receipts {
+                if let Some(target) = slot.data.messages.iter_mut().find(|m| m.seq == rcpt.seq)
+                    && target.apply_wal_receipt(rcpt).unwrap_or(false)
+                {
+                    live_receipts.push((rcpt.seq, rcpt.address.clone(), target.read_by.len()));
+                    touched_seqs.push(rcpt.seq);
+                }
+                slot.prune_pending_receipt(rcpt);
+            }
+            slot.prune_unpicked_for_seqs(&touched_seqs);
+            slot.data.board_rev = new_rev;
+            slot.persisted_on_disk = true;
+            if let Some(len) = compacted_len {
+                slot.approx_serialized_bytes = len;
+            } else {
+                slot.approx_serialized_bytes =
+                    slot.approx_serialized_bytes.saturating_add(delta_bytes);
+            }
+            if !live_receipts.is_empty() {
+                slot.push_live_event(BoardStreamEvent::Receipts(live_receipts));
+            }
+            slot.sync_summary_digest()
         };
-        let mut live_receipts = Vec::with_capacity(ack_receipts.len());
-        for rcpt in &ack_receipts {
-            if let Some(target) = slot.data.messages.iter_mut().find(|m| m.seq == rcpt.seq)
-                && target.apply_wal_receipt(rcpt).unwrap_or(false)
-            {
-                live_receipts.push((rcpt.seq, rcpt.address.clone(), target.read_by.len()));
-            }
-            slot.prune_pending_receipt(rcpt);
-        }
-        slot.data.board_rev = new_rev;
-        slot.persisted_on_disk = true;
-        if let Some(len) = compacted_len {
-            slot.approx_serialized_bytes = len;
-        } else {
-            slot.approx_serialized_bytes = slot.approx_serialized_bytes.saturating_add(delta_bytes);
-        }
-        if !live_receipts.is_empty() {
-            notify_live(&slot.live, BoardChange::Receipts(live_receipts));
+        drop(io);
+        if summary_dirty {
+            self.inner.notify_summary_changed();
         }
         Ok(updated)
     }
@@ -3921,6 +4485,20 @@ impl BoardStore {
         check_actor(&op.actor)?;
         check_session_id(&op.session_id)?;
         check_reason(&op.reason)?;
+        if op.session_id.is_some()
+            && matches!(
+                op.action,
+                BoardControlAction::Clear { .. }
+                    | BoardControlAction::DeleteMessage { .. }
+                    | BoardControlAction::Archive { .. }
+                    | BoardControlAction::DeleteArchive { .. }
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "agent terminals cannot run destructive board operations (clear, delete, archive); ask the human",
+            ));
+        }
 
         let entry = self.inner.get_or_create_entry(board_id)?;
         let board_path = self.inner.board_file(board_id)?;
@@ -4013,23 +4591,32 @@ impl BoardStore {
                     (taken_pending, new_rev, plan)
                 };
                 let write_res = execute_write_plan(&board_path, &wal_path, &mut io, plan);
-                let mut slot = entry.state.lock().unwrap();
-                let compacted_len = match write_res {
-                    Ok(len) => len,
-                    Err(err) => {
-                        slot.restore_pending_receipts(taken_pending);
-                        return Err(err);
+                let summary_dirty = {
+                    let mut slot = entry.state.lock().unwrap();
+                    let compacted_len = match write_res {
+                        Ok(len) => len,
+                        Err(err) => {
+                            slot.restore_pending_receipts(taken_pending);
+                            return Err(err);
+                        }
+                    };
+                    slot.data.lifecycle = target;
+                    slot.data.board_rev = new_rev;
+                    slot.data.updated_at = now;
+                    slot.persisted_on_disk = true;
+                    if target == BoardLifecycle::Done {
+                        slot.unpicked_targets.clear();
                     }
+                    if let Some(len) = compacted_len {
+                        slot.approx_serialized_bytes = len;
+                    }
+                    slot.wake_all_waiters(slot.data.board_rev);
+                    slot.push_live_event(BoardStreamEvent::LifecycleChanged(target));
+                    slot.sync_summary_digest()
                 };
-                slot.data.lifecycle = target;
-                slot.data.board_rev = new_rev;
-                slot.data.updated_at = now;
-                slot.persisted_on_disk = true;
-                if let Some(len) = compacted_len {
-                    slot.approx_serialized_bytes = len;
+                if summary_dirty {
+                    self.inner.notify_summary_changed();
                 }
-                let _ = slot.changed.send(slot.data.board_rev);
-                notify_live(&slot.live, BoardChange::Refresh);
             }
             BoardControlAction::Clear { keep_locked } => {
                 let fresh = {
@@ -4045,14 +4632,21 @@ impl BoardStore {
                     fresh
                 };
                 let compacted_len = compact_to_disk(&board_path, &wal_path, &mut io, &fresh)?;
-                let mut slot = entry.state.lock().unwrap();
-                slot.reports.clear();
-                slot.pending_receipts.clear();
-                slot.data = fresh;
-                slot.persisted_on_disk = true;
-                slot.approx_serialized_bytes = compacted_len;
-                let _ = slot.changed.send(slot.data.board_rev);
-                notify_live(&slot.live, BoardChange::Refresh);
+                let summary_dirty = {
+                    let mut slot = entry.state.lock().unwrap();
+                    slot.reports.clear();
+                    slot.pending_receipts.clear();
+                    slot.unpicked_targets.clear();
+                    slot.data = fresh;
+                    slot.persisted_on_disk = true;
+                    slot.approx_serialized_bytes = compacted_len;
+                    slot.wake_all_waiters(slot.data.board_rev);
+                    slot.push_live_event(BoardStreamEvent::Refresh);
+                    slot.sync_summary_digest()
+                };
+                if summary_dirty {
+                    self.inner.notify_summary_changed();
+                }
             }
             BoardControlAction::DeleteMessage { seq } => {
                 let (taken_pending, new_rev, plan) = {
@@ -4127,25 +4721,32 @@ impl BoardStore {
                     (taken_pending, new_rev, plan)
                 };
                 let write_res = execute_write_plan(&board_path, &wal_path, &mut io, plan);
-                let mut slot = entry.state.lock().unwrap();
-                let compacted_len = match write_res {
-                    Ok(len) => len,
-                    Err(err) => {
-                        slot.restore_pending_receipts(taken_pending);
-                        return Err(err);
+                let summary_dirty = {
+                    let mut slot = entry.state.lock().unwrap();
+                    let compacted_len = match write_res {
+                        Ok(len) => len,
+                        Err(err) => {
+                            slot.restore_pending_receipts(taken_pending);
+                            return Err(err);
+                        }
+                    };
+                    if let Some(pos) = slot.data.messages.iter().position(|m| m.seq == seq) {
+                        slot.data.messages.remove(pos);
                     }
+                    slot.pending_receipts.retain(|r| r.seq != seq);
+                    slot.unpicked_targets.remove(&seq);
+                    slot.data.board_rev = new_rev;
+                    slot.data.updated_at = now;
+                    slot.persisted_on_disk = true;
+                    if let Some(len) = compacted_len {
+                        slot.approx_serialized_bytes = len;
+                    }
+                    slot.push_live_event(BoardStreamEvent::MessageDeleted(seq));
+                    slot.sync_summary_digest()
                 };
-                if let Some(pos) = slot.data.messages.iter().position(|m| m.seq == seq) {
-                    slot.data.messages.remove(pos);
+                if summary_dirty {
+                    self.inner.notify_summary_changed();
                 }
-                slot.pending_receipts.retain(|r| r.seq != seq);
-                slot.data.board_rev = new_rev;
-                slot.data.updated_at = now;
-                slot.persisted_on_disk = true;
-                if let Some(len) = compacted_len {
-                    slot.approx_serialized_bytes = len;
-                }
-                notify_live(&slot.live, BoardChange::Refresh);
             }
             BoardControlAction::Archive { label, keep_locked } => {
                 let mut base_name = format!("{now}");
@@ -4184,14 +4785,21 @@ impl BoardStore {
                 let archive_name =
                     write_immutable_archive(&archives_dir, &base_name, &snapshot_bytes)?;
                 let compacted_len = compact_to_disk(&board_path, &wal_path, &mut io, &fresh)?;
-                let mut slot = entry.state.lock().unwrap();
-                slot.reports.clear();
-                slot.pending_receipts.clear();
-                slot.data = fresh;
-                slot.persisted_on_disk = true;
-                slot.approx_serialized_bytes = compacted_len;
-                let _ = slot.changed.send(slot.data.board_rev);
-                notify_live(&slot.live, BoardChange::Refresh);
+                let summary_dirty = {
+                    let mut slot = entry.state.lock().unwrap();
+                    slot.reports.clear();
+                    slot.pending_receipts.clear();
+                    slot.unpicked_targets.clear();
+                    slot.data = fresh;
+                    slot.persisted_on_disk = true;
+                    slot.approx_serialized_bytes = compacted_len;
+                    slot.wake_all_waiters(slot.data.board_rev);
+                    slot.push_live_event(BoardStreamEvent::Refresh);
+                    slot.sync_summary_digest()
+                };
+                if summary_dirty {
+                    self.inner.notify_summary_changed();
+                }
                 archived_id = Some(archive_name);
             }
             BoardControlAction::DeleteArchive { archive } => {
@@ -4223,8 +4831,8 @@ impl BoardStore {
                     let _ = d.sync_all();
                 }
                 archived_id = Some(archive);
-                let slot = entry.state.lock().unwrap();
-                notify_live(&slot.live, BoardChange::Refresh);
+                let mut slot = entry.state.lock().unwrap();
+                slot.push_live_event(BoardStreamEvent::Refresh);
             }
             BoardControlAction::SetHandle {
                 target_session_id,
@@ -4263,11 +4871,12 @@ impl BoardStore {
         let slot = entry.state.lock().unwrap();
         Self::reject_if_corrupt(board_id, &slot)?;
         let baseline = req.after.unwrap_or_else(|| slot.data.latest_seq());
-        Ok((
-            baseline,
-            req.epoch.unwrap_or(slot.data.epoch),
-            slot.changed.subscribe(),
-        ))
+        let rx = if req.recipient == WILDCARD_RECIPIENT {
+            slot.wildcard_changed.subscribe()
+        } else {
+            slot.changed.subscribe()
+        };
+        Ok((baseline, req.epoch.unwrap_or(slot.data.epoch), rx))
     }
 
     /// Evaluates whether a blocked waiter can return immediately (bounded to avoid RESPONSE_LIMIT overflow).
@@ -4293,7 +4902,7 @@ impl BoardStore {
             name: live_name.as_deref().unwrap_or(&req.recipient),
             session: session_id,
         };
-        let (result, pending_flush) = {
+        let (result, pending_flush, summary_dirty) = {
             let mut slot = entry.state.lock().unwrap();
             Self::reject_if_corrupt(board_id, &slot)?;
             let latest_seq = slot.data.latest_seq();
@@ -4340,20 +4949,24 @@ impl BoardStore {
 
             let task_changed = slot.data.task_seq > effective_baseline
                 && slot.data.task_seq <= delivered_latest_seq;
-            let reason = if slot.data.lifecycle != BoardLifecycle::Active {
-                Some(BoardWaitReason::LifecycleChanged)
-            } else if !matched_indices.is_empty() || (req.include_task && task_changed) {
-                Some(BoardWaitReason::Messages)
-            } else {
-                None
+            let reason = match slot.data.lifecycle {
+                BoardLifecycle::Done => Some(BoardWaitReason::LifecycleChanged),
+                BoardLifecycle::Paused => None,
+                BoardLifecycle::Active => {
+                    if !matched_indices.is_empty() || (req.include_task && task_changed) {
+                        Some(BoardWaitReason::Messages)
+                    } else {
+                        None
+                    }
+                }
             };
             let Some(reason) = reason else {
                 return Ok(None);
             };
-            let pending_flush = if !matched_indices.is_empty() {
+            let (pending_flush, summary_dirty) = if !matched_indices.is_empty() {
                 Self::record_passive_receipts_in_memory(&mut slot, &matched_indices, identity)
             } else {
-                None
+                (None, false)
             };
             let board = &slot.data;
             let messages = matched_indices
@@ -4370,8 +4983,11 @@ impl BoardStore {
                 messages,
                 task_changed,
             };
-            (res, pending_flush)
+            (res, pending_flush, summary_dirty)
         };
+        if summary_dirty {
+            self.inner.notify_summary_changed();
+        }
         if let Some(pending_len) = pending_flush {
             self.schedule_receipt_flush(board_id, pending_len);
         }
@@ -4403,10 +5019,10 @@ impl BoardStore {
         Ok(BoardWaitResult {
             board_id: board.id.clone(),
             epoch: board.epoch,
-            reason: if board.lifecycle == BoardLifecycle::Active {
-                BoardWaitReason::Timeout
-            } else {
+            reason: if board.lifecycle == BoardLifecycle::Done {
                 BoardWaitReason::LifecycleChanged
+            } else {
+                BoardWaitReason::Timeout
             },
             lifecycle: board.lifecycle,
             // Never advance the caller's cursor past undelivered messages on timeout.
@@ -5201,14 +5817,23 @@ mod tests {
     fn quiet_public_posts_are_persisted_without_notifying_or_waking_members() {
         let (dir, store) = temp_store();
         let board = "ws-quiet-post";
-        let req = BoardWaitRequest {
+        let wildcard_req = BoardWaitRequest {
             recipient: WILDCARD_RECIPIENT.to_owned(),
             epoch: None,
             after: Some(0),
             timeout_secs: 1,
             include_task: false,
         };
-        let (baseline, epoch, waiter) = store.subscribe_wait(board, &req).unwrap();
+        let agent_req = BoardWaitRequest {
+            recipient: "jade".to_owned(),
+            epoch: None,
+            after: Some(0),
+            timeout_secs: 1,
+            include_task: false,
+        };
+        let (w_base, w_epoch, wildcard_waiter) =
+            store.subscribe_wait(board, &wildcard_req).unwrap();
+        let (a_base, a_epoch, agent_waiter) = store.subscribe_wait(board, &agent_req).unwrap();
         let posted = store
             .post(
                 board,
@@ -5225,13 +5850,23 @@ mod tests {
             .unwrap();
         assert_eq!(posted.message.seq, 1);
         assert!(posted.message.to.is_empty());
-        assert!(!waiter.has_changed().unwrap());
+        // Quiet posts must NOT spuriously wake named agent waiters.
+        assert!(!agent_waiter.has_changed().unwrap());
         assert!(
             store
-                .poll_wait(board, &req, None, baseline, epoch)
+                .poll_wait(board, &agent_req, None, a_base, a_epoch)
                 .unwrap()
                 .is_none()
         );
+        // Quiet posts MUST wake wildcard ("*" / `tail -f`) observers.
+        assert!(wildcard_waiter.has_changed().unwrap());
+        let delivered = store
+            .poll_wait(board, &wildcard_req, None, w_base, w_epoch)
+            .unwrap()
+            .expect("wildcard waiter must receive quiet post");
+        assert_eq!(delivered.reason, BoardWaitReason::Messages);
+        assert_eq!(delivered.messages.len(), 1);
+        assert_eq!(delivered.messages[0].seq, posted.message.seq);
         for recipient in ["human", "jade"] {
             let inbox = store
                 .read(
@@ -5249,7 +5884,7 @@ mod tests {
         }
         assert!(
             store
-                .acknowledge(board, "jade", epoch, &[posted.message.seq])
+                .acknowledge(board, "jade", w_epoch, &[posted.message.seq])
                 .unwrap()
                 .is_empty()
         );
@@ -7560,6 +8195,241 @@ mod tests {
                 total_durable_wchar / runs as u64,
                 total_durable_syscw / runs as u64
             );
+        }
+    }
+
+    #[test]
+    fn wait_timeout_constants_and_not_waiting_roster_and_unpicked_lifecycle() {
+        assert_eq!(DEFAULT_WAIT_TIMEOUT_SECS, 300);
+        assert_eq!(MAX_WAIT_TIMEOUT_SECS, 1800);
+        let parsed: BoardWaitRequest = serde_json::from_str(r#"{"recipient":"codex"}"#).unwrap();
+        assert_eq!(parsed.timeout_secs, 300);
+
+        let (_dir, store) = temp_store();
+        let board = "ws-roster-unpicked";
+        let s1 = crate::SessionId::new_v4();
+        let s2 = crate::SessionId::new_v4();
+        let make_session = |id: crate::SessionId, handle: &str, cwd: &str| crate::SessionInfo {
+            id,
+            pid: 100,
+            shell: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+            initial_cwd: PathBuf::from(cwd),
+            size: crate::Size::default(),
+            status: crate::Status::Running,
+            revision: 1,
+            cwd: Some(PathBuf::from(cwd)),
+            capabilities: crate::SessionCapabilities::CURRENT,
+            network: None,
+            handle: Some(handle.into()),
+            handle_manual: false,
+            agent_active: false,
+            workspace_id: Some(board.into()),
+        };
+        let sessions = vec![
+            make_session(s1, "codex", "/repo/daemon"),
+            make_session(s2, "claude", "/repo/core"),
+        ];
+
+        // `collect_members` populates `cwd` from SessionInfo without extra syscalls.
+        let members = store.collect_members(board, &sessions);
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members
+                .iter()
+                .find(|m| m.handle == "codex")
+                .unwrap()
+                .cwd
+                .as_deref(),
+            Some("/repo/daemon")
+        );
+
+        // Neither codex nor claude is waiting: direct @claude + @ghost classifies both cleanly.
+        let mut p1 = store
+            .post_at(
+                board,
+                None,
+                BoardPostRequest {
+                    from: "codex".into(),
+                    session_id: Some(s1.to_string()),
+                    to: vec!["claude".into(), "ghost".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Check this".into(),
+                    body: "Details".into(),
+                },
+                &sessions,
+            )
+            .unwrap();
+        store.annotate_post_roster(board, &mut p1, &sessions);
+        assert_eq!(p1.unknown_recipients, vec!["ghost"]);
+        assert_eq!(p1.not_waiting_recipients, vec!["claude"]);
+        assert!(p1.waiting_members.is_empty());
+
+        // `@all` with zero waiting peers lists online non-author handles in not_waiting_recipients.
+        let mut p_all = store
+            .post_at(
+                board,
+                None,
+                BoardPostRequest {
+                    from: "codex".into(),
+                    session_id: Some(s1.to_string()),
+                    to: vec!["all".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Broadcast".into(),
+                    body: String::new(),
+                },
+                &sessions,
+            )
+            .unwrap();
+        store.annotate_post_roster(board, &mut p_all, &sessions);
+        assert_eq!(p_all.not_waiting_recipients, vec!["claude"]);
+
+        // Once claude parks on wait, neither @claude nor @all flags claude as not_waiting.
+        let _guard = store.enter_waiter(board, "claude", Some(s2));
+        let mut p2 = store
+            .post_at(
+                board,
+                None,
+                BoardPostRequest {
+                    from: "codex".into(),
+                    session_id: Some(s1.to_string()),
+                    to: vec!["all".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Broadcast while listening".into(),
+                    body: String::new(),
+                },
+                &sessions,
+            )
+            .unwrap();
+        store.annotate_post_roster(board, &mut p2, &sessions);
+        assert!(p2.not_waiting_recipients.is_empty());
+        assert_eq!(p2.waiting_members, vec!["claude"]);
+
+        // Unpicked escalation bumps summary `unpicked_count`, then clears when claude reads #1.
+        let summary_rx = store.subscribe_summary();
+        let epoch = store.board_epoch(board);
+        assert!(store.check_unpicked_escalation(board, epoch, p1.message.seq, &["claude".into()]));
+        assert!(summary_rx.has_changed().unwrap());
+        let sums = store.collect_summaries(&sessions);
+        let entry = sums.iter().find(|e| e.board_id == board).unwrap();
+        assert_eq!(entry.unpicked_count, 1);
+
+        // Reading #1 as claude clears unpicked_count back to 0.
+        store
+            .read_for(
+                board,
+                &BoardReadQuery {
+                    seq: Some(p1.message.seq),
+                    ..Default::default()
+                },
+                Some(("claude", Some(s2))),
+            )
+            .unwrap();
+        let sums_after = store.collect_summaries(&sessions);
+        let entry_after = sums_after.iter().find(|e| e.board_id == board).unwrap();
+        assert_eq!(entry_after.unpicked_count, 0);
+    }
+
+    #[test]
+    fn agent_session_id_is_rejected_on_destructive_ops_and_locked_task_mutations() {
+        let (_dir, store) = temp_store();
+        let board = "ws-guard";
+        // Human sets a locked task and posts a message.
+        store
+            .task(
+                board,
+                BoardTaskOp {
+                    to: Vec::new(),
+                    remove: false,
+                    body: Some("Protected task".into()),
+                    actor: "human".into(),
+                    session_id: None,
+                    expect_rev: None,
+                    lock: Some(true),
+                    force: false,
+                },
+            )
+            .unwrap();
+        let msg = store
+            .post(
+                board,
+                BoardPostRequest {
+                    from: "human".into(),
+                    session_id: None,
+                    to: vec!["codex".into()],
+                    reply_to: None,
+                    refs: Vec::new(),
+                    summary: "Keep me".into(),
+                    body: "Important".into(),
+                },
+            )
+            .unwrap()
+            .message;
+
+        let agent_sid = Some(crate::SessionId::new_v4().to_string());
+        for action in [
+            BoardControlAction::Clear { keep_locked: false },
+            BoardControlAction::DeleteMessage { seq: msg.seq },
+            BoardControlAction::Archive {
+                label: None,
+                keep_locked: false,
+            },
+            BoardControlAction::DeleteArchive {
+                archive: "nonexistent".into(),
+            },
+        ] {
+            let err = store
+                .control(
+                    board,
+                    BoardControlOp {
+                        action,
+                        actor: "codex".into(),
+                        session_id: agent_sid.clone(),
+                        reason: None,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Agent PTY cannot --force, --unlock, or --rm a locked task.
+        for op in [
+            BoardTaskOp {
+                to: Vec::new(),
+                remove: false,
+                body: Some("override".into()),
+                actor: "codex".into(),
+                session_id: agent_sid.clone(),
+                expect_rev: None,
+                lock: None,
+                force: true,
+            },
+            BoardTaskOp {
+                to: Vec::new(),
+                remove: false,
+                body: None,
+                actor: "codex".into(),
+                session_id: agent_sid.clone(),
+                expect_rev: None,
+                lock: Some(false),
+                force: false,
+            },
+            BoardTaskOp {
+                to: Vec::new(),
+                remove: true,
+                body: None,
+                actor: "codex".into(),
+                session_id: agent_sid,
+                expect_rev: None,
+                lock: None,
+                force: false,
+            },
+        ] {
+            let err = store.task(board, op).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
     }
 }

@@ -2701,7 +2701,18 @@ fn board_cli_inbox_ref_and_silent_receipts_use_one_public_timeline() {
             .unwrap()
             .contains("read by: jade")
     );
-    json(otter, &["clear"]);
+    // Agent PTYs cannot clear the board; human (without RETTY_SESSION_ID) clears to start the next round.
+    assert!(!call(otter, &["clear"]).status.success());
+    let clear_out = daemon_cmd(&d)
+        .env("RETTY_WORKSPACE_ID", board)
+        .args(["board", "clear", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        clear_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clear_out.stderr)
+    );
     let next = post("jade")["message"]["seq"].to_string();
     assert!(!call(jade, &["ack", &next]).status.success());
     assert!(!call(jade, &["ack", &next, "--epoch", "0"]).status.success());
@@ -2872,14 +2883,36 @@ impl Drop for BoardStream {
 }
 
 #[test]
-fn board_tail_and_wait_follow_stop_when_paused_before_or_during_the_stream() {
-    use retty_daemon::{BoardControlAction, BoardControlOp, BoardLifecycle, BoardWaitResult};
+fn board_tail_and_wait_follow_park_on_pause_resume_in_place_and_stop_on_done() {
+    use retty_daemon::{
+        BoardControlAction, BoardControlOp, BoardLifecycle, BoardPostRequest, BoardWaitReason,
+        BoardWaitResult,
+    };
     let daemon = Daemon::start();
     let board = "ws-pause";
     let mut client = daemon.client();
     let tail = || BoardStream::start(&daemon, board, &["tail", "-f"]);
     let active = tail();
     assert!(active.next().contains("[active"));
+    let stream = BoardStream::start(
+        &daemon,
+        board,
+        &["wait", "--for", "worker01", "--follow", "--json"],
+    );
+    // Wait until worker01 is parked on the board roster.
+    let deadline = Instant::now() + TIMEOUT;
+    while !client
+        .board_show(board.into(), None, false, false)
+        .unwrap()
+        .members
+        .iter()
+        .any(|m| m.handle == "worker01" && m.waiting)
+    {
+        assert!(Instant::now() < deadline, "waiter did not register");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Pause keeps both `tail -f` and `wait --follow` parked and preserves `waiting: true`.
     client
         .board_control(
             board.into(),
@@ -2891,15 +2924,70 @@ fn board_tail_and_wait_follow_stop_when_paused_before_or_during_the_stream() {
             },
         )
         .unwrap();
-    assert!(active.finish().contains("paused"));
-    assert!(tail().finish().contains("[paused"));
-    let stream = BoardStream::start(
-        &daemon,
-        board,
-        &["wait", "--for", "worker01", "--follow", "--json"],
+    client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: vec!["worker01".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Queued during pause".into(),
+                body: "Resume should deliver this in place.".into(),
+            },
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        stream.lines.try_recv().is_err(),
+        "paused board must not wake or exit wait --follow"
     );
+    assert!(
+        client
+            .board_show(board.into(), None, false, false)
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.handle == "worker01" && m.waiting),
+        "paused board must preserve waiting: true on the roster"
+    );
+
+    // Resume wakes the parked stream in place and delivers the queued message.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Resume,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let delivered: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
+    assert_eq!(delivered.reason, BoardWaitReason::Messages);
+    assert_eq!(delivered.lifecycle, BoardLifecycle::Active);
+    assert_eq!(delivered.messages.len(), 1);
+    assert_eq!(delivered.messages[0].summary, "Queued during pause");
+
+    // Done stops both `tail -f` and `wait --follow` cleanly.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Done,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(active.finish().contains("done"));
+    assert!(tail().finish().contains("[done"));
     let event: BoardWaitResult = serde_json::from_str(&stream.finish()).unwrap();
-    assert_eq!(event.lifecycle, BoardLifecycle::Paused);
+    assert_eq!(event.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(event.lifecycle, BoardLifecycle::Done);
 }
 
 #[test]
@@ -3475,7 +3563,7 @@ fn board_wait_unread_mode_and_follow_ride_resets_without_cursor() {
     assert_eq!(reset_ev.messages[0].summary, "after reset");
     assert_eq!(reset_ev.messages[0].read_by, ["worker01"]);
 
-    // Pause stops --follow cleanly and does not append a system message.
+    // Pause keeps --follow parked; Resume delivers queued posts; Done stops cleanly without system messages.
     client
         .board_control(
             board.into(),
@@ -3483,13 +3571,26 @@ fn board_wait_unread_mode_and_follow_ride_resets_without_cursor() {
                 action: BoardControlAction::Pause,
                 actor: "human".into(),
                 session_id: None,
+                reason: Some("pause briefly".into()),
+            },
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(stream.lines.try_recv().is_err());
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Done,
+                actor: "human".into(),
+                session_id: None,
                 reason: Some("stop here".into()),
             },
         )
         .unwrap();
-    let paused_ev: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
-    assert_eq!(paused_ev.reason, BoardWaitReason::LifecycleChanged);
-    assert_eq!(paused_ev.lifecycle, BoardLifecycle::Paused);
+    let done_ev: BoardWaitResult = serde_json::from_str(&stream.next()).unwrap();
+    assert_eq!(done_ev.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(done_ev.lifecycle, BoardLifecycle::Done);
     assert!(stream.finish().is_empty());
     let snap = client.board_show(board.into(), None, false, false).unwrap();
     assert_eq!(snap.total_messages, 1);
@@ -3670,4 +3771,590 @@ fn protocol_24_mux_v2_delta_binary_credit_op_scroll_and_snapshot_grid() {
     drop(wx);
     let d2 = Daemon::start_in(d.into_dir());
     d2.client().shutdown(true).unwrap();
+}
+
+#[test]
+fn board_p1_1_tail_follow_receives_quiet_posts_without_waking_agent_waiters() {
+    use retty_daemon::{BoardControlAction, BoardControlOp, BoardPostRequest, BoardWaitRequest};
+    let daemon = Daemon::start();
+    let board = "ws-quiet-tail";
+    let mut client = daemon.client();
+
+    let tail = BoardStream::start(&daemon, board, &["tail", "-f"]);
+    assert!(tail.next().contains("[active"));
+
+    // Park a named agent waiter.
+    let agent_sock = daemon.socket.clone();
+    let agent_wait = std::thread::spawn(move || {
+        let mut c = Client::connect(&agent_sock).unwrap();
+        c.board_wait(
+            board.into(),
+            BoardWaitRequest {
+                recipient: "codex".into(),
+                epoch: None,
+                after: Some(0),
+                timeout_secs: 10,
+                include_task: false,
+            },
+        )
+        .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Quiet post (no `--to`) MUST appear in `tail -f` while leaving `codex` parked.
+    client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: Vec::new(),
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Quiet observation".into(),
+                body: "Visible in tail -f without waking agents.".into(),
+            },
+        )
+        .unwrap();
+    let mut saw_quiet = false;
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if let Ok(line) = tail.lines.recv_timeout(Duration::from_millis(500))
+            && line.contains("Quiet observation")
+        {
+            saw_quiet = true;
+            break;
+        }
+    }
+    assert!(saw_quiet, "tail -f must receive quiet posts without --to");
+    assert!(
+        !agent_wait.is_finished(),
+        "quiet post must not wake parked named agent waiter"
+    );
+
+    // Finish cleanly via Done.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Done,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let _ = agent_wait.join().unwrap();
+    let _ = tail.finish();
+}
+
+#[test]
+fn board_p1_2_pty_identity_lock_and_destructive_ops_denied() {
+    use retty_daemon::{BoardControlAction, BoardControlOp, BoardPostRequest, BoardTaskOp};
+    let d = Daemon::start();
+    let board = "ws-p12-lock";
+    let mut client = d.client();
+    let mut sp = spec(d._dir.path());
+    sp.env.extend([
+        ("RETTY_WORKSPACE_ID".into(), board.into()),
+        ("RETTY_HANDLE".into(), "codex".into()),
+        ("RETTY_HANDLE_MANUAL".into(), "1".into()),
+    ]);
+    let s = client.create(sp).unwrap();
+
+    // Human creates a locked task and an archive so archive --list can be tested.
+    client
+        .board_task(
+            board.into(),
+            BoardTaskOp {
+                to: Vec::new(),
+                remove: false,
+                body: Some("Locked human task".into()),
+                actor: "human".into(),
+                session_id: None,
+                expect_rev: None,
+                lock: Some(true),
+                force: false,
+            },
+        )
+        .unwrap();
+    let arch_id = client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Archive {
+                    label: Some("keep".into()),
+                    keep_locked: true,
+                },
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap()
+        .archived_id
+        .unwrap();
+    let posted = client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: vec!["codex".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Do not delete".into(),
+                body: "Body".into(),
+            },
+        )
+        .unwrap();
+
+    // Server-side: spoofing --from with real session_id fails with PermissionDenied.
+    let spoof_err = client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: Some(s.id.to_string()),
+                to: vec!["codex".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Spoof".into(),
+                body: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(spoof_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Server-side: matching handle (case-insensitive) succeeds.
+    client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "CODEX".into(),
+                session_id: Some(s.id.to_string()),
+                to: vec!["human".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Authentic".into(),
+                body: String::new(),
+            },
+        )
+        .unwrap();
+
+    // Server-side: destructive ops with session_id fail with PermissionDenied.
+    for action in [
+        BoardControlAction::Clear { keep_locked: false },
+        BoardControlAction::DeleteMessage {
+            seq: posted.message.seq,
+        },
+        BoardControlAction::Archive {
+            label: None,
+            keep_locked: false,
+        },
+        BoardControlAction::DeleteArchive {
+            archive: arch_id.clone(),
+        },
+    ] {
+        let err = client
+            .board_control(
+                board.into(),
+                BoardControlOp {
+                    action,
+                    actor: "codex".into(),
+                    session_id: Some(s.id.to_string()),
+                    reason: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    // Wave 3A Desktop compat: SetHandle with actor="human" + session_id=Some(...) still works.
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::SetHandle {
+                    target_session_id: s.id.to_string(),
+                    handle: "codex-renamed".into(),
+                },
+                actor: "human".into(),
+                session_id: Some(s.id.to_string()),
+                reason: None,
+            },
+        )
+        .unwrap();
+
+    // CLI fast-fail with RETTY_SESSION_ID set: --from spoof and clear/delete/archive/--force fail.
+    let pty_cli = |args: &[&str]| {
+        daemon_cmd(&d)
+            .env("RETTY_WORKSPACE_ID", board)
+            .env("RETTY_SESSION_ID", s.id.to_string())
+            .arg("board")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for bad in [
+        &["post", "--from", "human", "--body", "spoof"][..],
+        &["clear"][..],
+        &["delete", "1"][..],
+        &["archive"][..],
+        &["archive", "--delete", &arch_id][..],
+        &["task", "--force", "override"][..],
+        &["task", "--unlock"][..],
+    ] {
+        let out = pty_cli(bad);
+        assert!(
+            !out.status.success(),
+            "PTY CLI must reject {bad:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Read-only `archive --list` still succeeds inside a PTY!
+    let list_out = pty_cli(&["archive", "--list", "--json"]);
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    client.close(s.id).unwrap();
+}
+
+#[test]
+fn board_p1_3_streaming_watch_deltas_and_p0_1_summary_zero_chatter_and_p2_1_scope() {
+    use retty_daemon::{
+        BoardControlAction, BoardControlOp, BoardLifecycle, BoardMember, BoardPostRequest,
+        BoardStreamEvent, BoardTaskOp, BoardWaitRequest,
+    };
+
+    // Fast unpicked escalation timer for deterministic testing (150ms).
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let srv_sock = socket.clone();
+    // SAFETY: test runs in-process daemon? No, spawn child daemon via CLI with RETTY_BOARD_UNPICKED_MS=150!
+    let mut daemon_proc = Command::new(env!("CARGO_BIN_EXE_retty-daemon"))
+        .env("RETTY_BOARD_UNPICKED_MS", "150")
+        .arg("--socket")
+        .arg(&srv_sock)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while Client::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut client = Client::connect(&socket).unwrap();
+    let board = "ws-stream";
+    let mut sp_a = spec(dir.path());
+    sp_a.env.extend([
+        ("RETTY_WORKSPACE_ID".into(), board.into()),
+        ("RETTY_HANDLE".into(), "alpha".into()),
+        ("RETTY_HANDLE_MANUAL".into(), "1".into()),
+    ]);
+    let mut sp_b = spec(dir.path());
+    sp_b.env.extend([
+        ("RETTY_WORKSPACE_ID".into(), board.into()),
+        ("RETTY_HANDLE".into(), "beta".into()),
+        ("RETTY_HANDLE_MANUAL".into(), "1".into()),
+    ]);
+    let sa = client.create(sp_a).unwrap();
+    let sb = client.create(sp_b).unwrap();
+
+    // Open host-level BoardWatchSummary and receive initial snapshot.
+    let mut summary_sub = Client::board_watch_summary(&socket).unwrap();
+    let summary_stop = summary_sub.shutdown_handle().unwrap();
+    let (sum_tx, sum_rx) = mpsc::channel();
+    let sum_thread = std::thread::spawn(move || {
+        while let Ok(entries) = summary_sub.recv() {
+            if sum_tx.send(entries).is_err() {
+                break;
+            }
+        }
+    });
+    let initial_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(initial_sum.len(), 1);
+    assert_eq!(initial_sum[0].board_id, board);
+    assert_eq!(initial_sum[0].human_unread, 0);
+    assert_eq!(initial_sum[0].unpicked_count, 0);
+    assert_eq!(initial_sum[0].active_members, 2);
+
+    // Open persistent streaming BoardWatchStream on `board`.
+    let snap = client.board_show(board.into(), None, false, false).unwrap();
+    let mut stream_sub =
+        Client::board_watch_stream(&socket, board.into(), snap.live_revision).unwrap();
+    let stream_stop = stream_sub.shutdown_handle().unwrap();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let ev_thread = std::thread::spawn(move || {
+        while let Ok(ev) = stream_sub.recv() {
+            if ev_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    // P2-1: `board status --scope` populates scope + git branch + cwd on BoardMember and emits Members delta.
+    let repo_dir = dir.path().join("fake-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    std::fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/wave-3a-test\n").unwrap();
+    let st_out = Command::new(env!("CARGO_BIN_EXE_retty-daemon"))
+        .current_dir(&repo_dir)
+        .env("RETTY_WORKSPACE_ID", board)
+        .env("RETTY_SESSION_ID", sa.id.to_string())
+        .arg("--socket")
+        .arg(&socket)
+        .args([
+            "board",
+            "status",
+            "--agent",
+            "Alpha Agent",
+            "--task",
+            "Implement streaming",
+            "--scope",
+            "daemon/src/board.rs",
+            "--state",
+            "working",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let reported_member: BoardMember = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(
+        reported_member.scope.as_deref(),
+        Some("daemon/src/board.rs")
+    );
+    assert_eq!(reported_member.branch.as_deref(), Some("wave-3a-test"));
+    assert!(reported_member.cwd.is_some());
+
+    let ev_members = ev_rx.recv_timeout(TIMEOUT).unwrap();
+    match ev_members.event {
+        BoardStreamEvent::Members(members) => {
+            let alpha = members.iter().find(|m| m.handle == "alpha").unwrap();
+            assert_eq!(alpha.scope.as_deref(), Some("daemon/src/board.rs"));
+            assert_eq!(alpha.branch.as_deref(), Some("wave-3a-test"));
+            assert!(alpha.cwd.is_some());
+        }
+        other => panic!("expected Members delta, got {other:?}"),
+    }
+
+    // Park beta on `board wait` so agent-to-agent chatter is picked up immediately.
+    let wait_sock = socket.clone();
+    let beta_wait = std::thread::spawn(move || {
+        let mut c = Client::connect(&wait_sock).unwrap();
+        c.board_wait_for_session(
+            board.into(),
+            BoardWaitRequest {
+                recipient: "beta".into(),
+                epoch: None,
+                after: None,
+                timeout_secs: 5,
+                include_task: false,
+            },
+            Some(sb.id),
+        )
+        .unwrap()
+    });
+    // Wait for Members event showing beta waiting.
+    let ev_beta_wait = ev_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(ev_beta_wait.event, BoardStreamEvent::Members(_)));
+
+    // Agent-to-agent chatter (`alpha -> beta`) must produce ZERO summary traffic on BoardWatchSummary,
+    // while streaming incremental MessageAppended + Receipts on BoardWatchStream!
+    let p_agent = client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "alpha".into(),
+                session_id: Some(sa.id.to_string()),
+                to: vec!["beta".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Agent chatter".into(),
+                body: "Beta is listening.".into(),
+            },
+        )
+        .unwrap();
+    assert!(p_agent.not_waiting_recipients.is_empty());
+    let _ = beta_wait.join().unwrap();
+
+    // Drain incremental events on BoardWatchStream: MessageAppended + Receipts (+ Members when beta exits wait).
+    let mut saw_append = false;
+    let mut saw_receipt = false;
+    for _ in 0..3 {
+        let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        match ev.event {
+            BoardStreamEvent::MessageAppended(m) if m.seq == p_agent.message.seq => {
+                saw_append = true;
+            }
+            BoardStreamEvent::Receipts(r)
+                if r.iter().any(|(seq, _, _)| *seq == p_agent.message.seq) =>
+            {
+                saw_receipt = true;
+            }
+            BoardStreamEvent::Members(_) => {}
+            other => panic!("unexpected event during chatter: {other:?}"),
+        }
+    }
+    assert!(saw_append && saw_receipt);
+
+    // Verify BoardWatchSummary received ZERO frames from agent-to-agent chatter!
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        sum_rx.try_recv().is_err(),
+        "agent-to-agent chatter must emit zero frames on BoardWatchSummary"
+    );
+
+    // P1-3 incremental TaskUpdated + LifecycleChanged + MessageDeleted deltas on the SAME stream!
+    client
+        .board_task(
+            board.into(),
+            BoardTaskOp {
+                to: Vec::new(),
+                remove: false,
+                body: Some("Streamed task".into()),
+                actor: "human".into(),
+                session_id: None,
+                expect_rev: None,
+                lock: None,
+                force: false,
+            },
+        )
+        .unwrap();
+    let ev_task = ev_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        ev_task.event,
+        BoardStreamEvent::TaskUpdated { task: Some(ref t), .. } if t.body == "Streamed task"
+    ));
+
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Pause,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::LifecycleChanged(BoardLifecycle::Paused)
+    ));
+    let paused_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(paused_sum[0].lifecycle, BoardLifecycle::Paused);
+
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::Resume,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::LifecycleChanged(BoardLifecycle::Active)
+    ));
+    let active_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(active_sum[0].lifecycle, BoardLifecycle::Active);
+
+    // `@human` mention immediately pushes human_unread=1 on BoardWatchSummary.
+    let p_human = client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "alpha".into(),
+                session_id: Some(sa.id.to_string()),
+                to: vec!["human".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Need human approval".into(),
+                body: "Please review.".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::MessageAppended(ref m) if m.seq == p_human.message.seq
+    ));
+    let human_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(human_sum[0].human_unread, 1);
+    assert_eq!(human_sum[0].latest_human_seq, p_human.message.seq);
+
+    // Human ack drops human_unread back to 0 on BoardWatchSummary.
+    client
+        .board_ack(board.into(), "human".into(), 0, vec![p_human.message.seq])
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::Receipts(_)
+    ));
+    let acked_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(acked_sum[0].human_unread, 0);
+
+    // P0-2 unpicked escalation: beta is NOT waiting -> after 150ms, unpicked_count becomes 1 on BoardWatchSummary!
+    let p_unpicked = client
+        .board_post(
+            board.into(),
+            BoardPostRequest {
+                from: "alpha".into(),
+                session_id: Some(sa.id.to_string()),
+                to: vec!["beta".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Wake up beta".into(),
+                body: "Unpicked escalation test.".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(p_unpicked.not_waiting_recipients, vec!["beta"]);
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::MessageAppended(ref m) if m.seq == p_unpicked.message.seq
+    ));
+    let esc_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(esc_sum[0].unpicked_count, 1);
+
+    // Deleting the unpicked message emits MessageDeleted delta AND clears unpicked_count on BoardWatchSummary!
+    client
+        .board_control(
+            board.into(),
+            BoardControlOp {
+                action: BoardControlAction::DeleteMessage {
+                    seq: p_unpicked.message.seq,
+                },
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv_timeout(TIMEOUT).unwrap().event,
+        BoardStreamEvent::MessageDeleted(seq) if seq == p_unpicked.message.seq
+    ));
+    let cleared_sum = sum_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(cleared_sum[0].unpicked_count, 0);
+
+    // Cleanup
+    stream_stop.shutdown().unwrap();
+    summary_stop.shutdown().unwrap();
+    let _ = ev_thread.join();
+    let _ = sum_thread.join();
+    client.close(sa.id).unwrap();
+    client.close(sb.id).unwrap();
+    let _ = client.shutdown(true);
+    let _ = daemon_proc.wait();
 }

@@ -34,9 +34,9 @@ pub use board::{
     BoardActivity, BoardChange, BoardControlAction, BoardControlOp, BoardControlResult,
     BoardLifecycle, BoardMember, BoardMemberStatus, BoardMessage, BoardMessageHit,
     BoardMessageView, BoardPostRequest, BoardPostedResult, BoardReadQuery, BoardReadResult,
-    BoardSearchQuery, BoardSearchResult, BoardSearchScope, BoardSnapshot, BoardTask, BoardTaskHit,
-    BoardTaskOp, BoardTaskResult, BoardWaitReason, BoardWaitRequest, BoardWaitResult,
-    render_board_markdown,
+    BoardSearchQuery, BoardSearchResult, BoardSearchScope, BoardSnapshot, BoardStreamEvent,
+    BoardSummaryEntry, BoardTask, BoardTaskHit, BoardTaskOp, BoardTaskResult, BoardWaitReason,
+    BoardWaitRequest, BoardWaitResult, BoardWatchEvent, render_board_markdown,
 };
 pub use handles::{
     DEFAULT_HANDLE_PREFIX, allocate_handle, handle_matches_preferred, normalize_handle,
@@ -45,8 +45,8 @@ pub use handles::{
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{
-    AttachOptions, Attachment, Client, FileSubscription, MuxEvent, MuxReader, MuxWriter,
-    ShutdownHandle,
+    AttachOptions, Attachment, BoardSubscription, BoardSummarySubscription, Client,
+    FileSubscription, MuxEvent, MuxReader, MuxWriter, ShutdownHandle,
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{

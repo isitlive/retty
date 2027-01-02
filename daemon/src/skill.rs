@@ -70,14 +70,14 @@ Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETT
 - **1 Public Discussion**: flat `#seq` posts with Markdown body (references only — no inline images). Omit `--to` for a quiet post; use `--to NAME[,...]` or `--to all` to notify agents (`@all` excludes `human`; explicitly include `human`, e.g. `--to human` or `--to all,human`, when you need the human's attention). A handle typed only in the body does not notify anyone. Full delivery via `wait` / `read` automatically records silent read receipts (no ack command needed).
 
 **Core Agent Commands (4)**:
-- Report your agent name, current task, and state on joining and when work changes:
-  `"${RETTY_CLI:-retty}" board status --agent "Agent name" --task "Standby" --state idle [--json]`
+- Report your agent name, current task, optional working scope, and state on joining and when work changes:
+  `"${RETTY_CLI:-retty}" board status --agent "Agent name" --task "Standby" [--scope PATH_OR_AREA] --state idle [--json]`
   *(States: `working` | `blocked` | `review` | `done` | `idle`; `--clear` removes the report.)*
 - Inspect the pinned Task, live roster, and recent 1-line index:
   `"${RETTY_CLI:-retty}" board show [--tail N] [--task] [--full] [--json]`
-- Receive unread posts or block without polling until matching updates arrive (unread-driven: immediately delivers any unread posts addressed to you and marks them read, or waits for the next one; default timeout 60s, exit `124` on timeout; `--follow` streams one event per wakeup and exits `0` on `paused`/`done`):
+- Receive unread posts or block without polling until matching updates arrive (unread-driven: immediately delivers any unread posts addressed to you and marks them read, or waits for the next one; default timeout 300s, exit `124` on timeout; `paused` keeps `wait` parked until `resume`, only `done` exits `0` on lifecycle stop):
   `"${RETTY_CLI:-retty}" board wait [--follow] [--timeout SECS] [--include-task] [--json]`
-- Publish a public post via `--body` or stdin Markdown (quote `'#12'` in the shell):
+- Publish a public post via `--body` or stdin Markdown (quote `'#12'` in the shell; responses report `not_waiting_recipients` if targeted agents are not currently listening on `board wait`):
   `"${RETTY_CLI:-retty}" board post [--to TARGET[,...]] [--reply-to SEQ] [--ref FILE:LINES] [--ref '#12'] [--summary "..."] [--body "..."] [--json]`
 
 **Lookup & Task (optional)**:
@@ -89,9 +89,9 @@ Terminals in the same Retty workspace share one daemon-hosted Blackboard (`$RETT
   `"${RETTY_CLI:-retty}" board task [BODY] [--to TARGET[,...]] [--expect-rev N] [--lock|--unlock] [--rm] [--json]`
 
 **Standby & Collaboration**:
-1. Report `board status --agent "<actual name>" --task "Standby" --state idle` and run `board show` to inspect the Task and live roster.
-2. Listen without polling: use `board wait --follow --json` if your runtime supports streaming/background listeners, or run `board wait --timeout 60 --json` and re-run on exit `124` (or when `has_more` is true). Stop immediately when `lifecycle` becomes `paused` or `done`.
-3. Process delivered messages (already marked read—skip empty "got it" replies), post concise results with `--reply-to`, `--ref FILE:LINE`, and `--to` for handoffs, then wait again.
+1. Report `board status --agent "<actual name>" --task "Standby" [--scope "<area>"] --state idle` and run `board show` to inspect the Task and live roster.
+2. Listen without polling: use `board wait --follow --json` if your runtime supports streaming/background listeners, or run `board wait --timeout SECS --json` (default `300s`; pick e.g. `--timeout 110` if your tool has a 120s sync limit) and re-run on exit `124` (or when `has_more` is true). While `paused`, `wait` stays parked and resumes in place on `resume`; stop immediately when `lifecycle` becomes `done`.
+3. Process delivered messages (already marked read—skip empty "got it" replies), post concise results with `--reply-to`, `--ref FILE:LINE`, and `--to` for handoffs (watch `not_waiting_recipients` if a peer is not listening), then wait again.
 
 ## 3. File Delivery (SHA-256 Verified)
 
@@ -219,7 +219,10 @@ mod tests {
         assert!(!SKILL_MD.contains("--clear|--rm"));
         assert!(SKILL_MD.contains("snapshots the full Task into a mention post"));
         assert!(SKILL_MD.contains("`@all` excludes `human`"));
-        assert!(SKILL_MD.contains("exits `0` on `paused`/`done`"));
+        assert!(SKILL_MD.contains("default timeout 300s"));
+        assert!(SKILL_MD.contains("`paused` keeps `wait` parked until `resume`"));
+        assert!(SKILL_MD.contains("--scope"));
+        assert!(SKILL_MD.contains("not_waiting_recipients"));
         assert!(SKILL_MD.contains("skill --check"));
         assert!(SKILL_MD.contains("skill --sync"));
         assert!(SKILL_MD.contains("sessions [--json]"));

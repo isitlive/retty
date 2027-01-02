@@ -740,6 +740,74 @@ async fn handle_with_first(
                     Err(error) => Err(error),
                 }
             }
+            Ok(Request::BoardWatchStream { board, revision }) => {
+                use crate::board::BoardStreamEvent;
+                let st = Arc::clone(&state);
+                let id = board.clone();
+                let mut live = match blocking(move || st.boards.subscribe_live(&id)).await {
+                    Ok(rx) => rx,
+                    Err(error) => {
+                        write_response(&mut writer, &Response::error(&error)).await?;
+                        continue;
+                    }
+                };
+                write_response(&mut writer, &Response::Ack).await?;
+                let mut cursor = revision;
+                loop {
+                    let _ = live.borrow_and_update();
+                    let st = Arc::clone(&state);
+                    let id = board.clone();
+                    let events = blocking(move || st.boards.drain_live_events(&id, cursor)).await?;
+                    for mut ev in events {
+                        cursor = ev.revision;
+                        if matches!(ev.event, BoardStreamEvent::Members(_)) {
+                            let sessions = list_all_sessions(&state).await;
+                            let st = Arc::clone(&state);
+                            let id = board.clone();
+                            ev.event = BoardStreamEvent::Members(
+                                blocking(move || Ok(st.boards.collect_members(&id, &sessions)))
+                                    .await?,
+                            );
+                        }
+                        write_response(&mut writer, &Response::BoardWatchEvent(ev)).await?;
+                    }
+                    if live.borrow().0 != cursor {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = reader.read_u8() => return Ok(()),
+                        changed = live.changed() => {
+                            if changed.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Request::BoardWatchSummary) => {
+                let mut updates = state.boards.subscribe_summary();
+                let mut last: Option<Vec<crate::board::BoardSummaryEntry>> = None;
+                loop {
+                    let _ = updates.borrow_and_update();
+                    let sessions = list_all_sessions(&state).await;
+                    let st = Arc::clone(&state);
+                    let current =
+                        blocking(move || Ok(st.boards.collect_summaries(&sessions))).await?;
+                    if last.as_ref() != Some(&current) {
+                        write_response(&mut writer, &Response::BoardSummary(current.clone()))
+                            .await?;
+                        last = Some(current);
+                    }
+                    tokio::select! {
+                        _ = reader.read_u8() => return Ok(()),
+                        changed = updates.changed() => {
+                            if changed.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             Ok(Request::BoardWait {
                 board,
                 wait,
@@ -922,13 +990,36 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         } => {
             let st = state.clone();
             let _guard = state.identities.lock().await;
-            let sessions = if task.to.is_empty() {
+            let sessions = if task.to.is_empty() && task.session_id.is_none() {
                 Vec::new()
             } else {
                 identity_sessions(state).await?
             };
-            let result =
-                blocking(move || st.boards.task_at(&board, expect_epoch, task, &sessions)).await?;
+            verify_session_identity(
+                &board,
+                &task.actor,
+                task.session_id.as_deref(),
+                &sessions,
+                false,
+            )?;
+            let board_for_esc = board.clone();
+            let (result, epoch) = blocking(move || {
+                let res = st.boards.task_at(&board, expect_epoch, task, &sessions)?;
+                let epoch = st.boards.board_epoch(&board);
+                Ok((res, epoch))
+            })
+            .await?;
+            if let Some(seq) = result.posted_seq
+                && !result.not_waiting_recipients.is_empty()
+            {
+                arm_unpicked_escalation(
+                    state,
+                    board_for_esc,
+                    epoch,
+                    seq,
+                    result.not_waiting_recipients.clone(),
+                );
+            }
             Response::BoardTask(result)
         }
         Request::BoardPost {
@@ -939,13 +1030,31 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             let st = state.clone();
             let _guard = state.identities.lock().await;
             let sessions = identity_sessions(state).await?;
-            let result = blocking(move || {
+            verify_session_identity(
+                &board,
+                &post.from,
+                post.session_id.as_deref(),
+                &sessions,
+                false,
+            )?;
+            let board_for_esc = board.clone();
+            let (result, epoch) = blocking(move || {
                 let mut result = st.boards.post_at(&board, expect_epoch, post, &sessions)?;
                 st.boards
                     .annotate_post_roster(&board, &mut result, &sessions);
-                Ok(result)
+                let epoch = st.boards.board_epoch(&board);
+                Ok((result, epoch))
             })
             .await?;
+            if !result.not_waiting_recipients.is_empty() {
+                arm_unpicked_escalation(
+                    state,
+                    board_for_esc,
+                    epoch,
+                    result.message.seq,
+                    result.not_waiting_recipients.clone(),
+                );
+            }
             Response::BoardPosted(result)
         }
         Request::BoardAck {
@@ -968,6 +1077,8 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             board,
             session_id,
             status,
+            scope,
+            branch,
         } => {
             let _guard = state.identities.lock().await;
             let sessions = identity_sessions(state).await?;
@@ -976,6 +1087,11 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 .find(|s| s.id == session_id)
                 .ok_or_else(|| not_found(session_id))?
                 .clone();
+            let cwd = session
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
             let st = state.clone();
             let (board, status, handle) = blocking(move || {
                 let handle =
@@ -997,8 +1113,18 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             }
             let st = state.clone();
             let member = blocking(move || {
-                st.boards
-                    .report_status(&board, session_id, handle, renamed, status)
+                st.boards.report_status(
+                    &board,
+                    session_id,
+                    handle,
+                    renamed,
+                    crate::board::BoardStatusReport {
+                        cwd,
+                        status,
+                        scope,
+                        branch,
+                    },
+                )
             })
             .await?;
             Response::BoardMember(member)
@@ -1012,6 +1138,46 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 .map_err(protocol::invalid)?;
             // A clear/archive cannot race the two phases of publishing a report.
             let _guard = state.identities.lock().await;
+            if control.session_id.is_some() {
+                if matches!(
+                    control.action,
+                    crate::board::BoardControlAction::Clear { .. }
+                        | crate::board::BoardControlAction::DeleteMessage { .. }
+                        | crate::board::BoardControlAction::Archive { .. }
+                        | crate::board::BoardControlAction::DeleteArchive { .. }
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "agent terminals cannot run destructive board operations (clear, delete, archive); ask the human",
+                    ));
+                }
+                if matches!(
+                    control.action,
+                    crate::board::BoardControlAction::SetHandle { .. }
+                ) && !control.actor.eq_ignore_ascii_case("human")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "agent terminals cannot rename handles directly; use `retty board status --agent`",
+                    ));
+                }
+            }
+            let is_set_handle = matches!(
+                control.action,
+                crate::board::BoardControlAction::SetHandle { .. }
+            );
+            let sessions = if is_set_handle || control.session_id.is_some() {
+                identity_sessions(state).await?
+            } else {
+                Vec::new()
+            };
+            verify_session_identity(
+                &board,
+                &control.actor,
+                control.session_id.as_deref(),
+                &sessions,
+                is_set_handle,
+            )?;
             let rename = if let crate::board::BoardControlAction::SetHandle {
                 target_session_id,
                 handle,
@@ -1021,7 +1187,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                     .map_err(|_| protocol::invalid("invalid session ID for rename"))?;
                 *target_session_id = id.to_string();
                 let name = crate::handles::normalize_handle(handle).map_err(protocol::invalid)?;
-                let sessions = identity_sessions(state).await?;
                 let mut members = sessions.iter().filter(|s| {
                     s.status == Status::Running
                         && s.workspace_id.as_deref().unwrap_or("default") == board
@@ -1289,10 +1454,79 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::MuxInterval { .. }
         | Request::BoardWait { .. }
         | Request::BoardWatch { .. }
+        | Request::BoardWatchStream { .. }
+        | Request::BoardWatchSummary
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }
     })
+}
+
+fn verify_session_identity(
+    board: &str,
+    actor: &str,
+    session_id: Option<&str>,
+    sessions: &[crate::SessionInfo],
+    allow_human_set_handle: bool,
+) -> io::Result<()> {
+    let Some(raw) = session_id else {
+        return Ok(());
+    };
+    let normalized = crate::handles::normalize_handle_token(actor).map_err(protocol::invalid)?;
+    if allow_human_set_handle && normalized.eq_ignore_ascii_case("human") {
+        return Ok(());
+    }
+    let Ok(sid) = uuid::Uuid::parse_str(raw.trim()) else {
+        return Ok(());
+    };
+    let Some(session) = sessions.iter().find(|s| {
+        s.id == sid
+            && s.status == Status::Running
+            && s.workspace_id.as_deref().unwrap_or("default") == board
+    }) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session is not an active terminal in this board",
+        ));
+    };
+    let Some(handle) = session.handle.as_deref() else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "terminal session has no assigned board handle",
+        ));
+    };
+    if !handle.eq_ignore_ascii_case(&normalized) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "session identity mismatch: this terminal is '@{handle}', cannot act as '@{normalized}'"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn arm_unpicked_escalation(
+    state: &State,
+    board_id: String,
+    epoch: u64,
+    seq: u64,
+    not_waiting: Vec<String>,
+) {
+    if not_waiting.is_empty() {
+        return;
+    }
+    let delay = state.boards.unpicked_delay();
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = blocking(move || {
+            st.boards
+                .check_unpicked_escalation(&board_id, epoch, seq, &not_waiting);
+            Ok(())
+        })
+        .await;
+    });
 }
 
 async fn holder_sessions(path: &Path) -> io::Result<Vec<crate::SessionInfo>> {

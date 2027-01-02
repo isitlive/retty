@@ -13,14 +13,14 @@ use std::io::{self, Error, ErrorKind, IsTerminal, Read, Write};
 use std::path::Path;
 
 pub(crate) const BOARD_HELP: &str = "Workspace Blackboard (`retty board <subcommand>`):
-  retty board status (--agent NAME --task TEXT [--state working|blocked|review|done|idle] | --clear)
+  retty board status (--agent NAME --task TEXT [--scope PATH] [--state working|blocked|review|done|idle] | --clear)
                      [--board ID] [--json]
-                                   report this live terminal's agent and task without posting a message
+                                   report this live terminal's agent, task, and optional scope without posting a message
   retty board show [--board ID] [--archive ID] [--tail N] [--task] [--full] [--json]
                                    show pinned task, online members, and recent message index (live or archived)
   retty board wait [--for NAME] [--after SEQ] [--timeout SECS] [--include-task] [-f|--follow]
                    [--board ID] [--json]
-                                   deliver unread posts (for agents) or block until updates arrive; delivered posts are marked read for agents (exit 124 on timeout; --follow streams)
+                                   deliver unread posts (for agents) or block until updates arrive; delivered posts are marked read for agents (default 300s, exit 124 on timeout; paused parks until resume, --follow stops on done)
   retty board post [--to NAME[,...]] [--from NAME] [--reply-to SEQ] [--ref PATH:LINE|#SEQ]...
                    [--summary TEXT] [--body TEXT | --file PATH] [--board ID] [--json]
                                    publish a public post, optionally notifying @NAME or @all (all agents; include human to notify human)
@@ -186,6 +186,109 @@ fn env_session_id() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn resolve_actor_with_pty_lock(
+    client: &mut Client,
+    from: Option<String>,
+    default_human: bool,
+) -> io::Result<String> {
+    let live = resolve_live_identity(client);
+    if env_session_id().is_some() {
+        if let Some(requested) = from {
+            match live.as_deref() {
+                Some(actual) if actual.eq_ignore_ascii_case(&requested) => {
+                    return Ok(actual.to_owned());
+                }
+                Some(actual) => {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "cannot override --from to '@{requested}' inside a Retty terminal (locked to '@{actual}')"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "cannot override --from to '@{requested}' when RETTY_SESSION_ID does not match an active terminal"
+                        ),
+                    ));
+                }
+            }
+        }
+    } else if let Some(requested) = from {
+        return Ok(requested);
+    }
+    if let Some(identity) = live {
+        return Ok(identity);
+    }
+    if default_human {
+        Ok("human".to_owned())
+    } else {
+        Err(invalid(
+            "missing --from NAME (or run inside a Retty terminal / set RETTY_HANDLE)",
+        ))
+    }
+}
+
+/// Cheaply reads `.git/HEAD` (walking parent directories, supporting worktree `.git` files)
+/// without spawning a `git` subprocess.
+fn detect_git_branch(start: &Path) -> Option<String> {
+    const MAX_ANCESTORS: usize = 32;
+    const MAX_HEAD_BYTES: usize = 4096;
+    for dir in start.ancestors().take(MAX_ANCESTORS) {
+        let dot_git = dir.join(".git");
+        let meta = match fs::metadata(&dot_git) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let head_path = if meta.is_dir() {
+            dot_git.join("HEAD")
+        } else if meta.is_file() {
+            if meta.len() > MAX_HEAD_BYTES as u64 {
+                return None;
+            }
+            let content = fs::read_to_string(&dot_git).ok()?;
+            let raw_dir = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            if raw_dir.is_empty() {
+                return None;
+            }
+            let gitdir = Path::new(raw_dir);
+            let resolved = if gitdir.is_absolute() {
+                gitdir.to_path_buf()
+            } else {
+                dir.join(gitdir)
+            };
+            resolved.join("HEAD")
+        } else {
+            continue;
+        };
+        let head_meta = fs::metadata(&head_path).ok()?;
+        if !head_meta.is_file() || head_meta.len() > MAX_HEAD_BYTES as u64 {
+            return None;
+        }
+        let head = fs::read_to_string(&head_path).ok()?;
+        let trimmed = head.trim();
+        let branch = if let Some(b) = trimmed.strip_prefix("ref: refs/heads/") {
+            b.trim().to_owned()
+        } else if let Some(r) = trimmed.strip_prefix("ref: ") {
+            r.trim().to_owned()
+        } else if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            trimmed[..trimmed.len().min(8)].to_owned()
+        } else {
+            return None;
+        };
+        if !branch.is_empty() && branch.len() <= 128 && !branch.chars().any(char::is_control) {
+            return Some(branch);
+        }
+        return None;
+    }
+    None
 }
 
 fn read_body_from_file(path: &Path) -> io::Result<String> {
@@ -376,6 +479,7 @@ fn write_export_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn format_member(member: &BoardMember) -> String {
+    use std::fmt::Write as _;
     let presence = match (member.online, member.waiting) {
         (true, true) => "online, listening",
         (true, false) => "online",
@@ -384,7 +488,6 @@ fn format_member(member: &BoardMember) -> String {
     };
     let mut line = format!("@{} ({presence})", member.handle);
     if let Some(status) = &member.status {
-        use std::fmt::Write as _;
         let _ = write!(
             line,
             "  {} [{}]  {}",
@@ -392,6 +495,14 @@ fn format_member(member: &BoardMember) -> String {
             status.state.as_str(),
             status.task
         );
+    }
+    if let Some(scope) = member.scope.as_deref() {
+        let _ = write!(line, "  scope:{scope}");
+    } else if let Some(cwd) = member.cwd.as_deref() {
+        let _ = write!(line, "  cwd:{cwd}");
+    }
+    if let Some(branch) = member.branch.as_deref() {
+        let _ = write!(line, "  branch:{branch}");
     }
     line
 }
@@ -534,6 +645,31 @@ fn print_unknown_recipients_warning(unknown: &[String], active: &[String]) {
         unknown.join(", "),
         roster
     );
+}
+
+fn print_not_waiting_recipients_warning(not_waiting: &[String], waiting: &[String]) {
+    if not_waiting.is_empty() {
+        return;
+    }
+    let targets = not_waiting
+        .iter()
+        .map(|h| format!("@{h}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if waiting.is_empty() {
+        println!(
+            "warning: recipient(s) currently not listening on `board wait`: {targets} (no members listening)"
+        );
+    } else {
+        let listeners = waiting
+            .iter()
+            .map(|h| format!("@{h}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "warning: recipient(s) currently not listening on `board wait`: {targets} (listening: {listeners})"
+        );
+    }
 }
 
 fn print_wait_result(
@@ -704,20 +840,22 @@ pub(crate) fn run_board_cli(
             Ok(0)
         }
         "status" => {
-            let (mut board, mut agent, mut task, mut state) = (None, None, None, None);
+            let (mut board, mut agent, mut task, mut scope, mut state) =
+                (None, None, None, None, None);
             let (mut clear, mut json) = (false, false);
             while let Some(arg) = args.next() {
                 let key = arg.to_string_lossy();
                 match key.as_ref() {
                     "-h" | "--help" => {
                         println!(
-                            "usage: retty board status (--agent NAME --task TEXT [--state working|blocked|review|done|idle] | --clear) [--board ID] [--json]"
+                            "usage: retty board status (--agent NAME --task TEXT [--scope PATH] [--state working|blocked|review|done|idle] | --clear) [--board ID] [--json]"
                         );
                         return Ok(0);
                     }
                     "--board" => board = Some(next_str(&mut args, "--board")?),
                     "--agent" => agent = Some(next_str(&mut args, "--agent")?),
                     "--task" => task = Some(next_str(&mut args, "--task")?),
+                    "--scope" => scope = Some(next_str(&mut args, "--scope")?),
                     "--state" => {
                         state = Some(match next_str(&mut args, "--state")?.as_str() {
                             "working" => BoardActivity::Working,
@@ -737,13 +875,13 @@ pub(crate) fn run_board_cli(
                     _ => return Err(invalid(format!("unknown option for `board status`: {key}"))),
                 }
             }
-            let status = if clear {
-                if agent.is_some() || task.is_some() || state.is_some() {
+            let (status, scope, branch) = if clear {
+                if agent.is_some() || task.is_some() || scope.is_some() || state.is_some() {
                     return Err(invalid(
-                        "--clear cannot be combined with --agent, --task or --state",
+                        "--clear cannot be combined with --agent, --task, --scope or --state",
                     ));
                 }
-                None
+                (None, None, None)
             } else {
                 let report = BoardMemberStatus {
                     agent: agent.ok_or_else(|| invalid("missing --agent NAME"))?,
@@ -751,7 +889,11 @@ pub(crate) fn run_board_cli(
                     state: state.unwrap_or_default(),
                 };
                 report.validate()?;
-                Some(report)
+                let branch = std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| detect_git_branch(&cwd));
+                crate::board::validate_member_context(scope.as_deref(), branch.as_deref())?;
+                (Some(report), scope, branch)
             };
             let id = env_session_id()
                 .and_then(|value| uuid::Uuid::parse_str(&value).ok())
@@ -760,7 +902,7 @@ pub(crate) fn run_board_cli(
                 })?;
             let board = resolve_board_id(board)?;
             let mut client = connect()?;
-            let member = client.board_status(board, id, status)?;
+            let member = client.board_status_with_context(board, id, status, scope, branch)?;
             if json {
                 println!("{}", serde_json::to_string(&member)?);
             } else {
@@ -896,10 +1038,14 @@ pub(crate) fn run_board_cli(
                     "provide BODY as an argument, via --file PATH, via stdin, or pass --rm",
                 ));
             };
+            if force && env_session_id().is_some() {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "agent terminals cannot use --force on the task; ask the human",
+                ));
+            }
             let mut client = connect()?;
-            let actor = from
-                .or_else(|| resolve_live_identity(&mut client))
-                .unwrap_or_else(|| "human".to_owned());
+            let actor = resolve_actor_with_pty_lock(&mut client, from, true)?;
             let board_id = resolve_board_id(board)?;
             let res = client.board_task_at(
                 board_id,
@@ -927,6 +1073,10 @@ pub(crate) fn run_board_cli(
                     println!("saved task (rev {}{lock_tag})", task.rev);
                 }
                 print_unknown_recipients_warning(&res.unknown_recipients, &res.active_members);
+                print_not_waiting_recipients_warning(
+                    &res.not_waiting_recipients,
+                    &res.waiting_members,
+                );
             }
             Ok(0)
         }
@@ -1298,13 +1448,7 @@ pub(crate) fn run_board_cli(
                 return Err(invalid("pass either --body or --file, not both"));
             }
             let mut client = connect()?;
-            let from = from
-                .or_else(|| resolve_live_identity(&mut client))
-                .ok_or_else(|| {
-                    invalid(
-                        "missing --from NAME (or run inside a Retty terminal / set RETTY_HANDLE)",
-                    )
-                })?;
+            let from = resolve_actor_with_pty_lock(&mut client, from, false)?;
             let resolved_body = if let Some(path) = file {
                 read_body_from_file(Path::new(&path))?
             } else if let Some(inline) = body {
@@ -1349,6 +1493,10 @@ pub(crate) fn run_board_cli(
                     println!("note: board is currently paused");
                 }
                 print_unknown_recipients_warning(&res.unknown_recipients, &res.active_members);
+                print_not_waiting_recipients_warning(
+                    &res.not_waiting_recipients,
+                    &res.waiting_members,
+                );
             }
             Ok(0)
         }
@@ -1435,7 +1583,7 @@ pub(crate) fn run_board_cli(
                         };
                     }
                     if res.reason == BoardWaitReason::Timeout {
-                        if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                        if res.lifecycle == BoardLifecycle::Done {
                             return Ok(0);
                         }
                         continue;
@@ -1446,7 +1594,7 @@ pub(crate) fn run_board_cli(
                         }
                         return Err(err);
                     }
-                    if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                    if res.lifecycle == BoardLifecycle::Done {
                         return Ok(0);
                     }
                 }
@@ -1632,6 +1780,12 @@ pub(crate) fn run_board_cli(
                     "`board archive --delete` cannot be combined with --label or --keep-locked",
                 ));
             }
+            if env_session_id().is_some() && matches!(action, "clear" | "delete" | "archive") {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("agent terminals cannot run `retty board {action}`; ask the human"),
+                ));
+            }
             let ctrl_action = match action {
                 "pause" => BoardControlAction::Pause,
                 "resume" => BoardControlAction::Resume,
@@ -1650,11 +1804,10 @@ pub(crate) fn run_board_cli(
                 }
                 _ => unreachable!(),
             };
-            let actor = from
-                .or_else(env_agent_name)
-                .unwrap_or_else(|| "human".to_owned());
+            let mut client = connect()?;
+            let actor = resolve_actor_with_pty_lock(&mut client, from, true)?;
             let board_id = resolve_board_id(board)?;
-            let res = connect()?.board_control(
+            let res = client.board_control(
                 board_id,
                 BoardControlOp {
                     action: ctrl_action,
@@ -1718,12 +1871,7 @@ pub(crate) fn run_board_cli(
             let snap = client.board_show(board_id.clone(), tail, false, true)?;
             print_snapshot(&snap, true, false);
             io::stdout().flush()?;
-            if !follow
-                || matches!(
-                    snap.lifecycle,
-                    BoardLifecycle::Paused | BoardLifecycle::Done
-                )
-            {
+            if !follow || snap.lifecycle == BoardLifecycle::Done {
                 return Ok(0);
             }
             let mut cursor = snap.latest_seq;
@@ -1742,7 +1890,7 @@ pub(crate) fn run_board_cli(
                 )?;
                 if res.reason == BoardWaitReason::Timeout {
                     last_epoch = res.epoch;
-                    if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                    if res.lifecycle == BoardLifecycle::Done {
                         break;
                     }
                     continue;
@@ -1777,7 +1925,7 @@ pub(crate) fn run_board_cli(
                     last_lifecycle = res.lifecycle;
                 }
                 io::stdout().flush()?;
-                if matches!(res.lifecycle, BoardLifecycle::Paused | BoardLifecycle::Done) {
+                if res.lifecycle == BoardLifecycle::Done {
                     break;
                 }
             }
@@ -1786,5 +1934,46 @@ pub(crate) fn run_board_cli(
         other => Err(invalid(format!(
             "unknown `retty board` subcommand: {other}\n\n{BOARD_HELP}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_git_branch_reads_standard_worktree_and_detached_head() {
+        // Standard .git directory
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(
+            dir.path().join(".git/HEAD"),
+            "ref: refs/heads/feat/wave-3a\n",
+        )
+        .unwrap();
+        assert_eq!(detect_git_branch(&nested).as_deref(), Some("feat/wave-3a"));
+
+        // Detached HEAD returns short 8-char SHA
+        fs::write(
+            dir.path().join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(detect_git_branch(&nested).as_deref(), Some("01234567"));
+
+        // Git worktree `.git` file pointing to external gitdir
+        let wt = tempfile::tempdir().unwrap();
+        let gitdir = tempfile::tempdir().unwrap();
+        fs::write(gitdir.path().join("HEAD"), "ref: refs/heads/swarm-branch\n").unwrap();
+        fs::write(
+            wt.path().join(".git"),
+            format!("gitdir: {}\n", gitdir.path().display()),
+        )
+        .unwrap();
+        let sub = wt.path().join("daemon/src");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(detect_git_branch(&sub).as_deref(), Some("swarm-branch"));
     }
 }

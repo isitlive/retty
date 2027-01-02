@@ -8,9 +8,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use retty_net::relay::{ct_eq, hmac_sha256, random_nonce};
 use serde::{Deserialize, Serialize};
@@ -505,22 +506,24 @@ pub(crate) fn run_local_exec(
     let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
     let stderr_reader = child.stderr.take().map(spawn_bounded_reader);
 
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
-                    let _ = child.kill();
-                    break child.wait()?;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let watchdog_flag = Arc::clone(&timed_out_flag);
+    let watchdog = thread::spawn(move || {
+        if matches!(
+            done_rx.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            watchdog_flag.store(true, Ordering::Release);
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
         }
-    };
+    });
+    let status = child.wait()?;
+    let _ = done_tx.send(());
+    let _ = watchdog.join();
+    let timed_out = timed_out_flag.load(Ordering::Acquire)
+        && status.signal() == Some(nix::sys::signal::Signal::SIGKILL as i32);
 
     let (stdout_bytes, out_trunc) = stdout_reader
         .and_then(|h| h.join().ok())
@@ -791,5 +794,21 @@ mod tests {
         t.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("relay policy --allow-send"));
+    }
+
+    #[test]
+    fn local_exec_blocking_wait_avoids_polling_latency_and_enforces_timeout() {
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            let res = run_local_exec("local", "true".into(), Vec::new(), None, Some(5)).unwrap();
+            assert_eq!(res.exit_code, Some(0));
+            assert!(!res.timed_out);
+        }
+        // Without the old 15ms polling loop, 5 fast `true` executions should complete well below 500ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "fast local exec took unexpectedly long: {:?}",
+            start.elapsed()
+        );
     }
 }

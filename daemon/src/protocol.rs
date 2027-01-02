@@ -591,17 +591,28 @@ pub(crate) enum Request {
         session_id: Option<SessionId>,
         wait: crate::board::BoardWaitRequest,
     },
-    /// Protocol 23: report activity and allocate a session name on first self-identification.
+    /// Protocol 23+: report activity and allocate a session name on first self-identification.
     BoardStatus {
         board: String,
         session_id: SessionId,
         status: Option<crate::board::BoardMemberStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     /// A desktop observer never registers as a message recipient.
     BoardWatch {
         board: String,
         revision: u64,
     },
+    /// Protocol 24: persistent streaming watch emitting incremental `BoardWatchEvent` deltas.
+    BoardWatchStream {
+        board: String,
+        revision: u64,
+    },
+    /// Protocol 24: host-wide streaming summary for `@human` unread & unpicked alerts.
+    BoardWatchSummary,
     BoardAck {
         board: String,
         session_id: Option<SessionId>,
@@ -743,6 +754,8 @@ pub(crate) enum Response {
     BoardMember(crate::board::BoardMember),
     BoardAck(Vec<u64>),
     BoardChange(crate::board::BoardChange),
+    BoardWatchEvent(crate::board::BoardWatchEvent),
+    BoardSummary(Vec<crate::board::BoardSummaryEntry>),
     BoardControl(crate::board::BoardControlResult),
     Ack,
     Error { code: ErrorCode, message: String },

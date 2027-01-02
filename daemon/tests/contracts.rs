@@ -390,7 +390,8 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
         Some(assigned)
     );
 
-    // Pause immediately wakes blocked waiters with LifecycleChanged.
+    // Pause keeps blocked waiters parked (preserving waiting status) and queues posts;
+    // Resume wakes the parked waiter in place with queued posts; only Done exits with LifecycleChanged.
     let cursor2 = task_res.latest_seq;
     let wait_sock = daemon.socket.clone();
     let pause_waiter = thread::spawn(move || {
@@ -419,9 +420,93 @@ fn daemon_blackboard_safety_corruption_isolation_and_wakeup_contracts() {
             },
         )
         .unwrap();
-    let paused = pause_waiter.join().unwrap();
-    assert_eq!(paused.reason, BoardWaitReason::LifecycleChanged);
-    assert_eq!(paused.lifecycle, BoardLifecycle::Paused);
+    // Posts while paused stay queued without waking the parked waiter.
+    let queued = client
+        .board_post(
+            "ws-alpha".into(),
+            BoardPostRequest {
+                from: "human".into(),
+                session_id: None,
+                to: vec!["claude".into()],
+                reply_to: None,
+                refs: Vec::new(),
+                summary: "Queued while paused".into(),
+                body: "Deliver after resume.".into(),
+            },
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !pause_waiter.is_finished(),
+        "paused board must keep waiter parked until resume or done"
+    );
+    // Timeout while paused returns Timeout (not LifecycleChanged) with lifecycle=Paused.
+    let paused_poll = client
+        .board_wait(
+            "ws-alpha".into(),
+            BoardWaitRequest {
+                recipient: "claude".into(),
+                epoch: None,
+                after: Some(cursor2),
+                timeout_secs: 0,
+                include_task: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(paused_poll.reason, BoardWaitReason::Timeout);
+    assert_eq!(paused_poll.lifecycle, BoardLifecycle::Paused);
+    assert!(paused_poll.messages.is_empty());
+
+    // Resume wakes the parked waiter in place with the queued post.
+    client
+        .board_control(
+            "ws-alpha".into(),
+            BoardControlOp {
+                action: BoardControlAction::Resume,
+                actor: "human".into(),
+                session_id: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let resumed = pause_waiter.join().unwrap();
+    assert_eq!(resumed.reason, BoardWaitReason::Messages);
+    assert_eq!(resumed.lifecycle, BoardLifecycle::Active);
+    assert_eq!(resumed.messages.len(), 1);
+    assert_eq!(resumed.messages[0].seq, queued.message.seq);
+
+    // Done exits a parked waiter immediately with LifecycleChanged.
+    let cursor3 = resumed.latest_seq;
+    let wait_sock = daemon.socket.clone();
+    let done_waiter = thread::spawn(move || {
+        let mut c = Client::connect(&wait_sock).unwrap();
+        c.board_wait(
+            "ws-alpha".into(),
+            BoardWaitRequest {
+                recipient: "claude".into(),
+                epoch: None,
+                after: Some(cursor3),
+                timeout_secs: 10,
+                include_task: false,
+            },
+        )
+        .unwrap()
+    });
+    thread::sleep(Duration::from_millis(80));
+    client
+        .board_control(
+            "ws-alpha".into(),
+            BoardControlOp {
+                action: BoardControlAction::Done,
+                actor: "human".into(),
+                session_id: None,
+                reason: Some("round complete".into()),
+            },
+        )
+        .unwrap();
+    let done = done_waiter.join().unwrap();
+    assert_eq!(done.reason, BoardWaitReason::LifecycleChanged);
+    assert_eq!(done.lifecycle, BoardLifecycle::Done);
 
     // Sibling board stays unaffected and active.
     let beta = client
