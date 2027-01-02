@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(all(test, unix))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rune::Waker;
@@ -18,10 +21,11 @@ pub const INITIAL_COLS: u16 = 100;
 /// shared prevents a bank of busy background tabs from multiplying frame time.
 const FRAME_DRAIN_BYTE_BUDGET: usize = 32 * 1024;
 /// No single visible terminal may consume the whole frame's parsing budget.
+#[cfg(all(test, unix))]
 const VISIBLE_DRAIN_BYTE_BUDGET: usize = 16 * 1024;
 /// Background terminals still make progress, but yield most throughput to the foreground.
+#[cfg(all(test, unix))]
 const HIDDEN_DRAIN_BYTE_BUDGET: usize = 2 * 1024;
-const EVENT_CHANNEL_CAP: usize = 64;
 
 /// Remaining terminal parsing work for one UI pass.
 pub(crate) struct DrainBudget {
@@ -388,11 +392,122 @@ fn parser(rows: u16, cols: u16, scrollback: usize) -> retty_vt::Parser<Tracker> 
     )
 }
 
+#[cfg(all(test, unix))]
 enum Event {
     Output(Vec<u8>),
-    #[cfg(all(test, unix))]
     Frame(Box<retty_daemon::Frame>),
-    Ended(SessionStatus),
+}
+
+/// Maximum buffered raw PTY bytes waiting for the background parser thread before
+/// applying backpressure to the PTY reader thread.
+const DIRECT_RAW_QUEUE_CAP: usize = 512 * 1024;
+
+enum CatchupOp {
+    Chunk(Vec<u8>),
+    Resize(NonZeroU16, NonZeroU16),
+    SetScrollback(usize),
+    ClearHistory,
+    SetPalette(crate::queries::Colors),
+}
+
+fn apply_direct_op(
+    parser: &mut retty_vt::Parser<Tracker>,
+    op: &CatchupOp,
+    keep_replies: bool,
+) -> Vec<u8> {
+    match op {
+        CatchupOp::Chunk(bytes) => {
+            let cur_scroll = parser.screen().scrollback();
+            let previous_history = (cur_scroll != 0).then(|| parser.screen().scrollback_len());
+            crate::queries::Replies::process(parser, bytes, |e| &mut e.replies);
+            let replies = parser.callbacks_mut().replies.take();
+            if let Some(previous) = previous_history {
+                let added = parser.screen().scrollback_len().saturating_sub(previous);
+                if added != 0 {
+                    parser.screen_mut().set_scrollback(cur_scroll + added);
+                }
+            }
+            if keep_replies { replies } else { Vec::new() }
+        }
+        CatchupOp::Resize(rows, cols) => {
+            let cols_changed = parser.screen().size().1 != *cols;
+            parser.callbacks_mut().replies.release();
+            if cols_changed {
+                parser.callbacks_mut().shell = Default::default();
+            }
+            parser.set_size(*rows, *cols);
+            Vec::new()
+        }
+        CatchupOp::SetScrollback(rows) => {
+            parser.screen_mut().set_scrollback(*rows);
+            Vec::new()
+        }
+        CatchupOp::ClearHistory => {
+            let (screen, tracker) = parser.screen_and_callbacks_mut();
+            tracker.shell.clear_history(screen);
+            #[cfg(unix)]
+            tracker
+                .graphics
+                .scroll(false, screen.scrollback_len() as i32);
+            screen.clear_scrollback();
+            tracker.links.clear(screen);
+            Vec::new()
+        }
+        CatchupOp::SetPalette(colors) => {
+            let (screen, tracker) = parser.screen_and_callbacks_mut();
+            tracker.replies.set_colors(screen, *colors);
+            let replies = tracker.replies.take();
+            if keep_replies { replies } else { Vec::new() }
+        }
+    }
+}
+
+/// Shared state between the UI thread, the PTY reader thread, and the background
+/// Direct PTY VT parser thread.
+///
+/// Maintains a strict 3-state invariant between `TerminalSession::parser` (UI)
+/// and `DirectBg::parser` (background): `pending_catchup` and `since_last_swap`
+/// are never both non-empty, so swapping parsers on `drain_output_within` is an
+/// O(1) pointer swap while keeping full scrollback, OSC state, and row generations
+/// 100% identical to synchronous parsing.
+struct DirectBg {
+    /// Background parser (temporarily `None` only while the parser thread is
+    /// processing a single <=16 KiB slice without holding the mutex).
+    parser: Option<retty_vt::Parser<Tracker>>,
+    /// Ops already applied to the UI parser that must be replayed onto `bg.parser`
+    /// before it parses any new `raw_chunks`.
+    pending_catchup: VecDeque<CatchupOp>,
+    /// Ops applied to `bg.parser` since the last swap, handed to `pending_catchup`
+    /// when the UI swaps parsers.
+    since_last_swap: VecDeque<CatchupOp>,
+    /// Raw PTY chunks waiting for the background parser thread.
+    raw_chunks: VecDeque<Vec<u8>>,
+    raw_bytes: usize,
+    /// True once `bg.parser` has parsed new PTY output since the last swap.
+    ready_to_swap: bool,
+    /// Set by the reader thread on EOF/error.
+    reader_eof: bool,
+    /// Set by the parser thread once `raw_chunks` is drained after `reader_eof`.
+    ended_published: bool,
+    ended: Option<SessionStatus>,
+    /// Set by the UI thread while waiting for `parser.is_some()`.
+    ui_waiting: bool,
+    /// Non-blocking handoff flag: asks the parser thread to pause before starting
+    /// the next `LiveChunk` so the UI's next `sync_direct_pty` swaps immediately
+    /// without blocking or starving under a continuous PTY flood.
+    ui_wants_swap: bool,
+    /// Set on `Drop` so both background threads exit cleanly.
+    closed: bool,
+}
+
+struct DirectShared {
+    bg: Mutex<DirectBg>,
+    /// Wakes the background parser thread when catchup ops, raw chunks, EOF, or close arrive.
+    parse_cond: Condvar,
+    /// Wakes the PTY reader thread when raw queue drains below `DIRECT_RAW_QUEUE_CAP` or closes.
+    read_cond: Condvar,
+    /// Wakes the UI thread if it arrived during a <=16 KiB background parse slice.
+    ui_cond: Condvar,
 }
 
 struct DirectPty {
@@ -400,6 +515,29 @@ struct DirectPty {
     child: Box<dyn Child + Send + Sync>,
     input: mpsc::Sender<(Vec<u8>, Option<Arc<()>>)>,
     reply_slots: Arc<()>,
+    shared: Arc<DirectShared>,
+    /// Coalesces parser-thread wakeups so bursts of PTY chunks trigger one UI wake.
+    wake_pending: Arc<AtomicBool>,
+    /// Monotonic counter incremented by the parser thread after each parsed batch or EOF.
+    dirty_gen: Arc<AtomicU64>,
+    /// Last `dirty_gen` observed by the UI thread.
+    synced_gen: u64,
+}
+
+impl DirectPty {
+    fn lock_with_parser(&self) -> std::sync::MutexGuard<'_, DirectBg> {
+        let mut bg = self.shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+        while bg.parser.is_none() && !bg.closed {
+            bg.ui_waiting = true;
+            bg = self
+                .shared
+                .ui_cond
+                .wait(bg)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        bg.ui_waiting = false;
+        bg
+    }
 }
 
 #[cfg(unix)]
@@ -432,10 +570,13 @@ pub struct TerminalSession {
     pub shell_name: String,
     parser: retty_vt::Parser<Tracker>,
     backend: Backend,
+    #[cfg(all(test, unix))]
     events: mpsc::Receiver<Event>,
     /// A read is split at an arbitrary byte offset when it exceeds a drain budget.
     /// retty_vt is incremental, so this does not align or discard control sequences.
+    #[cfg(all(test, unix))]
     pending_output: Option<(Vec<u8>, usize)>,
+    #[cfg(all(test, unix))]
     queued_output: Arc<AtomicUsize>,
     input_version: std::cell::Cell<u64>,
     pending_input: std::cell::Cell<usize>,
@@ -626,39 +767,177 @@ impl TerminalSession {
             .master
             .take_writer()
             .map_err(|error| tr!("terminal.write", error = error))?;
-        let (event_tx, events) = mpsc::sync_channel::<Event>(EVENT_CHANNEL_CAP);
+        #[cfg(all(test, unix))]
+        let (_event_tx, events) = mpsc::sync_channel::<Event>(1);
         let (input, input_rx) = mpsc::channel::<(Vec<u8>, Option<Arc<()>>)>();
+        #[cfg(all(test, unix))]
         let queued_output = Arc::new(AtomicUsize::new(0));
-        let output_pending = Arc::clone(&queued_output);
+        let reply_slots = Arc::new(());
+        let shared = Arc::new(DirectShared {
+            bg: Mutex::new(DirectBg {
+                parser: Some(parser(INITIAL_ROWS, INITIAL_COLS, scrollback)),
+                pending_catchup: VecDeque::new(),
+                since_last_swap: VecDeque::new(),
+                raw_chunks: VecDeque::new(),
+                raw_bytes: 0,
+                ready_to_swap: false,
+                reader_eof: false,
+                ended_published: false,
+                ended: None,
+                ui_waiting: false,
+                ui_wants_swap: false,
+                closed: false,
+            }),
+            parse_cond: Condvar::new(),
+            read_cond: Condvar::new(),
+            ui_cond: Condvar::new(),
+        });
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let dirty_gen = Arc::new(AtomicU64::new(0));
 
-        let output_wake = Arc::clone(&wake_slot);
+        let read_shared = Arc::clone(&shared);
+        #[cfg(all(test, unix))]
+        let read_queued = Arc::clone(&queued_output);
         std::thread::Builder::new()
             .name(format!("retty-pty-read-{id}"))
             .spawn(move || {
-                let mut buffer = [0_u8; 64 * 1024];
+                let mut buffer = [0_u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
-                            output_pending.fetch_add(count, Ordering::Relaxed);
-                            if event_tx
-                                .send(Event::Output(buffer[..count].to_vec()))
-                                .is_err()
-                            {
-                                output_pending.fetch_sub(count, Ordering::Relaxed);
+                            let mut bg = read_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                            while bg.raw_bytes >= DIRECT_RAW_QUEUE_CAP && !bg.closed {
+                                bg = read_shared
+                                    .read_cond
+                                    .wait(bg)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            if bg.closed {
                                 return;
                             }
-                            wake(&output_wake);
+                            bg.raw_bytes += count;
+                            bg.raw_chunks.push_back(buffer[..count].to_vec());
+                            #[cfg(all(test, unix))]
+                            read_queued.fetch_add(count, Ordering::Relaxed);
+                            read_shared.parse_cond.notify_one();
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
-                // The exit code is collected from the child handle on the UI side.
-                let _ = event_tx.send(Event::Ended(SessionStatus::Exited(None)));
-                wake(&output_wake);
+                let mut bg = read_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                bg.reader_eof = true;
+                read_shared.parse_cond.notify_one();
             })
             .map_err(|error| tr!("terminal.readThread", error = error))?;
+
+        let parse_shared = Arc::clone(&shared);
+        let parse_wake = Arc::clone(&wake_slot);
+        let parse_wake_pending = Arc::clone(&wake_pending);
+        let parse_dirty_gen = Arc::clone(&dirty_gen);
+        let parse_reply_slots = Arc::clone(&reply_slots);
+        let parse_input = input.clone();
+        #[cfg(all(test, unix))]
+        let parse_queued = Arc::clone(&queued_output);
+        std::thread::Builder::new()
+            .name(format!("retty-pty-parse-{id}"))
+            .spawn(move || {
+                loop {
+                    enum Work {
+                        Catchup(CatchupOp, retty_vt::Parser<Tracker>),
+                        LiveChunk(Vec<u8>, retty_vt::Parser<Tracker>),
+                        PublishEof,
+                        Exit,
+                    }
+
+                    let work = {
+                        let mut bg = parse_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if bg.closed {
+                                break Work::Exit;
+                            }
+                            if bg.parser.is_some() {
+                                if let Some(op) = bg.pending_catchup.pop_front() {
+                                    let p = bg.parser.take().unwrap();
+                                    break Work::Catchup(op, p);
+                                }
+                                if !bg.ui_wants_swap
+                                    && let Some(chunk) = bg.raw_chunks.pop_front()
+                                {
+                                    bg.raw_bytes = bg.raw_bytes.saturating_sub(chunk.len());
+                                    if bg.raw_bytes < DIRECT_RAW_QUEUE_CAP {
+                                        parse_shared.read_cond.notify_one();
+                                    }
+                                    let p = bg.parser.take().unwrap();
+                                    break Work::LiveChunk(chunk, p);
+                                }
+                                if !bg.ui_wants_swap
+                                    && bg.raw_chunks.is_empty()
+                                    && bg.reader_eof
+                                    && !bg.ended_published
+                                {
+                                    bg.ended_published = true;
+                                    bg.ended = Some(SessionStatus::Exited(None));
+                                    break Work::PublishEof;
+                                }
+                            }
+                            bg = parse_shared
+                                .parse_cond
+                                .wait(bg)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    match work {
+                        Work::Exit => return,
+                        Work::Catchup(op, mut p) => {
+                            let _ = apply_direct_op(&mut p, &op, false);
+                            let mut bg = parse_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                            bg.parser = Some(p);
+                            if bg.ui_waiting {
+                                parse_shared.ui_cond.notify_one();
+                            }
+                        }
+                        Work::LiveChunk(chunk, mut p) => {
+                            let chunk_len = chunk.len();
+                            let op = CatchupOp::Chunk(chunk);
+                            let replies = apply_direct_op(&mut p, &op, true);
+                            #[cfg(all(test, unix))]
+                            parse_queued.fetch_sub(chunk_len, Ordering::Relaxed);
+                            let _ = chunk_len;
+                            if !replies.is_empty() && Arc::strong_count(&parse_reply_slots) <= 16 {
+                                let _ = parse_input
+                                    .send((replies, Some(Arc::clone(&parse_reply_slots))));
+                            }
+                            {
+                                let mut bg =
+                                    parse_shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                                bg.parser = Some(p);
+                                bg.since_last_swap.push_back(op);
+                                bg.ready_to_swap = true;
+                                if bg.ui_waiting {
+                                    parse_shared.ui_cond.notify_one();
+                                }
+                            }
+                            // Publish mutation before checking coalesced wake flag (SeqCst)
+                            // so UI can never miss a notification.
+                            parse_dirty_gen.fetch_add(1, Ordering::SeqCst);
+                            if !parse_wake_pending.swap(true, Ordering::SeqCst) {
+                                wake(&parse_wake);
+                            }
+                        }
+                        Work::PublishEof => {
+                            parse_dirty_gen.fetch_add(1, Ordering::SeqCst);
+                            if !parse_wake_pending.swap(true, Ordering::SeqCst) {
+                                wake(&parse_wake);
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|error| tr!("terminal.readThread", error = error))?;
+
         std::thread::Builder::new()
             .name(format!("retty-pty-write-{id}"))
             .spawn(move || {
@@ -682,11 +961,18 @@ impl TerminalSession {
                 master: pair.master,
                 child,
                 input,
-                reply_slots: Arc::new(()),
+                reply_slots,
+                shared,
+                wake_pending,
+                dirty_gen,
+                synced_gen: 0,
             }),
+            #[cfg(all(test, unix))]
             events,
+            #[cfg(all(test, unix))]
             pending_output: None,
-            queued_output: Arc::clone(&queued_output),
+            #[cfg(all(test, unix))]
+            queued_output,
             input_version: std::cell::Cell::new(next_input_version()),
             pending_input: std::cell::Cell::new(0),
             instance: next_input_version(),
@@ -739,6 +1025,7 @@ impl TerminalSession {
         connect: impl FnOnce(SharedWaker) -> Result<crate::remote::DaemonSession, String>,
         wake_slot: SharedWaker,
     ) -> Result<Self, String> {
+        #[cfg(all(test, unix))]
         let (_event_tx, events) = mpsc::sync_channel::<Event>(1);
         let mut session = connect(wake_slot.clone())?;
         let capabilities = session.capabilities();
@@ -750,8 +1037,11 @@ impl TerminalSession {
             shell_name,
             parser: parser(size.0, size.1, 0),
             backend: Backend::Daemon(Box::new(session)),
+            #[cfg(all(test, unix))]
             events,
+            #[cfg(all(test, unix))]
             pending_output: None,
+            #[cfg(all(test, unix))]
             queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
             pending_input: std::cell::Cell::new(0),
@@ -803,8 +1093,11 @@ impl TerminalSession {
             cwd,
             shell_name,
             backend: Backend::Pending(previous),
+            #[cfg(all(test, unix))]
             events: mpsc::channel().1,
+            #[cfg(all(test, unix))]
             pending_output: None,
+            #[cfg(all(test, unix))]
             queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
             pending_input: std::cell::Cell::new(0),
@@ -873,7 +1166,6 @@ impl TerminalSession {
     #[cfg(all(test, not(unix)))]
     pub fn disconnect(&mut self, status: SessionStatus) {
         self.backend = Backend::Pending(None);
-        self.events = mpsc::channel().1;
         self.status = status;
     }
 
@@ -893,7 +1185,10 @@ impl TerminalSession {
             (status, _) => status,
         };
         self.backend = Backend::Pending(self.daemon_id());
-        self.events = mpsc::channel().1;
+        #[cfg(test)]
+        {
+            self.events = mpsc::channel().1;
+        }
         self.status = status;
     }
 
@@ -1033,17 +1328,21 @@ impl TerminalSession {
         if resized
             && let (Some(nz_rows), Some(nz_cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols))
         {
-            self.parser.callbacks_mut().replies.release();
             if self.last_size.1 != cols {
                 // retty_vt reflow changes physical row/column coordinates. Old OSC 133 positions
                 // cannot be mapped reliably without a marker-aware reflow pass.
                 self.command_generation = self.command_generation.wrapping_add(1);
-                self.parser.callbacks_mut().shell = Default::default();
             }
-            self.parser.set_size(nz_rows, nz_cols);
             if matches!(self.backend, Backend::Direct(_)) {
+                self.apply_direct_ui_op(CatchupOp::Resize(nz_rows, nz_cols));
                 self.scroll = self.parser.screen().scrollback();
                 self.displayed_scroll = self.scroll;
+            } else {
+                self.parser.callbacks_mut().replies.release();
+                if self.last_size.1 != cols {
+                    self.parser.callbacks_mut().shell = Default::default();
+                }
+                self.parser.set_size(nz_rows, nz_cols);
             }
             self.last_size = (rows, cols);
         }
@@ -1081,18 +1380,129 @@ impl TerminalSession {
         self.drain_output_within(&mut DrainBudget::default(), true)
     }
 
+    /// Applies a UI-originated state mutation (`Resize`, `SetScrollback`, `ClearHistory`,
+    /// `SetPalette`) to both the UI parser and the background Direct PTY parser while
+    /// preserving the 3-state linearizability invariant.
+    fn apply_direct_ui_op(&mut self, op: CatchupOp) -> Vec<u8> {
+        let Backend::Direct(pty) = &mut self.backend else {
+            return Vec::new();
+        };
+        let mut guard = pty.lock_with_parser();
+        let bg = &mut *guard;
+        // Transition State 2 (bg ahead) -> State 1 (bg catching up) before applying the UI op.
+        if bg.ready_to_swap
+            && let Some(bg_parser) = bg.parser.as_mut()
+        {
+            std::mem::swap(&mut self.parser, bg_parser);
+            bg.pending_catchup.append(&mut bg.since_last_swap);
+            bg.ready_to_swap = false;
+            bg.ui_wants_swap = false;
+        }
+        let replies = apply_direct_op(&mut self.parser, &op, true);
+        if bg.pending_catchup.is_empty() {
+            if let Some(bg_parser) = bg.parser.as_mut() {
+                let _ = apply_direct_op(bg_parser, &op, false);
+            }
+        } else {
+            bg.pending_catchup.push_back(op);
+            pty.shared.parse_cond.notify_one();
+        }
+        replies
+    }
+
+    /// O(1) non-blocking pointer-swap sync of already-parsed output from the background
+    /// Direct PTY parser thread onto `self.parser`. Zero VT parsing runs on the UI thread,
+    /// and the UI thread never blocks waiting on a mid-slice background parse.
+    fn sync_direct_pty(&mut self) -> (bool, bool) {
+        let Backend::Direct(pty) = &mut self.backend else {
+            return (false, false);
+        };
+        // Clear coalesced wake flag BEFORE checking dirty_gen (SeqCst) so a concurrent
+        // background parse batch can never lose a wakeup.
+        pty.wake_pending.store(false, Ordering::SeqCst);
+        let cur_gen = pty.dirty_gen.load(Ordering::SeqCst);
+        let mut changed = self.parser.callbacks_mut().replies.expire();
+        if cur_gen == pty.synced_gen {
+            return (changed, false);
+        }
+
+        let (swapped, ended, deferred) = {
+            let Ok(mut guard) = pty.shared.bg.try_lock() else {
+                // Background thread holds the short lock; re-check without blocking UI.
+                return (changed, true);
+            };
+            let bg = &mut *guard;
+            let ended = bg.ended.take();
+            if bg.ready_to_swap {
+                if let Some(bg_parser) = bg.parser.as_mut() {
+                    std::mem::swap(&mut self.parser, bg_parser);
+                    bg.pending_catchup.append(&mut bg.since_last_swap);
+                    bg.ready_to_swap = false;
+                    bg.ui_wants_swap = false;
+                    pty.shared.parse_cond.notify_one();
+                    (true, ended, false)
+                } else {
+                    // Parser thread is currently mid-slice (<=16 KiB); ask it to yield
+                    // before the next live chunk so UI swaps immediately without starving.
+                    bg.ui_wants_swap = true;
+                    (false, ended, true)
+                }
+            } else {
+                bg.ui_wants_swap = false;
+                (false, ended, false)
+            }
+        };
+
+        if !deferred && let Backend::Direct(pty) = &mut self.backend {
+            pty.synced_gen = cur_gen;
+        }
+        if swapped {
+            self.scroll = self.parser.screen().scrollback();
+            self.displayed_scroll = self.scroll;
+            changed = true;
+        }
+        if let Some(status) = ended {
+            if matches!(self.status, SessionStatus::Running) {
+                #[cfg(unix)]
+                self.record_ended_diagnostic(&status);
+                self.status = status;
+            }
+            changed = true;
+        }
+        changed |= self.parser.callbacks_mut().replies.expire();
+        (changed, false)
+    }
+
     /// Drains output without letting one session, or all sessions together,
     /// monopolize input and rendering. Only terminal bytes are split; every byte
     /// is still passed to the incremental parser in its original order.
     pub(crate) fn drain_output_within(&mut self, b: &mut DrainBudget, exit: bool) -> (bool, bool) {
+        if matches!(self.backend, Backend::Direct(_)) {
+            let (mut changed, more) = self.sync_direct_pty();
+            if exit
+                && let Backend::Direct(pty) = &mut self.backend
+                && let Ok(Some(exit)) = pty.child.try_wait()
+                && !matches!(self.status, SessionStatus::Exited(Some(_)))
+            {
+                #[cfg(unix)]
+                {
+                    self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::process_exit(
+                        self.remote,
+                        Some(exit.exit_code()),
+                        exit.signal(),
+                    ));
+                }
+                self.status = SessionStatus::Exited(Some(exit.exit_code()));
+                changed = true;
+            }
+            return (changed, more);
+        }
+
         let mut changed = self.parser.callbacks_mut().replies.expire();
-        let per_session = if self.visible == Some(false) {
-            HIDDEN_DRAIN_BYTE_BUDGET
-        } else {
-            VISIBLE_DRAIN_BYTE_BUDGET
-        };
-        let mut allowance = per_session.min(b.remaining);
+        #[cfg(all(test, unix))]
         let mut more = false;
+        #[cfg(not(all(test, unix)))]
+        let more = false;
         #[cfg(unix)]
         let mut daemon_frames = Vec::new();
         #[cfg(unix)]
@@ -1113,62 +1523,59 @@ impl TerminalSession {
             }
         }
         #[cfg(all(test, unix))]
-        let mut latest_frame: Option<Box<retty_daemon::Frame>> = None;
+        {
+            let per_session = if self.visible == Some(false) {
+                HIDDEN_DRAIN_BYTE_BUDGET
+            } else {
+                VISIBLE_DRAIN_BYTE_BUDGET
+            };
+            let mut allowance = per_session.min(b.remaining);
+            let mut latest_frame: Option<Box<retty_daemon::Frame>> = None;
 
-        loop {
-            if allowance == 0 {
-                // An exact-boundary read may have emptied the queue. One cheap
-                // additional pass is preferable to inspecting it destructively.
-                more = true;
-                break;
-            }
-            if self.pending_output.is_none() {
-                match self.events.try_recv() {
-                    Ok(Event::Output(bytes)) => {
-                        if bytes.is_empty() {
+            loop {
+                if allowance == 0 {
+                    // An exact-boundary read may have emptied the queue. One cheap
+                    // additional pass is preferable to inspecting it destructively.
+                    more = true;
+                    break;
+                }
+                if self.pending_output.is_none() {
+                    match self.events.try_recv() {
+                        Ok(Event::Output(bytes)) => {
+                            if bytes.is_empty() {
+                                continue;
+                            }
+                            changed = true;
+                            self.pending_output = Some((bytes, 0));
                             continue;
                         }
-                        changed = true;
-                        self.pending_output = Some((bytes, 0));
-                        continue;
-                    }
-                    #[cfg(all(test, unix))]
-                    Ok(Event::Frame(frame)) => {
-                        changed = true;
-                        latest_frame = Some(frame);
-                        continue;
-                    }
-                    Ok(Event::Ended(status)) => {
-                        changed = true;
-                        if matches!(self.status, SessionStatus::Running) {
-                            #[cfg(unix)]
-                            self.record_ended_diagnostic(&status);
-                            self.status = status;
+                        Ok(Event::Frame(frame)) => {
+                            changed = true;
+                            latest_frame = Some(frame);
+                            continue;
                         }
-                        continue;
+                        Err(_) => break,
                     }
-                    Err(_) => break,
+                }
+
+                let (bytes, start) = self.pending_output.take().expect("pending output");
+                let end = (start + allowance).min(bytes.len());
+                let chunk = &bytes[start..end];
+                self.process_output(chunk);
+                let accounted = chunk.len().min(self.queued_output.load(Ordering::Relaxed));
+                self.queued_output.fetch_sub(accounted, Ordering::Relaxed);
+                let count = chunk.len();
+                b.remaining = b.remaining.saturating_sub(count);
+                allowance -= count;
+                if end < bytes.len() {
+                    self.pending_output = Some((bytes, end));
+                    more = true;
+                    break;
                 }
             }
-
-            let (bytes, start) = self.pending_output.take().expect("pending output");
-            let end = (start + allowance).min(bytes.len());
-            let chunk = &bytes[start..end];
-            self.process_output(chunk);
-            let accounted = chunk.len().min(self.queued_output.load(Ordering::Relaxed));
-            self.queued_output.fetch_sub(accounted, Ordering::Relaxed);
-            let count = chunk.len();
-            b.remaining = b.remaining.saturating_sub(count);
-            allowance -= count;
-            if end < bytes.len() {
-                self.pending_output = Some((bytes, end));
-                more = true;
-                break;
+            if let Some(frame) = latest_frame {
+                self.consume_live_frame(&frame, b);
             }
-        }
-        #[cfg(all(test, unix))]
-        if let Some(frame) = latest_frame {
-            self.consume_live_frame(&frame, b);
         }
         #[cfg(unix)]
         if let Some(update) = self
@@ -1195,28 +1602,13 @@ impl TerminalSession {
             }
             changed = true;
         }
-        if exit
-            && let Backend::Direct(pty) = &mut self.backend
-            && let Ok(Some(exit)) = pty.child.try_wait()
-            && !matches!(self.status, SessionStatus::Exited(Some(_)))
-        {
-            #[cfg(unix)]
-            {
-                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::process_exit(
-                    self.remote,
-                    Some(exit.exit_code()),
-                    exit.signal(),
-                ));
-            }
-            self.status = SessionStatus::Exited(Some(exit.exit_code()));
-            changed = true;
-        }
         // A long drain can itself cross the deadline; do not leave expired state behind
         // merely because the timeout elapsed after the initial expiry check.
         changed |= self.parser.callbacks_mut().replies.expire();
         (changed, more)
     }
 
+    #[cfg(all(test, unix))]
     fn process_output(&mut self, bytes: &[u8]) {
         // retty_vt's offset is relative to the live bottom. Compensate for newly
         // appended rows so reading retained history does not drift under flood.
@@ -1342,11 +1734,15 @@ impl TerminalSession {
         let history = self.history_len();
         let mut lines = vec![Vec::new(); history + rows];
         let mut offset = history;
-        while let Some((actual, screen_rows)) = self.rows_at(offset) {
+        loop {
+            self.parser.screen_mut().set_scrollback(offset);
+            let actual = self.parser.screen().scrollback();
+            let screen = self.parser.screen();
+            let vis_rows = screen.size().0.get();
             let top = history.saturating_sub(actual);
-            for (row, cells) in screen_rows.into_iter().enumerate() {
-                if let Some(line) = lines.get_mut(top + row) {
-                    *line = cells;
+            for row in 0..vis_rows {
+                if let Some(line) = lines.get_mut(top + usize::from(row)) {
+                    *line = row_cells(screen, row);
                 }
             }
             if offset == 0 {
@@ -1354,29 +1750,10 @@ impl TerminalSession {
             }
             offset = offset.saturating_sub(rows.max(1));
         }
-        self.scroll_to(saved);
+        self.parser.screen_mut().set_scrollback(saved);
+        self.scroll = self.parser.screen().scrollback();
+        self.displayed_scroll = self.scroll;
         lines
-    }
-
-    /// The rows of the viewport scrolled `offset` rows back, and the offset actually reached.
-    fn rows_at(&mut self, offset: usize) -> Option<(usize, Vec<Vec<CellText>>)> {
-        let collect = |screen: &retty_vt::Screen| {
-            let rows = screen.size().0.get();
-            (0..rows)
-                .map(|row| row_cells(screen, row))
-                .collect::<Vec<_>>()
-        };
-        match &self.backend {
-            Backend::Direct(_) => {
-                self.parser.screen_mut().set_scrollback(offset);
-                let actual = self.parser.screen().scrollback();
-                Some((actual, collect(self.parser.screen())))
-            }
-            #[cfg(unix)]
-            Backend::Daemon(_) => None,
-            #[cfg(any(unix, test))]
-            Backend::Pending(_) => None,
-        }
     }
 
     /// Scrolls so that line `index` of [`Self::all_lines`] is near the middle of the viewport.
@@ -1518,15 +1895,18 @@ impl TerminalSession {
     }
 
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {
-        match &mut self.backend {
-            Backend::Direct(pty) => {
-                let (screen, tracker) = self.parser.screen_and_callbacks_mut();
-                tracker.replies.set_colors(screen, colors);
-                let replies = tracker.replies.take();
-                if !replies.is_empty() && Arc::strong_count(&pty.reply_slots) <= 16 {
-                    let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
-                }
+        if matches!(self.backend, Backend::Direct(_)) {
+            let replies = self.apply_direct_ui_op(CatchupOp::SetPalette(colors));
+            if let Backend::Direct(pty) = &self.backend
+                && !replies.is_empty()
+                && Arc::strong_count(&pty.reply_slots) <= 16
+            {
+                let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
             }
+            return;
+        }
+        match &mut self.backend {
+            Backend::Direct(_) => unreachable!(),
             #[cfg(unix)]
             Backend::Daemon(d) => d.set_palette(colors),
             #[cfg(any(unix, test))]
@@ -1558,12 +1938,14 @@ impl TerminalSession {
     }
 
     pub fn scroll_to(&mut self, rows: usize) {
+        if matches!(self.backend, Backend::Direct(_)) {
+            self.apply_direct_ui_op(CatchupOp::SetScrollback(rows));
+            self.scroll = self.parser.screen().scrollback();
+            self.displayed_scroll = self.scroll;
+            return;
+        }
         match &mut self.backend {
-            Backend::Direct(_) => {
-                self.parser.screen_mut().set_scrollback(rows);
-                self.scroll = self.parser.screen().scrollback();
-                self.displayed_scroll = self.scroll;
-            }
+            Backend::Direct(_) => unreachable!(),
             #[cfg(any(unix, test))]
             Backend::Pending(_) => {}
             #[cfg(unix)]
@@ -1601,15 +1983,8 @@ impl TerminalSession {
             daemon.clear();
         }
         #[allow(irrefutable_let_patterns)]
-        if let Backend::Direct(_) = &self.backend {
-            let (screen, tracker) = self.parser.screen_and_callbacks_mut();
-            tracker.shell.clear_history(screen);
-            #[cfg(unix)]
-            tracker
-                .graphics
-                .scroll(false, screen.scrollback_len() as i32);
-            screen.clear_scrollback();
-            tracker.links.clear(screen);
+        if matches!(self.backend, Backend::Direct(_)) {
+            self.apply_direct_ui_op(CatchupOp::ClearHistory);
         }
         self.scroll = 0;
         self.displayed_scroll = 0;
@@ -1634,6 +2009,13 @@ impl Drop for TerminalSession {
         // Direct PTYs die with their window. Daemon sessions outlive it on purpose.
         #[allow(irrefutable_let_patterns)]
         if let Backend::Direct(pty) = &mut self.backend {
+            {
+                let mut bg = pty.shared.bg.lock().unwrap_or_else(|e| e.into_inner());
+                bg.closed = true;
+                pty.shared.parse_cond.notify_all();
+                pty.shared.read_cond.notify_all();
+                pty.shared.ui_cond.notify_all();
+            }
             let _ = pty.child.kill();
         }
     }
@@ -3162,5 +3544,244 @@ mod tests {
     fn does_not_send_command_shortcuts_to_the_shell() {
         assert_eq!(encode(Key::Command('c'), Mods::CMD), None);
         assert_eq!(encode(Key::Text("v".into()), Mods::CMD), None);
+    }
+
+    #[cfg(unix)]
+    fn wait_until(
+        session: &mut TerminalSession,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut(&TerminalSession) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let _ = session.drain_output();
+            if pred(session) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = session.drain_output();
+        pred(session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_pty_background_parser_parity_osc_dec2026_resize_and_shutdown() {
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let wake_slot: SharedWaker = Arc::new(Mutex::new(Some(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let mut session = TerminalSession::spawn_with_scrollback(
+            701,
+            "direct-parity".into(),
+            PathBuf::from("/tmp"),
+            TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            wake_slot,
+            500,
+        )
+        .expect("spawn direct pty");
+
+        // 1. OSC 0 title, OSC 7 cwd, OSC 52 clipboard, BEL, OSC 8 hyperlink, OSC 133 command block.
+        let script = concat!(
+            "printf '\\033]0;DirectTitle\\007'; ",
+            "printf '\\033]7;file://localhost/tmp\\007'; ",
+            "printf '\\033]52;c;Y2xpcC1vaw==\\007'; ",
+            "printf '\\007'; ",
+            "printf '\\033]133;A\\007$ \\033]133;B\\007echo hi\\r\\n\\033]133;C\\007hi\\r\\n\\033]133;D;0\\007'; ",
+            "printf '\\033]8;;https://example.test/doc\\033\\\\LINK\\033]8;;\\033\\\\\\r\\n'; ",
+            "printf 'OSC_PHASE_OK\\r\\n'\r"
+        );
+        session.send(script.as_bytes().to_vec());
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(5), |s| {
+                s.contents().contains("OSC_PHASE_OK")
+            }),
+            "timed out waiting for OSC phase: {:?}",
+            session.contents()
+        );
+        assert!(wake_count.load(Ordering::Relaxed) >= 1);
+        assert_eq!(session.program_title(), Some("DirectTitle"));
+        assert_eq!(session.display_cwd(), Path::new("/tmp"));
+        assert_eq!(session.take_clipboard().as_deref(), Some("clip-ok"));
+        assert!(session.bell_count() >= 1);
+        assert!(session.command_view().is_some());
+        let link_found = (0..session.size().0).any(|r| {
+            (0..session.size().1).any(|c| {
+                session
+                    .hyperlink(r, c)
+                    .is_some_and(|(url, _)| url == "https://example.test/doc")
+            })
+        });
+        assert!(link_found, "OSC 8 hyperlink must be restored on UI mirror");
+
+        // 2. DEC 2026 synchronized output: unclosed sync freezes output until 250ms timeout.
+        session.send(
+            b"printf '\\033[2J\\033[HBEFORE_SYNC\\033[?2026h\\033[2J\\033[HAFTER_SYNC'\r".to_vec(),
+        );
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(5), |s| {
+                s.contents().contains("BEFORE_SYNC") && s.sync_delay().is_some()
+            }),
+            "DEC 2026 must freeze viewport on BEFORE_SYNC: {:?}",
+            session.contents()
+        );
+        assert!(!session.contents().contains("AFTER_SYNC"));
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(2), |s| {
+                s.contents().contains("AFTER_SYNC") && s.sync_delay().is_none()
+            }),
+            "DEC 2026 must expire and reveal AFTER_SYNC: {:?}",
+            session.contents()
+        );
+
+        // 3. Resize + scrollback + all_lines + clear_history.
+        session.resize(12, 50);
+        assert_eq!(session.size(), (12, 50));
+        assert_eq!(session.screen().size().0.get(), 12);
+        assert_eq!(session.screen().size().1.get(), 50);
+        session.send(
+            b"i=1; while [ $i -le 30 ]; do printf 'SCROLL_LINE_%02d\\r\\n' $i; i=$((i+1)); done\r"
+                .to_vec(),
+        );
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(5), |s| {
+                s.contents().contains("SCROLL_LINE_30") && s.history_len() > 0
+            }),
+            "expected scrollback lines: history={}",
+            session.history_len()
+        );
+        let hist_before = session.history_len();
+        session.scroll_to(hist_before);
+        assert_eq!(session.scroll_offset(), hist_before);
+        let lines = session.all_lines();
+        assert!(lines.len() >= hist_before + 12);
+        session.clear_history();
+        assert_eq!(session.history_len(), 0);
+        assert_eq!(session.scroll_offset(), 0);
+
+        // 4. Clean shell exit reports exact exit code.
+        session.send(b"exit 7\r".to_vec());
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(5), |s| {
+                s.status() == &SessionStatus::Exited(Some(7))
+            }),
+            "expected Exited(Some(7)), got {:?}",
+            session.status()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_pty_coalesces_wakes_and_swaps_in_o1() {
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let wake_slot: SharedWaker = Arc::new(Mutex::new(Some(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let mut session = TerminalSession::spawn_with_scrollback(
+            702,
+            "direct-coalesce".into(),
+            PathBuf::from("/tmp"),
+            TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            wake_slot,
+            200,
+        )
+        .expect("spawn direct pty");
+        session.set_visible(false);
+
+        // Emit 500 lines without draining in between: coalesced wake must fire only once
+        // until the UI drains, and a single O(1) drain swaps the entire parsed history in!
+        session.send(
+            b"i=1; while [ $i -le 500 ]; do printf 'BURST_%03d\\r\\n' $i; i=$((i+1)); done; printf '\\033]0;BurstDone\\007'\r"
+                .to_vec(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let wakes_before_drain = wake_count.load(Ordering::Relaxed);
+        assert!(
+            wakes_before_drain <= 2,
+            "burst of 500 lines without drain should coalesce wakeups, got {wakes_before_drain}"
+        );
+        assert!(
+            wait_until(&mut session, std::time::Duration::from_secs(5), |s| {
+                s.program_title() == Some("BurstDone") && s.contents().contains("BURST_500")
+            }),
+            "background parser must parse full burst off UI thread"
+        );
+        assert!(session.screen().scrollback_len() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn perf_direct_pty_50mb_bulk_drain() {
+        let wake_slot: SharedWaker = Arc::new(Mutex::new(None));
+        let mut session = TerminalSession::spawn_with_scrollback(
+            999,
+            "bench".into(),
+            PathBuf::from("/tmp"),
+            TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            wake_slot,
+            2000,
+        )
+        .expect("spawn direct pty");
+
+        // Emit ~50 MiB (52,428,800 bytes) of realistic 114-byte lines + sentinel marker.
+        // Split the sentinel literal in Python so the shell's command echo never matches early.
+        let cmd = concat!(
+            "python3 -c 'import sys; ",
+            "b = (b\"0123456789abcdef\" * 7 + b\"\\r\\n\") * 512; ",
+            "w = sys.stdout.buffer.write; ",
+            "[w(b) for _ in range(850)]; ",
+            "w(b\"\\r\\nDONE_\" + b\"50MB_\" + b\"SENTINEL\\r\\n\"); ",
+            "sys.stdout.buffer.flush()'; exit\r"
+        );
+        let total_bytes: f64 = (850 * 512 * 114) as f64; // ~47.3 MiB (~49.6 MB)
+        let started = std::time::Instant::now();
+        session.send(cmd.as_bytes().to_vec());
+
+        // Simulate realistic 60 Hz UI poll loop (4ms max drain budget per 16ms frame, matching AppState::poll).
+        let mut ui_time = std::time::Duration::ZERO;
+        let mut frames = 0usize;
+        let deadline = started + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let poll_start = std::time::Instant::now();
+            let poll_deadline = poll_start + std::time::Duration::from_millis(4);
+            for round in 0..64 {
+                let mut budget = DrainBudget::default();
+                let (_, more) = session.drain_output_within(&mut budget, round == 0);
+                if !more || std::time::Instant::now() >= poll_deadline {
+                    break;
+                }
+            }
+            ui_time += poll_start.elapsed();
+            frames += 1;
+            if session.contents().contains("DONE_50MB_SENTINEL") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        let wall = started.elapsed();
+        assert!(
+            session.contents().contains("DONE_50MB_SENTINEL"),
+            "timed out waiting for 50MB sentinel"
+        );
+        let mb_per_sec = (total_bytes / (1024.0 * 1024.0)) / wall.as_secs_f64();
+        eprintln!(
+            "perf_direct_pty_50mb: wall={:?} throughput={:.1} MiB/s ui_cpu={:?} frames={}",
+            wall, mb_per_sec, ui_time, frames
+        );
     }
 }

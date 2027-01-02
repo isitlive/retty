@@ -1489,6 +1489,9 @@ impl AppState {
     pub fn set_cell_width(&mut self, width: f32) {
         if width > 2.0 && (width - self.cell_width).abs() > 0.01 {
             self.cell_width = width;
+            for cache in self.grid_caches.borrow_mut().values_mut() {
+                cache.set_cell_width(width);
+            }
             self.reapply_terminal_metrics();
         }
     }
@@ -2090,6 +2093,7 @@ impl AppState {
             if check_exit {
                 self.last_exit_check = clock;
             }
+            let visible_ids: Vec<usize> = self.visible_ids().to_vec();
             let drain_deadline = std::time::Instant::now() + Duration::from_millis(4);
             let mut handle_syncs: Vec<(usize, String, String, bool)> = Vec::new();
             for round in 0..64 {
@@ -2100,19 +2104,22 @@ impl AppState {
                     // permanently starve the sessions behind it of the shared budget.
                     let index = (self.drain_cursor + offset) % session_count;
                     let session = &mut self.sessions[index];
-                    let title_rev_before = (session.page_id == self.config.active_page_id)
-                        .then(|| session.tab_title_revision());
+                    let is_visible = visible_ids.contains(&session.id);
+                    let title_rev_before = session.tab_title_revision();
+                    let bell_before = session.bell_count();
+                    let status_before = (!is_visible).then(|| session.status().clone());
+                    #[cfg(unix)]
+                    let signal_before = (!is_visible).then(|| session.program_signal());
                     let (session_changed, session_more) =
                         session.drain_output_within(&mut drain_budget, check_exit && round == 0);
+                    let title_changed = session.tab_title_revision() != title_rev_before;
                     if session_changed {
                         self.reattaching_notify_seed.remove(&session.id);
                         if Some(session.id) == focused {
                             focused_output_changed = true;
                         }
                     }
-                    if let Some(before) = title_rev_before
-                        && session.tab_title_revision() != before
-                    {
+                    if title_changed && session.page_id == self.config.active_page_id {
                         active_tab_titles_changed = true;
                     }
                     if let Some(handle) = session.daemon_handle() {
@@ -2156,7 +2163,26 @@ impl AppState {
                     {
                         tx.recheck_held_drag(pane_name(scroll.slot));
                     }
-                    changed |= session_changed;
+                    // Gate UI rebuilds for hidden (non-visible) tabs: background output only
+                    // invalidates the UI when visible chrome (title/cwd, status, bell, or
+                    // program signal) actually changed.
+                    if is_visible {
+                        changed |= session_changed;
+                    } else if session_changed {
+                        let status_changed = status_before
+                            .as_ref()
+                            .is_some_and(|prev| prev != session.status());
+                        #[cfg(unix)]
+                        let signal_changed =
+                            signal_before.is_some_and(|prev| prev != session.program_signal());
+                        #[cfg(not(unix))]
+                        let signal_changed = false;
+                        let chrome_changed = title_changed
+                            || session.bell_count() != bell_before
+                            || status_changed
+                            || signal_changed;
+                        changed |= chrome_changed;
+                    }
                     round_more |= session_more;
                     // Programs may set the clipboard (OSC 52), as in other terminals.
                     if let Some(text) = session.take_clipboard()
@@ -2204,11 +2230,18 @@ impl AppState {
             if handles_saved {
                 self.save();
             }
-            if self.grid_caches.borrow().len() > session_count {
-                let ids: HashSet<usize> = self.sessions.iter().map(|s| s.id).collect();
-                self.grid_caches
-                    .borrow_mut()
-                    .retain(|id, _| ids.contains(id));
+            {
+                let mut caches = self.grid_caches.borrow_mut();
+                for &vid in &visible_ids {
+                    caches
+                        .entry(vid)
+                        .or_default()
+                        .set_cell_width(self.cell_width);
+                }
+                if caches.len() > session_count {
+                    let ids: HashSet<usize> = self.sessions.iter().map(|s| s.id).collect();
+                    caches.retain(|id, _| ids.contains(id));
+                }
             }
         }
         wake::set_delay(tx, wake::SYNC_OUTPUT, min_sync_delay);
@@ -2754,6 +2787,118 @@ mod cursor_tests {
         assert!(
             !state.cursor_blink.paused,
             "cursor blink must resume immediately on terminal input"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_tab_output_does_not_invalidate_ui_unless_chrome_changes() {
+        let mut state = AppState::with_config(AppConfig::default());
+        state.add_terminal();
+        state.add_terminal();
+        let hidden_id = state.sessions[0].id;
+        let hidden_page = state.sessions[0].page_id.clone();
+        let visible_id = state.sessions[1].id;
+        assert_eq!(state.visible_ids(), &[visible_id]);
+
+        // Replace hidden session with a clean Direct PTY running `/bin/sh` so host shell
+        // PS1/PROMPT_COMMAND OSC title hooks cannot inject unintended title changes.
+        let direct = TerminalSession::spawn_with_scrollback(
+            hidden_id,
+            hidden_page,
+            std::path::PathBuf::from("/tmp"),
+            crate::terminal::TerminalTarget::Local {
+                shell: "/bin/sh".into(),
+            },
+            &[],
+            &[],
+            Arc::clone(&state.wake),
+            200,
+        )
+        .expect("spawn direct pty");
+        state.sessions[0] = direct;
+
+        let mut tx = Tx::default();
+        // Warm up initial poll and let cursor blink settle into idle pause.
+        let _ = state.poll(0.0, &mut tx);
+        let _ = state.poll(10.5, &mut tx);
+        // Drain any initial shell prompts on both sessions until steady idle.
+        for step in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = state.poll(11.0 + step as f64 * 0.02, &mut tx);
+        }
+        // Let blink pause again after any initial shell prompt on visible_id.
+        let _ = state.poll(25.0, &mut tx);
+        assert!(!state.poll(25.5, &mut tx), "steady state must be quiet");
+
+        // 1. Plain stdout on the hidden tab must NOT trigger a UI rebuild (`poll() == false`).
+        state
+            .session(hidden_id)
+            .unwrap()
+            .send(b"printf 'plain hidden output\\r\\n'\r".to_vec());
+        let mut saw_rebuild_on_plain_hidden = false;
+        for step in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let changed = state.poll(26.0 + step as f64 * 0.02, &mut tx);
+            if changed {
+                saw_rebuild_on_plain_hidden = true;
+            }
+        }
+        assert!(
+            !saw_rebuild_on_plain_hidden,
+            "plain output on a hidden tab must not trigger UI rebuilds on untouched visible panes"
+        );
+        // Verify the hidden tab actually received and parsed the output in the background.
+        state.session_mut(hidden_id).unwrap().set_visible(true);
+        assert!(
+            state
+                .session(hidden_id)
+                .unwrap()
+                .contents()
+                .contains("plain hidden output")
+        );
+        state.session_mut(hidden_id).unwrap().set_visible(false);
+
+        // 2. OSC 0 title change on the hidden tab MUST trigger a UI rebuild (tab chrome changed).
+        state
+            .session(hidden_id)
+            .unwrap()
+            .send(b"printf '\\033]0;HiddenTabRenamed\\007'\r".to_vec());
+        let mut saw_title_rebuild = false;
+        for step in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            if state.poll(27.0 + step as f64 * 0.02, &mut tx)
+                && state.session(hidden_id).unwrap().program_title() == Some("HiddenTabRenamed")
+            {
+                saw_title_rebuild = true;
+                break;
+            }
+        }
+        assert!(
+            saw_title_rebuild,
+            "OSC title change on a hidden tab must still invalidate UI chrome"
+        );
+
+        // 3. BEL on the hidden tab MUST trigger a UI rebuild (unread alert badge).
+        let _ = state.poll(40.0, &mut tx);
+        let _ = state.poll(40.5, &mut tx);
+        state
+            .session(hidden_id)
+            .unwrap()
+            .send(b"printf '\\007'\r".to_vec());
+        let mut saw_bell_rebuild = false;
+        for step in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            if state.poll(41.0 + step as f64 * 0.02, &mut tx)
+                && state.session(hidden_id).unwrap().bell_count() > 0
+            {
+                saw_bell_rebuild = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bell_rebuild,
+            "BEL on a hidden tab must still invalidate UI chrome/badges"
         );
     }
 }

@@ -6,6 +6,7 @@
 mod preedit;
 
 use preedit::Mark;
+use rune::shape::{LineCap, Shape};
 use rune::{Color, DecorationStyle, GridRow, Span, TextDecoration, TextStyle};
 
 /// Colors the renderer needs from the surrounding theme.
@@ -259,19 +260,28 @@ fn match_columns(
 ) {
     chars.clear();
     highlighted.fill(false);
-    for col in 0..screen.size().1.get() {
-        let Some(cell) = screen.cell(row, col) else {
-            continue;
-        };
+    let Some(row_cells) = screen.visible_row_cells(row) else {
+        return;
+    };
+    let mut buf = [0u8; 22];
+    for (col_idx, cell) in row_cells.enumerate() {
         if cell.is_wide_continuation() {
             continue;
         }
-        let text = if cell.has_contents() {
-            cell.contents()
+        let col = col_idx as u16;
+        if !cell.has_contents() {
+            chars.push((col, ' '));
+        } else if cell.zerowidth().is_none() {
+            let ch = cell.base_char();
+            if ch.is_ascii() {
+                chars.push((col, ch.to_ascii_lowercase()));
+            } else {
+                chars.extend(ch.to_lowercase().map(|c| (col, c)));
+            }
         } else {
-            " "
-        };
-        chars.extend(text.chars().flat_map(char::to_lowercase).map(|c| (col, c)));
+            let text = cell.encode_contents(&mut buf);
+            chars.extend(text.chars().flat_map(char::to_lowercase).map(|c| (col, c)));
+        }
     }
     let mut i = 0;
     while i + needle.len() <= chars.len() {
@@ -294,7 +304,7 @@ pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
     let (cursor_row, cursor_col) = screen.cursor_position();
     let cursor_col = cursor_col.min(screen.size().1.get() - 1);
     let cursor_col = if screen
-        .cell(cursor_row, cursor_col)
+        .cell_ref(cursor_row, cursor_col)
         .is_some_and(|cell| cell.is_wide_continuation())
     {
         cursor_col.saturating_sub(1)
@@ -304,27 +314,53 @@ pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
     (cursor_row, cursor_col)
 }
 
-enum RenderCell<'a> {
-    Cell(retty_vt::Cell),
+#[derive(Clone, Copy)]
+enum CellSource<'a> {
+    Vt(retty_vt::CellRef<'a>),
     Literal(&'a str),
 }
 
-impl RenderCell<'_> {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Cell(cell) if cell.has_contents() => cell.contents(),
-            Self::Cell(_) => " ",
-            Self::Literal(text) => text,
-        }
-    }
-}
-
-/// Per-pane memoized `rune::GridRow` cache so unchanged rows and 1-line scrolls reuse
-/// the same `Rc<GridRow>` (keeping Rune's shaped layout and GPU draw instances intact).
+/// Per-pane memoized `rune::GridRow` cache so unchanged panes return in O(1) via
+/// `Screen::viewport_generation()` and incremental updates/scrolls reuse unchanged
+/// `Rc<GridRow>` entries in O(rows) via `Screen::row_generations()`.
 #[derive(Default)]
 pub struct GridRenderCache {
-    style_sig: [u64; 9],
+    style_sig: [u64; 10],
+    cell_width: Option<f32>,
+    last_screen_ptr: usize,
+    last_viewport_gen: u64,
+    last_scrollback: usize,
+    last_alt: bool,
+    last_hide_cursor: bool,
+    last_cursor_pos: (u16, u16),
+    last_overlay_flags: u64,
+    last_selection: Option<(Point, Point)>,
+    last_command: Option<(Point, Point)>,
+    last_preedit_cursor: Option<usize>,
+    last_preedit: String,
+    last_search: String,
+    last_cursor: Option<Cursor>,
+    last_preedit_caret: Option<(u16, u16)>,
+    last_row_shift: u16,
+    last_blank: bool,
     rows: Vec<(u64, std::rc::Rc<GridRow>)>,
+    // Reusable scratch buffers for dirty rows.
+    search_chars: Vec<(u16, char)>,
+    search_matches: Vec<bool>,
+    fills_scratch: Vec<(u16, u16, u32)>,
+    rects_scratch: Vec<([f32; 4], Color)>,
+    strokes_scratch: Vec<(Vec<[f32; 2]>, f32, Color)>,
+    segments_scratch: Vec<([f32; 2], [f32; 2], f32, Color)>,
+}
+
+impl GridRenderCache {
+    /// Updates the measured monospace cell advance (in points) used for pixel-aligned
+    /// vector box-drawing and block-element overlays.
+    pub fn set_cell_width(&mut self, width: f32) {
+        if width.is_finite() && width > 1.0 {
+            self.cell_width = Some(width);
+        }
+    }
 }
 
 /// Output of [`render_grid`] ready to mount in `rune::grid`.
@@ -350,6 +386,21 @@ fn hash_str(h: &mut u64, s: &str) {
     hash_u64(h, 0xff);
 }
 
+#[inline]
+fn cursor_style_tag(style: retty_vt::CursorStyle) -> u8 {
+    use retty_vt::CursorStyle as S;
+    match style {
+        S::Default => 0,
+        S::BlinkBlock => 1,
+        S::SteadyBlock => 2,
+        S::BlinkUnderline => 3,
+        S::SteadyUnderline => 4,
+        S::BlinkVerticalBar => 5,
+        S::SteadyVerticalBar => 6,
+    }
+}
+
+#[inline]
 fn is_pinned_special_width(text: &str) -> bool {
     let mut chars = text.chars();
     let Some(ch) = chars.next() else {
@@ -357,6 +408,543 @@ fn is_pinned_special_width(text: &str) -> bool {
     };
     let has_vs16 = chars.any(|c| c == '\u{FE0F}');
     !has_vs16 && matches!(ch, '\u{26A1}' | '\u{FE62}' | '\u{FF5B}' | '\u{FF5D}')
+}
+
+#[inline]
+fn is_vectorizable_char(ch: char) -> bool {
+    matches!(ch, '\u{2500}'..='\u{259F}')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    None,
+    Light,
+    Heavy,
+    Double,
+}
+
+#[inline]
+fn arm_width(arm: Arm, t_l: f32, t_h: f32) -> f32 {
+    match arm {
+        Arm::None => 0.0,
+        Arm::Light | Arm::Double => t_l,
+        Arm::Heavy => t_h,
+    }
+}
+
+/// Maps all orthogonal box-drawing characters in `U+2500..=U+257F` to `(left, right, up, down)`.
+fn box_arms(ch: char) -> Option<(Arm, Arm, Arm, Arm)> {
+    use Arm::{Double as D, Heavy as H, Light as L, None as N};
+    Some(match ch {
+        '\u{2500}' => (L, L, N, N), // ─
+        '\u{2501}' => (H, H, N, N), // ━
+        '\u{2502}' => (N, N, L, L), // │
+        '\u{2503}' => (N, N, H, H), // ┃
+        '\u{250C}' => (N, L, N, L), // ┌
+        '\u{250D}' => (N, H, N, L), // ┍
+        '\u{250E}' => (N, L, N, H), // ┎
+        '\u{250F}' => (N, H, N, H), // ┏
+        '\u{2510}' => (L, N, N, L), // ┐
+        '\u{2511}' => (H, N, N, L), // ┑
+        '\u{2512}' => (L, N, N, H), // ┒
+        '\u{2513}' => (H, N, N, H), // ┓
+        '\u{2514}' => (N, L, L, N), // └
+        '\u{2515}' => (N, H, L, N), // ┕
+        '\u{2516}' => (N, L, H, N), // ┖
+        '\u{2517}' => (N, H, H, N), // ┗
+        '\u{2518}' => (L, N, L, N), // ┘
+        '\u{2519}' => (H, N, L, N), // ┙
+        '\u{251A}' => (L, N, H, N), // ┚
+        '\u{251B}' => (H, N, H, N), // ┛
+        '\u{251C}' => (N, L, L, L), // ├
+        '\u{251D}' => (N, H, L, L), // ┝
+        '\u{251E}' => (N, L, H, L), // ┞
+        '\u{251F}' => (N, L, L, H), // ┟
+        '\u{2520}' => (N, L, H, H), // ┠
+        '\u{2521}' => (N, H, H, L), // ┡
+        '\u{2522}' => (N, H, L, H), // ┢
+        '\u{2523}' => (N, H, H, H), // ┣
+        '\u{2524}' => (L, N, L, L), // ┤
+        '\u{2525}' => (H, N, L, L), // ┥
+        '\u{2526}' => (L, N, H, L), // ┦
+        '\u{2527}' => (L, N, L, H), // ┧
+        '\u{2528}' => (L, N, H, H), // ┨
+        '\u{2529}' => (H, N, H, L), // ┩
+        '\u{252A}' => (H, N, L, H), // ┪
+        '\u{252B}' => (H, N, H, H), // ┫
+        '\u{252C}' => (L, L, N, L), // ┬
+        '\u{252D}' => (H, L, N, L), // ┭
+        '\u{252E}' => (L, H, N, L), // ┮
+        '\u{252F}' => (H, H, N, L), // ┯
+        '\u{2530}' => (L, L, N, H), // ┰
+        '\u{2531}' => (H, L, N, H), // ┱
+        '\u{2532}' => (L, H, N, H), // ┲
+        '\u{2533}' => (H, H, N, H), // ┳
+        '\u{2534}' => (L, L, L, N), // ┴
+        '\u{2535}' => (H, L, L, N), // ┵
+        '\u{2536}' => (L, H, L, N), // ┶
+        '\u{2537}' => (H, H, L, N), // ┷
+        '\u{2538}' => (L, L, H, N), // ┸
+        '\u{2539}' => (H, L, H, N), // ┹
+        '\u{253A}' => (L, H, H, N), // ┺
+        '\u{253B}' => (H, H, H, N), // ┻
+        '\u{253C}' => (L, L, L, L), // ┼
+        '\u{253D}' => (H, L, L, L), // ┽
+        '\u{253E}' => (L, H, L, L), // ┾
+        '\u{253F}' => (H, H, L, L), // ┿
+        '\u{2540}' => (L, L, H, L), // ╀
+        '\u{2541}' => (L, L, L, H), // ╁
+        '\u{2542}' => (L, L, H, H), // ╂
+        '\u{2543}' => (H, L, H, L), // ╃
+        '\u{2544}' => (L, H, H, L), // ╄
+        '\u{2545}' => (H, L, L, H), // ╅
+        '\u{2546}' => (L, H, L, H), // ╆
+        '\u{2547}' => (H, H, H, L), // ╇
+        '\u{2548}' => (H, H, L, H), // ╈
+        '\u{2549}' => (H, L, H, H), // ╉
+        '\u{254A}' => (L, H, H, H), // ╊
+        '\u{254B}' => (H, H, H, H), // ╋
+        '\u{2550}' => (D, D, N, N), // ═
+        '\u{2551}' => (N, N, D, D), // ║
+        '\u{2552}' => (N, D, N, L), // ╒
+        '\u{2553}' => (N, L, N, D), // ╓
+        '\u{2554}' => (N, D, N, D), // ╔
+        '\u{2555}' => (D, N, N, L), // ╕
+        '\u{2556}' => (L, N, N, D), // ╖
+        '\u{2557}' => (D, N, N, D), // ╗
+        '\u{2558}' => (N, D, L, N), // ╘
+        '\u{2559}' => (N, L, D, N), // ╙
+        '\u{255A}' => (N, D, D, N), // ╚
+        '\u{255B}' => (D, N, L, N), // ╛
+        '\u{255C}' => (L, N, D, N), // ╜
+        '\u{255D}' => (D, N, D, N), // ╝
+        '\u{255E}' => (N, D, L, L), // ╞
+        '\u{255F}' => (N, L, D, D), // ╟
+        '\u{2560}' => (N, D, D, D), // ╠
+        '\u{2561}' => (D, N, L, L), // ╡
+        '\u{2562}' => (L, N, D, D), // ╢
+        '\u{2563}' => (D, N, D, D), // ╣
+        '\u{2564}' => (D, D, N, L), // ╤
+        '\u{2565}' => (L, L, N, D), // ╥
+        '\u{2566}' => (D, D, N, D), // ╦
+        '\u{2567}' => (D, D, L, N), // ╧
+        '\u{2568}' => (L, L, D, N), // ╨
+        '\u{2569}' => (D, D, D, N), // ╩
+        '\u{256A}' => (D, D, L, L), // ╪
+        '\u{256B}' => (L, L, D, D), // ╫
+        '\u{256C}' => (D, D, D, D), // ╬
+        '\u{2574}' => (L, N, N, N), // ╴
+        '\u{2575}' => (N, N, L, N), // ╵
+        '\u{2576}' => (N, L, N, N), // ╶
+        '\u{2577}' => (N, N, N, L), // ╷
+        '\u{2578}' => (H, N, N, N), // ╸
+        '\u{2579}' => (N, N, H, N), // ╹
+        '\u{257A}' => (N, H, N, N), // ╺
+        '\u{257B}' => (N, N, N, H), // ╻
+        '\u{257C}' => (L, H, N, N), // ╼
+        '\u{257D}' => (N, N, L, H), // ╽
+        '\u{257E}' => (H, L, N, N), // ╾
+        '\u{257F}' => (N, N, H, L), // ╿
+        _ => return None,
+    })
+}
+
+/// Appends an axis-aligned rectangle, coalescing horizontally adjacent rects that share the
+/// exact same color, `y`, and `h` (checking up to the last 4 entries so mixed double/single
+/// runs like `╞═════╡` coalesce their top and bottom bars across vertical arms too).
+#[inline]
+fn push_coalesced_rect(rects: &mut Vec<([f32; 4], Color)>, rect: [f32; 4], color: Color) {
+    if rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return;
+    }
+    let check = rects.len().min(4);
+    let len = rects.len();
+    for (prev, prev_color) in &mut rects[(len - check)..] {
+        if *prev_color == color
+            && (prev[1] - rect[1]).abs() < 1e-4
+            && (prev[3] - rect[3]).abs() < 1e-4
+            && ((prev[0] + prev[2]) - rect[0]).abs() < 1e-3
+        {
+            prev[2] = (rect[0] + rect[2]) - prev[0];
+            return;
+        }
+    }
+    rects.push((rect, color));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_vector_glyph(
+    ch: char,
+    col: u16,
+    cell_w: f32,
+    cell_h: f32,
+    color: Color,
+    rects: &mut Vec<([f32; 4], Color)>,
+    strokes: &mut Vec<(Vec<[f32; 2]>, f32, Color)>,
+    segments: &mut Vec<([f32; 2], [f32; 2], f32, Color)>,
+) {
+    let x0 = f32::from(col) * cell_w;
+    let x1 = f32::from(col + 1) * cell_w;
+    let cx = x0 + cell_w * 0.5;
+    let cy = cell_h * 0.5;
+    let t_l = (cell_w / 8.0).clamp(1.0, 2.0).round();
+    let t_h = (t_l * 2.0).min(cell_w * 0.45);
+    let dbl_gap = t_l.max((cell_w * 0.18).round().max(1.0));
+    let dbl_d = (t_l + dbl_gap) * 0.5;
+
+    // 1. Block Elements (U+2580..=U+259F)
+    match ch {
+        '\u{2580}' => {
+            // ▀ Upper half block
+            push_coalesced_rect(rects, [x0, 0.0, cell_w, cell_h * 0.5], color);
+            return;
+        }
+        '\u{2581}'..='\u{2588}' => {
+            // ▁▂▃▄▅▆▇█ Lower 1/8 .. 8/8 blocks
+            let eighths = (ch as u32 - 0x2580) as f32;
+            let h = cell_h * (eighths / 8.0);
+            push_coalesced_rect(rects, [x0, cell_h - h, cell_w, h], color);
+            return;
+        }
+        '\u{2589}'..='\u{258F}' => {
+            // ▉▊▋▌▍▎▏ Left 7/8 .. 1/8 blocks
+            let eighths = (0x2590 - ch as u32) as f32;
+            let w = cell_w * (eighths / 8.0);
+            push_coalesced_rect(rects, [x0, 0.0, w, cell_h], color);
+            return;
+        }
+        '\u{2590}' => {
+            // ▐ Right half block
+            push_coalesced_rect(rects, [cx, 0.0, x1 - cx, cell_h], color);
+            return;
+        }
+        '\u{2591}' => {
+            // ░ Light shade (25%)
+            push_coalesced_rect(rects, [x0, 0.0, cell_w, cell_h], color.alpha(0.25));
+            return;
+        }
+        '\u{2592}' => {
+            // ▒ Medium shade (50%)
+            push_coalesced_rect(rects, [x0, 0.0, cell_w, cell_h], color.alpha(0.50));
+            return;
+        }
+        '\u{2593}' => {
+            // ▓ Dark shade (75%)
+            push_coalesced_rect(rects, [x0, 0.0, cell_w, cell_h], color.alpha(0.75));
+            return;
+        }
+        '\u{2594}' => {
+            // ▔ Upper 1/8 block
+            push_coalesced_rect(rects, [x0, 0.0, cell_w, cell_h * 0.125], color);
+            return;
+        }
+        '\u{2595}' => {
+            // ▕ Right 1/8 block
+            let w = cell_w * 0.125;
+            push_coalesced_rect(rects, [x1 - w, 0.0, w, cell_h], color);
+            return;
+        }
+        '\u{2596}'..='\u{259F}' => {
+            // Quadrants: bit 0 = UL, bit 1 = UR, bit 2 = LL, bit 3 = LR
+            let mask: u8 = match ch {
+                '\u{2596}' => 0b0100, // ▖
+                '\u{2597}' => 0b1000, // ▗
+                '\u{2598}' => 0b0001, // ▘
+                '\u{2599}' => 0b1101, // ▙
+                '\u{259A}' => 0b1001, // ▚
+                '\u{259B}' => 0b0111, // ▛
+                '\u{259C}' => 0b1011, // ▜
+                '\u{259D}' => 0b0010, // ▝
+                '\u{259E}' => 0b0110, // ▞
+                '\u{259F}' => 0b1110, // ▟
+                _ => 0,
+            };
+            let hw = cell_w * 0.5;
+            let hh = cell_h * 0.5;
+            if (mask & 0b0011) == 0b0011 {
+                push_coalesced_rect(rects, [x0, 0.0, cell_w, hh], color);
+            } else {
+                if mask & 0b0001 != 0 {
+                    push_coalesced_rect(rects, [x0, 0.0, hw, hh], color);
+                }
+                if mask & 0b0010 != 0 {
+                    push_coalesced_rect(rects, [cx, 0.0, x1 - cx, hh], color);
+                }
+            }
+            if (mask & 0b1100) == 0b1100 {
+                push_coalesced_rect(rects, [x0, hh, cell_w, cell_h - hh], color);
+            } else {
+                if mask & 0b0100 != 0 {
+                    push_coalesced_rect(rects, [x0, hh, hw, cell_h - hh], color);
+                }
+                if mask & 0b1000 != 0 {
+                    push_coalesced_rect(rects, [cx, hh, x1 - cx, cell_h - hh], color);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // 2. Rounded corners (U+256D..=U+2570: ╭ ╮ ╯ ╰)
+    if matches!(ch, '\u{256D}'..='\u{2570}') {
+        let r = (cell_w * 0.5).min(cell_h * 0.35);
+        let (start, center, a0, a1, end) = match ch {
+            '\u{256D}' => (
+                [x1, cy],
+                [cx + r, cy + r],
+                -std::f32::consts::FRAC_PI_2,
+                -std::f32::consts::PI,
+                [cx, cell_h],
+            ), // ╭ right -> down
+            '\u{256E}' => (
+                [x0, cy],
+                [cx - r, cy + r],
+                -std::f32::consts::FRAC_PI_2,
+                0.0,
+                [cx, cell_h],
+            ), // ╮ left -> down
+            '\u{256F}' => (
+                [x0, cy],
+                [cx - r, cy - r],
+                std::f32::consts::FRAC_PI_2,
+                0.0,
+                [cx, 0.0],
+            ), // ╯ left -> up
+            _ => (
+                [x1, cy],
+                [cx + r, cy - r],
+                std::f32::consts::FRAC_PI_2,
+                std::f32::consts::PI,
+                [cx, 0.0],
+            ), // ╰ right -> up
+        };
+        const STEPS: usize = 6;
+        let mut pts = Vec::with_capacity(STEPS + 3);
+        pts.push(start);
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let a = a0 + (a1 - a0) * t;
+            pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+        }
+        pts.push(end);
+        strokes.push((pts, t_l, color));
+        return;
+    }
+
+    // 3. Diagonals (U+2571..=U+2573: ╱ ╲ ╳)
+    match ch {
+        '\u{2571}' => {
+            segments.push(([x0, cell_h], [x1, 0.0], t_l, color));
+            return;
+        }
+        '\u{2572}' => {
+            segments.push(([x0, 0.0], [x1, cell_h], t_l, color));
+            return;
+        }
+        '\u{2573}' => {
+            segments.push(([x0, cell_h], [x1, 0.0], t_l, color));
+            segments.push(([x0, 0.0], [x1, cell_h], t_l, color));
+            return;
+        }
+        _ => {}
+    }
+
+    // 4. Dashed box lines (U+2504..=U+250B, U+254C..=U+254F)
+    match ch {
+        '\u{2504}' | '\u{2505}' | '\u{2508}' | '\u{2509}' | '\u{254C}' | '\u{254D}' => {
+            let (dashes, thick) = match ch {
+                '\u{2504}' => (3u32, t_l),
+                '\u{2505}' => (3u32, t_h),
+                '\u{2508}' => (4u32, t_l),
+                '\u{2509}' => (4u32, t_h),
+                '\u{254C}' => (2u32, t_l),
+                _ => (2u32, t_h),
+            };
+            let stride = cell_w / dashes as f32;
+            let dash_w = (stride * 0.55).max(1.0);
+            let y = cy - thick * 0.5;
+            for i in 0..dashes {
+                let dx = x0 + i as f32 * stride;
+                push_coalesced_rect(rects, [dx, y, dash_w.min(x1 - dx), thick], color);
+            }
+            return;
+        }
+        '\u{2506}' | '\u{2507}' | '\u{250A}' | '\u{250B}' | '\u{254E}' | '\u{254F}' => {
+            let (dashes, thick) = match ch {
+                '\u{2506}' => (3u32, t_l),
+                '\u{2507}' => (3u32, t_h),
+                '\u{250A}' => (4u32, t_l),
+                '\u{250B}' => (4u32, t_h),
+                '\u{254E}' => (2u32, t_l),
+                _ => (2u32, t_h),
+            };
+            let stride = cell_h / dashes as f32;
+            let dash_h = (stride * 0.55).max(1.0);
+            let x = cx - thick * 0.5;
+            for i in 0..dashes {
+                let dy = i as f32 * stride;
+                push_coalesced_rect(rects, [x, dy, thick, dash_h.min(cell_h - dy)], color);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // 5. Orthogonal light/heavy/double lines, corners, tees, crosses, half-lines
+    let Some((left, right, up, down)) = box_arms(ch) else {
+        return;
+    };
+    let has_double = matches!(left, Arm::Double)
+        || matches!(right, Arm::Double)
+        || matches!(up, Arm::Double)
+        || matches!(down, Arm::Double);
+
+    if !has_double {
+        let lw = arm_width(left, t_l, t_h);
+        let rw = arm_width(right, t_l, t_h);
+        let uw = arm_width(up, t_l, t_h);
+        let dw = arm_width(down, t_l, t_h);
+        let v_half = uw.max(dw) * 0.5;
+        let h_half = lw.max(rw) * 0.5;
+
+        if left != Arm::None && left == right {
+            push_coalesced_rect(rects, [x0, cy - lw * 0.5, cell_w, lw], color);
+        } else {
+            if left != Arm::None {
+                let end = cx + v_half;
+                push_coalesced_rect(rects, [x0, cy - lw * 0.5, end - x0, lw], color);
+            }
+            if right != Arm::None {
+                let start = cx - v_half;
+                push_coalesced_rect(rects, [start, cy - rw * 0.5, x1 - start, rw], color);
+            }
+        }
+        if up != Arm::None && up == down {
+            push_coalesced_rect(rects, [cx - uw * 0.5, 0.0, uw, cell_h], color);
+        } else {
+            if up != Arm::None {
+                let end = cy + h_half;
+                push_coalesced_rect(rects, [cx - uw * 0.5, 0.0, uw, end], color);
+            }
+            if down != Arm::None {
+                let start = cy - h_half;
+                push_coalesced_rect(rects, [cx - dw * 0.5, start, dw, cell_h - start], color);
+            }
+        }
+        return;
+    }
+
+    // Double / mixed single-double orthogonal geometry.
+    let top_y = cy - dbl_d - t_l * 0.5;
+    let bot_y = cy + dbl_d - t_l * 0.5;
+    let left_x = cx - dbl_d - t_l * 0.5;
+    let right_x = cx + dbl_d - t_l * 0.5;
+    let half_l = t_l * 0.5;
+    let v_outer_half = if up == Arm::Double || down == Arm::Double {
+        dbl_d + half_l
+    } else if up != Arm::None || down != Arm::None {
+        half_l
+    } else {
+        0.0
+    };
+    let h_outer_half = if left == Arm::Double || right == Arm::Double {
+        dbl_d + half_l
+    } else if left != Arm::None || right != Arm::None {
+        half_l
+    } else {
+        0.0
+    };
+
+    // Horizontal arms
+    if left == Arm::Double && right == Arm::Double && up != Arm::Double && down != Arm::Double {
+        push_coalesced_rect(rects, [x0, top_y, cell_w, t_l], color);
+        push_coalesced_rect(rects, [x0, bot_y, cell_w, t_l], color);
+    } else if left == Arm::Light && right == Arm::Light && up == Arm::Double && down == Arm::Double
+    {
+        // ╫
+        push_coalesced_rect(rects, [x0, cy - half_l, cell_w, t_l], color);
+    } else {
+        if left == Arm::Double {
+            let top_end = match up {
+                Arm::Double => left_x + t_l,
+                Arm::Light => cx + half_l,
+                _ => cx + v_outer_half,
+            };
+            let bot_end = match down {
+                Arm::Double => left_x + t_l,
+                Arm::Light => cx + half_l,
+                _ => cx + v_outer_half,
+            };
+            push_coalesced_rect(rects, [x0, top_y, top_end - x0, t_l], color);
+            push_coalesced_rect(rects, [x0, bot_y, bot_end - x0, t_l], color);
+        } else if left == Arm::Light {
+            let end = cx + v_outer_half;
+            push_coalesced_rect(rects, [x0, cy - half_l, end - x0, t_l], color);
+        }
+        if right == Arm::Double {
+            let top_start = match up {
+                Arm::Double => right_x,
+                Arm::Light => cx - half_l,
+                _ => cx - v_outer_half,
+            };
+            let bot_start = match down {
+                Arm::Double => right_x,
+                Arm::Light => cx - half_l,
+                _ => cx - v_outer_half,
+            };
+            push_coalesced_rect(rects, [top_start, top_y, x1 - top_start, t_l], color);
+            push_coalesced_rect(rects, [bot_start, bot_y, x1 - bot_start, t_l], color);
+        } else if right == Arm::Light {
+            let start = cx - v_outer_half;
+            push_coalesced_rect(rects, [start, cy - half_l, x1 - start, t_l], color);
+        }
+    }
+
+    // Vertical arms
+    if up == Arm::Double && down == Arm::Double && left != Arm::Double && right != Arm::Double {
+        push_coalesced_rect(rects, [left_x, 0.0, t_l, cell_h], color);
+        push_coalesced_rect(rects, [right_x, 0.0, t_l, cell_h], color);
+    } else if up == Arm::Light && down == Arm::Light && left == Arm::Double && right == Arm::Double
+    {
+        // ╪
+        push_coalesced_rect(rects, [cx - half_l, 0.0, t_l, cell_h], color);
+    } else {
+        if up == Arm::Double {
+            let l_end = match left {
+                Arm::Double => top_y + t_l,
+                Arm::Light => cy + half_l,
+                _ => cy + h_outer_half,
+            };
+            let r_end = match right {
+                Arm::Double => top_y + t_l,
+                Arm::Light => cy + half_l,
+                _ => cy + h_outer_half,
+            };
+            push_coalesced_rect(rects, [left_x, 0.0, t_l, l_end], color);
+            push_coalesced_rect(rects, [right_x, 0.0, t_l, r_end], color);
+        } else if up == Arm::Light {
+            let end = cy + h_outer_half;
+            push_coalesced_rect(rects, [cx - half_l, 0.0, t_l, end], color);
+        }
+        if down == Arm::Double {
+            let l_start = match left {
+                Arm::Double => bot_y,
+                Arm::Light => cy - half_l,
+                _ => cy - h_outer_half,
+            };
+            let r_start = match right {
+                Arm::Double => bot_y,
+                Arm::Light => cy - half_l,
+                _ => cy - h_outer_half,
+            };
+            push_coalesced_rect(rects, [left_x, l_start, t_l, cell_h - l_start], color);
+            push_coalesced_rect(rects, [right_x, r_start, t_l, cell_h - r_start], color);
+        } else if down == Arm::Light {
+            let start = cy - h_outer_half;
+            push_coalesced_rect(rects, [cx - half_l, start, t_l, cell_h - start], color);
+        }
+    }
 }
 
 fn write_cell_style_decorations(
@@ -437,6 +1025,118 @@ fn selection_cols_for_row(
     (from <= to).then_some((from, to))
 }
 
+#[inline]
+fn flush_ascii_run(
+    run: &mut Option<(usize, Style)>,
+    end: usize,
+    palette: &Palette,
+    spans: &mut Vec<Span>,
+    decorations: &mut Vec<TextDecoration>,
+) {
+    if let Some((start, current)) = run.take() {
+        if let Some(span) = current.span(start, end, palette) {
+            spans.push(span);
+        }
+        write_cell_style_decorations(&current, start, end, palette, decorations);
+    }
+}
+
+#[inline]
+fn is_trimmable_blank_cell(
+    cell: retty_vt::CellRef<'_>,
+    col: u16,
+    sel_span: Option<(u16, u16)>,
+    matches: &[bool],
+    cursor_on_row: bool,
+    cursor_col: u16,
+) -> bool {
+    if cell.is_wide_continuation() {
+        return true;
+    }
+    if cursor_on_row && col == cursor_col {
+        return false;
+    }
+    if sel_span.is_some_and(|(from, to)| col >= from && col <= to) {
+        return false;
+    }
+    if !matches.is_empty() && matches[usize::from(col)] {
+        return false;
+    }
+    !cell.has_contents()
+        && cell.bgcolor() == retty_vt::Color::Default
+        && !cell.inverse()
+        && (cell.concealed() || (cell.underline_style() == 0 && !cell.strikethrough()))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn cell_ref_style(
+    cell: retty_vt::CellRef<'_>,
+    col: u16,
+    palette: &Palette,
+    sel_span: Option<(u16, u16)>,
+    matches: &[bool],
+    at_cursor: bool,
+    shape: CursorShape,
+    overlay: Overlay<'_>,
+) -> Style {
+    let fg_raw = cell.fgcolor();
+    let mut fg = resolve(fg_raw, palette);
+    let mut bg = resolve(cell.bgcolor(), palette);
+    let bold = cell.bold();
+    if bold && let retty_vt::Color::Idx(index @ 0..=7) = fg_raw {
+        fg = Some(indexed(index + 8, palette.ansi));
+    }
+    if cell.dim() && fg.is_none() {
+        fg = Some(palette.ansi[8]);
+    }
+    if cell.inverse() {
+        let (f, b) = (
+            fg.unwrap_or(palette.foreground),
+            bg.unwrap_or(palette.background),
+        );
+        fg = Some(b);
+        bg = Some(f);
+    }
+    if !matches.is_empty() && matches[usize::from(col)] {
+        bg = Some(palette.search);
+        fg = Some(palette.foreground);
+    }
+    if sel_span.is_some_and(|(from, to)| col >= from && col <= to) {
+        bg = Some(palette.selection);
+    }
+    let mut style = Style {
+        fg,
+        bg,
+        bold,
+        italic: cell.italic(),
+        underline: cell.underline_style(),
+        strikethrough: cell.strikethrough(),
+        concealed: cell.concealed(),
+    };
+    if at_cursor && shape == CursorShape::Block {
+        if !overlay.cursor_layer {
+            style.fg = Some(palette.background);
+            style.bg = Some(palette.cursor);
+        } else {
+            // Let the animated cursor element below `rune::grid` show through.
+            style.bg = None;
+            if overlay.cursor_invert {
+                style.fg = Some(palette.background);
+            }
+        }
+    }
+    style
+}
+
+#[inline]
+fn row_has_visible_content(row: &GridRow) -> bool {
+    !row.text().trim().is_empty()
+        || row.cell_count() > 0
+        || row.fill_count() > 0
+        || row.overlay_shape().is_some()
+}
+
 /// Renders the visible viewport of `screen` as memoized `rune::GridRow` entries.
 pub fn render_grid(
     screen: &retty_vt::Screen,
@@ -447,6 +1147,18 @@ pub fn render_grid(
 ) -> RenderedGrid {
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
+    let cell_w = cache
+        .cell_width
+        .unwrap_or_else(|| (font.size * 0.6).max(1.0));
+    let cell_h = if font.line_height.is_finite() && font.line_height > 0.0 {
+        font.line_height
+    } else {
+        (font.size * 1.4).max(1.0)
+    };
+    let mut ansi_hash = palette.ansi.as_ptr() as u64;
+    for &c in palette.ansi {
+        hash_u64(&mut ansi_hash, u64::from(c));
+    }
     let style_sig = [
         u64::from(palette.foreground),
         u64::from(palette.background),
@@ -454,20 +1166,63 @@ pub fn render_grid(
         u64::from(palette.preedit),
         u64::from(palette.selection),
         u64::from(palette.search),
-        palette.ansi.as_ptr() as u64,
+        ansi_hash,
         (u64::from(font.size.to_bits()) << 32) | u64::from(font.line_height.to_bits()),
-        u64::from(cols),
+        (u64::from(font.weight.to_bits()) << 32) | u64::from(cell_w.to_bits()),
+        (u64::from(rows) << 16) | u64::from(cols),
     ];
-    if cache.style_sig != style_sig {
+
+    let screen_ptr = std::ptr::from_ref(screen) as usize;
+    let viewport_gen = screen.viewport_generation();
+    let scrollback = screen.scrollback();
+    let alt = screen.alternate_screen();
+    let hide_cursor = screen.hide_cursor();
+    let cursor_pos = screen.cursor_position();
+    let overlay_flags = u64::from(overlay.cursor)
+        | (u64::from(overlay.cursor_layer) << 1)
+        | (u64::from(overlay.cursor_invert) << 2)
+        | (u64::from(cursor_style_tag(overlay.cursor_style)) << 3);
+
+    let screen_valid = cache.style_sig == style_sig
+        && cache.last_screen_ptr == screen_ptr
+        && cache.last_scrollback == scrollback
+        && cache.last_alt == alt
+        && viewport_gen >= cache.last_viewport_gen
+        && cache.rows.len() == usize::from(rows);
+
+    // Level 1: O(1) whole-pane cache hit when neither viewport nor overlays changed.
+    if screen_valid
+        && cache.last_viewport_gen == viewport_gen
+        && cache.last_hide_cursor == hide_cursor
+        && cache.last_cursor_pos == cursor_pos
+        && cache.last_overlay_flags == overlay_flags
+        && cache.last_selection == overlay.selection
+        && cache.last_command == overlay.command
+        && cache.last_preedit_cursor == overlay.preedit_cursor
+        && cache.last_preedit == overlay.preedit
+        && cache.last_search == overlay.search
+    {
+        return RenderedGrid {
+            rows: cache
+                .rows
+                .iter()
+                .map(|(_, rc)| std::rc::Rc::clone(rc))
+                .collect(),
+            cursor: cache.last_cursor,
+            preedit_caret: cache.last_preedit_caret,
+            row_shift: cache.last_row_shift,
+            blank: cache.last_blank,
+        };
+    }
+
+    if !screen_valid {
         cache.style_sig = style_sig;
         cache.rows.clear();
     }
+
     let (cursor_row, cursor_col) = cursor_cell(screen);
     let layout = preedit::Layout::new(screen, overlay.preedit, overlay.preedit_cursor);
-    let show_cursor = overlay.cursor
-        && layout.caret.is_none()
-        && !screen.hide_cursor()
-        && screen.scrollback() == 0;
+    let show_cursor = overlay.cursor && layout.caret.is_none() && !hide_cursor && scrollback == 0;
     let shape = cursor_shape(overlay.cursor_style);
     let active_selection = overlay.selection.or(overlay.command);
     let needle: Vec<_> = overlay
@@ -475,21 +1230,20 @@ pub fn render_grid(
         .chars()
         .flat_map(char::to_lowercase)
         .collect();
-    let mut chars = Vec::new();
-    let mut matches = vec![
-        false;
-        if needle.is_empty() {
-            0
-        } else {
-            usize::from(cols)
-        }
-    ];
-    let mut cells: Vec<(RenderCell<'_>, Style, u16, u16)> = Vec::with_capacity(cols as usize);
+    let row_gens = screen.row_generations();
     let mut cursor = None;
     let mut blank = true;
     let prev_rows = std::mem::take(&mut cache.rows);
     let mut next_rows = Vec::with_capacity(usize::from(rows));
     let mut out_rows = Vec::with_capacity(usize::from(rows));
+    let mut preedit_cells: Vec<(CellSource<'_>, Style, u16, u16)> = Vec::new();
+    let mut cell_buf = [0u8; 22];
+
+    if needle.is_empty() {
+        cache.search_matches.clear();
+    } else {
+        cache.search_matches.resize(usize::from(cols), false);
+    }
 
     for row in 0..rows {
         let source = row.saturating_add(layout.shift);
@@ -500,7 +1254,7 @@ pub fn render_grid(
 
         if cursor_on_row {
             let cells_wide = if screen
-                .cell(source, cursor_col)
+                .cell_ref(source, cursor_col)
                 .is_some_and(|c| c.is_wide() && cursor_col + 1 < cols)
             {
                 2
@@ -515,13 +1269,14 @@ pub fn render_grid(
             });
         }
 
+        // Level 2: O(1) per-row cache key from Wave 1 monotonic `row_generations()`.
         let mut key = 0xcbf2_9ce4_8422_2325_u64;
-        let row_hash = if source < rows {
-            screen.visible_row_hash(source)
+        let row_gen = if source < rows {
+            row_gens.get(usize::from(source)).copied().unwrap_or(0)
         } else {
-            0
+            0xdead_0000_0000_0000
         };
-        hash_u64(&mut key, row_hash);
+        hash_u64(&mut key, row_gen);
         if cursor_on_row {
             hash_u64(&mut key, 0x01);
             hash_u64(&mut key, u64::from(cursor_col));
@@ -557,11 +1312,15 @@ pub fn render_grid(
                     .get(usize::from(row) + 1)
                     .filter(|(k, _)| *k == key)
             })
+            .or_else(|| {
+                row.checked_sub(1)
+                    .and_then(|r| prev_rows.get(usize::from(r)))
+                    .filter(|(k, _)| *k == key)
+            })
             .or_else(|| prev_rows.iter().find(|(k, _)| *k == key));
 
         if let Some((_, rc)) = cached {
-            if blank && (!rc.text().trim().is_empty() || rc.cell_count() > 0 || rc.fill_count() > 0)
-            {
+            if blank && row_has_visible_content(rc) {
                 blank = false;
             }
             next_rows.push((key, std::rc::Rc::clone(rc)));
@@ -569,201 +1328,361 @@ pub fn render_grid(
             continue;
         }
 
-        cells.clear();
         if !needle.is_empty() && source < rows {
-            match_columns(screen, source, &needle, &mut chars, &mut matches);
-        }
-        let mut cursor_index = None;
-        let mut fills: Vec<(u16, u16, u32)> = Vec::new();
-        for col in 0..cols {
-            match marks.get(usize::from(col)) {
-                Some(Mark::Text(text, width)) => {
-                    cells.push((
-                        RenderCell::Literal(text),
-                        Style {
-                            fg: Some(palette.preedit),
-                            underline: 1,
-                            ..Style::default()
-                        },
-                        col,
-                        *width,
-                    ));
-                    continue;
-                }
-                Some(Mark::Continuation) => continue,
-                Some(Mark::Blank) => {
-                    cells.push((RenderCell::Literal(" "), Style::default(), col, 1));
-                    continue;
-                }
-                Some(Mark::Unmarked) | None => {}
-            }
-            let Some(cell) = screen.cell(source, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                if usize::from(col) == marks.len()
-                    && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
-                {
-                    cells.push((RenderCell::Literal(" "), Style::default(), col, 1));
-                }
-                continue;
-            }
-            let mut fg = resolve(cell.fgcolor(), palette);
-            let mut bg = resolve(cell.bgcolor(), palette);
-            if cell.bold()
-                && let retty_vt::Color::Idx(index @ 0..=7) = cell.fgcolor()
-            {
-                fg = Some(indexed(index + 8, palette.ansi));
-            }
-            if cell.dim() && fg.is_none() {
-                fg = Some(palette.ansi[8]);
-            }
-            if cell.inverse() {
-                let (f, b) = (
-                    fg.unwrap_or(palette.foreground),
-                    bg.unwrap_or(palette.background),
-                );
-                fg = Some(b);
-                bg = Some(f);
-            }
-            if !matches.is_empty() && matches[usize::from(col)] {
-                bg = Some(palette.search);
-                fg = Some(palette.foreground);
-            }
-            if sel_span.is_some_and(|(from, to)| col >= from && col <= to) {
-                bg = Some(palette.selection);
-            }
-            let mut style = Style {
-                fg,
-                bg,
-                bold: cell.bold(),
-                italic: cell.italic(),
-                underline: cell.underline_style(),
-                strikethrough: cell.strikethrough(),
-                concealed: cell.concealed(),
-            };
-            let width = if cell.is_wide() && col + 1 < cols {
-                2
-            } else {
-                1
-            };
-            let at_cursor = cursor_on_row && col == cursor_col;
-            if at_cursor {
-                cursor_index = Some(cells.len());
-                if shape == CursorShape::Block {
-                    if !overlay.cursor_layer {
-                        style.fg = Some(palette.background);
-                        style.bg = Some(palette.cursor);
-                    } else {
-                        // Let the animated cursor element below `rune::grid` show through.
-                        style.bg = None;
-                        if overlay.cursor_invert {
-                            style.fg = Some(palette.background);
-                        }
-                    }
-                }
-            }
-            if let Some(bg) = style.bg {
-                if let Some(last) = fills.last_mut()
-                    && last.1 == col
-                    && last.2 == bg
-                {
-                    last.1 = col + width;
-                } else {
-                    fills.push((col, col + width, bg));
-                }
-            }
-            cells.push((RenderCell::Cell(cell), style, col, width));
-        }
-
-        let keep = cells
-            .iter()
-            .rposition(|(text, style, _, _)| {
-                text.as_str() != " " || style.bg.is_some() || style.has_decoration()
-            })
-            .map_or(0, |index| index + 1)
-            .max(cursor_index.map_or(0, |index| index + 1));
-
-        let mut line_text = String::with_capacity(usize::from(cols));
-        let mut spans = Vec::new();
-        let mut decorations = Vec::new();
-        let mut pinned: Vec<(u16, u16, &str, Style)> = Vec::new();
-        let mut run: Option<(usize, Style)> = None;
-
-        for (cell_ref, style, col, width) in &cells[..keep] {
-            let text = cell_ref.as_str();
-            let pin = *width == 2 || !text.is_ascii() || is_pinned_special_width(text);
-            if pin {
-                if let Some((start, current)) = run.take() {
-                    if let Some(span) = current.span(start, line_text.len(), palette) {
-                        spans.push(span);
-                    }
-                    write_cell_style_decorations(
-                        &current,
-                        start,
-                        line_text.len(),
-                        palette,
-                        &mut decorations,
-                    );
-                }
-                for _ in 0..*width {
-                    line_text.push(' ');
-                }
-                pinned.push((*col, *width, text, *style));
-            } else {
-                match run {
-                    Some((_, current)) if current == *style => {}
-                    _ => {
-                        if let Some((start, current)) = run.take() {
-                            if let Some(span) = current.span(start, line_text.len(), palette) {
-                                spans.push(span);
-                            }
-                            write_cell_style_decorations(
-                                &current,
-                                start,
-                                line_text.len(),
-                                palette,
-                                &mut decorations,
-                            );
-                        }
-                        run = Some((line_text.len(), *style));
-                    }
-                }
-                line_text.push_str(text);
-            }
-        }
-        if let Some((start, current)) = run {
-            if let Some(span) = current.span(start, line_text.len(), palette) {
-                spans.push(span);
-            }
-            write_cell_style_decorations(
-                &current,
-                start,
-                line_text.len(),
-                palette,
-                &mut decorations,
+            match_columns(
+                screen,
+                source,
+                &needle,
+                &mut cache.search_chars,
+                &mut cache.search_matches,
             );
         }
+
+        let fills = &mut cache.fills_scratch;
+        fills.clear();
+        let rects = &mut cache.rects_scratch;
+        rects.clear();
+        let strokes = &mut cache.strokes_scratch;
+        strokes.clear();
+        let segments = &mut cache.segments_scratch;
+        segments.clear();
+
+        let mut line_text = String::new();
+        let mut reading_text: Option<String> = None;
+        let mut spans = Vec::new();
+        let mut decorations = Vec::new();
+        let mut pinned: Vec<(u16, u16, String, Style)> = Vec::new();
+        let mut run: Option<(usize, Style)> = None;
+
+        if !has_preedit {
+            // Fast single-pass zero-copy projection over `Screen::visible_row_cells()`.
+            if let Some(row_cells) = screen.visible_row_cells(source) {
+                let mut keep_cols = row_cells.len().min(usize::from(cols));
+                while keep_cols > 0 {
+                    let idx = keep_cols - 1;
+                    let Some(cell) = row_cells.get(idx) else {
+                        break;
+                    };
+                    if is_trimmable_blank_cell(
+                        cell,
+                        idx as u16,
+                        sel_span,
+                        &cache.search_matches,
+                        cursor_on_row,
+                        cursor_col,
+                    ) {
+                        keep_cols -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if keep_cols > 0 {
+                    line_text.reserve(keep_cols);
+                }
+
+                for col_idx in 0..keep_cols {
+                    let Some(cell) = row_cells.get(col_idx) else {
+                        continue;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let col = col_idx as u16;
+                    let width = if cell.is_wide() && col + 1 < cols {
+                        2
+                    } else {
+                        1
+                    };
+                    let at_cursor = cursor_on_row && col == cursor_col;
+                    let style = cell_ref_style(
+                        cell,
+                        col,
+                        palette,
+                        sel_span,
+                        &cache.search_matches,
+                        at_cursor,
+                        shape,
+                        overlay,
+                    );
+                    if let Some(bg) = style.bg {
+                        if let Some(last) = fills.last_mut()
+                            && last.1 == col
+                            && last.2 == bg
+                        {
+                            last.1 = col + width;
+                        } else {
+                            fills.push((col, col + width, bg));
+                        }
+                    }
+
+                    // Fast ASCII path (no UTF-8 encoding or heap allocation).
+                    if width == 1 && cell.zerowidth().is_none() {
+                        let ch = cell.base_char();
+                        if ch.is_ascii() {
+                            match run {
+                                Some((_, current)) if current == style => {}
+                                _ => {
+                                    flush_ascii_run(
+                                        &mut run,
+                                        line_text.len(),
+                                        palette,
+                                        &mut spans,
+                                        &mut decorations,
+                                    );
+                                    run = Some((line_text.len(), style));
+                                }
+                            }
+                            line_text.push(ch);
+                            if let Some(rt) = &mut reading_text {
+                                rt.push(ch);
+                            }
+                            continue;
+                        }
+                        // Vectorized box-drawing & block elements into `GridRow::over`.
+                        if is_vectorizable_char(ch) && !style.has_decoration() {
+                            flush_ascii_run(
+                                &mut run,
+                                line_text.len(),
+                                palette,
+                                &mut spans,
+                                &mut decorations,
+                            );
+                            let rt = reading_text.get_or_insert_with(|| {
+                                let mut s = String::with_capacity(keep_cols * 3);
+                                s.push_str(&line_text);
+                                s
+                            });
+                            line_text.push(' ');
+                            rt.push(ch);
+                            if !style.concealed {
+                                let fg = Color::srgb(style.fg.unwrap_or(palette.foreground));
+                                emit_vector_glyph(
+                                    ch, col, cell_w, cell_h, fg, rects, strokes, segments,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Pinned wide / non-ASCII / combining / decorated-box cell.
+                    flush_ascii_run(
+                        &mut run,
+                        line_text.len(),
+                        palette,
+                        &mut spans,
+                        &mut decorations,
+                    );
+                    let text = if cell.has_contents() {
+                        cell.encode_contents(&mut cell_buf)
+                    } else {
+                        " "
+                    };
+                    for _ in 0..width {
+                        line_text.push(' ');
+                        if let Some(rt) = &mut reading_text {
+                            rt.push(' ');
+                        }
+                    }
+                    pinned.push((col, width, text.to_owned(), style));
+                }
+            }
+        } else {
+            // Preedit-overlaid row (rare: active IME composition on a single row).
+            preedit_cells.clear();
+            let row_cells = screen.visible_row_cells(source);
+            let mut cursor_index = None;
+            for col in 0..cols {
+                match marks.get(usize::from(col)) {
+                    Some(Mark::Text(text, width)) => {
+                        preedit_cells.push((
+                            CellSource::Literal(text),
+                            Style {
+                                fg: Some(palette.preedit),
+                                underline: 1,
+                                ..Style::default()
+                            },
+                            col,
+                            *width,
+                        ));
+                        continue;
+                    }
+                    Some(Mark::Continuation) => continue,
+                    Some(Mark::Blank) => {
+                        preedit_cells.push((CellSource::Literal(" "), Style::default(), col, 1));
+                        continue;
+                    }
+                    Some(Mark::Unmarked) | None => {}
+                }
+                let Some(cell) = row_cells.as_ref().and_then(|rc| rc.get(usize::from(col))) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    if usize::from(col) == marks.len()
+                        && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
+                    {
+                        preedit_cells.push((CellSource::Literal(" "), Style::default(), col, 1));
+                    }
+                    continue;
+                }
+                let width = if cell.is_wide() && col + 1 < cols {
+                    2
+                } else {
+                    1
+                };
+                let at_cursor = cursor_on_row && col == cursor_col;
+                if at_cursor {
+                    cursor_index = Some(preedit_cells.len());
+                }
+                let style = cell_ref_style(
+                    cell,
+                    col,
+                    palette,
+                    sel_span,
+                    &cache.search_matches,
+                    at_cursor,
+                    shape,
+                    overlay,
+                );
+                if let Some(bg) = style.bg {
+                    if let Some(last) = fills.last_mut()
+                        && last.1 == col
+                        && last.2 == bg
+                    {
+                        last.1 = col + width;
+                    } else {
+                        fills.push((col, col + width, bg));
+                    }
+                }
+                preedit_cells.push((CellSource::Vt(cell), style, col, width));
+            }
+
+            let keep = preedit_cells
+                .iter()
+                .rposition(|(src, style, _, _)| {
+                    let non_blank = match src {
+                        CellSource::Vt(cell) => cell.has_contents(),
+                        CellSource::Literal(text) => *text != " ",
+                    };
+                    non_blank || style.bg.is_some() || style.has_decoration()
+                })
+                .map_or(0, |index| index + 1)
+                .max(cursor_index.map_or(0, |index| index + 1));
+
+            line_text.reserve(keep);
+            for (src, style, col, width) in &preedit_cells[..keep] {
+                let text = match src {
+                    CellSource::Vt(cell) => {
+                        if *width == 1 && cell.zerowidth().is_none() {
+                            let ch = cell.base_char();
+                            if is_vectorizable_char(ch) && !style.has_decoration() {
+                                flush_ascii_run(
+                                    &mut run,
+                                    line_text.len(),
+                                    palette,
+                                    &mut spans,
+                                    &mut decorations,
+                                );
+                                let rt = reading_text.get_or_insert_with(|| {
+                                    let mut s = String::with_capacity(keep * 3);
+                                    s.push_str(&line_text);
+                                    s
+                                });
+                                line_text.push(' ');
+                                rt.push(ch);
+                                if !style.concealed {
+                                    let fg = Color::srgb(style.fg.unwrap_or(palette.foreground));
+                                    emit_vector_glyph(
+                                        ch, *col, cell_w, cell_h, fg, rects, strokes, segments,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        if cell.has_contents() {
+                            cell.encode_contents(&mut cell_buf)
+                        } else {
+                            " "
+                        }
+                    }
+                    CellSource::Literal(t) => *t,
+                };
+                let pin = *width == 2 || !text.is_ascii() || is_pinned_special_width(text);
+                if pin {
+                    flush_ascii_run(
+                        &mut run,
+                        line_text.len(),
+                        palette,
+                        &mut spans,
+                        &mut decorations,
+                    );
+                    for _ in 0..*width {
+                        line_text.push(' ');
+                        if let Some(rt) = &mut reading_text {
+                            rt.push(' ');
+                        }
+                    }
+                    pinned.push((*col, *width, text.to_owned(), *style));
+                } else {
+                    match run {
+                        Some((_, current)) if current == *style => {}
+                        _ => {
+                            flush_ascii_run(
+                                &mut run,
+                                line_text.len(),
+                                palette,
+                                &mut spans,
+                                &mut decorations,
+                            );
+                            run = Some((line_text.len(), *style));
+                        }
+                    }
+                    line_text.push_str(text);
+                    if let Some(rt) = &mut reading_text {
+                        rt.push_str(text);
+                    }
+                }
+            }
+        }
+
+        flush_ascii_run(
+            &mut run,
+            line_text.len(),
+            palette,
+            &mut spans,
+            &mut decorations,
+        );
 
         let wraps = source < rows && screen.row_wrapped(source);
         let mut grid_row = GridRow::new(line_text, spans, font)
             .color(Color::srgb(palette.foreground))
             .byte_order(true)
             .wraps(wraps);
+        if let Some(rt) = reading_text {
+            grid_row = grid_row.reading_line(rt);
+        }
         if !decorations.is_empty() {
             grid_row = grid_row.text_decorations(decorations);
         }
-        for (start, end, bg) in fills {
+        for &(start, end, bg) in fills.iter() {
             grid_row = grid_row.fill(start, end, Color::srgb(bg));
         }
         for (col, width, text, style) in pinned {
-            grid_row = push_pinned_cell(grid_row, col, width, text, &style, font, palette);
+            grid_row = push_pinned_cell(grid_row, col, width, &text, &style, font, palette);
         }
-        if blank
-            && (!grid_row.text().trim().is_empty()
-                || grid_row.cell_count() > 0
-                || grid_row.fill_count() > 0)
-        {
+        if !rects.is_empty() || !strokes.is_empty() || !segments.is_empty() {
+            let mut over = Shape::with_capacity(rects.len() + strokes.len() + segments.len());
+            for &(rect, color) in rects.iter() {
+                over = over.rect(rect, color);
+            }
+            for (pts, width, color) in strokes.drain(..) {
+                over = over.stroke_with(pts, false, width, LineCap::Butt, color);
+            }
+            for &(a, b, width, color) in segments.iter() {
+                over = over.segment(a, b, width, LineCap::Butt, color);
+            }
+            grid_row = grid_row.shape(over);
+        }
+        if blank && row_has_visible_content(&grid_row) {
             blank = false;
         }
         let rc = std::rc::Rc::new(grid_row);
@@ -772,6 +1691,25 @@ pub fn render_grid(
     }
 
     cache.rows = next_rows;
+    cache.last_screen_ptr = screen_ptr;
+    cache.last_viewport_gen = viewport_gen;
+    cache.last_scrollback = scrollback;
+    cache.last_alt = alt;
+    cache.last_hide_cursor = hide_cursor;
+    cache.last_cursor_pos = cursor_pos;
+    cache.last_overlay_flags = overlay_flags;
+    cache.last_selection = overlay.selection;
+    cache.last_command = overlay.command;
+    cache.last_preedit_cursor = overlay.preedit_cursor;
+    cache.last_preedit.clear();
+    cache.last_preedit.push_str(overlay.preedit);
+    cache.last_search.clear();
+    cache.last_search.push_str(overlay.search);
+    cache.last_cursor = cursor;
+    cache.last_preedit_caret = layout.caret;
+    cache.last_row_shift = layout.shift;
+    cache.last_blank = blank;
+
     RenderedGrid {
         rows: out_rows,
         cursor,
@@ -1401,6 +2339,116 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn perf_render_grid_240x80_and_box_tui() {
+        let mut parser = retty_vt::Parser::new(80.try_into().unwrap(), 240.try_into().unwrap(), 0);
+        for row in 0..80 {
+            let line = format!(
+                "\x1b[38;5;{}mRow {:02} [INFO] status=ok latency=1.2ms throughput=482MB/s {:0>170}\x1b[0m",
+                (row % 200) + 16,
+                row,
+                row
+            );
+            parser.process(line.as_bytes());
+            if row < 79 {
+                parser.process(b"\r\n");
+            }
+        }
+        let palette = Palette::default();
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+
+        // (a1) 240x80 full redraw
+        let mut full_samples = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let mut cache = GridRenderCache::default();
+            let started = std::time::Instant::now();
+            let _ = render_grid(
+                parser.screen(),
+                &palette,
+                font,
+                Overlay::default(),
+                &mut cache,
+            );
+            full_samples.push(started.elapsed());
+        }
+        full_samples.sort_unstable();
+
+        // (a2) 240x80 unchanged pane
+        let mut cache = GridRenderCache::default();
+        let _ = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        let mut idle_samples = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let started = std::time::Instant::now();
+            let _ = render_grid(
+                parser.screen(),
+                &palette,
+                font,
+                Overlay::default(),
+                &mut cache,
+            );
+            idle_samples.push(started.elapsed());
+        }
+        idle_samples.sort_unstable();
+
+        // (b) 240x80 box-drawing + block-element TUI (btop-style)
+        let mut tui = retty_vt::Parser::new(80.try_into().unwrap(), 240.try_into().unwrap(), 0);
+        let top = format!("╭{}╮\r\n", "─".repeat(238));
+        let mid_bar = format!(
+            "│ CPU 42% {}{} │ MEM 68% {}{} │\r\n",
+            "█".repeat(60),
+            "░".repeat(48),
+            "▓".repeat(70),
+            "▒".repeat(38)
+        );
+        let sep = format!("├{}┬{}┤\r\n", "─".repeat(118), "─".repeat(119));
+        let spark = format!("│ {} │\r\n", "▁▂▃▄▅▆▇█".repeat(29));
+        let bot = format!("╰{}╯", "─".repeat(238));
+        tui.process(top.as_bytes());
+        for row in 1..79 {
+            let s = match row % 3 {
+                0 => &sep,
+                1 => &mid_bar,
+                _ => &spark,
+            };
+            tui.process(s.as_bytes());
+        }
+        tui.process(bot.as_bytes());
+        let mut tui_cache = GridRenderCache::default();
+        let tui_started = std::time::Instant::now();
+        let tui_rendered = render_grid(
+            tui.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut tui_cache,
+        );
+        let tui_elapsed = tui_started.elapsed();
+        let total_cells: usize = tui_rendered.rows.iter().map(|r| r.cell_count()).sum();
+        let rows_with_over: usize = tui_rendered
+            .rows
+            .iter()
+            .filter(|r| r.overlay_shape().is_some())
+            .count();
+
+        eprintln!(
+            "perf_240x80: full_p50={:?} full_p95={:?} | unchanged_p50={:?} unchanged_p95={:?} | tui_cells={} tui_over_rows={} tui_full={:?}",
+            full_samples[100],
+            full_samples[190],
+            idle_samples[250],
+            idle_samples[475],
+            total_cells,
+            rows_with_over,
+            tui_elapsed,
+        );
+    }
+
+    #[test]
     fn resolve_cursor_style_uses_config_defaults_unless_program_overrides() {
         use crate::config::TerminalCursorShape;
         use retty_vt::CursorStyle as Style;
@@ -1425,6 +2473,233 @@ mod tests {
         assert_eq!(
             resolve_cursor_style(Style::SteadyUnderline, TerminalCursorShape::Bar, true),
             Style::SteadyUnderline
+        );
+    }
+
+    #[test]
+    fn render_grid_dirty_gen_cache_hit_and_invalidation() {
+        let mut parser = retty_vt::Parser::new(6.try_into().unwrap(), 24.try_into().unwrap(), 20);
+        parser.process(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+        let palette = Palette::default();
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = GridRenderCache::default();
+        cache.set_cell_width(8.0);
+
+        let overlay_cursor = Overlay {
+            cursor: true,
+            ..Overlay::default()
+        };
+        let r0 = render_grid(parser.screen(), &palette, font, overlay_cursor, &mut cache);
+        // 1. O(1) whole-pane cache hit reuses every Rc<GridRow>.
+        let r1 = render_grid(parser.screen(), &palette, font, overlay_cursor, &mut cache);
+        for (a, b) in r0.rows.iter().zip(r1.rows.iter()) {
+            assert!(std::rc::Rc::ptr_eq(a, b));
+        }
+
+        // 2. Cursor move invalidates ONLY the old and new cursor rows.
+        parser.process(b"\x1b[2;3H");
+        let r2 = render_grid(parser.screen(), &palette, font, overlay_cursor, &mut cache);
+        assert!(std::rc::Rc::ptr_eq(&r1.rows[0], &r2.rows[0]));
+        assert!(!std::rc::Rc::ptr_eq(&r1.rows[1], &r2.rows[1])); // new cursor row
+        assert!(std::rc::Rc::ptr_eq(&r1.rows[2], &r2.rows[2]));
+        assert!(!std::rc::Rc::ptr_eq(&r1.rows[5], &r2.rows[5])); // old cursor row
+        assert_eq!(r2.cursor.unwrap().row, 1);
+        assert_eq!(r2.cursor.unwrap().col, 2);
+
+        // 3. Selection change invalidates ONLY selected rows.
+        let sel = Overlay {
+            cursor: true,
+            selection: Some(((3, 0), (3, 4))),
+            ..Overlay::default()
+        };
+        let r3 = render_grid(parser.screen(), &palette, font, sel, &mut cache);
+        assert!(std::rc::Rc::ptr_eq(&r2.rows[0], &r3.rows[0]));
+        assert!(!std::rc::Rc::ptr_eq(&r2.rows[3], &r3.rows[3]));
+        assert_eq!(r3.rows[3].fill_count(), 1);
+
+        // 4. Palette change invalidates ALL rows cleanly.
+        let alt_palette = Palette::dark(0x55cc88);
+        let r4 = render_grid(
+            parser.screen(),
+            &alt_palette,
+            font,
+            overlay_cursor,
+            &mut cache,
+        );
+        for (a, b) in r3.rows.iter().zip(r4.rows.iter()) {
+            assert!(!std::rc::Rc::ptr_eq(a, b));
+        }
+
+        // 5. Scrollback shift invalidates cleanly and restores when scrolling back to 0.
+        parser.process(b"\x1b[6;1H\r\nline6\r\nline7");
+        let r_live = render_grid(
+            parser.screen(),
+            &alt_palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert_eq!(row_text(&r_live.rows[5]), "line7");
+        parser.screen_mut().set_scrollback(2);
+        let r_hist = render_grid(
+            parser.screen(),
+            &alt_palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert_eq!(row_text(&r_hist.rows[0]), "line0");
+        parser.screen_mut().set_scrollback(0);
+        let r_back = render_grid(
+            parser.screen(),
+            &alt_palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert_eq!(row_text(&r_back.rows[5]), "line7");
+
+        // 6. cell_width change invalidates cached vector geometry cleanly.
+        cache.set_cell_width(9.5);
+        let r_cw = render_grid(
+            parser.screen(),
+            &alt_palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert!(!std::rc::Rc::ptr_eq(&r_back.rows[0], &r_cw.rows[0]));
+    }
+
+    #[test]
+    fn box_drawing_and_block_elements_vectorize_into_over_and_coalesce() {
+        let mut parser = retty_vt::Parser::new(8.try_into().unwrap(), 32.try_into().unwrap(), 0);
+        parser.process(
+            concat!(
+                "╭────────╮\r\n",
+                "│hi你好  │\r\n",
+                "╞════════╡\r\n",
+                "│████████│\r\n",
+                "│░░░░▒▒▓▓│\r\n",
+                "│▁▂▃▄▅▆▇▀│\r\n",
+                "│▖▗▘▙▚▛▜▝│\r\n",
+                "╰──╱╲╳───╯"
+            )
+            .as_bytes(),
+        );
+        let palette = Palette::default();
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = GridRenderCache::default();
+        cache.set_cell_width(8.0);
+        let rendered = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert!(!rendered.blank);
+
+        // Row 0: "╭────────╮" -> 0 pinned cells, coalesced horizontal run = 1 Rect + 2 arc strokes!
+        assert_eq!(rendered.rows[0].cell_count(), 0);
+        assert_eq!(row_text(&rendered.rows[0]), "╭────────╮");
+        let over0 = rendered.rows[0]
+            .overlay_shape()
+            .expect("row 0 vector shape");
+        let rect_count0 = over0
+            .ops
+            .iter()
+            .filter(|op| matches!(op, rune::shape::Op::Rect { .. }))
+            .count();
+        assert_eq!(rect_count0, 1, "8 contiguous '─' must coalesce into 1 rect");
+
+        // Row 1: "│hi你好  │" -> ONLY '你' and '好' are pinned (2 cells), borders vectorized!
+        assert_eq!(rendered.rows[1].cell_count(), 2);
+        assert_eq!(row_text(&rendered.rows[1]), "│hi你好  │");
+        assert!(rendered.rows[1].overlay_shape().is_some());
+
+        // Row 2: "╞════════╡" -> 0 pinned cells, double horizontal coalesces cleanly.
+        assert_eq!(rendered.rows[2].cell_count(), 0);
+        assert_eq!(row_text(&rendered.rows[2]), "╞════════╡");
+        let over2 = rendered.rows[2]
+            .overlay_shape()
+            .expect("row 2 vector shape");
+        assert!(
+            over2.ops.len() <= 6,
+            "double horizontal run should coalesce (got {} ops)",
+            over2.ops.len()
+        );
+
+        // Row 3: "│████████│" -> 0 pinned cells; 8 '█' coalesce into 1 full-height rect.
+        assert_eq!(rendered.rows[3].cell_count(), 0);
+        let over3 = rendered.rows[3]
+            .overlay_shape()
+            .expect("row 3 vector shape");
+        let full_blocks: Vec<[f32; 4]> = over3
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                rune::shape::Op::Rect { rect, .. }
+                    if (rect[2] - 64.0).abs() < 1e-3 && (rect[3] - 20.0).abs() < 1e-3 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            full_blocks.len(),
+            1,
+            "8 contiguous '█' must coalesce to 64x20"
+        );
+
+        // Rows 4..8: shades, eighths, quadrants, diagonals -> 0 pinned cells across all!
+        for (r, row) in rendered.rows.iter().enumerate().take(8).skip(4) {
+            assert_eq!(row.cell_count(), 0, "row {r} should have 0 pinned cells");
+            assert!(row.overlay_shape().is_some());
+        }
+
+        // Pure box-drawing screen is NOT blank.
+        let box_only = screen("┌──┐\r\n│  │\r\n└──┘".as_bytes());
+        let box_rendered = render_screen(box_only.screen(), &palette, Overlay::default());
+        assert!(!box_rendered.blank);
+        assert_eq!(
+            box_rendered
+                .rows
+                .iter()
+                .map(|r| r.cell_count())
+                .sum::<usize>(),
+            0
+        );
+
+        // 240x80 btop-style TUI frame drops GridRow::cell_count() by >= 90% (18,498 -> 0).
+        let mut tui = retty_vt::Parser::new(80.try_into().unwrap(), 240.try_into().unwrap(), 0);
+        let top = format!("╭{}╮\r\n", "─".repeat(238));
+        let bar = format!(
+            "│ CPU {}{} │ MEM {}{} │\r\n",
+            "█".repeat(60),
+            "░".repeat(52),
+            "▓".repeat(70),
+            "▒".repeat(42)
+        );
+        let bot = format!("╰{}╯", "─".repeat(238));
+        tui.process(top.as_bytes());
+        for _ in 1..79 {
+            tui.process(bar.as_bytes());
+        }
+        tui.process(bot.as_bytes());
+        let mut tui_cache = GridRenderCache::default();
+        let tui_rendered = render_grid(
+            tui.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut tui_cache,
+        );
+        let total_cells: usize = tui_rendered.rows.iter().map(|r| r.cell_count()).sum();
+        assert_eq!(
+            total_cells, 0,
+            "TUI box/block frame should drop cell_count by >= 90%"
         );
     }
 }
