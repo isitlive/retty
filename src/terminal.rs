@@ -1491,7 +1491,7 @@ impl TerminalSession {
             changed = true;
         }
         changed |= self.parser.callbacks_mut().replies.expire();
-        (changed, false)
+        (changed, deferred)
     }
 
     /// Drains output without letting one session, or all sessions together,
@@ -3603,11 +3603,15 @@ mod tests {
     ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            let _ = session.drain_output();
+            let (_, more) = session.drain_output();
             if pred(session) {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if more {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         let _ = session.drain_output();
         pred(session)
