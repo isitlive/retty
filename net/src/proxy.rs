@@ -1042,7 +1042,7 @@ fn handle_http(
 
         // Plain HTTP forward proxy (`GET http://host[:port]/path HTTP/1.1`, POST, HEAD, etc.).
         let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
-        if headers.iter().any(|l| l.contains(['\r', '\n'])) {
+        if !validate_http_headers(&headers) {
             counters.record_failure(TrafficErrorKind::ProtocolError);
             let _ = write_http_error(&mut client.stream, 400, "Bad Request");
             return;
@@ -1064,9 +1064,8 @@ fn handle_http(
             let Some((k, v)) = line.split_once(':') else {
                 return false;
             };
-            let key = k.trim();
-            key.eq_ignore_ascii_case("upgrade")
-                || (key.eq_ignore_ascii_case("expect") && !v.trim().is_empty())
+            k.eq_ignore_ascii_case("upgrade")
+                || (k.eq_ignore_ascii_case("expect") && !v.trim().is_empty())
         });
         let client_wants_close = version == "HTTP/1.0"
             || has_close
@@ -1167,8 +1166,8 @@ fn handle_http(
         let _ = remote.stream.set_read_timeout(Some(KEEPALIVE_IDLE_TIMEOUT));
         let _ = remote.stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
-        // Send request head + body, retrying once on a fresh upstream socket if a reused idle
-        // connection was closed by the peer and the request has no body.
+        // Send request head + body, retrying once on a fresh upstream socket only for
+        // idempotent bodyless requests when a reused idle connection was dropped by the peer.
         let resp_head = match send_and_read_response_head(
             &mut client,
             &mut remote,
@@ -1177,7 +1176,12 @@ fn handle_http(
             counters,
         ) {
             Ok(h) => h,
-            Err(err) if reused_upstream && req_framing == BodyFraming::None => {
+            Err(err)
+                if reused_upstream
+                    && req_framing == BodyFraming::None
+                    && is_idempotent_method(method)
+                    && is_reusable_conn_drop(&err) =>
+            {
                 let Ok(fresh) = dial_upstream_key(&key) else {
                     counters.record_io_failure(&err);
                     let _ = write_http_error(&mut client.stream, 502, "Bad Gateway");
@@ -1328,6 +1332,60 @@ fn send_and_read_response_head(
     }
 }
 
+fn is_idempotent_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+        || method.eq_ignore_ascii_case("TRACE")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("DELETE")
+}
+
+fn is_reusable_conn_drop(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Validates RFC 9112 §5.1 field lines: rejects missing `:`, empty field names,
+/// obs-fold leading whitespace, whitespace before `:`, and non-token field characters.
+fn validate_http_headers(headers: &[&str]) -> bool {
+    headers.iter().all(|line| {
+        if line.contains(['\r', '\n']) {
+            return false;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        !name.is_empty() && name.bytes().all(is_http_tchar)
+    })
+}
+
 fn forward_chunked_body(
     src: &mut BufferedConn,
     dst: &mut TcpStream,
@@ -1339,6 +1397,12 @@ fn forward_chunked_body(
         let size_str = std::str::from_utf8(&size_line[..size_line.len().saturating_sub(2)])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size"))?;
         let hex_part = size_str.split_once(';').map_or(size_str, |(h, _)| h).trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
         let chunk_size = u64::from_str_radix(hex_part, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         dst.write_all(&size_line)?;
@@ -1383,9 +1447,8 @@ fn parse_connection_tokens(headers: &[&str]) -> (bool, bool, Vec<String>) {
         let Some((name, val)) = line.split_once(':') else {
             continue;
         };
-        let key = name.trim();
-        let is_conn = key.eq_ignore_ascii_case("connection");
-        let is_proxy_conn = key.eq_ignore_ascii_case("proxy-connection");
+        let is_conn = name.eq_ignore_ascii_case("connection");
+        let is_proxy_conn = name.eq_ignore_ascii_case("proxy-connection");
         if !is_conn && !is_proxy_conn {
             continue;
         }
@@ -1414,7 +1477,7 @@ fn parse_content_length_headers(headers: &[&str]) -> Result<Option<u64>, ()> {
         let Some((name, val)) = line.split_once(':') else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case("content-length") {
+        if !name.eq_ignore_ascii_case("content-length") {
             continue;
         }
         for part in val.split(',') {
@@ -1439,7 +1502,7 @@ fn parse_transfer_encoding_headers(headers: &[&str]) -> Vec<String> {
         let Some((name, val)) = line.split_once(':') else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case("transfer-encoding") {
+        if !name.eq_ignore_ascii_case("transfer-encoding") {
             continue;
         }
         for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1492,7 +1555,17 @@ fn parse_response_head(method: &str, head_bytes: &[u8]) -> (ResponseFraming, boo
         .unwrap_or(0);
     let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
     let (has_close, has_keep_alive, _) = parse_connection_tokens(&headers);
-    let mut server_wants_close = has_close || (version == "HTTP/1.0" && !has_keep_alive);
+    let malformed_headers = !validate_http_headers(&headers);
+    let te = parse_transfer_encoding_headers(&headers);
+    let cl = parse_content_length_headers(&headers);
+    let has_cl_or_invalid_cl = !matches!(cl, Ok(None));
+    // RFC 9112 §6.3: never reuse a keep-alive connection when the upstream response has
+    // malformed headers, invalid Content-Length, or both Transfer-Encoding and Content-Length.
+    let mut server_wants_close = has_close
+        || (version == "HTTP/1.0" && !has_keep_alive)
+        || malformed_headers
+        || cl.is_err()
+        || (!te.is_empty() && has_cl_or_invalid_cl);
 
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
@@ -1502,7 +1575,6 @@ fn parse_response_head(method: &str, head_bytes: &[u8]) -> (ResponseFraming, boo
         return (ResponseFraming::None, server_wants_close, status);
     }
 
-    let te = parse_transfer_encoding_headers(&headers);
     if !te.is_empty() {
         let chunked_count = te.iter().filter(|c| c.as_str() == "chunked").count();
         if te.last().map(String::as_str) == Some("chunked") && chunked_count == 1 {
@@ -1511,7 +1583,7 @@ fn parse_response_head(method: &str, head_bytes: &[u8]) -> (ResponseFraming, boo
         return (ResponseFraming::UntilEof, true, status);
     }
 
-    match parse_content_length_headers(&headers) {
+    match cl {
         Ok(Some(len)) => (
             ResponseFraming::ContentLength(len),
             server_wants_close,
@@ -1555,7 +1627,7 @@ fn parse_http_target(target: &str, headers: &[&str]) -> Option<(String, u16, Str
     if target.starts_with('/') {
         let host_hdr = headers.iter().find_map(|line| {
             let (k, v) = line.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+            k.eq_ignore_ascii_case("host").then(|| v.trim())
         })?;
         let (host, port) = parse_host_port(host_hdr, Some(80))?;
         let abs = if port == 80 {
@@ -1590,10 +1662,9 @@ fn build_forwarded_http_request(
 
     let mut has_host = false;
     for line in headers {
-        let Some((name, _)) = line.split_once(':') else {
+        let Some((key, _)) = line.split_once(':') else {
             continue;
         };
-        let key = name.trim();
         if key.eq_ignore_ascii_case("proxy-connection")
             || key.eq_ignore_ascii_case("proxy-authorization")
             || key.eq_ignore_ascii_case("connection")
@@ -3211,5 +3282,258 @@ mod tests {
         }
         assert_eq!(cache.current().http.as_ref(), Some(&expected_proxy));
         assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn http11_strict_framing_204_304_response_te_cl_bad_headers_plus_chunk_and_safe_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Unit checks for parse_response_head on response TE+CL & invalid CL.
+        let (framing, wants_close, status) = parse_response_head(
+            "GET",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        );
+        assert_eq!(framing, ResponseFraming::Chunked);
+        assert!(wants_close, "response with TE+CL must force close");
+        assert_eq!(status, 200);
+
+        let (framing, wants_close, _) = parse_response_head(
+            "GET",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: nope\r\n\r\n",
+        );
+        assert_eq!(framing, ResponseFraming::Chunked);
+        assert!(
+            wants_close,
+            "response with TE + invalid CL must force close"
+        );
+
+        // 2. End-to-end 204/304 keep-alive + response TE+CL forces connection close.
+        let origin_accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&origin_accepts);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        let origin_t = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            accepts_clone.fetch_add(1, Ordering::Relaxed);
+            let mut bconn = BufferedConn::new(conn);
+
+            // Req 1 -> 204 No Content (no body, keep-alive preserved)
+            let h1 =
+                String::from_utf8(bconn.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+            assert!(h1.starts_with("DELETE /item HTTP/1.1\r\n"), "h1={h1:?}");
+            bconn
+                .stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .unwrap();
+
+            // Req 2 -> 304 Not Modified with Content-Length header (no body, keep-alive preserved)
+            let h2 =
+                String::from_utf8(bconn.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+            assert!(h2.starts_with("GET /cached HTTP/1.1\r\n"), "h2={h2:?}");
+            bconn
+                .stream
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n")
+                .unwrap();
+
+            // Req 3 -> response containing both TE: chunked and Content-Length (must close!)
+            let h3 =
+                String::from_utf8(bconn.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+            assert!(h3.starts_with("GET /ambig HTTP/1.1\r\n"), "h3={h3:?}");
+            bconn
+                .stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nEND\r\n0\r\n\r\n",
+                )
+                .unwrap();
+            // Do NOT close origin socket — verify the proxy itself forces close on the client!
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let mut proxy = MixedProxy::start_direct().unwrap();
+        let stream = TcpStream::connect(proxy.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = BufferedConn::new(stream);
+
+        write!(
+            client.stream,
+            "DELETE http://127.0.0.1:{origin_port}/item HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        let r1 = client.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+        assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 204 No Content"));
+
+        write!(
+            client.stream,
+            "GET http://127.0.0.1:{origin_port}/cached HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        let r2 = client.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+        assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 304 Not Modified"));
+
+        write!(
+            client.stream,
+            "GET http://127.0.0.1:{origin_port}/ambig HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        let r3 = client.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+        assert!(String::from_utf8_lossy(&r3).starts_with("HTTP/1.1 200 OK"));
+        let mut b3 = [0u8; 13];
+        client.read_exact_buf(&mut b3).unwrap();
+        assert_eq!(&b3, b"3\r\nEND\r\n0\r\n\r\n");
+        // Proxy must close client connection after TE+CL response (EOF on next read).
+        let mut eof_probe = [0u8; 1];
+        assert_eq!(client.stream.read(&mut eof_probe).unwrap(), 0);
+        origin_t.join().unwrap();
+        assert_eq!(origin_accepts.load(Ordering::Relaxed), 1);
+
+        // 3. Reject whitespace-before-colon, obs-fold, and missing colon with 400 Bad Request.
+        let malformed_reqs = [
+            format!(
+                "GET http://127.0.0.1:{origin_port}/a HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nContent-Length : 0\r\n\r\n"
+            ),
+            format!(
+                "GET http://127.0.0.1:{origin_port}/b HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nTransfer-Encoding\t: chunked\r\n\r\n"
+            ),
+            format!(
+                "GET http://127.0.0.1:{origin_port}/c HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n obs-fold: value\r\n\r\n"
+            ),
+            format!(
+                "GET http://127.0.0.1:{origin_port}/d HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nMalformedHeaderWithoutColon\r\n\r\n"
+            ),
+        ];
+        for bad in malformed_reqs {
+            let mut c = TcpStream::connect(proxy.local_addr()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            c.write_all(bad.as_bytes()).unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for malformed header in {bad:?}, got {resp:?}"
+            );
+        }
+
+        // 4. Reject `+5` signed chunk size (RFC 9112 §7.1 requires 1*HEXDIG).
+        let dummy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dummy_port = dummy_listener.local_addr().unwrap().port();
+        let dummy_t = thread::spawn(move || {
+            let (_conn, _) = dummy_listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(100));
+        });
+        let mut c = TcpStream::connect(proxy.local_addr()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            c,
+            "POST http://127.0.0.1:{dummy_port}/plus HTTP/1.1\r\nHost: 127.0.0.1:{dummy_port}\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "expected 502 for +5 chunk size, got {resp:?}"
+        );
+        dummy_t.join().unwrap();
+
+        // 5. Reused upstream retry policy: non-idempotent POST must NOT retry on dropped idle conn,
+        //    while idempotent GET DOES retry transparently.
+        let retry_accepts = Arc::new(AtomicUsize::new(0));
+        let retry_accepts_clone = Arc::clone(&retry_accepts);
+        let retry_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let retry_port = retry_listener.local_addr().unwrap().port();
+        let retry_t = thread::spawn(move || {
+            // Conn 1 (for POST test): serve 1st GET with keep-alive, then immediately close.
+            let (conn1, _) = retry_listener.accept().unwrap();
+            retry_accepts_clone.fetch_add(1, Ordering::Relaxed);
+            let mut b1 = BufferedConn::new(conn1);
+            let _ = b1.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+            b1.stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .unwrap();
+            drop(b1); // Drop idle keep-alive socket before POST arrives.
+
+            // Conn 2 (for GET retry test): serve 1st GET with keep-alive, then immediately close.
+            let (conn2, _) = retry_listener.accept().unwrap();
+            retry_accepts_clone.fetch_add(1, Ordering::Relaxed);
+            let mut b2 = BufferedConn::new(conn2);
+            let _ = b2.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+            b2.stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .unwrap();
+            drop(b2);
+
+            // Conn 3: receives the retried idempotent GET!
+            let (conn3, _) = retry_listener.accept().unwrap();
+            retry_accepts_clone.fetch_add(1, Ordering::Relaxed);
+            let mut b3 = BufferedConn::new(conn3);
+            let h = String::from_utf8(b3.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+            assert!(h.starts_with("GET /retried HTTP/1.1\r\n"), "h={h:?}");
+            b3.stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nRETRIED",
+                )
+                .unwrap();
+        });
+
+        // 5a. Warm connection with GET, then send bodyless POST after origin dropped idle socket.
+        let s = TcpStream::connect(proxy.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut c1 = BufferedConn::new(s);
+        write!(
+            c1.stream,
+            "GET http://127.0.0.1:{retry_port}/warm1 HTTP/1.1\r\nHost: 127.0.0.1:{retry_port}\r\n\r\n"
+        )
+        .unwrap();
+        let _ = c1.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+        let mut ok_buf = [0u8; 2];
+        c1.read_exact_buf(&mut ok_buf).unwrap();
+        assert_eq!(&ok_buf, b"OK");
+        thread::sleep(Duration::from_millis(30));
+        write!(
+            c1.stream,
+            "POST http://127.0.0.1:{retry_port}/no-retry HTTP/1.1\r\nHost: 127.0.0.1:{retry_port}\r\n\r\n"
+        )
+        .unwrap();
+        let post_resp =
+            String::from_utf8(c1.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+        assert!(
+            post_resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "bodyless POST must not auto-retry on dropped reused socket, got {post_resp:?}"
+        );
+        assert_eq!(retry_accepts.load(Ordering::Relaxed), 1);
+
+        // 5b. Warm connection with GET, then send idempotent GET after origin dropped idle socket.
+        let s2 = TcpStream::connect(proxy.local_addr()).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut c2 = BufferedConn::new(s2);
+        write!(
+            c2.stream,
+            "GET http://127.0.0.1:{retry_port}/warm2 HTTP/1.1\r\nHost: 127.0.0.1:{retry_port}\r\n\r\n"
+        )
+        .unwrap();
+        let _ = c2.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap();
+        c2.read_exact_buf(&mut ok_buf).unwrap();
+        assert_eq!(&ok_buf, b"OK");
+        thread::sleep(Duration::from_millis(30));
+        write!(
+            c2.stream,
+            "GET http://127.0.0.1:{retry_port}/retried HTTP/1.1\r\nHost: 127.0.0.1:{retry_port}\r\n\r\n"
+        )
+        .unwrap();
+        let get_resp =
+            String::from_utf8(c2.read_http_head(MAX_HTTP_HEADER_BYTES).unwrap()).unwrap();
+        assert!(
+            get_resp.starts_with("HTTP/1.1 200 OK"),
+            "get_resp={get_resp:?}"
+        );
+        let mut retried_body = [0u8; 7];
+        c2.read_exact_buf(&mut retried_body).unwrap();
+        assert_eq!(&retried_body, b"RETRIED");
+        retry_t.join().unwrap();
+        assert_eq!(retry_accepts.load(Ordering::Relaxed), 3);
+
+        proxy.stop();
     }
 }
