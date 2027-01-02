@@ -289,6 +289,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .min_h(0.0)
             .shrink()
             .clip_rounded(0.0);
+        let mut cursor_overlay: Option<El> = None;
         if let Some((shape, target, rect_live)) = animated_cursor {
             let is_block = shape == crate::render::CursorShape::Block;
             // Discrete blink without a 180ms GPU opacity tween or motion_blur so
@@ -311,7 +312,13 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     ..Default::default()
                 });
             }
-            output = output.child(cursor_el);
+            // Block cursors sit underneath the text grid so inverted glyphs paint
+            // on top; bar and underline cursors must paint above cell backgrounds.
+            if is_block {
+                output = output.child(cursor_el);
+            } else {
+                cursor_overlay = Some(cursor_el);
+            }
         }
         let mut grid_el = rune::grid(cols.get(), cell, line_height, rendered.rows)
             .key(format!("terminal-output-{slot}"))
@@ -328,7 +335,28 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         if !composing && let Some(cursor) = rendered.cursor {
             grid_el = grid_el.grid_caret(cursor.col, cursor.row);
         }
-        body = body.child(output.child(grid_el));
+        output = output.child(grid_el);
+        if let Some(cursor_el) = cursor_overlay {
+            output = output.child(cursor_el);
+        } else if !animate_cursor
+            && let Some(cursor) = rendered.cursor
+            && cursor.shape() != crate::render::CursorShape::Block
+        {
+            // When reduce_motion or steady_inline_cursor disables the animated
+            // cursor layer, non-block shapes are not painted inside cell_ref_style
+            // and must still be drawn above the grid.
+            let [x, y, width, height] = cursor.rect(cell, line_height);
+            output = output.child(
+                el().key(format!("terminal-cursor-{slot}"))
+                    .motion(Spring::NONE)
+                    .inert()
+                    .absolute(x, y)
+                    .size(width, height)
+                    .radius(1.0)
+                    .fill(c(ui.terminal.cursor)),
+            );
+        }
+        body = body.child(output);
     }
     #[cfg(unix)]
     {
@@ -382,19 +410,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .sequence(rune::Sequence::new(LINK_FLASH));
         }
         body = body.cursor(rune::Cursor::Pointer).child(feedback);
-    }
-    if ui.reduce_motion
-        && let Some(cursor) = rendered.cursor
-        && cursor.shape() != crate::render::CursorShape::Block
-    {
-        let [x, y, width, height] = cursor.rect(cell, line_height);
-        body = body.child(
-            el().key(format!("terminal-cursor-{slot}"))
-                .motion(Spring::NONE)
-                .absolute(x, y)
-                .size(width, height)
-                .fill(c(ui.terminal.cursor)),
-        );
     }
     if !ui.reduce_motion
         && rendered.row_shift == 0

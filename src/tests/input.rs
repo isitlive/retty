@@ -2478,3 +2478,107 @@ fn alt_drag_bypass_drag_dedup_copy_on_select_and_copy_shortcuts() {
     rt.frame(2.1);
     assert_eq!(rt.state.notice.as_deref(), Some(hint_msg));
 }
+
+#[cfg(unix)]
+#[test]
+fn bar_and_underline_cursors_paint_above_cell_backgrounds_and_survive_steady_inline() {
+    use crate::config::TerminalCursorShape;
+
+    let element_order = |rt: &Runtime<AppState>| -> (Option<usize>, usize) {
+        let elements = rt.elements();
+        let cursor_pos = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some("terminal-cursor-0"));
+        let grid_pos = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some("terminal-output-0"))
+            .expect("terminal grid element must exist");
+        (cursor_pos, grid_pos)
+    };
+
+    // 1. Over a custom cell background (e.g. Codex CLI input box), Bar and Underline
+    //    must paint ABOVE the grid in both animated and reduced-motion modes, while
+    //    animated Block stays UNDER the grid so inverted glyphs paint on top.
+    for (shape, expect_above) in [
+        (TerminalCursorShape::Bar, true),
+        (TerminalCursorShape::Underline, true),
+        (TerminalCursorShape::Block, false),
+    ] {
+        let mut state = state_with_terminal();
+        state.config.cursor_shape = shape;
+        state.config.reduce_motion = false;
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.state.focused_session().unwrap().send(
+            "stty -echo -opost; printf '\\033[2J\\033[H\\033[48;2;54;57;64m          \\033[5D'; read x\r",
+        );
+        assert!(wait(&mut rt, |s| {
+            let term = s.focused_session().unwrap();
+            term.screen().cursor_position() == (0, 5)
+                && term
+                    .screen()
+                    .cell(0, 5)
+                    .is_some_and(|c| c.bgcolor() == retty_vt::Color::Rgb(54, 57, 64))
+        }));
+        rt.frame(0.1);
+
+        let (cursor_pos, grid_pos) = element_order(&rt);
+        let cursor_pos = cursor_pos.expect("animated cursor must be presented");
+        if expect_above {
+            assert!(
+                cursor_pos > grid_pos,
+                "{shape:?} cursor (idx {cursor_pos}) must paint above grid (idx {grid_pos})"
+            );
+        } else {
+            assert!(
+                cursor_pos < grid_pos,
+                "{shape:?} cursor (idx {cursor_pos}) must paint underneath grid (idx {grid_pos})"
+            );
+        }
+
+        // Reduced-motion mode keeps Bar/Underline above the grid and delegates Block to the grid.
+        rt.update(|s, _| s.config.reduce_motion = true);
+        rt.frame(0.1);
+        let (cursor_pos_rm, grid_pos_rm) = element_order(&rt);
+        if expect_above {
+            let pos = cursor_pos_rm.expect("reduced-motion non-block cursor must be presented");
+            assert!(
+                pos > grid_pos_rm,
+                "reduced-motion {shape:?} cursor must paint above grid"
+            );
+        } else {
+            assert!(
+                cursor_pos_rm.is_none(),
+                "reduced-motion Block cursor paints inline inside the grid"
+            );
+        }
+    }
+
+    // 2. When OSC 7501 sets steady_inline_cursor() with reduce_motion = false,
+    //    Bar and Underline must remain visible above the grid instead of disappearing.
+    for shape in [TerminalCursorShape::Bar, TerminalCursorShape::Underline] {
+        let mut state = state_with_terminal();
+        state.config.cursor_shape = shape;
+        state.config.reduce_motion = false;
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.state.focused_session().unwrap().send(
+            "stty -echo -opost; printf '\\033[2J\\033[H\\033[48;2;54;57;64m> work    \\033[4D\\033]7501;state=working\\007'; read x\r",
+        );
+        assert!(wait(&mut rt, |s| {
+            let term = s.focused_session().unwrap();
+            term.steady_inline_cursor() && term.contents().contains("> work")
+        }));
+        rt.frame(0.1);
+
+        assert!(rt.state.focused_session().unwrap().steady_inline_cursor());
+        let (cursor_pos, grid_pos) = element_order(&rt);
+        let cursor_pos = cursor_pos.unwrap_or_else(|| {
+            panic!("{shape:?} cursor must not disappear while steady_inline_cursor() is true")
+        });
+        assert!(
+            cursor_pos > grid_pos,
+            "steady_inline {shape:?} cursor must paint above grid"
+        );
+    }
+}
