@@ -108,17 +108,7 @@ pub fn list(root: &Path) -> Vec<Record> {
     records
 }
 
-/// Atomic pre-download metadata write (no `fsync`). Before a download commits,
-/// the daemon still retains the immutable outbox copy and never receives an ACK.
-fn save_uncommitted(root: &Path, record: &Record) -> io::Result<()> {
-    let dir = record.dir(root);
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut tmp, record)?;
-    tmp.persist(dir.join("receipt.json")).map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Durable committed receipt write (`tmp -> fsync -> atomic rename -> dir fsync`).
+/// Durable receipt write (`tmp -> fsync -> atomic rename -> dir fsync`).
 fn save(root: &Path, record: &Record) -> io::Result<()> {
     let dir = record.dir(root);
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -179,15 +169,21 @@ pub fn discard_partial(root: &Path, record: &Record) -> io::Result<()> {
         .map(|f| PartialLock::acquire(f, &Stop::default()))
         .transpose()?;
     let meta = dir.join("receipt.json");
-    let old = load_record(&meta)?;
-    if old.received_at.is_some() || old.file != record.file {
-        return Err(io::Error::other(tr!("inbox.recordConflict")));
+    if meta.try_exists()? {
+        let old = load_record(&meta)?;
+        if old.received_at.is_some() || old.file != record.file {
+            return Err(io::Error::other(tr!("inbox.recordConflict")));
+        }
     }
     if file.is_some() {
         fs::remove_file(part)?;
     }
     let _ = fs::remove_file(dir.join("paused"));
-    fs::remove_file(meta)?;
+    if let Err(e) = fs::remove_file(meta)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     let _ = fs::remove_dir(data);
     let _ = fs::remove_dir(dir);
     Ok(())
@@ -234,11 +230,34 @@ pub(super) fn mark_read(root: &Path, id: TransferId) -> io::Result<()> {
 /// A user pause sticks across window restarts. A network interruption has
 /// no pause marker and is eligible for normal auto-resume.
 pub(super) fn set_pause(root: &Path, record: &Record, pause: bool) -> io::Result<()> {
-    let marker = record.dir(root).join("paused");
+    let dir = record.dir(root);
+    let marker = dir.join("paused");
     if pause {
-        // The last block may have committed before a pause reached the worker.
-        let saved = load_record(&record.dir(root).join("receipt.json"))?;
-        if saved.received_at.is_none() && saved.file == record.file && saved.host == record.host {
+        let part = dir.join("partial");
+        let file = match open_regular(&part) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let _lock = file
+            .as_ref()
+            .map(|f| PartialLock::acquire(f, &Stop::default()))
+            .transpose()?;
+        let meta = dir.join("receipt.json");
+        if meta.try_exists()? {
+            // The last block may have committed before a pause reached the worker.
+            let saved = load_record(&meta)?;
+            if saved.received_at.is_none() && saved.file == record.file && saved.host == record.host
+            {
+                create_marker(&marker)?;
+            }
+        } else if !record.path(root).try_exists()? {
+            private(root)?;
+            private(&dir)?;
+            private(&dir.join("files"))?;
+            let mut pending = record.clone();
+            pending.received_at = None;
+            save(root, &pending)?;
             create_marker(&marker)?;
         }
     } else if let Err(e) = fs::remove_file(marker)
@@ -291,14 +310,16 @@ pub(super) fn receive(
                 return Ok(old);
             }
             record.received_at = None;
-            save_uncommitted(root, &record)?;
+            save(root, &record)?;
             let _ = fs::remove_file(dir.join("read"));
         } else if old.host != record.host || old.machine != record.machine {
-            save_uncommitted(root, &record)?;
+            save(root, &record)?;
         }
     } else {
+        // Defer writing `receipt.json` until commit (or interruption with partial bytes)
+        // so fresh downloads avoid pre-download `fsync`s while keeping `receipt.json`
+        // strictly durable (`tmp -> fsync -> rename -> dir fsync`).
         record.received_at = None;
-        save_uncommitted(root, &record)?;
     }
     let mut offset = part.metadata()?.len();
     if offset > file.bytes {
@@ -329,7 +350,7 @@ pub(super) fn receive(
     stop.check()?;
     let client = Client::connect(socket)?;
     stop.register(client.shutdown_handle()?)?;
-    {
+    let download_outcome: io::Result<()> = (|| {
         let mut writer = BufWriter::with_capacity(IO_BUF, part);
         let download_res = client.download(file, offset, |chunk| {
             stop.check()?;
@@ -340,7 +361,14 @@ pub(super) fn receive(
         });
         let flush_res = writer.flush();
         download_res?;
-        flush_res?;
+        flush_res
+    })();
+    if let Err(err) = download_outcome {
+        if offset > 0 && !meta.try_exists().unwrap_or(true) {
+            record.received_at = None;
+            let _ = save(root, &record);
+        }
+        return Err(err);
     }
     if offset != file.bytes || format!("{:x}", hash.finalize()) != file.sha256 {
         part.set_len(0)?;
@@ -358,6 +386,7 @@ pub(super) fn receive(
     } else {
         fs::hard_link(&tmp, &target)?;
     }
+    File::open(&data)?.sync_all()?;
     record.received_at = Some(now());
     save(root, &record)?;
     // A failed cleanup must not turn an already committed delivery into a
@@ -595,5 +624,32 @@ mod tests {
             corrupt,
             "corrupt receipt.json must remain untouched on disk"
         );
+    }
+
+    #[test]
+    fn set_pause_creates_durable_receipt_when_pausing_fresh_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("inbox");
+        let record = Record {
+            file: Transfer {
+                id: TransferId::new_v4(),
+                name: "fresh.bin".into(),
+                bytes: 1024,
+                sha256: "b".repeat(64),
+                created_at: 2,
+            },
+            host: "host".into(),
+            machine: "srv".into(),
+            received_at: None,
+        };
+        set_pause(&root, &record, true).unwrap();
+        let saved = list(&root);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].file, record.file);
+        assert!(saved[0].received_at.is_none());
+        assert!(paused(&root, &record).is_some());
+
+        set_pause(&root, &record, false).unwrap();
+        assert!(paused(&root, &record).is_none());
     }
 }

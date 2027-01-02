@@ -574,9 +574,6 @@ impl Master {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if master.child.try_wait().map_err(err)?.is_some() {
-                if ready_rx.try_recv().ok() == Some(true) {
-                    return Ok(master);
-                }
                 return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
             }
             let wait = deadline

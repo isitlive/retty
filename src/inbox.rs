@@ -1863,13 +1863,16 @@ impl Inbox {
                 .sent
                 .iter()
                 .any(|d| matches!(d.status, Delivery::Sending { .. }));
-            let debounced = self
+            let elapsed = self
                 .sent_dirty_since
-                .is_some_and(|since| since.elapsed() >= SENT_SAVE_DEBOUNCE);
-            if sent_flush_now || !any_sending || debounced {
+                .map(|since| since.elapsed())
+                .unwrap_or(SENT_SAVE_DEBOUNCE);
+            if sent_flush_now || !any_sending || elapsed >= SENT_SAVE_DEBOUNCE {
                 self.sent_dirty = false;
                 self.sent_dirty_since = None;
                 self.save_dispatches();
+            } else {
+                tx.wake_after(SENT_SAVE_DEBOUNCE.saturating_sub(elapsed));
             }
         }
         if std::mem::take(&mut self.schedule) || auto != self.auto {
