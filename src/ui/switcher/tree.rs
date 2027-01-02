@@ -1692,10 +1692,10 @@ fn column1_footer(
     width: f32,
 ) -> (El, f32) {
     let connect_label = tr!(ui, "control.connectMachineCard");
-    let connect_help = format!(
-        "{}  {}",
+    let connect_help = tooltip::action_for(
         tr!(ui, "sidebar.connectMachine"),
-        state.shortcut_label(crate::shortcuts::ShortcutAction::ConnectMachine)
+        state,
+        crate::shortcuts::ShortcutAction::ConnectMachine,
     );
     let connect_card = button(ui, row())
         .key("overview-connect-machine")

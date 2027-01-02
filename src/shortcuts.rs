@@ -37,14 +37,19 @@ pub enum ShortcutAction {
     OpenSettings,
 }
 
+/// Per-action shortcut overrides persisted in `config.json`.
+///
+/// - Absent entry: use platform default (`action.default_binding()`).
+/// - `Some(binding)`: custom key chord.
+/// - `None`: explicitly unbound/disabled, freeing the default chord.
+pub type ShortcutOverrides = BTreeMap<ShortcutAction, Option<KeyBinding>>;
+
 /// Deserializes shortcut overrides while silently ignoring removed legacy action keys.
-pub fn deserialize_shortcuts<'de, D>(
-    deserializer: D,
-) -> Result<BTreeMap<ShortcutAction, KeyBinding>, D::Error>
+pub fn deserialize_shortcuts<'de, D>(deserializer: D) -> Result<ShortcutOverrides, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = BTreeMap::<String, KeyBinding>::deserialize(deserializer)?;
+    let raw = BTreeMap::<String, Option<KeyBinding>>::deserialize(deserializer)?;
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if let Ok(action) = serde_json::from_value::<ShortcutAction>(serde_json::Value::String(k)) {
@@ -523,37 +528,36 @@ impl KeyBinding {
     }
 }
 
-/// Returns the active binding for `action` (user override if present, else platform default).
+/// Returns the active binding for `action` (`None` when explicitly unbound).
 pub fn effective_binding(
-    overrides: &BTreeMap<ShortcutAction, KeyBinding>,
+    overrides: &ShortcutOverrides,
     action: ShortcutAction,
-) -> KeyBinding {
-    overrides
-        .get(&action)
-        .copied()
-        .unwrap_or_else(|| action.default_binding())
+) -> Option<KeyBinding> {
+    match overrides.get(&action) {
+        Some(binding) => *binding,
+        None => Some(action.default_binding()),
+    }
 }
 
-/// Returns whether `action` currently differs from the platform default.
-pub fn is_customized(
-    overrides: &BTreeMap<ShortcutAction, KeyBinding>,
-    action: ShortcutAction,
-) -> bool {
-    overrides
-        .get(&action)
-        .is_some_and(|b| *b != action.default_binding())
+/// Returns whether `action` currently differs from the platform default (rebound or unbound).
+pub fn is_customized(overrides: &ShortcutOverrides, action: ShortcutAction) -> bool {
+    match overrides.get(&action) {
+        Some(Some(b)) => *b != action.default_binding(),
+        Some(None) => true,
+        None => false,
+    }
 }
 
 /// Returns another visible action that already uses `candidate`, if any.
 pub fn find_conflict(
-    overrides: &BTreeMap<ShortcutAction, KeyBinding>,
+    overrides: &ShortcutOverrides,
     target: ShortcutAction,
     candidate: KeyBinding,
 ) -> Option<ShortcutAction> {
     ShortcutAction::visible()
         .iter()
         .copied()
-        .find(|&action| action != target && effective_binding(overrides, action) == candidate)
+        .find(|&action| action != target && effective_binding(overrides, action) == Some(candidate))
 }
 
 /// True for synthetic `Key::Command(...)` events constructed without `mods.ctrl` off macOS
@@ -603,34 +607,36 @@ fn matches_action_default_alias(action: ShortcutAction, event: &KeyEvent) -> boo
 
 /// Checks whether `event` matches `action` under `overrides`.
 pub fn matches_action(
-    overrides: &BTreeMap<ShortcutAction, KeyBinding>,
+    overrides: &ShortcutOverrides,
     action: ShortcutAction,
     event: &KeyEvent,
 ) -> bool {
     let Some(pressed) = KeyBinding::from_event(event) else {
         return false;
     };
-    if let Some(&custom) = overrides.get(&action) {
-        return pressed == custom;
+    match overrides.get(&action) {
+        Some(Some(custom)) => pressed == *custom,
+        Some(None) => false,
+        None => {
+            if is_synthetic_abstract_command(event) {
+                pressed == action.mac_default() || matches_action_default_alias(action, event)
+            } else {
+                pressed == action.default_binding() || matches_action_default_alias(action, event)
+            }
+        }
     }
-    if is_synthetic_abstract_command(event) {
-        return pressed == action.mac_default() || matches_action_default_alias(action, event);
-    }
-    pressed == action.default_binding() || matches_action_default_alias(action, event)
 }
 
 /// Finds the first matching action from `candidates` for `event`.
 pub fn match_action(
-    overrides: &BTreeMap<ShortcutAction, KeyBinding>,
+    overrides: &ShortcutOverrides,
     event: &KeyEvent,
     candidates: &[ShortcutAction],
 ) -> Option<ShortcutAction> {
     // Check customized bindings before defaults so an override wins cleanly.
-    if let Some(found) = candidates
-        .iter()
-        .copied()
-        .find(|&a| overrides.contains_key(&a) && matches_action(overrides, a, event))
-    {
+    if let Some(found) = candidates.iter().copied().find(|&a| {
+        matches!(overrides.get(&a), Some(Some(_))) && matches_action(overrides, a, event)
+    }) {
         return Some(found);
     }
     candidates
@@ -739,13 +745,83 @@ mod tests {
 
         // Override Find to F3 -> old Cmd/Ctrl+F no longer triggers Find, F3 does.
         let f3 = KeyBinding::new(false, false, false, false, ShortcutKey::Function(3));
-        overrides.insert(ShortcutAction::Find, f3);
+        overrides.insert(ShortcutAction::Find, Some(f3));
         assert!(!matches_action(&overrides, ShortcutAction::Find, &ev_f));
         assert!(matches_action(
             &overrides,
             ShortcutAction::Find,
             &KeyEvent::from(Key::Function(3))
         ));
+    }
+
+    #[test]
+    fn unbinding_default_disables_aliases_frees_conflict_and_round_trips_json() {
+        let mut overrides = ShortcutOverrides::new();
+        let close_default = ShortcutAction::CloseTerminal.default_binding();
+
+        // Unbinding CloseTerminal frees its default chord for QuickSwitch.
+        overrides.insert(ShortcutAction::CloseTerminal, None);
+        assert_eq!(
+            effective_binding(&overrides, ShortcutAction::CloseTerminal),
+            None
+        );
+        assert!(is_customized(&overrides, ShortcutAction::CloseTerminal));
+        assert_eq!(
+            find_conflict(&overrides, ShortcutAction::QuickSwitch, close_default),
+            None
+        );
+        assert!(!matches_action(
+            &overrides,
+            ShortcutAction::CloseTerminal,
+            &KeyEvent::from(Key::Command('w'))
+        ));
+
+        // Unbinding PrevTerminal also disables its shifted default alias (`{`).
+        overrides.insert(ShortcutAction::PrevTerminal, None);
+        assert!(!matches_action(
+            &overrides,
+            ShortcutAction::PrevTerminal,
+            &KeyEvent {
+                key: Key::Command('{'),
+                mods: Mods::CMD | Mods::SHIFT,
+            }
+        ));
+
+        // Reassigning the freed default chord to QuickSwitch matches cleanly.
+        overrides.insert(ShortcutAction::QuickSwitch, Some(close_default));
+        assert_eq!(
+            find_conflict(&overrides, ShortcutAction::CloseTerminal, close_default),
+            Some(ShortcutAction::QuickSwitch)
+        );
+
+        // JSON serialization/deserialization stays backwards-compatible for bound & null entries.
+        #[derive(Serialize, Deserialize)]
+        struct Wrapper {
+            #[serde(default, deserialize_with = "deserialize_shortcuts")]
+            shortcuts: ShortcutOverrides,
+        }
+        let encoded = serde_json::to_string(&Wrapper {
+            shortcuts: overrides.clone(),
+        })
+        .unwrap();
+        assert!(encoded.contains("\"close_terminal\":null"));
+        let decoded: Wrapper = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.shortcuts, overrides);
+
+        // Legacy config containing an unknown removed action plus a valid binding still loads.
+        let legacy = r#"{"shortcuts":{"legacy_removed":null,"find":{"primary":false,"ctrl":false,"alt":false,"shift":false,"key":{"type":"function","value":3}}}}"#;
+        let parsed: Wrapper = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed.shortcuts.get(&ShortcutAction::Find).copied(),
+            Some(Some(KeyBinding::new(
+                false,
+                false,
+                false,
+                false,
+                ShortcutKey::Function(3)
+            )))
+        );
+        assert_eq!(parsed.shortcuts.len(), 1);
     }
 
     #[test]

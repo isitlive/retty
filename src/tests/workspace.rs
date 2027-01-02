@@ -1623,13 +1623,13 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
         assert!(form.recording_shortcut.is_none());
         assert_eq!(
             form.shortcuts.get(&ShortcutAction::QuickSwitch).copied(),
-            Some(KeyBinding::new(
+            Some(Some(KeyBinding::new(
                 false,
                 false,
                 false,
                 false,
                 ShortcutKey::Function(2)
-            ))
+            )))
         );
     }
     assert!(rt.find("shortcut-reset-quick_switch").is_some());
@@ -1672,6 +1672,98 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     rt.key(KeyEvent::from(Key::Command('k')));
     rt.frame(1.4);
     assert!(rt.state.overview_graph_open());
+}
+
+#[test]
+fn unbind_default_shortcut_frees_chord_for_reassignment_and_blocks_conflicting_reset() {
+    use crate::shortcuts::{ShortcutAction, effective_binding};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+
+    // Open Settings -> Shortcuts.
+    rt.state.open_settings();
+    rt.frame(0.2);
+    press_button(&mut rt, "shortcuts-tab");
+    rt.frame(0.3);
+
+    // Click Clear on CloseTerminal to unbind its default chord and free the slot.
+    assert!(rt.find("shortcut-clear-close_terminal").is_some());
+    press_button(&mut rt, "shortcut-clear-close_terminal");
+    rt.frame(0.35);
+    assert_eq!(
+        effective_binding(&rt.state.config.shortcuts, ShortcutAction::CloseTerminal),
+        None
+    );
+    assert!(rt.find("shortcut-clear-close_terminal").is_none());
+    assert!(rt.find("shortcut-reset-close_terminal").is_some());
+
+    // Scroll to QuickSwitch and bind CloseTerminal's freed default chord onto QuickSwitch.
+    if let Some((sx, sy)) = rt.find("settings-scroll-Shortcuts") {
+        rt.wheel(sx, sy, -260.0);
+        rt.frame(0.4);
+    }
+    press_button(&mut rt, "shortcut-bind-quick_switch");
+    rt.frame(0.45);
+    let freed_mods = if cfg!(target_os = "macos") {
+        rune::Mods::CMD
+    } else {
+        rune::Mods::CTRL | rune::Mods::CMD | rune::Mods::SHIFT
+    };
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: freed_mods,
+    });
+    rt.frame(0.5);
+    assert_eq!(
+        effective_binding(&rt.state.config.shortcuts, ShortcutAction::QuickSwitch),
+        Some(ShortcutAction::CloseTerminal.default_binding())
+    );
+
+    // Pressing bare Backspace while recording also unbinds an action cleanly.
+    press_button(&mut rt, "shortcut-bind-connect_machine");
+    rt.frame(0.55);
+    rt.key(KeyEvent::from(Key::Backspace));
+    rt.frame(0.6);
+    assert_eq!(
+        effective_binding(&rt.state.config.shortcuts, ShortcutAction::ConnectMachine),
+        None
+    );
+
+    // Trying to reset CloseTerminal while QuickSwitch owns its default chord reports a conflict.
+    rt.update(|s, _| s.reset_shortcut(ShortcutAction::CloseTerminal));
+    rt.frame(0.65);
+    assert_eq!(
+        effective_binding(&rt.state.config.shortcuts, ShortcutAction::CloseTerminal),
+        None
+    );
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert!(form.shortcut_error.is_some());
+    } else {
+        panic!("expected settings panel");
+    }
+
+    // Close Settings: freed Cmd+W now toggles Control Mode instead of closing the terminal.
+    rt.state.close_panel();
+    rt.frame(0.7);
+    assert_eq!(rt.state.sessions.len(), 1);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: freed_mods,
+    });
+    rt.frame(0.8);
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(rt.state.overview_graph_open());
+
+    // Reset all restores every shortcut cleanly.
+    rt.state.open_settings();
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = manage::SettingsTab::Shortcuts;
+    }
+    rt.frame(0.9);
+    press_button(&mut rt, "reset-shortcuts");
+    rt.frame(1.0);
+    assert!(rt.state.config.shortcuts.is_empty());
 }
 
 #[test]
